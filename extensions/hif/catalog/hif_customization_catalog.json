@@ -1,5 +1,5 @@
 {
-  "sourceRevision": "86acfe50c11f17b67668be8eab749bbf7c1c8d95",
+  "sourceRevision": "824f1f8a3285366e4e646f4d1eabd25f78dd908d",
   "cards": [
     {
       "id": 25,
@@ -316,7 +316,7 @@
         },
         {
           "id": 74,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 3
         },
         {
@@ -926,7 +926,7 @@
       "options": [
         {
           "id": 24,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 1
         },
         {
@@ -956,7 +956,7 @@
         },
         {
           "id": 58,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 2
         }
       ]
@@ -1641,7 +1641,7 @@
         },
         {
           "id": 24,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 1
         }
       ]
@@ -2066,7 +2066,7 @@
         },
         {
           "id": 58,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 2
         },
         {
@@ -2103,7 +2103,7 @@
     },
     {
       "id": 243,
-      "name": "ストレッチ談義+",
+      "name": "ストレッチ談議+",
       "rarity": "SR",
       "plan": "free",
       "type": "active",
@@ -2116,7 +2116,7 @@
         },
         {
           "id": 58,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 2
         },
         {
@@ -2301,7 +2301,7 @@
         },
         {
           "id": 24,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 1
         }
       ]
@@ -2868,7 +2868,7 @@
     },
     {
       "id": 367,
-      "name": "こうかい……?+",
+      "name": "こうかい……？+",
       "rarity": "SR",
       "plan": "logic",
       "type": "active",
@@ -3306,7 +3306,7 @@
         },
         {
           "id": 58,
-          "name": "消費軽減+",
+          "name": "消費体力減少+",
           "max": 2
         },
         {
@@ -5625,7 +5625,27 @@
         "type": "mumu-screenshot",
         "file": "MuMu-20261015-100315-178.png"
       }
+    },
+    {
+      "id": 934,
+      "name": "勝たしてもらうで！+",
+      "rarity": "SSR",
+      "plan": "sense",
+      "type": "mental",
+      "sourceType": "support",
+      "options": [
+        {
+          "id": 38,
+          "name": "スキルカード使用数+",
+          "max": 1
+        },
+        {
+          "id": 17,
+          "name": "集中+",
+          "max": 1
+        }
+      ]
     }
   ],
-  "customizationRevision": "86acfe50c11f17b67668be8eab749bbf7c1c8d95"
+  "customizationRevision": "824f1f8a3285366e4e646f4d1eabd25f78dd908d"
 }

@@ -1081,7 +1081,7 @@
   },
   {
     "id": 243,
-    "name": "ストレッチ談義+",
+    "name": "ストレッチ談議+",
     "rarity": "SR",
     "plan": "free",
     "type": "active",
@@ -1639,7 +1639,7 @@
   },
   {
     "id": 367,
-    "name": "こうかい……?+",
+    "name": "こうかい……？+",
     "rarity": "SR",
     "plan": "logic",
     "type": "active",
@@ -2215,7 +2215,7 @@
   },
   {
     "id": 495,
-    "name": "受け取ってくれる?+",
+    "name": "受け取ってくれる？+",
     "rarity": "SSR",
     "plan": "anomaly",
     "type": "mental",
@@ -2260,7 +2260,7 @@
   },
   {
     "id": 505,
-    "name": "おてつき注意!+",
+    "name": "おてつき注意！+",
     "rarity": "SSR",
     "plan": "anomaly",
     "type": "active",
@@ -3439,7 +3439,7 @@
   },
   {
     "id": 758,
-    "name": "私を超えて(翔)+",
+    "name": "私を超えて（翔）+",
     "rarity": "SSR",
     "plan": "logic",
     "type": "active",
@@ -4291,5 +4291,41 @@
     "type": "active",
     "sourceType": "pIdol",
     "upgraded": true
+  },
+  {
+    "id": 930,
+    "name": "噛み合わない理屈+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 932,
+    "name": "噛み合わないプライド+",
+    "rarity": "SSR",
+    "plan": "anomaly",
+    "type": "active",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 934,
+    "name": "勝たしてもらうで！+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "mental",
+    "sourceType": "support",
+    "upgraded": true
+  },
+  {
+    "id": 935,
+    "name": "恩に報いる一番星",
+    "rarity": "L",
+    "plan": "anomaly",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": false
   }
 ]

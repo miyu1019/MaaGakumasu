@@ -43,22 +43,27 @@ class CardCatalogTests(unittest.TestCase):
         cards = {card["id"]: card for card in load("hif_target_card_catalog.json")}
         priority = load("hif_priority_card_catalog.json")
         expected = {
-            910: ("獲物はあなた+", "SSR", "sense", "active"),
-            912: ("結果としての今+", "SSR", "anomaly", "active"),
-            914: ("ファンが望むこと+", "SSR", "anomaly", "mental"),
-            916: ("なにかを続ける尊さ+", "SSR", "anomaly", "mental"),
-            918: ("わずかずつの歩み+", "SSR", "anomaly", "mental"),
-            920: ("ありのままのわたし+", "SSR", "logic", "mental"),
-            922: ("認めてくれるひと+", "SSR", "logic", "active"),
-            924: ("柔らかな光の中で+", "SSR", "sense", "active"),
-            926: ("忠義を胸に+", "SR", "sense", "mental"),
-            928: ("一途な従者+", "R", "sense", "active"),
+            910: ("獲物はあなた+", "SSR", "sense", "active", "pIdol", True),
+            912: ("結果としての今+", "SSR", "anomaly", "active", "pIdol", True),
+            914: ("ファンが望むこと+", "SSR", "anomaly", "mental", "pIdol", True),
+            916: ("なにかを続ける尊さ+", "SSR", "anomaly", "mental", "pIdol", True),
+            918: ("わずかずつの歩み+", "SSR", "anomaly", "mental", "pIdol", True),
+            920: ("ありのままのわたし+", "SSR", "logic", "mental", "pIdol", True),
+            922: ("認めてくれるひと+", "SSR", "logic", "active", "pIdol", True),
+            924: ("柔らかな光の中で+", "SSR", "sense", "active", "pIdol", True),
+            926: ("忠義を胸に+", "SR", "sense", "mental", "pIdol", True),
+            928: ("一途な従者+", "R", "sense", "active", "pIdol", True),
+            930: ("噛み合わない理屈+", "SSR", "sense", "mental", "pIdol", True),
+            932: ("噛み合わないプライド+", "SSR", "anomaly", "active", "pIdol", True),
+            934: ("勝たしてもらうで！+", "SSR", "sense", "mental", "support", True),
+            935: ("恩に報いる一番星", "L", "anomaly", "mental", "pIdol", False),
         }
-        for card_id, (name, rarity, plan, card_type) in expected.items():
+        for card_id, (name, rarity, plan, card_type, source_type, upgraded) in expected.items():
             with self.subTest(card_id=card_id):
                 self.assertEqual(cards[card_id], {"id": card_id, "name": name, "rarity": rarity, "plan": plan,
-                                                  "type": card_type, "sourceType": "pIdol", "upgraded": True})
-                self.assertEqual(priority[name], {"name": name[:-1], "template": ""})
+                                                  "type": card_type, "sourceType": source_type, "upgraded": upgraded})
+                ocr_name = name[:-1] if upgraded else name
+                self.assertEqual(priority[name], {"name": ocr_name, "template": ""})
 
     def test_drink_icons_match_catalog_hashes(self):
         drinks = load("hif_drink_catalog.json")["drinks"]

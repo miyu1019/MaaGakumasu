@@ -16,16 +16,33 @@ class CardRenameTest(unittest.TestCase):
         priority = json.loads((CATALOG / 'hif_priority_card_catalog.json').read_text(encoding='utf-8'))
         images = json.loads((CATALOG / 'hif_priority_card_images.json').read_text(encoding='utf-8'))
         targets = {card['name'] for card in json.loads((CATALOG / 'hif_target_card_catalog.json').read_text(encoding='utf-8'))}
+        custom = {card['name'] for card in json.loads((CATALOG / 'hif_customization_catalog.json').read_text(encoding='utf-8'))['cards']}
         self.assertTrue(renames)
         for old, new in renames.items():
             self.assertNotIn(old, priority)
             self.assertNotIn(old, targets)
+            self.assertNotIn(old, custom)
             self.assertIn(new, priority)
             self.assertIn(new, images)
             self.assertIn(new, targets)
             self.assertNotIn(new, renames, '更名表不能链式改名')
         # OCR 词是卡名前缀，不得与旧全名相同，否则会被一并改名。
         self.assertFalse({entry['name'] for entry in priority.values()} & set(renames))
+
+    def test_zukan_text_renames_are_registered_and_synced(self):
+        renames = json.loads((CATALOG / 'hif_card_renames.json').read_text(encoding='utf-8'))
+        custom = {card['id']: card['name'] for card in json.loads((CATALOG / 'hif_customization_catalog.json').read_text(encoding='utf-8'))['cards']}
+        expected = {
+            'ストレッチ談義+': 'ストレッチ談議+',
+            'こうかい……?+': 'こうかい……？+',
+            '受け取ってくれる?+': '受け取ってくれる？+',
+            'おてつき注意!+': 'おてつき注意！+',
+            '私を超えて(翔)+': '私を超えて（翔）+',
+        }
+        for old, new in expected.items():
+            self.assertEqual(renames[old], new)
+        self.assertEqual(custom[243], 'ストレッチ談議+')
+        self.assertEqual(custom[367], 'こうかい……？+')
 
     def test_every_card_field_is_renamed_and_ocr_words_are_kept(self):
         config = {
