@@ -273,6 +273,12 @@ class KeepDrinkTest(unittest.TestCase):
             image[y + height - 6:y + height, 653:658] = 255
         rows = KEEP.page_rows(image)
         self.assertEqual([r['selected'] for r in rows], [False, True, True])
+        # P1：满栏行图标裁切固定为行中心 y 基准的标准方形 [65, y-36, 72, 72]（避免长行拉伸失真）
+        for row in rows:
+            self.assertIsNotNone(row['icon'])
+            self.assertEqual(row['icon'].shape, (72, 72, 3))
+            expected_crop = image[row['y'] - 36 : row['y'] + 36, 65:137]
+            self.assertTrue(np.array_equal(row['icon'], expected_crop))
 
     def test_capacity_four_and_duplicate_items_are_not_merged(self):
         page = Page(selected=(False, False, True, True), capacity=4, names=('same', 'same', 'same', 'same'))

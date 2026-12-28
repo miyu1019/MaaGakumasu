@@ -367,7 +367,8 @@ def read_juice_label_crop(slot_crop_bgr, ocr_fn: Callable, catalog=None) -> Opti
     shape = getattr(slot_crop_bgr, "shape", None)
     if not isinstance(shape, tuple) or len(shape) < 2 or min(shape[0], shape[1]) < 24:
         return None
-    resized = cv2.resize(slot_crop_bgr, AOJIRU_OCR_SIZE)
+    interpolation = getattr(cv2, "INTER_CUBIC", getattr(cv2, "INTER_LINEAR", 1))
+    resized = cv2.resize(slot_crop_bgr, AOJIRU_OCR_SIZE, interpolation=interpolation)
     try:
         tokens = ocr_fn(resized, list(AOJIRU_OCR_ROI)) or []
     except Exception:  # pylint: disable=broad-except

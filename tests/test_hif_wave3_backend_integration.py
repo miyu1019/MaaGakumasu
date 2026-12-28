@@ -318,10 +318,11 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
                 action._pending_extra_turns = 0
                 snap_fail = action._sample_hud_snapshot(ctx_fail, frame)
 
-                # 惰性采样验证：只查了 concentration 模板与体力/倍率 ROI，绝不碰元气或其余 7 个 Buff 模板
+                # 惰性采样验证：只查了 concentration 及其 value_family 互斥模板与体力/倍率 ROI，绝不碰元气或其余 7 个无关模板
+                conc_eff_def = next(t for t in hud_vision.HUD_BUFF_TEMPLATES if t["id"] == "concentration_effect")
                 tpl_calls = [c[1] for c in ctx_fail.calls if c[0] == "TemplateMatch"]
                 ocr_rois = {c[1] for c in ctx_fail.calls if c[0] == "OCR"}
-                self.assertEqual(tpl_calls, [conc_def["template"]])
+                self.assertEqual(tpl_calls, [conc_def["template"], conc_eff_def["template"]])
                 self.assertIn(tuple(hud_vision.STAMINA_ROI), ocr_rois)
                 self.assertIn(tuple(hud_vision.MULTIPLIER_ATTR_ROI), ocr_rois)
                 for genki_roi in hud_vision.GENKI_ROIS:

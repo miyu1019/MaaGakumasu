@@ -111,11 +111,15 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
             return
         common.click_running(context, x, y, delay=delay)
 
+    DAY_DIGIT_ONLY_REC_ROI = [75, 79, 38, 50]
+    DAY_DIGIT_ONLY_REC_MIN_SCORE = 0.9
+
     def _read_day_counter(self, context: Context, image) -> Optional[int]:
         """OCR行动屏左上「N日」计数值（距本战天数），返回 int；识别失败返回 None。
 
         「H.I.F本戦まで N日」是倒计时，用户天数 = 7 - 计数（第1天=6、第4天=3、第5天=2、第6天=1）。
         子类需定义 DAY_COUNTER_ROI（左上「N日」文字区）。
+        主匹配 ``\\d+日`` 漏检时（如单字检测框丢失），兜底用 ``only_rec=True`` 紧贴数字区 ``[75, 79, 38, 50]``。
         """
         try:
             reco = context.run_recognition(
@@ -134,6 +138,29 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
                     m = re.search(r"(\d+)", r.text or "")
                     if m:
                         return int(m.group(1))
+            digit_reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "expected": "^[1-6]$",
+                        "roi": list(self.DAY_DIGIT_ONLY_REC_ROI),
+                        "only_rec": True,
+                    }
+                },
+            )
+            if digit_reco and digit_reco.hit:
+                candidates = []
+                best = getattr(digit_reco, "best_result", None)
+                if best is not None:
+                    candidates.append(best)
+                candidates.extend(getattr(digit_reco, "filtered_results", None) or ())
+                for item in candidates:
+                    score = getattr(item, "score", 0.0)
+                    text = (getattr(item, "text", "") or "").strip()
+                    if score >= self.DAY_DIGIT_ONLY_REC_MIN_SCORE and re.fullmatch(r"[1-6]", text):
+                        return int(text)
         except Exception as e:  # 识别异常不阻塞，交由调用方按各自兜底
             logger.warning(f"HIF行动: 读日期计数异常 {e}")
         return None
@@ -710,16 +737,30 @@ class ProduceHIF__ProduceSkipShowAuto(CustomAction):
 class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
     """点前序识别框中心，并打日志说明是哪个节点点击的。
 
-    供识别返回 box 的节点使用(如最终评价TAP、回忆照片次へ)：
-    读 argv.box(前序识别框) 点其中心, 日志标注 node_name + 点击坐标。
+    供识别返回 box 的节点使用(如回忆照片次へ、回忆生成按钮)：
+    对结算生成节点借鉴上游 ProduceSettlementClick 策略，在 pre_wait_freezes 后重截一帧并重跑
+    本节点识别，仅当按钮仍在当前画面可见时才点击最新识别框，防止等待期间跨页误点。
     """
 
     CLICK_DELAY = 0.3
+    SETTLEMENT_REVERIFY_NODES = frozenset({
+        "ProduceHIF__ProduceGeneration",
+        "ProduceHIF__ProduceHIFGenerateFlag",
+        "ProduceHIF__ProduceHIFDefeatGenerate",
+    })
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         common.check_stop(context)
         node = getattr(argv, "node_name", None) or "?"
         box = getattr(argv, "box", None)
+        if node in self.SETTLEMENT_REVERIFY_NODES:
+            image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+            detail = context.run_recognition(node, image)
+            if not detail or not getattr(detail, "hit", False):
+                logger.info(f"{node}: 结算等待后画面已切走，跳过点击防跨页误点")
+                return True
+            box = getattr(detail, "box", None) or box
         if box is not None:
             try:
                 cx = int(box[0]) + int(box[2]) // 2

@@ -23,10 +23,11 @@ class _BlockMaa:
 
 def _draw_card_title(image: np.ndarray, roi: list[int], pattern: str, *, bg: int = 235, fg: int = 30) -> None:
     """在标题内区绘制确定性高对比字形条纹，用于测试 NCC 字形对比。"""
+    from extensions.hif import battle_vision as bv
+
     x, y, w, h = roi
     image[y : y + h, x : x + w] = bg
-    dy = int(h * 0.3)
-    ix, iy, iw, ih = x + 4, y + dy, w - 8, h - dy - 4
+    ix, iy, iw, ih = bv.title_inner_roi(roi)
     if pattern == "alpha":
         for col in range(0, iw, 8):
             image[iy + 2 : iy + ih - 2, ix + col : ix + min(col + 3, iw)] = fg
@@ -122,10 +123,29 @@ class BattleVisionPureTest(unittest.TestCase):
         self.assertIsNone(bv.extra_turn_badge(white_flash, lambda *_: "+1"))
 
         partial = np.zeros((1280, 720, 3), dtype=np.uint8)
-        partial[y : y + h, x : x + 12] = 255  # white_ratio ~ 0.26（介于 0.15~0.35）
-        partial[y + 5 : y + 7, x + 2 : x + 6] = (255, 190, 0)  # 8 蓝像素（介于 5~12）
+        partial[y : y + h, x : x + 12] = 255  # 约 288 像素白底（介于 200~500）
+        partial[y + 5 : y + 7, x + 2 : x + 6] = (255, 190, 0)  # 蓝墨不足 25
         self.assertIsNone(bv.extra_turn_badge_state(partial))
         self.assertIsNone(bv.extra_turn_badge(partial, lambda *_: "+1"))
+
+        # 4) 宽边距 ROI 与色相差蓝墨抗漂移：浅青/灰蓝背景绝不能误判为 present
+        self.assertEqual(bv.EXTRA_TURN_ROI, (98, 119, 62, 39))
+        self.assertEqual(bv.EXTRA_TURN_PIXEL_ROI, (101, 121, 47, 32))
+        px, py, pw, ph = bv.EXTRA_TURN_PIXEL_ROI
+        for drift_bgr in ((190, 175, 105), (210, 200, 100)):
+            drift = np.zeros((1280, 720, 3), dtype=np.uint8)
+            drift[py : py + ph, px : px + pw] = 245
+            drift[py + 6 : py + 14, px + 6 : px + 16] = drift_bgr
+            self.assertIsNone(bv.extra_turn_badge_state(drift), f"浅青/灰漂移不应判为 present: {drift_bgr}")
+
+        # 真实蓝墨 (B>195, G>R+45, B>G+28) + min>235 白底应判为 present
+        true_blue = np.zeros((1280, 720, 3), dtype=np.uint8)
+        true_blue[py : py + ph, px : px + pw] = 245
+        true_blue[py + 6 : py + 12, px + 6 : px + 14] = (235, 165, 50)
+        self.assertEqual(bv.extra_turn_badge_state(true_blue), "present")
+        seen_rois = []
+        self.assertEqual(bv.extra_turn_badge(true_blue, lambda _img, r: seen_rois.append(r) or "+10"), 10)
+        self.assertEqual(seen_rois, [[98, 119, 62, 39]])
 
     def test_hand_flash_detection_threshold_and_border_immunity(self):
         from extensions.hif import battle_vision as bv
@@ -167,6 +187,29 @@ class BattleVisionPureTest(unittest.TestCase):
         self.assertFalse(bv.title_glyph_unchanged(frame1, frame_swapped, roi))
         self.assertFalse(bv.hand_titles_unchanged(frame1, frame_swapped, [roi]))
         self.assertFalse(bv.hand_titles_unchanged(frame1, frame1, []))
+
+    def test_title_inner_roi_preserves_at_least_26px_and_detects_upper_glyph_change(self):
+        from extensions.hif import battle_vision as bv
+
+        roi = bv.title_strip_roi([80, 900, 180, 230])
+        self.assertEqual(roi[3], 32)
+        inner = bv.title_inner_roi(roi)
+        self.assertIsNotNone(inner)
+        # 严禁对 32px 紧底标题条二次扣 dy=9+4 裁成 19px；须保留 >= 26px 完整日文字形
+        self.assertGreaterEqual(inner[3], 26)
+        self.assertLessEqual(inner[3], 28)
+
+        # 更宽的底 20% 标题条（h > 36）仍保留 0.3*h 顶部去边
+        wide_inner = bv.title_inner_roi([80, 1082, 180, 48])
+        self.assertEqual(wide_inner, [84, 1096, 172, 30])
+
+        # 仅在旧 dy=9 裁切掉的上部字形区（y+3..y+8，如日文浊点/上部笔画）发生变化时，NCC 必须能检出
+        base = np.full((1280, 720, 3), 230, dtype=np.uint8)
+        ix, iy, iw, ih = inner
+        base[iy + 10 : iy + 18, ix + 10 : ix + 30] = 30
+        upper_changed = base.copy()
+        upper_changed[roi[1] + 3 : roi[1] + 8, ix + 12 : ix + iw - 12] = 25
+        self.assertFalse(bv.title_glyph_unchanged(base, upper_changed, roi))
 
     def test_enlarge_roi_crop_and_cv2_none_graceful_degradation(self):
         from extensions.hif import battle_vision as bv
@@ -287,6 +330,34 @@ class BattleRecognitionIntegrationTest(unittest.TestCase):
             return SimpleNamespace(hit=False, filtered_results=[])
 
         self.assertEqual(action._read_full_power_value(SimpleNamespace(run_recognition=fp_reco), image), 10)
+
+    def test_turn_count_wide_roi_fallback_recovers_edge_digit_before_3x(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._read_extra_turn_count = lambda *_: 0
+        action._looks_like_turn_seven = lambda *_: False
+        image = np.full((1280, 720, 3), 50, dtype=np.uint8)
+        seen_rois = []
+
+        def wide_reco(node, img, pipeline_override=None):
+            roi = pipeline_override[node]["roi"]
+            seen_rois.append((img.shape, list(roi)))
+            if list(roi) == action.TURN_COUNT_WIDE_ROI:
+                return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text="9", box=[24, 70, 56, 44])])
+            return SimpleNamespace(hit=False, filtered_results=[])
+
+        ctx = SimpleNamespace(run_recognition=wide_reco)
+        self.assertEqual(action._read_turn_count(ctx, image), 9)
+        self.assertEqual(seen_rois[-1], ((1280, 720, 3), [14, 64, 88, 64]))
+        self.assertEqual(len(seen_rois), 3)  # primary only_rec -> narrow review -> wide ROI，无需走 3×
+
+        # 单步跳变约束对宽框补读同样生效：9 -> 5 (diff=4 > 1) 拒收
+        def wide_bad_jump(node, img, pipeline_override=None):
+            if list(pipeline_override[node]["roi"]) == action.TURN_COUNT_WIDE_ROI:
+                return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text="5", box=[24, 70, 56, 44])])
+            return SimpleNamespace(hit=False, filtered_results=[])
+
+        self.assertIsNone(action._read_turn_count(SimpleNamespace(run_recognition=wide_bad_jump), image))
+        self.assertEqual(action._last_turn_count, 9)
 
     def test_identify_card_cached_per_slot_ncc_and_sha256_ocr_cache_and_play_verify(self):
         from extensions.hif import battle_vision as bv

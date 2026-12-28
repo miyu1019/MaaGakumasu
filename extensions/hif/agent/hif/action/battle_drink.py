@@ -60,13 +60,17 @@ class BattleDrinkMixin:
     DRINK_SLOT_TOLERANCE = 8
     DRINK_EMPTY_CUP_DX = 19                 # 空杯模板 drink_empty_slot.png 相对槽框左边缘的偏移
     DRINK_SLOT_WEAK_SCORE = 0.6             # 圆环分低于此值又无命中视为空槽；0.6~0.8 且无空杯为不确定
-    DRINK_SLOT_WEAK_BODY_SCORE = 0.65       # weak 槽瓶身直查升格为 drink 的最低相似度门槛
+    DRINK_SLOT_WEAK_BODY_MIN_SCORE = 0.80   # weak 槽瓶身直查升格为 drink 的最低相似度（对齐 gkmsuinet 0.80）
+    DRINK_SLOT_WEAK_BODY_MIN_MARGIN = 0.05  # weak 槽瓶身直查升格为 drink 的最低分差（对齐 gkmsuinet 0.05）
+    DRINK_RING_RARITY_TEMPLATES = (
+        ("R", "produce/drink_1.png"),
+        ("SR", "produce/drink_2.png"),
+        ("SSR", "produce/drink_3.png"),
+    )
+    DRINK_RING_BAR_ROI = [10, 1150, 350, 100]
     DRINK_SLOT_MIN_FRAMES = 3
     DRINK_SLOT_MAX_FRAMES = 10
     AOJIRU_NAME = "初星スペシャル青汁"
-    AOJIRU_OCR_SIZE = 126
-    AOJIRU_OCR_ROI = [38, 43, 49, 47]
-    AOJIRU_OCR_MIN_SCORE = 0.9
 
     def _drink_vision_module(self):
         """懒加载 drink_vision（支持单测注入或独立工作副本未合并时平滑降级）。"""
@@ -123,41 +127,93 @@ class BattleDrinkMixin:
             return None
 
     def _read_juice_label(self, context: Context, crop) -> Optional[str]:
-        """深色青汁罐身与图库图不同：将已定位饮料格缩至 126×126，仅在罐身局部核对「青汁」OCR。"""
-        if (context is None or not callable(getattr(context, "run_recognition", None))
-                or cv2 is None or not callable(getattr(cv2, "resize", None))):
+        """深色青汁罐身与图库图不同：统一复用 drink_vision.read_juice_label_crop 核对「青汁」OCR 与目录动作。"""
+        if context is None or not callable(getattr(context, "run_recognition", None)) or cv2 is None:
             return None
         bv = self._battle_vision()
         if not bv._is_bgr_image(crop):
             return None
-        try:
-            interpolation = getattr(cv2, "INTER_CUBIC", getattr(cv2, "INTER_LINEAR", 1))
-            tile = cv2.resize(crop, (self.AOJIRU_OCR_SIZE, self.AOJIRU_OCR_SIZE), interpolation=interpolation)
+        dv = self._drink_vision_module()
+        reader = getattr(dv, "read_juice_label_crop", None)
+        if not callable(reader):
+            from extensions.hif import drink_vision as _real_dv
+            reader = _real_dv.read_juice_label_crop
+
+        def ocr_fn(tile, roi):
             reco = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionScore", tile,
+                "ProduceHIF__ProduceRecognitionScore",
+                tile,
                 pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
-                    "recognition": "OCR", "roi": self.AOJIRU_OCR_ROI, "expected": "青汁",
+                    "recognition": "OCR", "roi": roi, "expected": "青汁",
                 }},
             )
+            return reco.filtered_results if reco and reco.hit and reco.filtered_results else []
+
+        try:
+            name = reader(crop, ocr_fn)
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(f"HIF本战饮料: 青汁罐身OCR异常 {exc!r}")
             return None
-        results = reco.filtered_results if reco and reco.hit and reco.filtered_results else []
-        matched = any(
-            (getattr(r, "text", None) or "").strip() == "青汁"
-            and (getattr(r, "score", 1.0) if getattr(r, "score", None) is not None else 1.0) >= self.AOJIRU_OCR_MIN_SCORE
-            for r in results
-        )
-        if not matched:
+        if not name:
             return None
         if self._drink_catalog_by_key:
-            candidates = sorted({name for name in self._drink_catalog_by_key.values() if "青汁" in name})
-            if candidates != [self.AOJIRU_NAME]:
+            candidates = sorted({item for item in self._drink_catalog_by_key.values() if "青汁" in item})
+            if candidates != [name]:
                 return None
-        return self.AOJIRU_NAME
+        return name
+
+    def _detect_battle_ring_rarities(self, context: Context, image) -> dict[int, Optional[str]]:
+        """按 drink_1/2/3 圆环分模板得分计算战斗 4 槽稀有度分桶（R / SR / SSR / None）。"""
+        if context is None or not callable(getattr(context, "run_recognition", None)):
+            return {}
+        bv = self._battle_vision()
+        if not bv._is_bgr_image(image):
+            return {}
+        dv = self._drink_vision_module()
+        detector = getattr(dv, "detect_battle_ring_rarity", None)
+        if not callable(detector):
+            from extensions.hif import drink_vision as _real_dv
+            detector = _real_dv.detect_battle_ring_rarity
+
+        scores_by_slot: dict[int, dict[str, float]] = {x: {} for x in self.DRINK_SLOT_XS}
+        for rarity, template in self.DRINK_RING_RARITY_TEMPLATES:
+            try:
+                reco = context.run_recognition(
+                    "ProduceHIF__ProduceIdentityMatch",
+                    image,
+                    pipeline_override={"ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": template,
+                        "roi": list(self.DRINK_RING_BAR_ROI),
+                        "threshold": 0.5,
+                        "green_mask": True,
+                    }},
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.debug(f"HIF本战饮料: 圆环稀有度模板({rarity})未就绪 {exc!r}")
+                return {}
+            hits = list(getattr(reco, "all_results", None) or getattr(reco, "filtered_results", None) or [])
+            if not hits and getattr(reco, "hit", False) and getattr(reco, "best_result", None) is not None:
+                hits = [reco.best_result]
+            for slot_x in self.DRINK_SLOT_XS:
+                best = max(
+                    (
+                        float(getattr(res, "score", 0.0) or 0.0)
+                        for res in hits
+                        if getattr(res, "box", None) and abs(res.box[0] - slot_x) <= self.DRINK_SLOT_TOLERANCE
+                    ),
+                    default=0.0,
+                )
+                if best > 0.0:
+                    scores_by_slot[slot_x][rarity] = best
+
+        return {
+            slot_x: detector(ring_scores) if ring_scores else None
+            for slot_x, ring_scores in scores_by_slot.items()
+        }
 
     def _confirm_weak_drink_slot(self, context: Context, image, slot_x: int) -> bool:
-        """浅色圆环处于 weak 区间且无空杯时，用槽内瓶身直查补强，确认有瓶才升为 drink。"""
+        """浅色圆环处于 weak 区间且无空杯时，用槽内瓶身直查补强，须同时满足高分与分差才升格为 drink。"""
         if not self._drink_vision_usable():
             return False
         crop = self._battle_vision().battle_slot_crop(image, slot_x, self.DRINK_SLOT_BOX_Y, self.DRINK_SLOT_SIZE, inset=3)
@@ -175,15 +231,28 @@ class BattleDrinkMixin:
             return False
         if not isinstance(result, dict):
             return False
-        if result.get("matched_name") and (
-            result.get("can_skip") or float(result.get("score") or 0.0) >= self.DRINK_SLOT_WEAK_BODY_SCORE
+        score = float(result.get("score") or 0.0)
+        margin = float(result.get("margin") or 0.0)
+        if (
+            result.get("matched_name")
+            and score >= self.DRINK_SLOT_WEAK_BODY_MIN_SCORE
+            and margin >= self.DRINK_SLOT_WEAK_BODY_MIN_MARGIN
         ):
             return True
         if result.get("is_aojiru_candidate") and self._read_juice_label(context, crop):
             return True
         return False
 
-    def _prescreen_battle_drink_slot(self, context: Context, image, box: list, wanted: set[str]) -> Optional[dict]:
+    def _prescreen_battle_drink_slot(
+        self,
+        context: Context,
+        image,
+        box: list,
+        wanted: set[str],
+        *,
+        rarity_hint: Optional[str] = None,
+        rarity_checked: bool = False,
+    ) -> Optional[dict]:
         """零点击视觉预筛单槽饮料：仅在非目标高置信且全部目标均低分差时允许跳过详情。"""
         if not self._drink_vision_usable() or image is None:
             return None
@@ -193,9 +262,15 @@ class BattleDrinkMixin:
         dv = self._drink_vision_module()
         if dv is None or not callable(getattr(dv, "classify_battle_slot_drink", None)):
             return None
+        resolved_rarity = rarity_hint
+        if resolved_rarity is None and not rarity_checked:
+            resolved_rarity = self._detect_battle_ring_rarities(context, image).get(box[0])
         try:
             result = dv.classify_battle_slot_drink(
-                crop, target_names=set(wanted), templates=self._get_drink_vision_templates(),
+                crop,
+                target_names=set(wanted),
+                templates=self._get_drink_vision_templates(),
+                rarity_hint=resolved_rarity,
             )
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(f"HIF本战饮料: 槽位视觉预筛异常，回退详情OCR: {exc!r}")
@@ -915,6 +990,11 @@ class BattleDrinkMixin:
                 logger.warning(f"{label}: 饮料栏复读后仍有不确定槽位，本轮不用饮料")
                 return used
             bar_image = self._drink_prescreen_image(context)
+            slot_rarities = (
+                self._detect_battle_ring_rarities(context, bar_image)
+                if self._drink_vision_usable() and bar_image is not None
+                else {}
+            )
             before_count = len(boxes)
             # 只复用本批次已读名并关闭详情的连续前缀；补位后仍核对其位置。
             if self._drink_list_signature(boxes[:len(skipped_boxes)]) != self._drink_list_signature(skipped_boxes):
@@ -927,7 +1007,14 @@ class BattleDrinkMixin:
                 box = boxes[index]
                 if context.tasker.stopping:
                     return used
-                prescreen = self._prescreen_battle_drink_slot(context, bar_image, box, wanted)
+                prescreen = self._prescreen_battle_drink_slot(
+                    context,
+                    bar_image,
+                    box,
+                    wanted,
+                    rarity_hint=slot_rarities.get(box[0]),
+                    rarity_checked=True,
+                )
                 if prescreen and prescreen.get("can_skip"):
                     any_visual_skipped = True
                     skipped_name = prescreen.get("matched_name") or "非目标"

@@ -21,11 +21,13 @@ except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
 
 FRAME_WIDTH = 720
 FRAME_HEIGHT = 1280
-EXTRA_TURN_ROI = (103, 126, 46, 28)
-EXTRA_TURN_ABSENT_BLUE_MAX = 5
-EXTRA_TURN_ABSENT_WHITE_RATIO = 0.15
-EXTRA_TURN_PRESENT_BLUE_MIN = 12
-EXTRA_TURN_PRESENT_WHITE_RATIO = 0.35
+# 对齐 upstream/gkmsuinet@f23ef94 state.py:107-122：宽边距 OCR 框 + 白底蓝字像素判别框
+EXTRA_TURN_ROI = (98, 119, 62, 39)
+EXTRA_TURN_PIXEL_ROI = (101, 121, 47, 32)
+EXTRA_TURN_ABSENT_BLUE_MAX = 7
+EXTRA_TURN_ABSENT_WHITE_MAX = 199
+EXTRA_TURN_PRESENT_BLUE_MIN = 25
+EXTRA_TURN_PRESENT_WHITE_MIN = 500
 
 HAND_FLASH_BRIGHTNESS = 230
 HAND_FLASH_RATIO = 0.96
@@ -78,23 +80,26 @@ def crop_hash(image, roi) -> Optional[tuple[int, int, str]]:
 
 
 def extra_turn_badge_state(image, roi=EXTRA_TURN_ROI) -> Optional[str]:
-    """双阈值三态判断额外回合 +N 徽标状态。
+    """双阈值三态判断额外回合 +N 徽标状态（色相差蓝墨判据，对齐 gkmsuinet state.py:107-117）。
 
     Returns:
         'absent': 确认无白底且无蓝字，徽标明确不存在（可安全判为 0）；
         'present': 白底与蓝字像素均达标，可进入 OCR 读数；
         None: 半遮挡/闪白/过渡帧或无效截图，无法确认（不可误判为 0）。
     """
-    crop = _crop_bgr(image, roi)
+    sample_roi = EXTRA_TURN_PIXEL_ROI if roi is None or tuple(roi) == EXTRA_TURN_ROI else roi
+    crop = _crop_bgr(image, sample_roi)
     if crop is None:
         return None
-    white = (crop[:, :, 0] > 225) & (crop[:, :, 1] > 225) & (crop[:, :, 2] > 225)
-    blue = (crop[:, :, 0] > 170) & (crop[:, :, 1] > 130) & (crop[:, :, 2] < 110)
-    white_ratio = float(white.mean())
-    blue_count = int(blue.sum())
-    if blue_count <= EXTRA_TURN_ABSENT_BLUE_MAX and white_ratio < EXTRA_TURN_ABSENT_WHITE_RATIO:
+    patch = crop.astype(np.int16)
+    blue, green, red = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    ink = (blue > 195) & (green > red + 45) & (blue > green + 28)
+    white = patch.min(axis=2) > 235
+    ink_count = int(ink.sum())
+    white_count = int(white.sum())
+    if ink_count <= EXTRA_TURN_ABSENT_BLUE_MAX and white_count <= EXTRA_TURN_ABSENT_WHITE_MAX:
         return "absent"
-    if blue_count >= EXTRA_TURN_PRESENT_BLUE_MIN and white_ratio >= EXTRA_TURN_PRESENT_WHITE_RATIO:
+    if ink_count >= EXTRA_TURN_PRESENT_BLUE_MIN and white_count >= EXTRA_TURN_PRESENT_WHITE_MIN:
         return "present"
     return None
 
@@ -186,13 +191,22 @@ def title_strip_roi(
 
 
 def title_inner_roi(roi) -> Optional[list[int]]:
-    """裁取标题内区（避开卡框边界与顶部预测分数动画），用于 NCC 字形对比。"""
+    """裁取标题内区（避开卡框边界与底部光晕），用于 NCC 字形对比。
+
+    title_strip_roi 已紧裁至卡底 32px（对应整卡 y+0.86*h），仅微收上下 2px/3px 以保留 27px
+    完整日文字形（含浊点/上部笔画）；若调用方传入更宽的底 20% 标题条（h > 36），再按 0.3*h 去顶边。
+    """
     if roi is None or len(roi) < 4:
         return None
     x, y, w, h = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
-    dy = int(h * 0.3)
-    ix, iy = x + 4, y + dy
-    iw, ih = w - 8, h - dy - 4
+    if h <= 36:
+        dy_top = 2
+        dy_bottom = 3
+    else:
+        dy_top = int(h * 0.3)
+        dy_bottom = 4
+    ix, iy = x + 4, y + dy_top
+    iw, ih = w - 8, h - dy_top - dy_bottom
     if iw < 2 or ih < 2 or ix < 0 or iy < 0:
         return None
     return [ix, iy, iw, ih]

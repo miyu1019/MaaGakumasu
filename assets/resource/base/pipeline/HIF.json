@@ -659,7 +659,9 @@
       "param": {
         "template": [
           "next.png"
-        ]
+        ],
+        "method": 10001,
+        "threshold": 0.97
       }
     },
     "action": {
@@ -688,6 +690,7 @@
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceUseNote",
       "ProduceHIF__ProduceUsePt",
       "ProduceHIF__ProduceLauncher"
@@ -859,6 +862,7 @@
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceGeneration",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
@@ -895,6 +899,9 @@
     }
   },
   "ProduceHIF__ProduceGeneration": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "OCR",
       "param": {
@@ -909,8 +916,10 @@
     },
     "pre_delay": 0,
     "action": {
-      "type": "Click",
-      "param": {}
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIF__ProduceHIFClickRecoBoxAuto"
+      }
     },
     "post_delay": 0,
     "focus": {
@@ -919,6 +928,7 @@
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
@@ -958,6 +968,7 @@
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceBackHome",
@@ -1698,6 +1709,18 @@
           "produce/shop_exit.png",
           "produce/close.png"
         ],
+        "threshold": [
+          0.7,
+          0.7,
+          0.7,
+          0.7,
+          0.7,
+          0.7,
+          0.7,
+          0.9,
+          0.7,
+          0.7
+        ],
         "order_by": "Score"
       }
     },
@@ -2015,11 +2038,22 @@
         "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto"
       }
     },
-    "pre_wait_freezes": 200,
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": [
+        165,
+        310,
+        390,
+        650
+      ],
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
     "action": {
       "type": "Custom",
       "param": {
-        "custom_action": "ProduceHIF__ProduceHIFClickRecoBoxAuto"
+        "custom_action": "ProduceHIF__ProduceHIFRecordHistoryAuto"
       }
     },
     "focus": {
@@ -2126,7 +2160,18 @@
       }
     ],
     "box_index": 1,
-    "pre_wait_freezes": 200,
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": [
+        100,
+        300,
+        540,
+        650
+      ],
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
     "action": {
       "type": "Custom",
       "param": {
@@ -3025,17 +3070,9 @@
   },
   "ProduceHIF__ProduceChangeResult": {
     "recognition": {
-      "type": "OCR",
+      "type": "Custom",
       "param": {
-        "roi": [
-          60,
-          360,
-          600,
-          180
-        ],
-        "expected": [
-          "にチェンジしました"
-        ]
+        "custom_recognition": "ProduceHIF__ProduceChangeResultAuto"
       }
     },
     "action": {
@@ -3070,30 +3107,9 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "And",
+      "type": "Custom",
       "param": {
-        "all_of": [
-          {
-            "recognition": "Or",
-            "any_of": [
-              "ProduceHIF__ProduceHIFNextFlag",
-              "ProduceHIF__ProduceNext"
-            ]
-          },
-          {
-            "recognition": "OCR",
-            "roi": [
-              0,
-              58,
-              270,
-              164
-            ],
-            "expected": [
-              "敗退"
-            ]
-          }
-        ],
-        "box_index": 0
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalDefeatAuto"
       }
     },
     "pre_wait_freezes": 200,
@@ -3264,6 +3280,9 @@
     "post_delay": 1000
   },
   "ProduceHIF__ProduceHIFDefeatGenerate": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "OCR",
       "param": {
@@ -3276,10 +3295,18 @@
         "expected": "^\\s*生成\\s*$"
       }
     },
-    "pre_wait_freezes": 200,
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": true,
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
     "action": {
-      "type": "Click",
-      "param": {}
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIF__ProduceHIFClickRecoBoxAuto"
+      }
     },
     "post_delay": 500,
     "focus": {
@@ -3317,7 +3344,18 @@
       }
     ],
     "box_index": 1,
-    "pre_wait_freezes": 200,
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": [
+        100,
+        300,
+        540,
+        650
+      ],
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
     "action": {
       "type": "Custom",
       "param": {
@@ -3351,6 +3389,7 @@
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceHIFDefeatFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFFinalDefeatHome",

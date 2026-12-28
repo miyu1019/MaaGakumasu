@@ -40,11 +40,12 @@ class BattleRecognitionMixin:
     # 只截「残りターン」环中心的白色数字，避开彩色刻度和右下角指针干扰 OCR。
     # 数字本体实测位于 x38-87/y74-107，可完整覆盖一战9回合、二战12回合及加回合后的两位数。
     TURN_COUNT_ROI = [34, 68, 56, 44]
+    TURN_COUNT_WIDE_ROI = [14, 64, 88, 64]  # 贴边回合数宽框兜底（对齐 upstream state.py:480）
     TURN_COUNT_EXPECTED = r"\d{1,2}"
     # 每次回到主循环最多只经过一个回合；技能或饮料加回合也只会使计数增加1。
     # 更大的跳变视为 OCR 异常；不限制总回合数，兼容一战9、二战12及额外加回合。
     TURN_COUNT_MAX_STEP = 1
-    EXTRA_TURN_ROI = [103, 126, 46, 28]  # 白色椭圆中的蓝色 +N，独立于倒计时环
+    EXTRA_TURN_ROI = [98, 119, 62, 39]  # 宽边距 +N 徽标 OCR 框（对齐 gkmsuinet state.py:109）
     # 每场刚进入可操作状态时的初始回合数，用于区分两场本战；加回合仅会发生在后续回合，
     # 因此判定结果在本场缓存，不会受饮料或卡牌加回合影响。
     BATTLE_START_TURNS = {9: 1, 12: 2}
@@ -1136,7 +1137,11 @@ class BattleRecognitionMixin:
             return []
 
     def _read_hud_stamina(self, context: Context, image) -> tuple[Optional[int], Optional[int]]:
-        """避开左侧爱心 ROI 读取体力，并跟踪本场已观察最高体力作为 stamina_max 基准。"""
+        """避开左侧爱心 ROI 读取体力；仅在读到明确 cur/max 或已有显式真实上限时返回 stamina_max。
+
+        战斗 HUD 仅显示当前体力整数，禁止把残血开战见到的最高当前体力充作上限，
+        避免 stamina_pct 虚报 100% 误触发条件规则。
+        """
         hv = self._hud_vision()
         tokens = self._ocr_hud_tokens(context, image, hv.STAMINA_ROI, allow_enlarge=False)
         stamina, obs_max = hv.parse_stamina_tokens(tokens)
@@ -1159,45 +1164,44 @@ class BattleRecognitionMixin:
                     stamina, obs_max = hv.parse_stamina_tokens(hv.normalize_ocr_tokens(retry))
                 except Exception as exc:  # pylint: disable=broad-except
                     logger.warning(f"HIF HUD体力3×放大补读异常: {exc!r}")
-        prev_max = getattr(self, "_battle_stamina_max", None)
         if obs_max is not None:
             self._battle_stamina_max = obs_max
-        elif stamina is not None and (prev_max is None or stamina > prev_max):
-            self._battle_stamina_max = stamina
         return stamina, getattr(self, "_battle_stamina_max", None)
 
     def _read_hud_genki(self, context: Context, image) -> Optional[int]:
-        """双 ROI 交叉读取元气值；双框均未读出时尝试 3× 放大补读，分歧保守返回 None。"""
+        """双宽框交叉读取元气值；分歧时按 gkmsuinet d1fe024 执行双 3× 放大仲裁，双空时放大宽框补读。"""
         hv = self._hud_vision()
         views = []
         for roi in hv.GENKI_ROIS:
             tokens = self._ocr_hud_tokens(context, image, roi, allow_enlarge=False)
-            views.append(hv.parse_number_tokens(tokens, maximum=99999, percent=False))
-        merged = hv.merge_number_views(views)
-        if merged["value"] is not None:
-            return merged["value"]
-        if merged.get("reason") == "conflicting_number_views":
-            return None
-        enlarged = self._battle_vision().enlarge_roi_crop(image, hv.GENKI_ROIS[0], scale=3)
-        if enlarged is None or context is None:
-            return None
-        tile, tile_roi = enlarged
-        try:
-            retry = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionScore",
-                tile,
-                pipeline_override={
-                    "ProduceHIF__ProduceRecognitionScore": {
-                        "recognition": "OCR",
-                        "roi": tile_roi,
-                        "expected": r"\d+",
-                    }
-                },
-            )
-            return hv.parse_number_tokens(retry, maximum=99999, percent=False)["value"]
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF HUD元气3×放大补读异常: {exc!r}")
-            return None
+            parsed = hv.parse_number_tokens(tokens, maximum=99999, percent=False)
+            parsed["roi"] = tuple(roi)
+            views.append(parsed)
+
+        def enlarged_reader(roi: tuple[int, int, int, int]):
+            if context is None or not callable(getattr(context, "run_recognition", None)):
+                return []
+            enlarged = self._battle_vision().enlarge_roi_crop(image, roi, scale=3)
+            if enlarged is None:
+                return []
+            tile, tile_roi = enlarged
+            try:
+                return context.run_recognition(
+                    "ProduceHIF__ProduceRecognitionScore",
+                    tile,
+                    pipeline_override={
+                        "ProduceHIF__ProduceRecognitionScore": {
+                            "recognition": "OCR",
+                            "roi": tile_roi,
+                            "expected": r"[^\n]+",
+                        }
+                    },
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(f"HIF HUD元气3×放大补读异常(roi={list(roi)}): {exc!r}")
+                return []
+
+        return hv.resolve_genki_views(views, enlarged_reader=enlarged_reader)["value"]
 
     def _read_hud_multiplier_and_attribute(
         self,
@@ -1241,8 +1245,10 @@ class BattleRecognitionMixin:
         context: Context,
         image,
         required_buff_keys: set[str],
+        *,
+        ignored_boxes: tuple = (),
     ) -> tuple[dict[str, int], bool]:
-        """仅按需匹配核心 6 职业绿幕 Buff 模板，并应用 08ca400 窄框防粘连复核与栏满截断检测。"""
+        """按需匹配绿幕 Buff 模板（含 value_family 互斥消歧）、08ca400 窄框复核与栏满截断检测。"""
         if not required_buff_keys or context is None or not callable(getattr(context, "run_recognition", None)):
             return {}, False
         hv = self._hud_vision()
@@ -1280,23 +1286,49 @@ class BattleRecognitionMixin:
                 if box and len(box) >= 4 and math.isfinite(score) and score >= search_threshold:
                     hits.append({"box": list(box), "score": score, "definition": entry})
 
-        accepted, had_ambiguity = hv.resolve_buff_template_groups(hits)
-        matched_boxes = [item["box"] for item in accepted]
-        buffs: dict[str, int] = {}
-        for item in accepted:
-            entry = item["definition"]
-            buff_key = entry["buff_key"]
-            if buff_key not in required_buff_keys:
-                continue
-            box = item["box"]
-            wide_views = []
+        wide_ocr_cache: dict[tuple[int, int, int, int], list[dict]] = {}
+
+        def read_wide_views(box: list[int], entry: dict) -> list[list[dict]]:
+            views: list[list[dict]] = []
             for offset_key in ("roi_offset", "second_roi_offset"):
                 offset = entry.get(offset_key)
                 if not offset:
                     continue
                 roi = hv.compute_offset_roi(box, offset)
-                if roi is not None:
-                    wide_views.append(self._ocr_hud_tokens(context, image, roi, allow_enlarge=False))
+                if roi is None:
+                    continue
+                roi_key = tuple(roi)
+                if roi_key not in wide_ocr_cache:
+                    wide_ocr_cache[roi_key] = self._ocr_hud_tokens(context, image, roi, allow_enlarge=False)
+                views.append(wide_ocr_cache[roi_key])
+            return views
+
+        accepted, had_ambiguity = hv.resolve_buff_template_groups(
+            hits,
+            value_reader=read_wide_views,
+            deduplicate_keys=False,
+        )
+        matched_boxes: list[list[int]] = []
+        seen_keys: set[str] = set()
+        buffs: dict[str, int] = {}
+        has_unit_conflict = False
+        for item in accepted:
+            entry = item["definition"]
+            buff_key = entry["buff_key"]
+            if buff_key in seen_keys:
+                had_ambiguity = True
+                continue
+            box = item["box"]
+            wide_views = read_wide_views(box, entry)
+            parsed_wide = [hv.parse_buff_value_tokens(raw, entry["format"]) for raw in wide_views]
+            if hv.has_incompatible_buff_unit(parsed_wide, entry["format"]):
+                # 单位冲突（如 % 槽误中整数模板）绝不占用 seen_keys，放行后续真实 Buff 槽。
+                has_unit_conflict = True
+                continue
+            seen_keys.add(buff_key)
+            matched_boxes.append(box)
+            if buff_key not in required_buff_keys:
+                continue
             digits_offset = entry.get("digits_roi_offset")
             narrow_reader = None
             if digits_offset:
@@ -1314,7 +1346,11 @@ class BattleRecognitionMixin:
                 has_errors = True
 
         buffs_complete = hv.is_buff_sidebar_complete(
-            image, matched_boxes, ambiguous=had_ambiguity, has_errors=has_errors,
+            image,
+            matched_boxes,
+            ambiguous=had_ambiguity,
+            has_errors=has_errors or has_unit_conflict,
+            ignored_boxes=ignored_boxes,
         )
         return buffs, buffs_complete
 
@@ -1382,7 +1418,14 @@ class BattleRecognitionMixin:
         buffs: dict[str, int] = {}
         buffs_complete = False
         if req_buffs:
-            buffs, buffs_complete = self._read_hud_buffs(context, image, req_buffs)
+            ignored_boxes = (
+                (self.PROFESSION_POINTER_ROI,)
+                if pointer_state is not None and self.profession in ("全力", "強気")
+                else ()
+            )
+            buffs, buffs_complete = self._read_hud_buffs(
+                context, image, req_buffs, ignored_boxes=ignored_boxes,
+            )
 
         return hv.BattleHudSnapshot(
             remaining_turns=remaining_turns,
@@ -1934,7 +1977,7 @@ class BattleRecognitionMixin:
                 'ProduceHIF__ProduceExtraTurnNumber', image,
                 pipeline_override={'ProduceHIF__ProduceExtraTurnNumber': {
                     'recognition': 'OCR', 'roi': cls.EXTRA_TURN_ROI,
-                    'expected': r'^\s*[+＋]\s*[1-9]\d?\s*$', 'only_rec': True, 'threshold': 0.75,
+                    'expected': r'[+＋0-9０-９]+', 'only_rec': False, 'threshold': 0.75,
                 }},
             )
             if not (reco and reco.hit and reco.filtered_results):
@@ -1992,25 +2035,42 @@ class BattleRecognitionMixin:
                 logger.warning(f"HIF剩余回合OCR复核异常: {e!r}")
                 return None
             if not (reco and reco.hit and reco.filtered_results):
-                # 常规两路均未读出时，对小号描边数字做 3× 放大补读；仍受 1/7 纠错与单步跳变约束。
-                enlarged = self._battle_vision().enlarge_roi_crop(image, self.TURN_COUNT_ROI, scale=3)
-                if enlarged is None:
-                    return None
-                tile, tile_roi = enlarged
-                try:
-                    reco = context.run_recognition(
-                        "ProduceHIF__ProduceRecognitionScore", tile,
-                        pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
-                            "recognition": "OCR", "roi": tile_roi,
-                            "expected": r"^[1-9]\d?$", "only_rec": False, "threshold": 0.5,
-                        }},
-                    )
-                except Exception as e:  # pylint: disable=broad-except
-                    logger.warning(f"HIF剩余回合OCR 3×放大复核异常: {e!r}")
-                    return None
+                bv = self._battle_vision()
+                if bv._is_bgr_image(image):
+                    # 贴边数字在窄框漏读时，先补扫上游宽框 [14, 64, 88, 64] 再走 3× 放大。
+                    try:
+                        reco = context.run_recognition(
+                            "ProduceHIF__ProduceRecognitionScore", image,
+                            pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
+                                "recognition": "OCR", "roi": self.TURN_COUNT_WIDE_ROI,
+                                "expected": r"^[1-9]\d?$", "only_rec": False, "threshold": 0.3,
+                            }},
+                        )
+                    except Exception as e:  # pylint: disable=broad-except
+                        logger.warning(f"HIF剩余回合OCR宽框复核异常: {e!r}")
+                        return None
+                    if reco and reco.hit and reco.filtered_results:
+                        logger.info(f"HIF剩余回合OCR宽框补读: {[result.text for result in reco.filtered_results]}")
                 if not (reco and reco.hit and reco.filtered_results):
-                    return None
-                logger.info(f"HIF剩余回合OCR 3×放大补读: {[result.text for result in reco.filtered_results]}")
+                    # 常规与宽框均未读出时，对小号描边数字做 3× 放大补读；仍受 1/7 纠错与单步跳变约束。
+                    enlarged = bv.enlarge_roi_crop(image, self.TURN_COUNT_ROI, scale=3)
+                    if enlarged is None:
+                        return None
+                    tile, tile_roi = enlarged
+                    try:
+                        reco = context.run_recognition(
+                            "ProduceHIF__ProduceRecognitionScore", tile,
+                            pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
+                                "recognition": "OCR", "roi": tile_roi,
+                                "expected": r"^[1-9]\d?$", "only_rec": False, "threshold": 0.5,
+                            }},
+                        )
+                    except Exception as e:  # pylint: disable=broad-except
+                        logger.warning(f"HIF剩余回合OCR 3×放大复核异常: {e!r}")
+                        return None
+                    if not (reco and reco.hit and reco.filtered_results):
+                        return None
+                    logger.info(f"HIF剩余回合OCR 3×放大补读: {[result.text for result in reco.filtered_results]}")
             else:
                 logger.info(f"HIF剩余回合OCR复核: 直接读取为空，文字检测补读={[result.text for result in reco.filtered_results]}")
         candidates = []

@@ -14,6 +14,7 @@
 | `good_condition_inactive.png` | `buff:good_condition` | 好調（淡色） | `turns` | `0.94` | `[44, 23, 117, 45]` | `[46, 25, 52, 34]` | `f76fbad20fd2d219b684fc793bd5fe67f4e03959f9f71211830c412c6d994d3e` |
 | `perfect_condition.png` | `buff:great_condition` | 絶好調 | `turns` | `0.94` | `[44, 23, 117, 45]` | `[46, 25, 52, 34]` | `5ef25b82bfeb2a33d4fbf0f40411a9b39e0188966035afa8d1c6312b6b41d50d` |
 | `concentration.png` | `buff:concentration` | 集中 | `integer` | `0.94` | `[36, 29, 100, 42]` | `[42, 33, 46, 24]` | `f8fbdbb68b539e19309334bc5ee65aaae3c3b1747efbe3714efb1855da26c0a7` |
+| `concentration_effect.png` | （辅助消歧，`value_family: concentration`） | 集中効果上昇 | `percent` | `0.94` | `[36, 29, 125, 42]` | — | `5b917b82d932cbfa957c234e0fe0d2a2888ae52203714d0458f31fef32e735d2` |
 | `good_impression.png` | `buff:good_impression` | 好印象 | `integer` | `0.94` | `[36, 29, 100, 42]` | `[42, 33, 46, 24]` | `25a10f7a5440f8819b115d927b3e1faa7614e8ad2db9445da38604607f8d3547` |
 | `motivation.png` | `buff:enthusiasm` | やる気 | `integer` | `0.94` | `[36, 29, 100, 42]` | `[42, 33, 46, 24]` | `d6ee7562195578293a5747d0ca33592038fe36f1c5ada48e26615b5c29a1c021` |
 | `enthusiasm.png` | `buff:enthusiastic` | 熱意 | `integer` | `0.94` | `[36, 29, 100, 42]` | `[42, 33, 46, 24]` | `7038c3634f8d40cafe8566615e221f9452d12d849a862727d982f182472faaa9` |

@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from test_hif_behavior import COMMON, PRODUCE, ROOT, _Context
+from test_hif_behavior import COMMON, MODULES, PRODUCE, ROOT, _Context
 from extensions.hif import card_fallback
 
 
@@ -142,6 +142,80 @@ class CardFallbackEngineTest(unittest.TestCase):
         with patch.object(COMMON.time, "sleep", return_value=None):
             self.assertTrue(action.run(context, None))
         self.assertEqual(clicks[-2:], [slots[1], "next"])
+
+    def test_detect_recommended_slot_uses_below_card_template_first_then_ocr_fallback(self):
+        deck = MODULES["deck"]
+
+        self.assertEqual(deck.RECOMMEND_BADGE_ROI, [60, 947, 600, 92])
+        self.assertEqual(deck.RECOMMEND_BADGE_TEMPLATE, "hif/produce/recommend.png")
+        resource_root = ROOT / "assets/resource" if (ROOT / "assets/resource").is_dir() else ROOT / "resource"
+        tpl_file = resource_root / "base/image" / deck.RECOMMEND_BADGE_TEMPLATE
+        self.assertTrue(tpl_file.is_file(), f"缺少推荐徽标模板: {tpl_file}")
+
+        slots = deck.ProduceHIF__ProduceHIFCardSwapAuto.CARD_SLOTS  # [(224,902), (346,902), (506,902)]
+
+        # 1) 模板匹配命中第 3 槽下方（y=965），不再触发 OCR 回退
+        tpl_calls = []
+
+        def run_tpl(_node, _img, pipeline_override=None):
+            cfg = pipeline_override["ProduceHIF__ProduceRecognitionScore"]
+            tpl_calls.append(cfg)
+            if cfg.get("recognition") == "TemplateMatch":
+                return NS(hit=True, filtered_results=[NS(box=[448, 965, 115, 36], score=0.91)])
+            self.fail("模板命中推荐徽标时不应再调用 OCR")
+
+        ctx_tpl = NS(
+            tasker=NS(stopping=False, controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object())))),
+            run_recognition=run_tpl,
+        )
+        self.assertEqual(deck._detect_recommended_slot(ctx_tpl, slots), 2)
+        self.assertEqual(len(tpl_calls), 1)
+        self.assertEqual(tpl_calls[0]["recognition"], "TemplateMatch")
+        self.assertEqual(tpl_calls[0]["template"], "hif/produce/recommend.png")
+        self.assertEqual(tpl_calls[0]["roi"], [60, 947, 600, 92])
+
+        # 2) 模板未命中时回退同 ROI [60, 947, 600, 92] OCR「おすすめ」，命中第 2 槽
+        ocr_calls = []
+
+        def run_fallback(_node, _img, pipeline_override=None):
+            cfg = pipeline_override["ProduceHIF__ProduceRecognitionScore"]
+            ocr_calls.append(cfg)
+            if cfg.get("recognition") == "TemplateMatch":
+                return NS(hit=False, filtered_results=[])
+            return NS(hit=True, filtered_results=[NS(text="おすすめ", box=[300, 970, 92, 30], score=0.93)])
+
+        ctx_ocr = NS(
+            tasker=NS(stopping=False, controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object())))),
+            run_recognition=run_fallback,
+        )
+        self.assertEqual(deck._detect_recommended_slot(ctx_ocr, slots), 1)
+        self.assertEqual([c["recognition"] for c in ocr_calls], ["TemplateMatch", "OCR"])
+        self.assertEqual(ocr_calls[1]["roi"], [60, 947, 600, 92])
+        self.assertEqual(ocr_calls[1]["expected"], "おすすめ")
+
+        # 3) 支给三选一（y=885）同样映射，超出 95px 距离拒绝
+        supply_slots = deck.ProduceHIF__ProduceHIFSupplyCardAuto.SUPPLY_CARD_SLOTS
+        ctx_supply = NS(
+            tasker=NS(stopping=False, controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object())))),
+            run_recognition=lambda _n, _i, pipeline_override=None: NS(hit=True, box=[162, 958, 115, 36]),
+        )
+        self.assertEqual(deck._detect_recommended_slot(ctx_supply, supply_slots), 0)
+
+        ctx_far = NS(
+            tasker=NS(stopping=False, controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object())))),
+            run_recognition=lambda _n, _i, pipeline_override=None: NS(hit=True, box=[650, 960, 60, 30]),
+        )
+        self.assertIsNone(deck._detect_recommended_slot(ctx_far, slots))
+
+        # 4) 端到端：CardSwapAuto 兜底优先采用卡下方模板命中的推荐位（而非盲选或仅按稀有度）
+        swap = deck.ProduceHIF__ProduceHIFCardSwapAuto()
+        swap._last_scanned_candidates = [
+            (slots[0], "表現の基本"),
+            (slots[1], "表現の基本+"),
+            (slots[2], "アピール基本"),
+        ]
+        with patch.object(deck, "_load_card_fallback_context", return_value=("集中", [], [])):
+            self.assertEqual(swap._choose_fallback_slot(ctx_tpl), slots[2])
 
 
 if __name__ == "__main__":

@@ -80,7 +80,10 @@ def page_rows(image):
         if len(ys):
             icon_top, icon_bottom = y0 + top + int(ys[0]), y0 + top + int(ys[-1]) + 1
             if 55 <= icon_bottom - icon_top <= 105:
-                icon = image[icon_top:icon_bottom, 61:142].copy()
+                row_y = y0 + cy
+                sq_top, sq_bottom = row_y - 36, row_y + 36
+                if 0 <= sq_top and sq_bottom <= image.shape[0] and image.shape[1] >= 137:
+                    icon = image[sq_top:sq_bottom, 65:137].copy()
         box = [608 + int(x), y0 + int(y), int(w), int(h)]
         selected = bool(orange[y:y + h, x:x + w].sum() > area / 2)
         info = None

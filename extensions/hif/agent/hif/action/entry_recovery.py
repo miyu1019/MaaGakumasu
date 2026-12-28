@@ -1,12 +1,30 @@
 """HIF 入口恢复、单局战绩零点击采集、本战2败退联动与三态选拔回忆暂停状态机。"""
 import re
 import time
+import unicodedata
 from pathlib import Path
+from types import SimpleNamespace as _SimpleNamespace
 from typing import Any, Optional
 
 from utils import logger
 from maa.custom_action import CustomAction
 from maa.agent.agent_server import AgentServer
+
+try:
+    from maa.custom_recognition import CustomRecognition
+except ImportError:  # pragma: no cover - 隔离单测桩环境未注入 maa.custom_recognition 时降级
+    class CustomRecognition:  # type: ignore[no-redef]
+        AnalyzeArg = object
+        AnalyzeResult = _SimpleNamespace
+
+
+class _FallbackRecoServer:
+    @staticmethod
+    def custom_recognition(_name: str):
+        return lambda cls: cls
+
+
+_RecoServer = AgentServer if callable(getattr(AgentServer, 'custom_recognition', None)) else _FallbackRecoServer
 
 from extensions.hif import run_history
 from extensions.hif.recovery import state as _hif_recovery
@@ -26,8 +44,17 @@ _DEFEAT_POLICY_NODE = 'ProduceHIF__ProduceHIFFinalDefeatPolicyFlag'
 _DEFEAT_POLICY_BY_MAX_HIT = {1: 'stop', 2: 'retry', 3: 'continue'}
 
 # 完结/评价页零点击 OCR 区域（严格位于底部「完了する」「プロデュース履歴」按钮上方，绝不点击任何按钮）。
-_SETTLEMENT_OCR_ROI = [0, 120, 720, 760]
+_SETTLEMENT_OCR_ROI = [0, 120, 720, 860]
+_FINAL_EVAL_HEADING_ROI = [0, 80, 720, 190]
+_FINAL_EVAL_HEADING_EXPECT = r'最終プロデュース評価|選抜試験評価'
+_FINAL_EVAL_SCORE_BASE_Y = 800
+_FINAL_EVAL_RANK_BASE_Y = 310
 _DEFEAT_SCORE_ROI = [0, 240, 720, 710]
+_DEFEAT_HEADING_ROI = [0, 0, 270, 220]
+_DEFEAT_LOG_MIN_X = 550
+_DEFEAT_ROW_CENTERS = (310, 490, 670, 850)
+_DEFEAT_ROW_TOLERANCE = 55
+_CHANGE_RESULT_ROI = [40, 930, 640, 141]
 _RETRY_COUNT_ROI = [340, 1045, 240, 85]
 _RETRY_COUNT_EXPECT = r'(?:あと)?\d+回'
 
@@ -152,36 +179,110 @@ def _capture_settlement_metrics(context, image) -> dict[str, Any]:
     return run_history.parse_settlement_ocr(tokens)
 
 
-def _capture_defeat_exam2_score(context, image) -> Optional[int]:
-    """从本战2败退结果页零点击读取「ログ」同排玩家分数。"""
-    results = _zero_click_ocr_results(context, image, _DEFEAT_SCORE_ROI, r'ログ|日志|日誌|\d+')
+def _capture_final_evaluation_metrics(context, image) -> dict[str, Any]:
+    """在「最終プロデュース評価」页按标题锚定偏移零点击预采培育评价分与评级。
+
+    对齐上游 settlement.py:345-362：
+    - 标题框 [0, 80, 720, 190] 定位 offset = max(-45, min(45, heading_y - 165))；
+    - 评分框 [175, 800 + offset, 370, 115]、评级框 [165, 310 + offset, 390, 420]；
+    - 彻底规避下沿 880 < 960 截断及完了页 10 万+ 考试分/粉丝票污染，绝不点击 プロデュース履歴。
+    """
+    headings = _zero_click_ocr_results(context, image, list(_FINAL_EVAL_HEADING_ROI), _FINAL_EVAL_HEADING_EXPECT)
+    valid_headings = [
+        item for item in headings
+        if getattr(item, 'box', None)
+        and getattr(item, 'score', 1.0) >= 0.8
+        and 80 <= item.box[1] <= 270
+        and re.search(_FINAL_EVAL_HEADING_EXPECT, re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')))
+    ]
+    offset = 0
+    if len(valid_headings) == 1:
+        offset = max(-45, min(45, int(valid_headings[0].box[1]) - 165))
+    score_roi = [175, _FINAL_EVAL_SCORE_BASE_Y + offset, 370, 115]
+    rank_roi = [165, _FINAL_EVAL_RANK_BASE_Y + offset, 390, 420]
+    score_items = _zero_click_ocr_results(context, image, score_roi, r'[^\n]+')
+    rank_items = _zero_click_ocr_results(context, image, rank_roi, r'[^\n]+')
+    parsed = run_history.parse_final_evaluation_ocr(score_items, rank_items)
+    if parsed.get('ocr_rank') and parsed.get('rank') and parsed['ocr_rank'] != parsed['rank']:
+        logger.info(
+            f"HIF最终评价预采: OCR评级={parsed['ocr_rank']} 按评价分={parsed['final_score']} 校验修正为 {parsed['rank']}"
+        )
+    return {'final_score': parsed.get('final_score'), 'rank': parsed.get('rank')}
+
+
+def _parse_plain_int_score(raw: str) -> Optional[int]:
+    cleaned = re.sub(r'\s+', '', unicodedata.normalize('NFKC', raw or '')).replace('，', ',')
+    if not re.fullmatch(r'(?:[0-9]{1,8}|[0-9]{1,3}(?:,[0-9]{3})+)', cleaned):
+        return None
+    return int(cleaned.replace(',', ''))
+
+
+def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = None) -> Optional[int]:
+    """从本战2败退结果页零点击读取「ログ」同排玩家本战2得分。
+
+    对齐上游 settlement.py:528-532, 582-592：
+    - 「ログ」左界放宽至 x >= 550（250 < y < 1080）；
+    - 同行 195 <= x < log_x 按 x 升序拼接，按 '+'/'＋' 拆分；
+    - 2 段（总分 +本战2分，且 total >= exam2）取 values[-1] 为 exam2_score；
+    - 无 '+' 但同排存在 2 个独立分数框且 total >= exam2 时同样取 values[-1]；
+    - 单段纯分数仅在未见 '+' 残缺且不与已记录 exam1_score 疑似合计冲突时合理回退，绝不误把两轮总分写入 exam2_score。
+    """
+    results = _zero_click_ocr_results(context, image, _DEFEAT_SCORE_ROI, r'ロ\s*グ|日\s*志|日\s*誌|[+＋0-9０-９]')
     if not results:
         return None
     log_boxes = [
         item.box
         for item in results
         if getattr(item, 'box', None)
-        and re.sub(r'\s', '', getattr(item, 'text', '') or '') in ('ログ', '日志', '日誌')
-        and item.box[0] >= 600
+        and getattr(item, 'score', 1.0) >= 0.8
+        and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
+        and item.box[0] >= _DEFEAT_LOG_MIN_X
+        and 250 < item.box[1] < 1080
     ]
     if len(log_boxes) != 1:
         return None
     log_box = log_boxes[0]
-    scores: list[int] = []
+    log_cy = log_box[1] + log_box[3] / 2.0
+    row_items = []
     for item in results:
         box = getattr(item, 'box', None)
-        if not box:
-            continue
-        text = re.sub(r'\s', '', getattr(item, 'text', '') or '')
-        if not re.fullmatch(r'[0-9]+(?:[,，][0-9]{3})*', text):
+        if not box or getattr(item, 'score', 1.0) < 0.8:
             continue
         if (
-            200 <= box[0]
+            195 <= box[0]
             and box[0] + box[2] <= log_box[0]
-            and abs(box[1] + box[3] / 2 - log_box[1] - log_box[3] / 2) < 40
+            and abs(box[1] + box[3] / 2.0 - log_cy) < 40
         ):
-            scores.append(int(re.sub(r'[^0-9]', '', text)))
-    return scores[0] if len(scores) == 1 else None
+            normalized = re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or ''))
+            normalized = normalized.replace('＋', '+').replace('，', ',')
+            if normalized and re.fullmatch(r'[0-9,+]+', normalized):
+                row_items.append((box[0], normalized))
+    if not row_items:
+        return None
+    row_items.sort(key=lambda pair: pair[0])
+    joined = ''.join(text for _, text in row_items)
+    if '+' in joined:
+        parts = joined.split('+')
+        if len(parts) != 2:
+            return None
+        values = [_parse_plain_int_score(part) for part in parts]
+        if None in values or values[0] < values[1]:
+            return None
+        return values[-1]
+
+    # 无 '+' 号：先尝试按独立分数框判断双段（防 OCR 漏掉小加号），再做单段安全回退。
+    parsed_tokens = [_parse_plain_int_score(text) for _, text in row_items]
+    if any(val is None for val in parsed_tokens):
+        return None
+    if len(parsed_tokens) == 2:
+        total_val, bonus_val = parsed_tokens[0], parsed_tokens[1]
+        return bonus_val if total_val >= bonus_val else None
+    if len(parsed_tokens) == 1:
+        sole = parsed_tokens[0]
+        if exam1_score is not None and sole > exam1_score:
+            return None
+        return sole
+    return None
 
 
 def _retry_button_enabled(image, box) -> bool:
@@ -245,15 +346,17 @@ def _flush_active_run(
         return None
     target_root = root if root is not None else _history_root()
     if image is not None and default_outcome != 'stopped':
-        metrics = _capture_settlement_metrics(context, image)
+        need_score = run.final_score is None
+        need_rank = run.rank is None
+        metrics = _capture_settlement_metrics(context, image) if (need_score or need_rank) else {}
         screenshot_rel = (
             run_history.save_finish_screenshot(image, run.run_id, root=target_root)
             if save_screenshot
             else None
         )
         run.set_final_evaluation(
-            final_score=metrics.get('final_score') if run.final_score is None else None,
-            rank=metrics.get('rank') if run.rank is None else None,
+            final_score=metrics.get('final_score') if need_score else None,
+            rank=metrics.get('rank') if need_rank else None,
             finish_screenshot=screenshot_rel,
         )
     if default_outcome == 'stopped':
@@ -371,7 +474,7 @@ class ProduceHIF__ProduceHIFDefeatObserveAuto(CustomAction):
         score = None
         try:
             image = common._hif_nonbattle_screencap(context)
-            score = _capture_defeat_exam2_score(context, image)
+            score = _capture_defeat_exam2_score(context, image, exam1_score=run.exam1_score)
         except Exception as error:  # pylint: disable=broad-except
             logger.warning(f'HIF本战2败退采集异常（继续正常点击推进）: {error!r}')
         if score is not None:
@@ -471,8 +574,9 @@ class ProduceHIF__ProduceHIFFailedMarkAuto(CustomAction):
 @AgentServer.custom_action('ProduceHIF__ProduceHIFRecordHistoryAuto')
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
-    """完结/败退结算页零点击战绩采集与原子落盘（严禁点击 プロデュース履歴）。"""
+    """最终评价页零点击预采与完结/败退结算页原子落盘（严禁点击 プロデュース履歴）。"""
 
+    _PRECAPTURE_RATING_NODE = 'ProduceHIF__ProduceHIFFinalRatingFlag'
     _HOME_FALLBACK_NODES = frozenset({
         'ProduceHIF__ProduceBackHome',
         'ProduceHIF__ProduceHIFFinalDefeatHome',
@@ -490,6 +594,32 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
             _flush_stopped_run_if_active(context, argv)
             common.check_stop(context)
         node_name = getattr(argv, 'node_name', '') or ''
+
+        # 最终评价页（最終プロデュース評価）：点 TAP 之前零点击预采培育评价分与评级，不落盘，随后点 TAP 推进。
+        if node_name == self._PRECAPTURE_RATING_NODE:
+            run = _ensure_active_run(context, argv, force_new=False)
+            if not run.finalized:
+                try:
+                    image = common._hif_nonbattle_screencap(context)
+                    if common._hif_stopping(context):
+                        _flush_stopped_run_if_active(context, argv)
+                        common.check_stop(context)
+                    metrics = _capture_final_evaluation_metrics(context, image)
+                    if metrics.get('final_score') is not None or metrics.get('rank') is not None:
+                        run.set_final_evaluation(
+                            final_score=metrics.get('final_score'),
+                            rank=metrics.get('rank'),
+                        )
+                        logger.info(
+                            f"HIF最终评价预采成功: rank={run.rank} final_score={run.final_score}"
+                        )
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.warning(f'HIF最终评价预采异常（继续正常点TAP推进）: {error!r}')
+            common.check_stop(context)
+            _click_argv_box(context, argv, delay=0.3)
+            common.check_stop(context)
+            return True
+
         is_home_fallback = node_name in self._HOME_FALLBACK_NODES
         default_outcome = 'exam2_fail' if 'Defeat' in node_name else 'win'
 
@@ -700,3 +830,136 @@ class ProduceHIF__ProduceHIFEntryRecoveryAuto(CustomAction):
         if common._hif_stopping(context):
             return True
         return common._hif_timeout(context, argv.node_name, str(state.step), '主入口30秒恢复未确认安全页面')
+
+
+@_RecoServer.custom_recognition('ProduceHIF__ProduceChangeResultAuto')
+class ProduceHIF__ProduceChangeResultAuto(CustomRecognition):
+    """识别技能卡变换完成浮层卡下方文案，按 y 排序多行拼接兼容「チェンジ」后折行。"""
+
+    ROI = list(_CHANGE_RESULT_ROI)
+    MIN_OCR_SCORE = 0.8
+    DISMISS_BOX = [480, 150, 1, 1]
+
+    def analyze(self, context, argv):
+        image = getattr(argv, 'image', None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '截图不可用'})
+        runner = getattr(context, 'run_recognition', None)
+        if not callable(runner):
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无识别器'})
+        try:
+            reco = runner(
+                'ProduceHIF__ProduceRecognitionScore',
+                image,
+                pipeline_override={
+                    'ProduceHIF__ProduceRecognitionScore': {
+                        'recognition': 'OCR',
+                        'roi': list(self.ROI),
+                        'expected': r'[^\n]+',
+                    }
+                },
+            )
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f'HIF换牌结果浮层识别异常: {error!r}')
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': f'异常:{error!r}'})
+        if not reco:
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到文字'})
+        items = list(getattr(reco, 'filtered_results', None) or getattr(reco, 'all_results', None) or ())
+        if not items:
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无OCR候选'})
+        eligible = [
+            item for item in items
+            if getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE and getattr(item, 'box', None)
+        ]
+        eligible.sort(key=lambda item: (item.box[1], item.box[0]))
+        joined = ''.join(
+            ''.join(unicodedata.normalize('NFKC', getattr(item, 'text', '') or '').split())
+            for item in eligible
+        )
+        if 'にチェンジしました' in joined:
+            return CustomRecognition.AnalyzeResult(
+                box=list(self.DISMISS_BOX),
+                detail={'detail': '识别到换牌完成浮层', 'text': joined, 'roi': list(self.ROI)},
+            )
+        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '非换牌完成浮层', 'text': joined})
+
+
+@_RecoServer.custom_recognition('ProduceHIF__ProduceHIFFinalDefeatAuto')
+class ProduceHIF__ProduceHIFFinalDefeatAuto(CustomRecognition):
+    """本战2败退结果页交叉校验：次へ按钮 + 左上「現在順位」与「敗退」+ 本人行「ログ」名次 place != 1。"""
+
+    HEADING_ROI = list(_DEFEAT_HEADING_ROI)
+    LOG_ROI = list(_DEFEAT_SCORE_ROI)
+    MIN_OCR_SCORE = 0.8
+
+    def analyze(self, context, argv):
+        image = getattr(argv, 'image', None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '截图不可用'})
+        runner = getattr(context, 'run_recognition', None)
+        if not callable(runner):
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无识别器'})
+
+        next_box = None
+        for next_node in ('ProduceHIF__ProduceHIFNextFlag', 'ProduceHIF__ProduceNext'):
+            try:
+                hit_next = runner(next_node, image)
+            except Exception:  # pylint: disable=broad-except
+                hit_next = None
+            if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
+                next_box = list(hit_next.box)
+                break
+        if next_box is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到次へ按钮'})
+
+        heading_items = _zero_click_ocr_results(context, image, list(self.HEADING_ROI), r'[^\n]+')
+        eligible_heading = [
+            item for item in heading_items
+            if getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE
+        ]
+        eligible_heading.sort(
+            key=lambda item: (item.box[1], item.box[0]) if getattr(item, 'box', None) else (0, 0)
+        )
+        heading_texts = [
+            re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or ''))
+            for item in eligible_heading
+        ]
+        heading_joined = ''.join(heading_texts)
+        has_rank_header = '現在順位' in heading_joined
+        has_defeat = '敗退' in heading_joined
+        has_conflict = '優勝' in heading_joined or 'ラウンド1結果' in heading_joined
+        if not (has_rank_header and has_defeat) or has_conflict:
+            return CustomRecognition.AnalyzeResult(
+                box=None,
+                detail={'detail': '标题未通过敗退+現在順位交叉校验', 'heading': heading_texts},
+            )
+
+        log_items = _zero_click_ocr_results(context, image, list(self.LOG_ROI), r'ロ\s*グ|日\s*志|日\s*誌')
+        log_boxes = [
+            item.box
+            for item in log_items
+            if getattr(item, 'box', None)
+            and getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE
+            and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
+            and item.box[0] >= _DEFEAT_LOG_MIN_X
+            and 250 < item.box[1] < 1080
+        ]
+        if len(log_boxes) != 1:
+            return CustomRecognition.AnalyzeResult(
+                box=None,
+                detail={'detail': f'未能唯一定位本人ログ行（count={len(log_boxes)}）'},
+            )
+        log_y = log_boxes[0][1] + log_boxes[0][3] / 2.0
+        place = next(
+            (idx for idx, center in enumerate(_DEFEAT_ROW_CENTERS, 1) if abs(log_y - center) <= _DEFEAT_ROW_TOLERANCE),
+            None,
+        )
+        if place is None or place == 1:
+            return CustomRecognition.AnalyzeResult(
+                box=None,
+                detail={'detail': f'本人名次校验未通过（place={place}, y={log_y:.1f}）'},
+            )
+        return CustomRecognition.AnalyzeResult(
+            box=next_box,
+            detail={'detail': f'确认本战2败退（place={place}）', 'place': place, 'log_y': log_y},
+        )

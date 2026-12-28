@@ -34,6 +34,7 @@ internal static class LegacyV1ArchiveQa
         string? createdArchiveDir = null;
         Window? host1 = null;
         Window? host2 = null;
+        Window? host3 = null;
         try
         {
             // 模拟旧版 v1 升级用户目录：无 strategy_v2.json，仅含 3 份旧 v1 个人策略文件。
@@ -116,13 +117,60 @@ internal static class LegacyV1ArchiveQa
             Check(!((Border)Field(reopened, "_legacyBanner")).IsVisible, "Dismissed archive banner reappeared on reopen");
             var reopenedStore = (HifStrategyV2Store)Field(reopened, "_store");
             Check((decimal)reopenedStore.Battle("集中")["unknown_priority"]! == 9.5m, "Reopening overwrote user strategy_v2.json");
+            host2.Close();
+            host2 = null;
 
-            Console.WriteLine("Legacy v1 archive & banner QA passed: byte-identical backup/legacy_v1_*, v2 default init, visible dismissible banner, marker cleanup and reopen preservation.");
+            // 场景 2：strategy_v2.json 已存在（且含用户修改 9.5）后，再经 import_settings.ps1 导回旧 v1 文件。
+            // 仍须自动原样归档全部旧 v1 文件（含 cards_priority.before_visual_editor.json）、保留已有 strategy_v2.json 并重新展示横幅。
+            var reimportedPayloads = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                ["cards_priority.json"] = System.Text.Encoding.UTF8.GetBytes("{\"priority_profiles\":{\"集中\":[{\"key\":\"脚光+\",\"priority\":2}]}}\n"),
+                ["cards_priority.before_visual_editor.json"] = System.Text.Encoding.UTF8.GetBytes("{\"snapshot\":true}\n"),
+                ["hif_custom_card_selection.json"] = System.Text.Encoding.UTF8.GetBytes("{\"version\":2,\"profiles\":{\"集中\":{\"547\":{\"73\":1}}}}\n"),
+                ["hif_drink_profiles.json"] = System.Text.Encoding.UTF8.GetBytes("{\"schema_version\":1,\"profiles\":{\"集中\":[{\"id\":12}]}}\n")
+            };
+            foreach (var (name, bytes) in reimportedPayloads)
+                File.WriteAllBytes(Path.Combine(hifConfigDir, name), bytes);
+
+            var afterImport = new HifStrategyView();
+            host3 = QaHost.Window(afterImport);
+            host3.Show(); Pump();
+
+            var banner3 = (Border)Field(afterImport, "_legacyBanner");
+            var bodyText3 = ((TextBlock)Field(afterImport, "_legacyBannerBody")).Text ?? "";
+            Check(banner3.IsVisible, "Legacy v1 archive banner was not shown when strategy_v2.json already existed");
+            var marker3 = HifStrategyV2Store.ReadLegacyArchiveMarker();
+            Check(marker3 != null && marker3.LegacyFiles.Count == reimportedPayloads.Count,
+                "Archive marker missing reimported legacy files");
+            Check(Directory.Exists(marker3!.ArchiveDir) && marker3.ArchiveRelDir.StartsWith("backup/legacy_v1_", StringComparison.Ordinal),
+                "Second archive directory invalid: " + marker3.ArchiveRelDir);
+            Check(bodyText3.Contains(marker3.ArchiveRelDir), "Banner body did not show second archive path: " + bodyText3);
+            foreach (var (name, expectedBytes) in reimportedPayloads)
+            {
+                Check(bodyText3.Contains(name), "Second banner body missing file: " + name);
+                var archivedFile = Path.Combine(marker3.ArchiveDir, name);
+                Check(File.Exists(archivedFile) && File.ReadAllBytes(archivedFile).SequenceEqual(expectedBytes),
+                    "Reimported archived legacy file missing or bytes altered: " + name);
+                Check(!File.Exists(Path.Combine(hifConfigDir, name)),
+                    "Reimported legacy v1 file was not removed from config/hif: " + name);
+            }
+            var afterImportStore = (HifStrategyV2Store)Field(afterImport, "_store");
+            Check((decimal)afterImportStore.Battle("集中")["unknown_priority"]! == 9.5m,
+                "Archiving reimported v1 files overwrote existing user strategy_v2.json");
+
+            var dismissBtn3 = banner3.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "DismissLegacyBannerButton");
+            dismissBtn3.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Pump();
+            Check(!banner3.IsVisible && !File.Exists(HifStrategyV2Store.ArchiveMarkerPath),
+                "Dismissing second banner failed to clear marker");
+
+            Console.WriteLine("Legacy v1 archive & banner QA passed: byte-identical backup/legacy_v1_*, v2 default init, existing-v2 reimport archive preservation, visible dismissible banner, marker cleanup and reopen preservation.");
         }
         finally
         {
             host1?.Close();
             host2?.Close();
+            host3?.Close();
             Pump();
 
             if (Directory.Exists(hifConfigDir))

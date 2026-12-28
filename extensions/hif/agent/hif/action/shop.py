@@ -40,7 +40,20 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     # 进入了商店；随后饮料格仍会播放展开动画。不能从点击相谈起直接计时。
     SHOP_READY_MIN_DELAY = 1.5
     SHOP_READY_DELAY = 10.0
-    SHOP_SHELF_VIEW = (50, 620, 670, 845)
+    SHOP_SHELF_VIEW = (50, 620, 670, 865)
+    # 对齐上游 wait_hif_shelf（fa3d421 rewards.py:135）：
+    # 进店动画会压暗价格条，上排亮条在 y=610..680，相谈下排在 y=760..840，中场下排在 y=820..865；
+    # 同时核验顶部 P 点区 y=92..137, x=354..442 停止滚动后再读取余额与货架。
+    SHOP_UPPER_PRICE_STRIP = (610, 680, 50, 665)
+    SHOP_LOWER_PRICE_STRIP = (760, 840, 50, 670)
+    INTERVAL_LOWER_PRICE_STRIP = (820, 865, 50, 670)
+    SHOP_BALANCE_STRIP = (92, 137, 354, 442)
+    SHOP_UPPER_BRIGHT_THRESHOLD = 230
+    SHOP_UPPER_BRIGHT_RATIO = 0.12
+    SHOP_LOWER_BRIGHT_THRESHOLD = 200
+    SHOP_LOWER_BRIGHT_RATIO = 0.08
+    SHOP_BALANCE_PIXEL_DIFF = 25
+    SHOP_BALANCE_CHANGE_RATIO = 0.015
     CONSULT_POST_EXCHANGE_TIMEOUT = 5.0
     CONSULT_POST_EXCHANGE_POLL = 0.25
     # 入店前每秒点左上角跳过卡/饮料获得演出；选择页交给对应节点。
@@ -81,12 +94,24 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     MAX_PURCHASES = 4
     BUY_DRINK_NODE = "ProduceHIF__ProduceHIFConsultBuyDrink"
     CUSTOM_END_BUY_DRINK_NODE = "ProduceHIF__ProduceHIFCustomEndBuyDrink"
-    CUSTOM_END_DRINK_SLOTS = DRINK_SLOTS[-2:]
+    # 中场（インターバル）下排右两格饮料中心（对齐上游 fa3d421 analysis.py:187：y=694, h=126 → 中心 y=757），
+    # 与相谈商店下排 y=730 解耦，避免价格与售罄 ROI 偏上 27px 截断底边。
+    CUSTOM_END_DRINK_SLOTS = [(437, 757), (597, 757)]
     CUSTOM_END_MIN_POINTS = 50
     CUSTOM_END_REFRESH_POS = (118, 1058)
     CUSTOM_END_MAX_REFRESHES = 10
-    # P 点在下排；排除 y=88 附近的上排数字，不能将两排 OCR 拼接成余额。
-    SHOP_POINTS_ROI = [375, 100, 80, 40]
+    # P 点余额 ROI 区分相谈与中场（对齐上游 fa3d421，支持四位数与千分位逗号）：
+    # 相谈页在 y=100..154（避开 y=88 附近上排干扰数字）；中场页偏上，在 y=80..140。
+    SHOP_POINTS_ROI = [320, 100, 130, 54]
+    INTERVAL_SHOP_POINTS_ROI = [320, 80, 130, 60]
+    # MaaFramework OCR 按 expected 逐框过滤；先保留数字与半/全角逗号片段，避免 "1," / "," / 全角数字被底层截丢，
+    # 拼接并 NFKC 归一化后再用 SHOP_POINTS_EXPECTED 做完整千分位校验。
+    SHOP_POINTS_OCR_EXPECTED = r"^[0-9０-９,，]+$"
+    SHOP_POINTS_EXPECTED = r"^[0-9]+(?:,[0-9]{3})*$"
+    SHOP_POINTS_MAX_VALUE = 99999
+    SLOT_BOX_HALF = 63
+    SALE_BADGE_EXPECTED = r"[Ss][Aa][Ll][Ee]"
+    REDEEMED_EXPECTED = r"交換済|購入済|SOLD\s*OUT|売り切れ"
     CUSTOM_END_POST_EXCHANGE_DELAY = 3.0
     CUSTOM_END_CONFIRM_TIMEOUT = 3.0
     CUSTOM_END_POST_EXCHANGE_TIMEOUT = 5.0
@@ -197,38 +222,59 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             return bool(shop_cfg.get("custom_end_buy_drink", False))
         return False
 
-    def _read_shop_points(self, context: Context, image) -> Optional[int]:
+    def _read_shop_points(self, context: Context, image, interval: bool = False) -> Optional[int]:
+        roi = self.INTERVAL_SHOP_POINTS_ROI if interval else self.SHOP_POINTS_ROI
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore", image,
                 pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
-                    "recognition": "OCR", "roi": self.SHOP_POINTS_ROI, "expected": r"^\d{1,3}$",
+                    "recognition": "OCR", "roi": roi, "expected": self.SHOP_POINTS_OCR_EXPECTED,
                 }},
             )
         except Exception as error:
             logger.warning(f"HIF相谈: P 点识别异常 {error!r}")
             return None
         candidates = []
-        x, y, width, height = self.SHOP_POINTS_ROI
+        x, y, width, height = roi
         for result in reco.filtered_results if reco and reco.hit else []:
             box = getattr(result, "box", None)
-            if box is None or not (x <= box[0] + box[2] / 2 < x + width
-                                   and y <= box[1] + box[3] / 2 < y + height):
+            if box is None or len(box) < 4 or not (
+                x <= box[0] + box[2] / 2 < x + width and y <= box[1] + box[3] / 2 < y + height
+            ):
                 continue
             text = unicodedata.normalize("NFKC", result.text or "").strip()
-            if re.fullmatch(r"[0-9]{1,3}", text):
+            if re.fullmatch(r"[0-9,]+", text):
                 candidates.append((box, text))
+        if not candidates:
+            return None
         candidates.sort(key=lambda item: item[0][0])
-        # 同一余额可能拆成多个框；只合并同一行且紧邻的数字，拒绝重叠候选和其他行。
-        for (left, _), (right, _) in zip(candidates, candidates[1:]):
-            if not (-4 <= right[0] - (left[0] + left[2]) <= 8
-                    and abs(left[1] + left[3] / 2 - right[1] - right[3] / 2) <= 6
-                    and min(left[3], right[3]) >= max(left[3], right[3]) * 0.6):
-                return None
-        text = ''.join(text for _, text in candidates)
-        return int(text) if re.fullmatch(r"[0-9]{1,3}", text) else None
+        # 同一余额可能拆成多个框（含千分位逗号）；只合并同一行且紧邻的片段，拒绝重叠候选和其他行。
+        last_digit_box = None
+        for idx, (box, tok) in enumerate(candidates):
+            if idx > 0:
+                left_box, left_tok = candidates[idx - 1]
+                gap = box[0] - (left_box[0] + left_box[2])
+                if not (-4 <= gap <= 8):
+                    return None
+                if tok == "," or left_tok == ",":
+                    comma_box, digit_box = (box, left_box) if tok == "," else (left_box, box)
+                    comma_cy = comma_box[1] + comma_box[3] / 2
+                    if not (digit_box[1] - 4 <= comma_cy <= digit_box[1] + digit_box[3] + 4):
+                        return None
+            if tok != ",":
+                if last_digit_box is not None and not (
+                    abs(last_digit_box[1] + last_digit_box[3] / 2 - box[1] - box[3] / 2) <= 6
+                    and min(last_digit_box[3], box[3]) >= max(last_digit_box[3], box[3]) * 0.6
+                ):
+                    return None
+                last_digit_box = box
+        text = "".join(text for _, text in candidates)
+        if not re.fullmatch(self.SHOP_POINTS_EXPECTED, text):
+            return None
+        value = int(text.replace(",", ""))
+        return value if 0 <= value <= self.SHOP_POINTS_MAX_VALUE else None
 
-    def _wait_shop_points(self, context: Context, image) -> Optional[int]:
+    def _wait_shop_points(self, context: Context, image, interval: bool = False) -> Optional[int]:
         previous = None
         # 刷新后可能处于动画中；最多读取8帧，连续两帧同值后才用于购买判断。
         for attempt in range(8):
@@ -240,7 +286,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return None
-            points = self._read_shop_points(context, image)
+            points = self._read_shop_points(context, image, True) if interval else self._read_shop_points(context, image)
             if points is not None and points == previous:
                 return points
             previous = points
@@ -323,7 +369,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if ProduceHIF__ProduceHIFDrinkAuto._bar_full(image):
                 logger.info("HIF技能卡定制后购饮: 饮料栏已满，停止")
                 return
-            points_before = self._wait_shop_points(context, image)
+            points_before = self._wait_shop_points(context, image, interval=True)
             if points_before is None:
                 if not common._hif_stopping(context):
                     logger.warning("HIF技能卡定制后购饮: 重读后仍无法确认稳定 P 点，停止购买和刷新")
@@ -439,11 +485,27 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         return "", None
 
     def _read_slot_price(self, context: Context, image, pos) -> Optional[int]:
-        """读取单个饮料货位下方的 P 点价格；SALE 出现原价+现价时取最右侧折后价，不可读返回 None。"""
+        """读取单个饮料货位下方的 P 点价格；先判 SALE 徽标并右切现价避开 P 标与划线原价，不可读返回 None。"""
         if context is None or image is None or not callable(getattr(context, "run_recognition", None)):
             return None
-        roi = [max(0, int(pos[0]) - 68), int(pos[1]) + 55, 136, 65]
-        results = ui_ops.read_ocr_results(context, image, roi, r"[0-9０-９]+", log_label="HIF商店饮料价格")
+        slot_x = int(pos[0]) - self.SLOT_BOX_HALF
+        slot_y = int(pos[1]) - self.SLOT_BOX_HALF
+        # 对齐上游 fa3d421 analysis.py:191-194：先检 SALE 徽标，折扣仅读右侧现价 [x+68, y+132, 60, 35]，
+        # 非折扣读 [x+24, y+132, 104, 35] 避开左侧 P 标，防止 SALE 原现价粘连成 >999 大整数。
+        sale_roi = [max(0, slot_x + 24), max(0, slot_y + 112), 104, 23]
+        badge_results = ui_ops.read_ocr_results(context, image, sale_roi, self.SALE_BADGE_EXPECTED, log_label="HIF商店折扣")
+        is_sale = any(
+            re.search(r"SALE", unicodedata.normalize("NFKC", getattr(res, "text", "") or ""), re.I)
+            and (getattr(res, "score", None) is None or float(res.score) >= 0.8)
+            for res in badge_results
+        )
+        price_roi = [
+            max(0, slot_x + (68 if is_sale else 24)),
+            max(0, slot_y + 132),
+            60 if is_sale else 104,
+            35,
+        ]
+        results = ui_ops.read_ocr_results(context, image, price_roi, r"[0-9０-９]+", log_label="HIF商店饮料价格")
         if not results:
             return None
         parsed = []
@@ -459,18 +521,18 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 parsed.append((x, value))
         if not parsed:
             return None
-        # SALE 时原价在左、折后现价在右，取最右侧数值。
+        # 若未检出 SALE 仍同时读到原价+现价，原价在左、折后现价在右，取最右侧数值。
         parsed.sort(key=lambda item: item[0])
         return parsed[-1][1]
 
     def _shop_slot_redeemed(self, context: Context, image, pos) -> bool:
-        """只读当前格的兑换标记；空白名称或未选中边框不代表已兑换。"""
+        """只读当前格的兑换/售罄标记；空白名称或未选中边框不代表已兑换。"""
         shape = getattr(image, "shape", ())
         if len(shape) != 3 or shape[0] < 1000 or shape[1] < 700:
             return False
-        # 720×1280 实机截图：白勾下的「交換済み」，不包含下方价格。
+        # 720×1280 实机截图：白勾下的「交換済み/購入済/SOLD OUT/売り切れ」，不包含下方价格。
         roi = [pos[0] - 65, pos[1] + 20, 130, 55]
-        return bool(self._read_ocr(context, image, roi, r"交換済"))
+        return bool(self._read_ocr(context, image, roi, self.REDEEMED_EXPECTED))
 
     def _select_priority_shop_drink(
         self, context: Context, slots, priority_names: list[str], available_points: Optional[int] = None,
@@ -530,22 +592,49 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     def _end_visible(self, context: Context, image) -> bool:
         return bool(self._read_ocr(context, image, self.END_ROI, self.END_EXPECTED))
 
-    @staticmethod
-    def _shop_shelf_rendered(image) -> bool:
-        """检测下排饮料货架与价格条是否已展开（仅在 720×1280 图像帧上启用，其余返回 False 走 10s 兜底）。"""
+    @classmethod
+    def _shop_shelf_rendered(cls, image, interval: bool = False) -> bool:
+        """检测上排或下排价格条是否已展开（仅在 720×1280 图像帧上启用，其余返回 False 走 10s 兜底）。"""
         frame = common.normalized_image(image)
         if frame is None:
             return False
         try:
-            strip = frame[760:840, 50:670]
-            if strip.size == 0:
+            uy0, uy1, ux0, ux1 = cls.SHOP_UPPER_PRICE_STRIP
+            upper = frame[uy0:uy1, ux0:ux1]
+            upper_ready = (
+                upper.size > 0
+                and float((upper.min(axis=2) > cls.SHOP_UPPER_BRIGHT_THRESHOLD).mean()) > cls.SHOP_UPPER_BRIGHT_RATIO
+            )
+            ly0, ly1, lx0, lx1 = cls.INTERVAL_LOWER_PRICE_STRIP if interval else cls.SHOP_LOWER_PRICE_STRIP
+            lower = frame[ly0:ly1, lx0:lx1]
+            lower_ready = (
+                lower.size > 0
+                and float((lower.min(axis=2) > cls.SHOP_LOWER_BRIGHT_THRESHOLD).mean()) > cls.SHOP_LOWER_BRIGHT_RATIO
+            )
+            return bool(upper_ready or lower_ready)
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _shop_balance_stable(cls, prev_frame, curr_frame) -> bool:
+        """核验顶部 P 点区停止滚动（对齐上游 wait_hif_shelf：frame[92:137, 354:442] 像素变化率 <0.015）。"""
+        if prev_frame is None or curr_frame is None:
+            return False
+        try:
+            y0, y1, x0, x1 = cls.SHOP_BALANCE_STRIP
+            prev_bal = prev_frame[y0:y1, x0:x1]
+            curr_bal = curr_frame[y0:y1, x0:x1]
+            if prev_bal.size == 0 or prev_bal.shape != curr_bal.shape:
                 return False
-            return float((strip.min(axis=2) > 200).mean()) > 0.08
+            diff_ratio = float(
+                (np.abs(curr_bal.astype(int) - prev_bal.astype(int)) > cls.SHOP_BALANCE_PIXEL_DIFF).mean()
+            )
+            return diff_ratio < cls.SHOP_BALANCE_CHANGE_RATIO
         except (AttributeError, IndexError, TypeError, ValueError):
             return False
 
     def _wait_after_consult_exchange(self, context: Context) -> bool:
-        """相谈连购后的只读稳态等待（严禁盲点 (360, 640)）：确认商店标题与货架稳定恢复后再买下一瓶。"""
+        """相谈连购后的只读稳态等待（严禁盲点 (360, 640)）：确认商店标题、货架与 P 点余额稳定恢复后再买下一瓶。"""
         deadline = time.monotonic() + self.CONSULT_POST_EXCHANGE_TIMEOUT
         stable = 0
         previous_image = None
@@ -556,7 +645,11 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             visible = self._shop_visible(context, image)
             frame = common.normalized_image(image)
             if visible and frame is not None:
-                still = previous_image is not None and common._hif_list_still(previous_image, frame, self.SHOP_SHELF_VIEW)
+                still = (
+                    previous_image is not None
+                    and common._hif_list_still(previous_image, frame, self.SHOP_SHELF_VIEW)
+                    and self._shop_balance_stable(previous_image, frame)
+                )
                 stable = stable + 1 if still else 1
                 previous_image = frame
             elif visible:
@@ -572,8 +665,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             logger.warning("HIF相谈: 购买后未确认商店稳定恢复，停止后续购买")
         return False
 
-    def _wait_for_shop_ready(self, context: Context, finish_only: bool = False) -> bool:
-        """先推进入店事件/饮料选择，确认商店后动态等待货架展开稳定（最短 1.5s，上限 10s 兜底）；仅终了时只确认终了按钮。"""
+    def _wait_for_shop_ready(self, context: Context, finish_only: bool = False, interval: bool = False) -> bool:
+        """先推进入店事件/饮料选择，确认商店后动态等待货架亮条展开且 P 点止滚（最短 1.5s，上限 10s 兜底）；仅终了时只确认终了按钮。"""
         ready_delay = 0.0 if finish_only else self.SHOP_READY_DELAY
         deadline = time.monotonic() + self.SHOP_READY_TIMEOUT
         next_tap, shop_since, stable = 0.0, None, 0
@@ -591,7 +684,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return False
-            if self._shop_visible(context, image):
+            shop_shown = self._shop_main_visible(context, image) if interval else self._shop_visible(context, image)
+            if shop_shown:
                 if shop_since is None:
                     shop_since = time.monotonic()
                     shelf_stable, prev_shelf_image = 0, None
@@ -601,8 +695,12 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 elapsed = time.monotonic() - shop_since
                 if not finish_only:
                     frame = common.normalized_image(image)
-                    if frame is not None and self._shop_shelf_rendered(frame):
-                        if prev_shelf_image is not None and common._hif_list_still(prev_shelf_image, frame, self.SHOP_SHELF_VIEW):
+                    if frame is not None and self._shop_shelf_rendered(frame, interval=interval):
+                        if (
+                            prev_shelf_image is not None
+                            and common._hif_list_still(prev_shelf_image, frame, self.SHOP_SHELF_VIEW)
+                            and self._shop_balance_stable(prev_shelf_image, frame)
+                        ):
                             shelf_stable += 1
                         else:
                             shelf_stable = 1
@@ -610,7 +708,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                     else:
                         shelf_stable, prev_shelf_image = 0, None
                     if stable >= 3 and shelf_stable >= 3 and elapsed >= self.SHOP_READY_MIN_DELAY:
-                        logger.info(f"HIF相谈: 商店货架已展开稳定（{elapsed:.1f}s），提前结束等待")
+                        logger.info(f"HIF相谈: 商店货架与P点余额已展开稳定（{elapsed:.1f}s），提前结束等待")
                         return True
                 if stable >= 3 and elapsed >= ready_delay:
                     return True
@@ -1159,7 +1257,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
     def _refresh_custom_shop(self, context: Context, image) -> str:
         """只在刷新前后读余额；确认扣款后等名额稳定，不读取价格。"""
         consult = ProduceHIF__ProduceHIFConsultAuto()
-        before = consult._wait_shop_points(context, image)
+        before = consult._wait_shop_points(context, image, interval=True)
         if common._hif_stopping(context):
             return "stopped"
         if before is None or before < self.MIN_CUSTOM_POINTS:
@@ -1170,7 +1268,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         if common._hif_stopping(context) or not common.wait_running(context, 2.0):
             return "stopped"
         image = common._hif_nonbattle_screencap(context)
-        after = consult._wait_shop_points(context, image)
+        after = consult._wait_shop_points(context, image, interval=True)
         if common._hif_stopping(context):
             return "stopped"
         if after is None or after >= before:

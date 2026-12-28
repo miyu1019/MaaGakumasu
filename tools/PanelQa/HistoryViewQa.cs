@@ -250,6 +250,37 @@ internal static class HistoryViewQa
                 && (int?)exportedJson["summary"]!["win_count"] == 3,
                 "Exported JSON payload or summary mismatch");
 
+            // 8. S5 / S4+ / S4 / F 完整评级集合加载与从高到低排序校验（与 run_history.py 严格同步）。
+            var extRanksPath = Path.Combine(tempRoot, "ext_ranks.jsonl");
+            var extRankCases = new (string Id, string Rank, int Score)[]
+            {
+                ("rank-f", "F", 1200),
+                ("rank-s4", "S4", 27500),
+                ("rank-s5", "S5", 36800),
+                ("rank-s4p", "S4＋", 31500),
+                ("rank-sssp", "SSS+", 24100),
+            };
+            File.WriteAllLines(extRanksPath, extRankCases.Select(c => new JObject
+            {
+                ["run_id"] = c.Id,
+                ["started_at"] = Iso(now.AddMinutes(-20)),
+                ["finished_at"] = Iso(now.AddMinutes(-15)),
+                ["duration_sec"] = 300.0,
+                ["profession"] = "集中",
+                ["outcome"] = "win",
+                ["rank"] = c.Rank,
+                ["final_score"] = c.Score,
+                ["events"] = new JArray()
+            }.ToString(Newtonsoft.Json.Formatting.None)), new UTF8Encoding(false));
+            var extLoaded = HifRunHistoryStore.LoadFromFile(extRanksPath);
+            Check(extLoaded.Records.Count == 5 && extLoaded.CorruptLineCount == 0,
+                $"Extended rank JSONL expected 5 valid records, got {extLoaded.Records.Count} (corrupt={extLoaded.CorruptLineCount})");
+            var extSummary = HifRunHistoryStore.Summarize(extLoaded.Records);
+            var orderedRankKeys = extSummary.RankDistribution.Select(p => p.Key).ToArray();
+            var expectedOrder = new[] { "S5", "S4+", "S4", "SSS+", "F" };
+            Check(orderedRankKeys.SequenceEqual(expectedOrder),
+                $"Extended rank ordering mismatch: expected [{string.Join(", ", expectedOrder)}], got [{string.Join(", ", orderedRankKeys)}]");
+
             using (var shot = new RenderTargetBitmap(new PixelSize((int)host.Width, (int)host.Height)))
             {
                 shot.Render(host);

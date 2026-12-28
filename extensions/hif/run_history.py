@@ -35,13 +35,39 @@ MAX_EVENTS_PER_RUN = 128
 
 VALID_OUTCOMES = ("win", "exam1_fail", "exam2_fail", "stopped", "error")
 PROFESSIONS = ("好调", "集中", "好印象", "元気", "全力", "強気")
-VALID_RANKS = ("SSS+", "SSS", "SS+", "SS", "S+", "S", "A+", "A", "B+", "B", "C+", "C", "D")
+VALID_RANKS = (
+    "S5", "S4+", "S4", "SSS+", "SSS", "SS+", "SS",
+    "S+", "S", "A+", "A", "B+", "B", "C+", "C", "D", "F",
+)
+RANK_THRESHOLDS = (
+    ("S5", 35000),
+    ("S4+", 30000),
+    ("S4", 26000),
+    ("SSS+", 23000),
+    ("SSS", 20000),
+    ("SS+", 18000),
+    ("SS", 16000),
+    ("S+", 14500),
+    ("S", 13000),
+    ("A+", 11500),
+    ("A", 10000),
+    ("B+", 8000),
+    ("B", 6000),
+    ("C+", 4500),
+    ("C", 3000),
+    ("F", 0),
+)
+MAX_EVALUATION_SCORE = 99_999
 RECALL_SWAP_MODES = ("skip", "first", "always")
 DEFEAT_POLICIES = ("stop", "retry", "continue")
 
 _RANK_PATTERN = re.compile(
-    r"(?<![A-Za-z])(SSS\+|SSS|SS\+|SS|S\+|S|A\+|A|B\+|B|C\+|C|D)(?![A-Za-z])"
+    r"(?<![A-Za-z0-9])(S5|S4\+|S4|SSS\+|SSS|SS\+|SS|S\+|S|A\+|A|B\+|B|C\+|C|D|F)(?![A-Za-z0-9])"
 )
+_RANK_GLYPH_PATTERN = re.compile(r"^[SABCD45F+]+$")
+_PLUS_BASE_RANKS = frozenset({"S4", "SSS", "SS", "S", "A", "B", "C"})
+_VALID_RANK_SET = frozenset(VALID_RANKS)
+_RANK_ORDER = {rank: idx for idx, rank in enumerate(VALID_RANKS)}
 _DATE_LIKE_PATTERN = re.compile(r"(?<!\d)\d{4}[/-]\d{1,2}[/-]\d{1,2}(?!\d)")
 _SCORE_TOKEN_PATTERN = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{4,8})(?!\d)")
 _SAFE_FILENAME_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -127,20 +153,119 @@ def _coerce_duration(value: Any) -> float:
     return round(result, 2)
 
 
+def _normalize_rank_raw(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).upper().replace("＋", "+")
+    return re.sub(r"(S4|S{1,3}|[ABC])\s*\+", r"\1+", normalized)
+
+
+def rank_for_score(score: Optional[int]) -> Optional[str]:
+    """按官方评价分阈值表推算培育评级（0~99,999），供 OCR 缺字/残字交叉校验与兜底。"""
+    if score is None or isinstance(score, bool) or score < 0 or score > MAX_EVALUATION_SCORE:
+        return None
+    for rank, threshold in RANK_THRESHOLDS:
+        if score >= threshold:
+            return rank
+    return None
+
+
 def parse_rank_text(text: str) -> Optional[str]:
-    """从 OCR 文本中提取规范化培育评价等级（SSS+ 到 D），避免误匹配英文单词中的单字母。"""
+    """从 OCR 文本中提取规范化培育评价等级（S5 到 F），避免误匹配英文单词或数字串中的单字母。"""
     if not isinstance(text, str) or not text.strip():
         return None
-    normalized = unicodedata.normalize("NFKC", text).upper()
-    normalized = normalized.replace("＋", "+")
-    # 清理字母与 + 之间的多余空白（如 "SS +"）
-    normalized = re.sub(r"([SABCD])\s*\+", r"\1+", normalized)
+    normalized = _normalize_rank_raw(text)
     matches = _RANK_PATTERN.findall(normalized)
     if not matches:
         return None
-    order = {rank: idx for idx, rank in enumerate(VALID_RANKS)}
-    matches.sort(key=lambda item: order.get(item, len(VALID_RANKS)))
+    matches.sort(key=lambda item: _RANK_ORDER.get(item, len(VALID_RANKS)))
     return matches[0]
+
+
+def _extract_ocr_item_fields(item: Any) -> tuple[str, Optional[list[float]], float]:
+    if isinstance(item, dict):
+        text = str(item.get("text") or "")
+        box = item.get("box")
+        score = item.get("score", item.get("confidence", 1.0))
+    else:
+        text = str(getattr(item, "text", "") or "")
+        box = getattr(item, "box", None)
+        score = getattr(item, "score", getattr(item, "confidence", 1.0))
+    valid_box = [float(v) for v in box[:4]] if isinstance(box, (list, tuple)) and len(box) >= 4 else None
+    try:
+        conf = float(score)
+    except (TypeError, ValueError):
+        conf = 1.0
+    return text, valid_box, conf
+
+
+def combine_rank(tokens: Iterable[Any], *, min_confidence: float = 0.8) -> Optional[str]:
+    """合并独立评级区域内被 OCR 拆分的字形（如 ['SS', '+'] -> 'SS+'、['S4', '+'] -> 'S4+'、['S', '5'] -> 'S5'）。
+
+    支持两种输入：
+    - 字符串序列（无框模式）：按顺序剥离空白并拼接纯评级字形串；
+    - 带 box/score 的 OCR 结果序列：按 x 升序校验相邻字形间距与纵向对齐（对齐上游 settlement.py:262-274）。
+    """
+    raw_items = list(tokens or ())
+    if not raw_items:
+        return None
+
+    if all(isinstance(item, str) for item in raw_items):
+        parts = [re.sub(r"\s+", "", _normalize_rank_raw(item)) for item in raw_items if item and item.strip()]
+        if not parts or not all(_RANK_GLYPH_PATTERN.fullmatch(part) for part in parts):
+            return None
+        joined = "".join(parts)
+        return joined if joined in _VALID_RANK_SET else None
+
+    boxed_parts: list[tuple[str, list[float]]] = []
+    for item in raw_items:
+        text, box, conf = _extract_ocr_item_fields(item)
+        if box is None or conf < min_confidence:
+            continue
+        compact = re.sub(r"\s+", "", _normalize_rank_raw(text))
+        if compact and _RANK_GLYPH_PATTERN.fullmatch(compact):
+            boxed_parts.append((compact, box))
+    if not boxed_parts:
+        return None
+    boxed_parts.sort(key=lambda pair: (pair[1][0], pair[1][1]))
+    for (_, left_box), (_, right_box) in zip(boxed_parts, boxed_parts[1:]):
+        lx, ly, lw, lh = left_box
+        rx, ry, _rw, rh = right_box
+        if rx - (lx + lw) > max(24.0, min(lh, rh) * 0.65):
+            return None
+        if abs((ly + lh / 2.0) - (ry + rh / 2.0)) > max(lh, rh) * 0.55:
+            return None
+    joined = "".join(part for part, _ in boxed_parts)
+    return joined if joined in _VALID_RANK_SET else None
+
+
+def _merge_adjacent_rank_tokens(tokens: list[str]) -> list[str]:
+    """合并整页 OCR 文本列表中相邻的拆字评级（如 ['SS', '+'] -> ['SS+']、['S4', '+'] -> ['S4+']、['S', '4', '+'] -> ['S4+']）。"""
+    merged: list[str] = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        cur_compact = re.sub(r"\s+", "", _normalize_rank_raw(tokens[idx]))
+        if cur_compact == "S" and idx + 1 < total:
+            nxt = re.sub(r"\s+", "", _normalize_rank_raw(tokens[idx + 1]))
+            if nxt in ("4", "4+", "5"):
+                combined = f"S{nxt}"
+                if combined == "S4" and idx + 2 < total:
+                    nxt2 = re.sub(r"\s+", "", _normalize_rank_raw(tokens[idx + 2]))
+                    if nxt2 == "+":
+                        merged.append("S4+")
+                        idx += 3
+                        continue
+                merged.append(combined)
+                idx += 2
+                continue
+        if cur_compact in _PLUS_BASE_RANKS and idx + 1 < total:
+            nxt = re.sub(r"\s+", "", _normalize_rank_raw(tokens[idx + 1]))
+            if nxt == "+":
+                merged.append(f"{cur_compact}+")
+                idx += 2
+                continue
+        merged.append(tokens[idx])
+        idx += 1
+    return merged
 
 
 def parse_score_text(text: str, *, min_score: int = 100, max_score: int = 99_999_999) -> Optional[int]:
@@ -163,43 +288,151 @@ def parse_score_text(text: str, *, min_score: int = 100, max_score: int = 99_999
     return max(candidates)
 
 
+def _parse_final_eval_score_items(score_items: Iterable[Any], *, min_confidence: float = 0.8) -> Optional[int]:
+    """解析「最終プロデュース評価」专用评分框 OCR，兼容逗号拆框（如 ['18,', '200'] -> 18200）。"""
+    raw_items = list(score_items or ())
+    if not raw_items:
+        return None
+    if all(isinstance(item, str) for item in raw_items):
+        joined = "".join(re.sub(r"\s+", "", unicodedata.normalize("NFKC", s)) for s in raw_items)
+        val = parse_score_text(joined, min_score=100, max_score=MAX_EVALUATION_SCORE)
+        if val is not None:
+            return val
+        candidates = [
+            v for v in (parse_score_text(s, min_score=100, max_score=MAX_EVALUATION_SCORE) for s in raw_items)
+            if v is not None
+        ]
+        return max(candidates) if candidates else None
+
+    eligible_rows: list[tuple[str, Optional[list[float]]]] = []
+    for item in raw_items:
+        text, box, conf = _extract_ocr_item_fields(item)
+        if conf < min_confidence or not text.strip():
+            continue
+        eligible_rows.append((text, box))
+    if not eligible_rows:
+        return None
+
+    # 先按同排拼接纯数字/逗号拆框（避免 ['18,', '200'] 被误读为 200）
+    numeric_boxed: list[tuple[str, list[float]]] = []
+    for text, box in eligible_rows:
+        compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).replace("，", ",")
+        if box is not None and re.fullmatch(r"[0-9,]+", compact):
+            numeric_boxed.append((compact, box))
+    if len(numeric_boxed) >= 2:
+        numeric_boxed.sort(key=lambda pair: (pair[1][0], pair[1][1]))
+        same_row = True
+        for (_, lb), (_, rb) in zip(numeric_boxed, numeric_boxed[1:]):
+            lcy = lb[1] + lb[3] / 2.0
+            rcy = rb[1] + rb[3] / 2.0
+            if abs(lcy - rcy) > max(lb[3], rb[3], 40.0) * 0.75:
+                same_row = False
+                break
+        if same_row:
+            joined_val = parse_score_text("".join(tok for tok, _ in numeric_boxed), min_score=100, max_score=MAX_EVALUATION_SCORE)
+            if joined_val is not None:
+                return joined_val
+
+    candidates = []
+    for text, _box in eligible_rows:
+        parsed = parse_score_text(text, min_score=100, max_score=MAX_EVALUATION_SCORE)
+        if parsed is not None:
+            candidates.append(parsed)
+    return candidates[0] if len(candidates) == 1 else (max(candidates) if candidates else None)
+
+
+def parse_final_evaluation_ocr(
+    score_items: Iterable[Any],
+    rank_items: Iterable[Any],
+    *,
+    min_confidence: float = 0.8,
+) -> dict[str, Any]:
+    """解析「最終プロデュース評価」专用分区 OCR（评分框 + 评级框）并按官方阈值表交叉校验。
+
+    对齐上游 settlement.py:356-361：若评分尚未读到，评级可能仍在翻牌动画中途，
+    不提前固化中途评级（返回 None 交由后续完了页补全）。
+    """
+    final_score = _parse_final_eval_score_items(score_items, min_confidence=min_confidence)
+    if final_score is None:
+        return {"final_score": None, "rank": None, "ocr_rank": None}
+
+    rank_list = list(rank_items or ())
+    ocr_rank = combine_rank(rank_list, min_confidence=min_confidence)
+    if ocr_rank is None and rank_list:
+        eligible_texts = []
+        for item in rank_list:
+            if isinstance(item, str):
+                eligible_texts.append(item)
+            else:
+                text, _box, conf = _extract_ocr_item_fields(item)
+                if conf >= min_confidence and text.strip():
+                    eligible_texts.append(text)
+        merged = _merge_adjacent_rank_tokens(eligible_texts)
+        standalone = [
+            re.sub(r"\s+", "", _normalize_rank_raw(tok))
+            for tok in merged
+            if re.sub(r"\s+", "", _normalize_rank_raw(tok)) in _VALID_RANK_SET
+        ]
+        if standalone:
+            standalone.sort(key=lambda item: _RANK_ORDER.get(item, len(VALID_RANKS)))
+            ocr_rank = standalone[0]
+        else:
+            parsed_ranks = [r for r in (parse_rank_text(tok) for tok in merged) if r is not None]
+            if parsed_ranks:
+                parsed_ranks.sort(key=lambda item: _RANK_ORDER.get(item, len(VALID_RANKS)))
+                ocr_rank = parsed_ranks[0]
+
+    expected_rank = rank_for_score(final_score)
+    rank = expected_rank if expected_rank is not None else ocr_rank
+    return {"final_score": final_score, "rank": rank, "ocr_rank": ocr_rank}
+
+
 def parse_settlement_ocr(texts: Iterable[str]) -> dict[str, Any]:
     """从完结/评价页零点击 OCR 文本列表提取 final_score 与 rank。
 
-    评级优先匹配整段即属于 VALID_RANKS 的独立徽章，并按 VALID_RANKS 优先级取最高评级，
-    防止 1 字符噪点或子项低评（如 "C"/"D"/"S"）压过 "SS+"/"SSS"；无独立词时再回退子串匹配。
+    - 先合并相邻拆字评级（如 ["SS", "+"] -> "SS+"、["S4", "+"] -> "S4+"）；
+    - 评级优先匹配整段即属于 VALID_RANKS 的独立徽章，并按 VALID_RANKS 优先级取最高评级，
+      防止 1 字符噪点或子项低评压过更高评级；无独立词时回退子串匹配；
+    - 评价分上限锁定 MAX_EVALUATION_SCORE（99,999），杜绝 10 万+ 考试分/粉丝票污染；
+    - 结合 rank_for_score(final_score) 在缺失评级或显著残字偏差（>=2 档）时进行交叉校验修正。
     """
     cleaned_tokens = [str(item).strip() for item in (texts or ()) if item is not None and str(item).strip()]
-    rank_order = {item: idx for idx, item in enumerate(VALID_RANKS)}
-    valid_rank_set = set(VALID_RANKS)
+    merged_tokens = _merge_adjacent_rank_tokens(cleaned_tokens)
 
     standalone_ranks: list[str] = []
-    for token in cleaned_tokens:
-        normalized = unicodedata.normalize("NFKC", token).upper().replace("＋", "+")
-        compact = re.sub(r"\s+", "", normalized)
-        if compact in valid_rank_set:
+    for token in merged_tokens:
+        compact = re.sub(r"\s+", "", _normalize_rank_raw(token))
+        if compact in _VALID_RANK_SET:
             standalone_ranks.append(compact)
 
     rank: Optional[str] = None
     if standalone_ranks:
-        standalone_ranks.sort(key=lambda item: rank_order.get(item, len(VALID_RANKS)))
+        standalone_ranks.sort(key=lambda item: _RANK_ORDER.get(item, len(VALID_RANKS)))
         rank = standalone_ranks[0]
     else:
         fallback_ranks: list[str] = []
-        for token in cleaned_tokens:
+        for token in merged_tokens:
             parsed = parse_rank_text(token)
             if parsed is not None:
                 fallback_ranks.append(parsed)
         if fallback_ranks:
-            fallback_ranks.sort(key=lambda item: rank_order.get(item, len(VALID_RANKS)))
+            fallback_ranks.sort(key=lambda item: _RANK_ORDER.get(item, len(VALID_RANKS)))
             rank = fallback_ranks[0]
 
     scores: list[int] = []
     for token in cleaned_tokens:
-        parsed_score = parse_score_text(token, min_score=1000)
+        parsed_score = parse_score_text(token, min_score=1000, max_score=MAX_EVALUATION_SCORE)
         if parsed_score is not None:
             scores.append(parsed_score)
     final_score = max(scores) if scores else None
+
+    expected_rank = rank_for_score(final_score)
+    if expected_rank is not None:
+        if rank is None:
+            rank = expected_rank
+        elif abs(_RANK_ORDER.get(rank, len(VALID_RANKS)) - _RANK_ORDER.get(expected_rank, len(VALID_RANKS))) >= 2:
+            rank = expected_rank
+
     return {"final_score": final_score, "rank": rank}
 
 

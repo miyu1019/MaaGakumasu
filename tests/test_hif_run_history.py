@@ -5,6 +5,7 @@ import ast
 import csv
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -215,6 +216,127 @@ class RunHistoryStandaloneAndStorageTest(unittest.TestCase):
         self.assertEqual(run_history.parse_settlement_ocr(["D", "SSS", "18,900"])["rank"], "SSS")
         # 无独立评级词时回退子串匹配，仍按最高评级优先
         self.assertEqual(run_history.parse_settlement_ocr(["ランクC", "最終評価 SS＋", "16,850"])["rank"], "SS+")
+
+        # P0 #1: 完整评级集合 S5 / S4+ / S4 / F 与防误截断 (?![A-Za-z0-9])
+        self.assertEqual(run_history.parse_rank_text("S5"), "S5")
+        self.assertEqual(run_history.parse_rank_text("評価 S5"), "S5")
+        self.assertEqual(run_history.parse_rank_text("S4+"), "S4+")
+        self.assertEqual(run_history.parse_rank_text("S4 ＋"), "S4+")
+        self.assertEqual(run_history.parse_rank_text("S4"), "S4")
+        self.assertEqual(run_history.parse_rank_text("F"), "F")
+        self.assertEqual(run_history.parse_rank_text("評価 F"), "F")
+        self.assertIsNone(run_history.parse_rank_text("FINAL"))
+        self.assertIsNone(run_history.parse_rank_text("S50"))
+        self.assertIsNone(run_history.parse_rank_text("A4"))
+        self.assertIsNone(run_history.parse_rank_text("2S"))
+
+        # combine_rank 合并相邻拆字（无框文本与带框 OCR）
+        self.assertEqual(run_history.combine_rank(["SS", "+"]), "SS+")
+        self.assertEqual(run_history.combine_rank(["S4", "＋"]), "S4+")
+        self.assertEqual(run_history.combine_rank(["S", "5"]), "S5")
+        self.assertEqual(
+            run_history.combine_rank([
+                NS(text="SS", box=[250, 420, 120, 140], score=0.95),
+                NS(text="+", box=[375, 405, 50, 55], score=0.92),
+            ]),
+            "SS+",
+        )
+        self.assertEqual(
+            run_history.combine_rank([
+                NS(text="S4", box=[250, 420, 120, 140], score=0.95),
+                NS(text="+", box=[375, 405, 50, 55], score=0.92),
+            ]),
+            "S4+",
+        )
+        # 间距过远或置信度不足不合并
+        self.assertIsNone(
+            run_history.combine_rank([
+                NS(text="SS", box=[100, 420, 100, 80], score=0.95),
+                NS(text="+", box=[400, 420, 40, 40], score=0.95),
+            ])
+        )
+        self.assertIsNone(
+            run_history.combine_rank([
+                NS(text="SS", box=[250, 420, 120, 140], score=0.60),
+                NS(text="+", box=[375, 405, 50, 55], score=0.92),
+            ])
+        )
+
+        # rank_for_score 阈值表与 parse_settlement_ocr 拆字合并 + 防 10 万+ 考试分污染
+        for score_val, expected_rank in (
+            (35000, "S5"),
+            (30000, "S4+"),
+            (26000, "S4"),
+            (23000, "SSS+"),
+            (20000, "SSS"),
+            (18000, "SS+"),
+            (16000, "SS"),
+            (14500, "S+"),
+            (13000, "S"),
+            (11500, "A+"),
+            (10000, "A"),
+            (8000, "B+"),
+            (6000, "B"),
+            (4500, "C+"),
+            (3000, "C"),
+            (2999, "F"),
+            (0, "F"),
+            (100000, None),
+            (-1, None),
+        ):
+            self.assertEqual(run_history.rank_for_score(score_val), expected_rank, score_val)
+
+        self.assertEqual(
+            run_history.parse_settlement_ocr(["プロデュース評価", "SS", "+", "18,200", "250,000"]),
+            {"final_score": 18200, "rank": "SS+"},
+        )
+        self.assertEqual(
+            run_history.parse_settlement_ocr(["S4", "+", "31,200", "1,520,000"]),
+            {"final_score": 31200, "rank": "S4+"},
+        )
+        self.assertEqual(
+            run_history.parse_settlement_ocr(["18,200", "250,000"]),
+            {"final_score": 18200, "rank": "SS+"},
+        )
+        # 显著残字（如 S5 被截成 S）由评价分交叉校验修正
+        self.assertEqual(
+            run_history.parse_settlement_ocr(["S", "35,600"]),
+            {"final_score": 35600, "rank": "S5"},
+        )
+        # parse_final_evaluation_ocr 兼容评分框逗号拆框（['18,', '200'] -> 18200）且未见评分时不固化中途动画评级
+        self.assertEqual(
+            run_history.parse_final_evaluation_ocr(
+                [
+                    NS(text="18,", box=[260, 880, 90, 56], score=0.97),
+                    NS(text="200", box=[355, 880, 90, 56], score=0.98),
+                ],
+                [
+                    NS(text="SS", box=[250, 460, 120, 140], score=0.96),
+                    NS(text="+", box=[375, 445, 50, 55], score=0.94),
+                ],
+            ),
+            {"final_score": 18200, "rank": "SS+", "ocr_rank": "SS+"},
+        )
+        self.assertEqual(
+            run_history.parse_final_evaluation_ocr(
+                [],
+                [NS(text="S", box=[280, 460, 100, 140], score=0.96)],
+            ),
+            {"final_score": None, "rank": None, "ocr_rank": None},
+        )
+        # Python 与 C# ValidRanks 严格一致（含 S5/S4+/S4/F）
+        cs_store = (ROOT / "frontend/MFAAvalonia/Helper/HifRunHistoryStore.cs").read_text(encoding="utf-8")
+        cs_ranks = re.search(r"ValidRanks\s*=\s*\[([^\]]+)\]", cs_store)
+        self.assertIsNotNone(cs_ranks)
+        parsed_cs_ranks = tuple(re.findall(r'"([^"]+)"', cs_ranks.group(1)))
+        self.assertEqual(parsed_cs_ranks, run_history.VALID_RANKS)
+        ext_summary = run_history.summarize_history([
+            _make_record(10, rank="F", final_score=1500),
+            _make_record(11, rank="S4", final_score=27000),
+            _make_record(12, rank="S5", final_score=36500),
+            _make_record(13, rank="S4+", final_score=31000),
+        ])
+        self.assertEqual(list(ext_summary["rank_distribution"].keys()), ["S5", "S4+", "S4", "F"])
 
         records = [
             _make_record(1, profession="集中", outcome="win", rank="SS+", final_score=16500,
@@ -605,6 +727,289 @@ class RecallSwapAndZeroClickSettlementTest(unittest.TestCase):
         self.assertEqual(len(loaded), 2)
         self.assertEqual([item["outcome"] for item in loaded], ["exam2_fail", "exam2_fail"])
 
+    def test_defeat_exam2_two_segment_score_and_relaxed_log_x(self):
+        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+
+        def make_ctx(ocr_items):
+            def run_rec(node, _img, pipeline_override=None):
+                pattern = re.compile(pipeline_override[node]["expected"])
+                filtered = [item for item in ocr_items if pattern.search(getattr(item, "text", "") or "")]
+                return NS(hit=bool(filtered), filtered_results=filtered)
+
+            return NS(tasker=NS(stopping=False), run_recognition=run_rec)
+
+        # 1) 标准双段分（1,520,000 +800,000）且 ログ 位于 x=560（放宽至 >=550）-> 取本战2分 800,000
+        self.assertEqual(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000", box=[200, 480, 150, 36], score=0.98),
+                    NS(text="+800,000", box=[360, 480, 140, 36], score=0.97),
+                    NS(text="ログ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            ),
+            800000,
+        )
+        # 2) 三段拆字（1,520,000 / ＋ / 800,000）与单框合并串均正确取后段
+        self.assertEqual(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000", box=[195, 660, 140, 36], score=0.98),
+                    NS(text="＋", box=[340, 660, 22, 36], score=0.95),
+                    NS(text="800,000", box=[370, 660, 130, 36], score=0.97),
+                    NS(text="ログ", box=[555, 660, 60, 36], score=0.99),
+                ]),
+                frame,
+            ),
+            800000,
+        )
+        self.assertEqual(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000 +800,000", box=[200, 480, 300, 36], score=0.98),
+                    NS(text="ログ", box=[580, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            ),
+            800000,
+        )
+        # 全角数字/加号 + 含空格「ロ グ」在真实逐框 expected 过滤下仍正确解析
+        self.assertEqual(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="１，５２０，０００", box=[200, 480, 150, 36], score=0.98),
+                    NS(text="＋８００，０００", box=[360, 480, 140, 36], score=0.97),
+                    NS(text="ロ グ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            ),
+            800000,
+        )
+        # 3) OCR 漏掉 '+' 但同排两个独立分数框（total >= exam2）仍取后段，不拼接错数字
+        self.assertEqual(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000", box=[200, 480, 150, 36], score=0.98),
+                    NS(text="800,000", box=[365, 480, 135, 36], score=0.97),
+                    NS(text="ログ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            ),
+            800000,
+        )
+        # 4) 异常残缺（尾部缺段 / 总分小于后段 / 已记录 exam1_score 却仅见疑似合计单段 / ログ x<550）均不误记总分
+        self.assertIsNone(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000+", box=[200, 480, 160, 36], score=0.98),
+                    NS(text="ログ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            )
+        )
+        self.assertIsNone(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="800,000", box=[200, 480, 130, 36], score=0.98),
+                    NS(text="+1,520,000", box=[340, 480, 160, 36], score=0.98),
+                    NS(text="ログ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            )
+        )
+        self.assertIsNone(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000", box=[200, 480, 150, 36], score=0.98),
+                    NS(text="ログ", box=[560, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+                exam1_score=720000,
+            )
+        )
+        self.assertIsNone(
+            ENTRY._capture_defeat_exam2_score(
+                make_ctx([
+                    NS(text="1,520,000 +800,000", box=[200, 480, 300, 36], score=0.98),
+                    NS(text="ログ", box=[540, 480, 60, 36], score=0.99),
+                ]),
+                frame,
+            )
+        )
+
+    def test_final_rating_flag_precaptures_anchored_score_and_rank_without_overwrite(self):
+        clicks = []
+        seen_rois = []
+        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+
+        def run_rec(node, _img, pipeline_override=None):
+            roi = pipeline_override[node]["roi"]
+            seen_rois.append(list(roi))
+            # 标题在 y=210 -> offset = clamp(210-165, -45, 45) = +45 -> 评分框下沿 845+115=960 不截断
+            if roi == ENTRY._FINAL_EVAL_HEADING_ROI:
+                return NS(hit=True, filtered_results=[NS(text="最終プロデュース評価", box=[160, 210, 400, 42], score=0.98)])
+            if roi == [175, 845, 370, 115]:
+                return NS(hit=True, filtered_results=[NS(text="31,200", box=[260, 880, 200, 56], score=0.99)])
+            if roi == [165, 355, 390, 420]:
+                return NS(
+                    hit=True,
+                    filtered_results=[
+                        NS(text="S4", box=[250, 460, 130, 140], score=0.96),
+                        NS(text="+", box=[385, 445, 50, 55], score=0.94),
+                    ],
+                )
+            # 模拟完了页若被调用将返回 250,000 考试分/粉丝票污染（绝不应覆盖已预采结果）
+            return NS(
+                hit=True,
+                filtered_results=[
+                    NS(text="SS", box=[310, 420, 90, 60], score=0.95),
+                    NS(text="250,000", box=[280, 520, 180, 44], score=0.99),
+                ],
+            )
+
+        ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: NS(wait=lambda: NS(get=lambda: frame)),
+                    post_click=lambda x, y: clicks.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda name: {"max_hit": 2} if name == "ProduceHIF__ProduceHIFProfessionFlag" else {},
+            run_recognition=run_rec,
+            clear_hit_count=lambda _n: None,
+        )
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            ENTRY.ProduceHIF__ProduceLoopResetAuto().run(ctx, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=850)))
+            self.assertTrue(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx,
+                    NS(node_name="ProduceHIF__ProduceHIFFinalRatingFlag", task_detail=NS(task_id=850), box=[120, 560, 480, 200]),
+                )
+            )
+            run = ENTRY.get_active_run()
+            self.assertFalse(run.finalized)
+            self.assertEqual(run.final_score, 31200)
+            self.assertEqual(run.rank, "S4+")
+            # 点了 TAP 中心 (360, 660)，绝不点底部 プロデュース履歴
+            self.assertEqual(clicks, [(360, 660)])
+            self.assertIn([175, 845, 370, 115], seen_rois)
+            self.assertIn([165, 355, 390, 420], seen_rois)
+
+            # 进入 FinishedFlag 后落盘：保留预采的 31200/S4+，不被完了页污染覆盖且不新增点击
+            clicks.clear()
+            seen_rois.clear()
+            self.assertTrue(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx,
+                    NS(node_name="ProduceHIF__ProduceHIFFinishedFlag", task_detail=NS(task_id=850)),
+                )
+            )
+            self.assertEqual(clicks, [])
+            self.assertEqual(seen_rois, [])
+            loaded = run_history.load_run_history(root=Path(self._tmp.name))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["final_score"], 31200)
+            self.assertEqual(loaded[0]["rank"], "S4+")
+
+    def test_change_result_auto_handles_wrapped_multiline_below_card_roi(self):
+        reco = ENTRY.ProduceHIF__ProduceChangeResultAuto()
+        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        seen_rois = []
+
+        def make_ctx(items):
+            def run_rec(node, _img, pipeline_override=None):
+                seen_rois.append(pipeline_override[node]["roi"])
+                return NS(hit=bool(items), filtered_results=items)
+
+            return NS(run_recognition=run_rec)
+
+        # 折行且乱序返回：按 y 排序拼接后命中「にチェンジしました」
+        wrapped = [
+            NS(text="しました", box=[260, 1005, 160, 32], score=0.94),
+            NS(text="魅惑のパフォーマンスにチェンジ", box=[80, 955, 520, 34], score=0.96),
+        ]
+        res = reco.analyze(make_ctx(wrapped), NS(image=frame))
+        self.assertIsNotNone(res.box)
+        self.assertEqual(seen_rois, [[40, 930, 640, 141]])
+
+        # 低置信度片段 (<0.8) 忽略，不误命中
+        low_conf = [
+            NS(text="にチェンジ", box=[80, 955, 220, 34], score=0.96),
+            NS(text="しました", box=[260, 1005, 160, 32], score=0.72),
+        ]
+        self.assertIsNone(reco.analyze(make_ctx(low_conf), NS(image=frame)).box)
+
+        # 不相关文案不命中
+        unrelated = [NS(text="スキルカードを獲得しました", box=[80, 960, 480, 34], score=0.97)]
+        self.assertIsNone(reco.analyze(make_ctx(unrelated), NS(image=frame)).box)
+
+    def test_final_defeat_auto_cross_checks_heading_and_non_first_player_row(self):
+        reco = ENTRY.ProduceHIF__ProduceHIFFinalDefeatAuto()
+        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+
+        def make_ctx(*, has_next=True, heading=None, logs=None):
+            def run_rec(node, _img, pipeline_override=None):
+                if node == "ProduceHIF__ProduceHIFNextFlag":
+                    return NS(hit=has_next, box=[240, 1100, 240, 70])
+                if node == "ProduceHIF__ProduceNext":
+                    return NS(hit=False, box=None)
+                roi = pipeline_override[node]["roi"]
+                if roi == ENTRY._DEFEAT_HEADING_ROI:
+                    return NS(hit=bool(heading), filtered_results=heading or [])
+                if roi == ENTRY._DEFEAT_SCORE_ROI:
+                    return NS(hit=bool(logs), filtered_results=logs or [])
+                return NS(hit=False, filtered_results=[])
+
+            return NS(tasker=NS(stopping=False), run_recognition=run_rec)
+
+        good_heading = [
+            NS(text="現在順位", box=[20, 40, 120, 32], score=0.96),
+            NS(text="敗退", box=[20, 110, 90, 44], score=0.98),
+        ]
+        # 第2名 (y≈490) 与第3名 (y≈670) 通过校验并返回 Next 按钮框
+        for row_y in (480, 660):
+            res = reco.analyze(
+                make_ctx(heading=good_heading, logs=[NS(text="ログ", box=[560, row_y, 60, 36], score=0.98)]),
+                NS(image=frame),
+            )
+            self.assertEqual(res.box, [240, 1100, 240, 70])
+
+        # 第1名 (y≈310) 即使标题误识别「敗退」也拒绝！
+        self.assertIsNone(
+            reco.analyze(
+                make_ctx(heading=good_heading, logs=[NS(text="ログ", box=[560, 295, 60, 36], score=0.98)]),
+                NS(image=frame),
+            ).box
+        )
+        # 缺「現在順位」拒绝
+        self.assertIsNone(
+            reco.analyze(
+                make_ctx(
+                    heading=[NS(text="敗退", box=[20, 110, 90, 44], score=0.98)],
+                    logs=[NS(text="ログ", box=[560, 480, 60, 36], score=0.98)],
+                ),
+                NS(image=frame),
+            ).box
+        )
+        # 含「優勝」冲突拒绝
+        self.assertIsNone(
+            reco.analyze(
+                make_ctx(
+                    heading=[*good_heading, NS(text="優勝", box=[120, 110, 90, 44], score=0.96)],
+                    logs=[NS(text="ログ", box=[560, 480, 60, 36], score=0.98)],
+                ),
+                NS(image=frame),
+            ).box
+        )
+        # 无 Next 按钮拒绝
+        self.assertIsNone(
+            reco.analyze(
+                make_ctx(has_next=False, heading=good_heading, logs=[NS(text="ログ", box=[560, 480, 60, 36], score=0.98)]),
+                NS(image=frame),
+            ).box
+        )
+
 
 class PipelineTasksAndLangContractTest(unittest.TestCase):
     @staticmethod
@@ -677,6 +1082,57 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         self.assertEqual(hif["ProduceHIF__ProduceHIFMainScreenFlag"]["action"]["type"], "DoNothing")
         self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatHome"]["next"], ["ProduceHIF__ProduceHIFFinalDefeatStop"])
         self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatStop"]["action"]["type"], "StopTask")
+
+        # P0 #3/#9 与 P1 全部流水线加固契约
+        self.assertEqual(
+            hif["ProduceHIF__ProduceHIFFinalRatingFlag"]["action"]["param"]["custom_action"],
+            "ProduceHIF__ProduceHIFRecordHistoryAuto",
+        )
+        for freeze_node in (
+            "ProduceHIF__ProduceHIFFinalRatingFlag",
+            "ProduceHIF__ProduceHIFFinishedFlag",
+            "ProduceHIF__ProduceHIFDefeatFinishedFlag",
+        ):
+            freezes = hif[freeze_node]["pre_wait_freezes"]
+            self.assertIsInstance(freezes, dict, freeze_node)
+            self.assertGreaterEqual(freezes["time"], 400, freeze_node)
+            self.assertGreaterEqual(freezes["threshold"], 0.98, freeze_node)
+        self.assertEqual(
+            hif["ProduceHIF__ProduceChangeResult"]["recognition"]["param"]["custom_recognition"],
+            "ProduceHIF__ProduceChangeResultAuto",
+        )
+        self.assertEqual(
+            hif["ProduceHIF__ProduceHIFFinalDefeat"]["recognition"]["param"]["custom_recognition"],
+            "ProduceHIF__ProduceHIFFinalDefeatAuto",
+        )
+        idol_next_param = hif["ProduceHIF__ProduceChooseIdolNext"]["recognition"]["param"]
+        self.assertEqual(idol_next_param["method"], 10001)
+        self.assertAlmostEqual(idol_next_param["threshold"], 0.97)
+        btn_param = hif["ProduceHIF__ProduceHIFButton"]["recognition"]["param"]
+        self.assertEqual(len(btn_param["threshold"]), len(btn_param["template"]))
+        skip_idx = btn_param["template"].index("hif/produce/skip_confirm.png")
+        self.assertAlmostEqual(btn_param["threshold"][skip_idx], 0.9)
+        for hide_node in (
+            "ProduceHIF__ProduceEnd",
+            "ProduceHIF__ProduceGeneration",
+            "ProduceHIF__ProduceFinished",
+            "ProduceHIF__ProduceHIFDefeatFinished",
+            "ProduceHIF__ProduceUseItem",
+        ):
+            nxt = hif[hide_node]["next"]
+            self.assertIn("[JumpBack]ProduceHIF__ProduceHideNotice", nxt, hide_node)
+            self.assertLess(
+                nxt.index("ProduceHIF__DateRecover"),
+                nxt.index("[JumpBack]ProduceHIF__ProduceHideNotice"),
+                hide_node,
+            )
+        for gen_node in ("ProduceHIF__ProduceGeneration", "ProduceHIF__ProduceHIFDefeatGenerate"):
+            self.assertEqual(hif[gen_node]["on_error"], ["ProduceHIF__DateRequested"], gen_node)
+            self.assertEqual(
+                hif[gen_node]["action"]["param"]["custom_action"],
+                "ProduceHIF__ProduceHIFClickRecoBoxAuto",
+                gen_node,
+            )
 
     def test_produce_hif_options_and_bilingual_lang_keys_match(self):
         tasks_doc = json.loads(self._asset_path("tasks/produce_hif.json").read_text(encoding="utf-8"))

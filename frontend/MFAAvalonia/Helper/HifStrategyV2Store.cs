@@ -254,6 +254,7 @@ public sealed class HifStrategyV2Store
     public static readonly string[] LegacyV1Filenames =
     [
         "cards_priority.json",
+        "cards_priority.before_visual_editor.json",
         "hif_drink_profiles.json",
         "hif_custom_card_selection.json",
         "custom_cards.json",
@@ -343,22 +344,27 @@ public sealed class HifStrategyV2Store
         return new HifStrategyV2Store(catalog, doc, hash, marker);
     }
 
-    /// <summary>确保 config/hif/strategy_v2.json 存在；发现旧 v1 策略文件时原样归档至 backup/legacy_v1_&lt;ts&gt;/ 并写入归档标记。</summary>
+    /// <summary>确保 config/hif/strategy_v2.json 存在；发现旧 v1 策略文件时原样归档至 backup/legacy_v1_&lt;ts&gt;/ 并写入归档标记（保留已有 strategy_v2.json）。</summary>
     public static HifLegacyArchiveMarker? EnsureStrategyV2(DateTime? now = null)
     {
         var strategyPath = StrategyPath;
-        if (File.Exists(strategyPath))
-            return ReadLegacyArchiveMarker();
-
-        var defaultData = File.Exists(DefaultStrategyPath)
-            ? JObject.Parse(File.ReadAllText(DefaultStrategyPath, Encoding.UTF8))
-            : BlankStrategyV2();
-
+        var strategyExists = File.Exists(strategyPath);
         var configDir = Path.GetDirectoryName(strategyPath)!;
         var legacyFound = LegacyV1Filenames.Where(name => File.Exists(Path.Combine(configDir, name))).ToList();
+        if (strategyExists && legacyFound.Count == 0)
+            return ReadLegacyArchiveMarker();
+
+        JObject? defaultData = null;
+        if (!strategyExists)
+        {
+            defaultData = File.Exists(DefaultStrategyPath)
+                ? JObject.Parse(File.ReadAllText(DefaultStrategyPath, Encoding.UTF8))
+                : BlankStrategyV2();
+        }
+
         if (legacyFound.Count == 0)
         {
-            AtomicWriteJson(strategyPath, defaultData);
+            AtomicWriteJson(strategyPath, defaultData!);
             LoggerHelper.Info($"HIF Schema v2: 已初始化默认配置 {strategyPath}");
             return ReadLegacyArchiveMarker();
         }
@@ -386,7 +392,8 @@ public sealed class HifStrategyV2Store
             archivedFiles.Add(name);
         }
 
-        AtomicWriteJson(strategyPath, defaultData);
+        if (!strategyExists)
+            AtomicWriteJson(strategyPath, defaultData!);
         var relDir = Path.GetRelativePath(AppPaths.DataRoot, archiveDir).Replace('\\', '/');
         var markerJson = new JObject
         {
@@ -406,7 +413,10 @@ public sealed class HifStrategyV2Store
             catch (UnauthorizedAccessException ex) { LoggerHelper.Warning($"HIF Schema v2: 移除已归档旧文件失败 {name}: {ex.Message}"); }
         }
 
-        LoggerHelper.Warning($"HIF Schema v2: 检测到旧版 v1 策略 [{string.Join(", ", archivedFiles)}]，已原样归档至 {relDir} 并生成默认 strategy_v2.json");
+        if (strategyExists)
+            LoggerHelper.Warning($"HIF Schema v2: 检测到旧版 v1 策略 [{string.Join(", ", archivedFiles)}]，已原样归档至 {relDir}（保留已有 strategy_v2.json）");
+        else
+            LoggerHelper.Warning($"HIF Schema v2: 检测到旧版 v1 策略 [{string.Join(", ", archivedFiles)}]，已原样归档至 {relDir} 并生成默认 strategy_v2.json");
         return ParseArchiveMarker(markerJson);
     }
 

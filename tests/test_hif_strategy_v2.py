@@ -388,6 +388,60 @@ class TestLegacyV1AutoArchive(unittest.TestCase):
             res = strategy_v2.ensure_strategy_v2(root, now=datetime(2026, 12, 28, 16, 30, 0))
             self.assertEqual(res["metadata"]["archive_rel_dir"], "backup/legacy_v1_20261228_163000_1")
 
+    def test_legacy_v1_files_archived_when_strategy_v2_already_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config" / "hif"
+            cfg_dir.mkdir(parents=True)
+
+            # 模拟全新解压已有 strategy_v2.json（甚至含用户自定义修改）后，再用 import_settings.ps1 导回旧 v1 文件。
+            custom_v2 = strategy_v2.blank_strategy_v2()
+            custom_v2["professions"]["集中"]["battle"]["unknown_priority"] = 7.5
+            v2_raw = json.dumps(custom_v2, ensure_ascii=False, indent=2) + "\n"
+            v2_path = cfg_dir / "strategy_v2.json"
+            v2_path.write_text(v2_raw, encoding="utf-8")
+
+            payloads = {
+                "cards_priority.json": '{"priority_profiles": {"集中": [{"key": "脚光+"}]}}\n',
+                "cards_priority.before_visual_editor.json": '{"snapshot": true}\n',
+                "hif_custom_card_selection.json": '{"profiles": {"集中": {"547": {"73": 2}}}}\n',
+                "hif_drink_profiles.json": '{"profiles": {"集中": [{"id": 22}]}}\n',
+            }
+            for name, content in payloads.items():
+                (cfg_dir / name).write_text(content, encoding="utf-8")
+
+            fixed_now = datetime(2026, 12, 28, 17, 15, 0)
+            res = strategy_v2.ensure_strategy_v2(root, now=fixed_now)
+            self.assertEqual(res["status"], "archived_existing")
+            self.assertTrue(res["archived"])
+
+            archive_dir = root / "backup" / "legacy_v1_20261228_171500"
+            self.assertTrue(archive_dir.is_dir())
+            for name, content in payloads.items():
+                self.assertEqual((archive_dir / name).read_text(encoding="utf-8"), content)
+                self.assertFalse((cfg_dir / name).exists())
+
+            # 已有 strategy_v2.json 必须逐字节保留，不得被默认模板覆写
+            self.assertEqual(v2_path.read_text(encoding="utf-8"), v2_raw)
+            marker = strategy_v2.read_legacy_archive_marker(root)
+            self.assertIsNotNone(marker)
+            self.assertEqual(marker["archive_rel_dir"], "backup/legacy_v1_20261228_171500")
+            self.assertEqual(set(marker["legacy_files"]), set(payloads))
+
+            # 再次调用幂等，不重复归档
+            second = strategy_v2.ensure_strategy_v2(root, now=fixed_now)
+            self.assertEqual(second["status"], "existing")
+            self.assertFalse(second["archived"])
+
+            # load_strategy_v2(auto_ensure=True) 同样在已有 strategy_v2.json 时归档补导回的旧 v1
+            (cfg_dir / "cards_priority.before_visual_editor.json").write_text('{"reimported": 1}\n', encoding="utf-8")
+            loaded = strategy_v2.load_strategy_v2(root, profession="集中", auto_ensure=True)
+            self.assertEqual(loaded["battle"]["unknown_priority"], 7.5)
+            self.assertFalse((cfg_dir / "cards_priority.before_visual_editor.json").exists())
+            marker2 = strategy_v2.read_legacy_archive_marker(root)
+            self.assertIsNotNone(marker2)
+            self.assertEqual(marker2["legacy_files"], ["cards_priority.before_visual_editor.json"])
+
 
 class TestModularSharePackage(unittest.TestCase):
     def test_export_and_selective_import_preserves_unselected_modules(self):

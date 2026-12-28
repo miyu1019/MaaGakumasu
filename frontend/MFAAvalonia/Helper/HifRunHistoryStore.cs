@@ -78,7 +78,7 @@ public static class HifRunHistoryStore
 {
     public static readonly string[] Professions = ["好调", "集中", "好印象", "元気", "全力", "強気"];
     public static readonly string[] ValidOutcomes = ["win", "exam1_fail", "exam2_fail", "stopped", "error"];
-    public static readonly string[] ValidRanks = ["SSS+", "SSS", "SS+", "SS", "S+", "S", "A+", "A", "B+", "B", "C+", "C", "D"];
+    public static readonly string[] ValidRanks = ["S5", "S4+", "S4", "SSS+", "SSS", "SS+", "SS", "S+", "S", "A+", "A", "B+", "B", "C+", "C", "D", "F"];
 
     public static readonly string[] CsvColumns =
     [

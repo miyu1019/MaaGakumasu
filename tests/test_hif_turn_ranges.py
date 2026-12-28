@@ -53,7 +53,19 @@ class TurnRangeTest(unittest.TestCase):
                 hit=True, filtered_results=[SimpleNamespace(text=text, box=[x, y, w, h])]))
             with hif_patch('np', np):
                 self.assertEqual(action._read_extra_turn_count(context, image), expected)
-            self.assertEqual(calls[0][1]['pipeline_override']['ProduceHIF__ProduceExtraTurnNumber']['roi'], [103, 126, 46, 28])
+            self.assertEqual(calls[0][1]['pipeline_override']['ProduceHIF__ProduceExtraTurnNumber']['roi'], [98, 119, 62, 39])
+            self.assertFalse(calls[0][1]['pipeline_override']['ProduceHIF__ProduceExtraTurnNumber']['only_rec'])
+        # 拆框 ["+", "2"] 经底层 expected 逐框过滤后仍可正确拼接为 +2
+        split_ctx = SimpleNamespace(run_recognition=lambda node, _img, pipeline_override=None: SimpleNamespace(
+            hit=True,
+            filtered_results=[
+                SimpleNamespace(text=t, box=[x + i * 10, y, 10, h])
+                for i, t in enumerate(('+', '2'))
+                if __import__('re').search(pipeline_override[node]['expected'], t)
+            ],
+        ))
+        with hif_patch('np', np):
+            self.assertEqual(action._read_extra_turn_count(split_ctx, image), 2)
         with hif_patch('np', np):
             self.assertEqual(action._read_extra_turn_count(None, np.zeros_like(image)), 0)
 

@@ -43,6 +43,7 @@ DEFAULT_STRATEGY_V2_REL_PATH = Path("extensions") / "hif" / "defaults" / "strate
 
 LEGACY_V1_FILENAMES: tuple[str, ...] = (
     "cards_priority.json",
+    "cards_priority.before_visual_editor.json",
     "hif_drink_profiles.json",
     "hif_custom_card_selection.json",
     "custom_cards.json",
@@ -1071,22 +1072,25 @@ def ensure_strategy_v2(
     defaults_path: Optional[Path | str] = None,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """确保 config/hif/strategy_v2.json 存在；若发现旧 v1 配置，先原样归档至 backup/legacy_v1_<ts>/ 再初始化。"""
+    """确保 config/hif/strategy_v2.json 存在；若发现旧 v1 配置，先原样归档至 backup/legacy_v1_<ts>/（保留已有 v2）。"""
     root_path = Path(root).resolve()
     config_dir = root_path / "config" / "hif"
     strategy_path = root_path / STRATEGY_V2_REL_PATH
-    if strategy_path.is_file():
-        return {"status": "existing", "strategy_path": str(strategy_path), "archived": False, "metadata": None}
-
-    src_defaults = _resolve_defaults_path(root_path, defaults_path)
-    if src_defaults.is_file():
-        default_data = json.loads(src_defaults.read_text(encoding="utf-8"))
-    else:
-        default_data = blank_strategy_v2()
-
+    strategy_exists = strategy_path.is_file()
     legacy_found = [
         name for name in LEGACY_V1_FILENAMES if (config_dir / name).is_file()
     ]
+    if strategy_exists and not legacy_found:
+        return {"status": "existing", "strategy_path": str(strategy_path), "archived": False, "metadata": None}
+
+    default_data: Optional[dict[str, Any]] = None
+    if not strategy_exists:
+        src_defaults = _resolve_defaults_path(root_path, defaults_path)
+        if src_defaults.is_file():
+            default_data = json.loads(src_defaults.read_text(encoding="utf-8"))
+        else:
+            default_data = blank_strategy_v2()
+
     if not legacy_found:
         _atomic_write_json(strategy_path, default_data)
         logger.info(f"HIF Schema v2: 已初始化默认配置 {strategy_path}")
@@ -1111,8 +1115,9 @@ def ensure_strategy_v2(
             raise OSError(f"归档校验失败: {src} -> {dst}")
         archived_files.append(name)
 
-    # 全部复制并校验成功后，先落盘 strategy_v2.json 与归档标记，再移除旧 v1 文件避免双轨混读。
-    _atomic_write_json(strategy_path, default_data)
+    # 全部复制并校验成功后，仅当 strategy_v2.json 尚不存在时写入默认模板；已有 strategy_v2.json 保持原样不覆写。
+    if not strategy_exists:
+        _atomic_write_json(strategy_path, default_data)
     rel_dir = archive_dir.relative_to(root_path).as_posix()
     metadata = {
         "schema_version": SCHEMA_VERSION,
@@ -1129,11 +1134,18 @@ def ensure_strategy_v2(
         except OSError as exc:
             logger.warning(f"HIF Schema v2: 移除已归档旧文件失败 {name}: {exc!r}")
 
-    logger.warning(
-        f"HIF Schema v2: 检测到旧版 v1 策略 {archived_files}，已原样归档至 {rel_dir} 并生成默认 strategy_v2.json"
-    )
+    if strategy_exists:
+        logger.warning(
+            f"HIF Schema v2: 检测到旧版 v1 策略 {archived_files}，已原样归档至 {rel_dir}（保留已有 strategy_v2.json）"
+        )
+        status = "archived_existing"
+    else:
+        logger.warning(
+            f"HIF Schema v2: 检测到旧版 v1 策略 {archived_files}，已原样归档至 {rel_dir} 并生成默认 strategy_v2.json"
+        )
+        status = "archived_and_initialized"
     return {
-        "status": "archived_and_initialized",
+        "status": status,
         "strategy_path": str(strategy_path),
         "archived": True,
         "metadata": metadata,
@@ -1568,7 +1580,7 @@ def load_strategy_v2(
     """读取并校验 strategy_v2.json；指定 profession 时返回该职业配置，文件不存在返回 None（除非 auto_ensure=True）。"""
     root_path = Path(root)
     target_path = Path(path) if path is not None else (root_path / STRATEGY_V2_REL_PATH)
-    if auto_ensure and path is None and not target_path.is_file():
+    if auto_ensure and path is None:
         ensure_strategy_v2(root_path)
     if not target_path.is_file():
         return None

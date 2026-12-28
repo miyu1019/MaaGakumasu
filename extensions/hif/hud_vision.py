@@ -109,14 +109,18 @@ RING_ATTR_TO_CANONICAL: dict[str, str] = {
     "Vi": "visual",
 }
 
-# 720×1280 竖屏（MuMu 1280×720 240DPI）战斗 HUD ROI（对齐 upstream/main@fa3d421）
+# 720×1280 竖屏（MuMu 1280×720 240DPI）战斗 HUD ROI（对齐 upstream/main@fa3d421 与 gkmsuinet d1fe024）
 # 体力 ROI 避开左侧绿心图标，避免 0 体力时把图标右缘连读成十位数。
 STAMINA_ROI: tuple[int, int, int, int] = (580, 206, 62, 44)
+# 对齐 gkmsuinet@f23ef94 (d1fe024)：加宽元气 ROI 以覆盖 3~4 位数向左溢出，并配合双 3× 放大仲裁。
 GENKI_ROIS: tuple[tuple[int, int, int, int], ...] = (
-    (643, 170, 72, 43),
-    (648, 172, 67, 40),
+    (606, 170, 109, 43),
+    (591, 169, 126, 45),
 )
+GENKI_CONFLICT_WEAK_CONF = 0.85
+GENKI_CONFLICT_STRONG_CONF = 0.95
 MULTIPLIER_ATTR_ROI: tuple[int, int, int, int] = (106, 44, 115, 81)
+POINTER_SLOT_ROI: tuple[int, int, int, int] = (0, 220, 95, 85)
 BUFF_SIDEBAR_ROI: tuple[int, int, int, int] = (0, 232, 84, 538)
 BUFF_SLOT_COUNT = 8
 BUFF_SLOT_BASE_Y = 263.0
@@ -184,6 +188,7 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
         "buff_key": "concentration",
         "metric": "buff:concentration",
         "name": "集中",
+        "value_family": "concentration",
         "template": "hif/hud_buffs/concentration.png",
         "template_sha256": "f8fbdbb68b539e19309334bc5ee65aaae3c3b1747efbe3714efb1855da26c0a7",
         "roi": list(BUFF_SIDEBAR_ROI),
@@ -195,6 +200,25 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
         "roi_offset": (36, 29, 100, 42),
         "second_roi_offset": (42, 31, 94, 40),
         "digits_roi_offset": (42, 33, 46, 24),
+    },
+    {
+        "id": "concentration_effect",
+        "buff_key": "concentration_effect",
+        "metric": None,
+        "name": "集中効果上昇",
+        "value_family": "concentration",
+        "auxiliary": True,
+        "template": "hif/hud_buffs/concentration_effect.png",
+        "template_sha256": "5b917b82d932cbfa957c234e0fe0d2a2888ae52203714d0458f31fef32e735d2",
+        "roi": list(BUFF_SIDEBAR_ROI),
+        "threshold": 0.94,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": 0.025,
+        "format": "percent",
+        "roi_offset": (36, 29, 125, 42),
+        "second_roi_offset": (42, 31, 119, 40),
+        "digits_roi_offset": None,
     },
     {
         "id": "good_impression",
@@ -269,6 +293,7 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
 # 视觉易混淆对：请求其中任一指标时，同组互斥模板也纳入消歧匹配
 BUFF_RIVAL_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"good_condition", "great_condition"}),
+    frozenset({"concentration", "concentration_effect"}),
 )
 
 
@@ -730,6 +755,45 @@ def merge_number_views(views: list[dict[str, Any]]) -> dict[str, Any]:
     return {"value": None, "confidence": None, "raw_ocr": merged_raw, "reason": reason, "views": views}
 
 
+def resolve_genki_views(
+    views: list[dict[str, Any]],
+    *,
+    enlarged_reader: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
+) -> dict[str, Any]:
+    """融合双宽框元气读数；分歧时按 gkmsuinet d1fe024 执行双 3× 放大仲裁，双空时放大宽框补读。"""
+    merged = merge_number_views(views)
+    if merged["value"] is not None:
+        return merged
+    if merged.get("reason") == "conflicting_number_views":
+        observed = [view for view in views if view.get("value") is not None]
+        if len(observed) == 2 and enlarged_reader is not None:
+            weak, strong = sorted(observed, key=lambda view: float(view.get("confidence") or 0.0))
+            if (
+                float(weak.get("confidence") or 0.0) < GENKI_CONFLICT_WEAK_CONF
+                and float(strong.get("confidence") or 0.0) >= GENKI_CONFLICT_STRONG_CONF
+            ):
+                checks = []
+                for view in observed:
+                    roi = view.get("roi")
+                    raw = enlarged_reader(tuple(roi)) if roi is not None else []
+                    checks.append(parse_number_tokens(raw, maximum=99999, percent=False))
+                if all(
+                    check["value"] == strong["value"]
+                    and float(check.get("confidence") or 0.0) >= GENKI_CONFLICT_STRONG_CONF
+                    for check in checks
+                ):
+                    return {**strong, "views": views, "enlarged_views": checks, "reason": None}
+        return merged
+    if enlarged_reader is not None:
+        wide_roi = GENKI_ROIS[-1]
+        if views and views[-1].get("roi") is not None:
+            wide_roi = tuple(views[-1]["roi"])
+        enlarged = parse_number_tokens(enlarged_reader(wide_roi), maximum=99999, percent=False)
+        if enlarged["value"] is not None:
+            return {**enlarged, "views": views, "enlarged_views": [enlarged], "reason": None}
+    return merged
+
+
 def parse_stamina_tokens(tokens: Any, *, min_confidence: float = 0.70) -> tuple[Optional[int], Optional[int]]:
     """解析体力读数：兼容纯当前值（如 '28'）与 '当前/上限'（如 '28/35'）。"""
     normalized = normalize_ocr_tokens(tokens)
@@ -781,15 +845,17 @@ def resolve_attribute_and_ring(
     remaining_turns: Optional[int] = None,
     ocr_attribute: Optional[str] = None,
 ) -> dict[str, Any]:
-    """综合倍率区 OCR、底色分类与 720×1280 回合色环解算当前审查属性与日程。"""
+    """综合倍率区 OCR、底色分类与 720×1280 回合色环解算当前审查属性与日程。
+
+    底色分类仅用于交叉核验完整色环：当 OCR 未读出属性时，仅当 `exam_turn_ring` 成功解算
+    （`ring is not None`）才采信底色对应的属性，避免无色环核验时误报。
+    """
     bv = _battle_vision()
-    resolved = normalize_attribute(ocr_attribute)
-    if resolved is None:
-        color_attr = bv.exam_attribute_color(image)
-        resolved = RING_ATTR_TO_CANONICAL.get(color_attr) if color_attr else None
+    ocr_resolved = normalize_attribute(ocr_attribute)
+    resolved = ocr_resolved
     ring = None
     if _is_valid_int(remaining_turns) and remaining_turns >= 1:
-        ring_attr = CANONICAL_TO_RING_ATTR.get(resolved) if resolved else None
+        ring_attr = CANONICAL_TO_RING_ATTR.get(ocr_resolved) if ocr_resolved else None
         ring = bv.exam_turn_ring(
             image,
             remaining_turns,
@@ -963,11 +1029,16 @@ def resolve_buff_template_groups(
     hits: list[dict[str, Any]],
     *,
     default_ambiguity_margin: float = BUFF_AMBIGUITY_MARGIN,
+    value_reader: Optional[Callable[[list[int], dict[str, Any]], list[Any]]] = None,
+    deduplicate_keys: bool = True,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """对 Buff 模板命中结果按位置聚类并做阈值与歧义边界裁决。
+    """对 Buff 模板命中结果按位置聚类，按匹配分降序做 value_family 消歧与歧义边界裁决。
 
     每条 hit 须含 `box`、`score`、`definition`。
-    返回 `(accepted_hits, had_ambiguity)`，按 y 坐标升序排列。
+    - 聚类后按最高匹配分降序遍历（对齐 upstream/main state.py:277），避免上方误匹配抢占 key；
+    - 当 `value_reader` 传入且同簇包含同一 `value_family` 的不同格式模板（如 `concentration` 整数
+      与 `concentration_effect` 百分比）时，通过宽框 OCR 单位互斥筛选候选族；
+    - `deduplicate_keys=False` 供调用方在宽框单位校验通过后再写入 `seen_keys`。
     """
     groups: list[list[dict[str, Any]]] = []
     valid_hits = []
@@ -983,17 +1054,39 @@ def resolve_buff_template_groups(
             groups.append([hit])
         else:
             group.append(hit)
-    groups.sort(key=lambda g: g[0]["box"][1])
+    groups.sort(key=lambda g: -g[0]["score"])
 
     accepted: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     had_ambiguity = False
     for group in groups:
-        best = group[0]
+        active_group = group
+        family = active_group[0]["definition"].get("value_family")
+        relatives = [h for h in active_group if family and h["definition"].get("value_family") == family]
+        if value_reader is not None and len({h["definition"]["format"] for h in relatives}) > 1:
+            observed_formats: set[str] = set()
+            for rel in relatives:
+                rel_def = rel["definition"]
+                fmt = rel_def["format"]
+                wide_raw = value_reader(rel["box"], rel_def) or []
+                parsed = [parse_buff_value_tokens(raw, fmt) for raw in wide_raw]
+                if has_incompatible_buff_unit(parsed, fmt):
+                    continue
+                if any(view["value"] is not None for view in parsed) or (
+                    fmt == "integer" and any(extract_glued_digit_prefix(view["raw_ocr"]) is not None for view in parsed)
+                ):
+                    observed_formats.add(fmt)
+            if len(observed_formats) == 1:
+                winner_fmt = next(iter(observed_formats))
+                active_group = [
+                    h for h in active_group
+                    if h["definition"].get("value_family") != family or h["definition"]["format"] == winner_fmt
+                ]
+        best = active_group[0]
         entry = best["definition"]
         if float(best.get("score") or 0.0) < float(entry["threshold"]):
             continue
-        rival = next((item for item in group[1:] if item["definition"]["buff_key"] != entry["buff_key"]), None)
+        rival = next((item for item in active_group[1:] if item["definition"]["buff_key"] != entry["buff_key"]), None)
         margin = (
             max(
                 float(entry.get("ambiguity_margin", default_ambiguity_margin)),
@@ -1005,10 +1098,11 @@ def resolve_buff_template_groups(
         if rival is not None and float(best["score"]) - float(rival["score"]) < margin:
             had_ambiguity = True
             continue
-        if entry["buff_key"] in seen_keys:
-            had_ambiguity = True
-            continue
-        seen_keys.add(entry["buff_key"])
+        if deduplicate_keys:
+            if entry["buff_key"] in seen_keys:
+                had_ambiguity = True
+                continue
+            seen_keys.add(entry["buff_key"])
         accepted.append(best)
     return accepted, had_ambiguity
 
@@ -1031,8 +1125,17 @@ def _slot_looks_occupied(image: Any, roi: tuple[int, int, int, int]) -> bool:
     return (edge_energy >= 12.0 and luminance_std >= 28.0) or (chroma >= 45.0 and luminance_std >= 22.0)
 
 
-def detect_buff_sidebar_truncated(image: Any, matched_boxes: Any = ()) -> bool:
-    """判定左侧 Buff 栏是否满格/可能发生滚动截断（无法证明完整时保守返回 True）。"""
+def detect_buff_sidebar_truncated(
+    image: Any,
+    matched_boxes: Any = (),
+    *,
+    ignored_boxes: Any = (),
+) -> bool:
+    """判定左侧 Buff 栏是否满格/可能发生滚动截断（无法证明完整时保守返回 True）。
+
+    `ignored_boxes` 用于排除已识别的固定非 Buff 槽位（例如全力/強気指针图标 `[0, 220, 95, 85]`
+    对槽 0 `(14, 233, 60, 60)` 的占用），不计入 Buff 数量上限与底部溢出判据。
+    """
     bv = _battle_vision()
     if not bv._is_bgr_image(image) or image.shape[:2] != (
         bv.FRAME_HEIGHT,
@@ -1040,13 +1143,15 @@ def detect_buff_sidebar_truncated(image: Any, matched_boxes: Any = ()) -> bool:
     ):
         return True
     boxes = [box for box in (matched_boxes or ()) if box is not None and len(box) >= 4]
+    ignored = [box for box in (ignored_boxes or ()) if box is not None and len(box) >= 4]
     if len(boxes) >= BUFF_SLOT_COUNT - 1:
         return True
     if any(int(box[1]) + int(box[3]) >= BUFF_OVERFLOW_BOTTOM_Y for box in boxes):
         return True
+    explained_boxes = [*boxes, *ignored]
     # 遍历全部 8 个左侧 Buff 槽位：
     # - 底部两槽（slot 6/7）被占说明侧栏满格或已发生滚动截断；
-    # - 前 6 槽（slot 0..5）若视觉被占却未被 matched_boxes 覆盖（如淡色/闪白漏检或未注册图标），
+    # - 前 6 槽（slot 0..5）若视觉被占却未被 matched_boxes / ignored_boxes 覆盖（如淡色/闪白漏检或未注册图标），
     #   同样保守判为不完整，严禁后续将漏检 Buff 视作 0。
     for slot in range(BUFF_SLOT_COUNT):
         cy = round(BUFF_SLOT_BASE_Y + slot * BUFF_SLOT_PITCH_Y)
@@ -1058,7 +1163,7 @@ def detect_buff_sidebar_truncated(image: Any, matched_boxes: Any = ()) -> bool:
         covered = any(
             abs((float(box[1]) + float(box[3]) / 2.0) - cy) <= BUFF_SLOT_PITCH_Y / 2.0
             or box_overlap_ratio(box, slot_roi) >= 0.25
-            for box in boxes
+            for box in explained_boxes
         )
         if not covered:
             return True
@@ -1071,8 +1176,9 @@ def is_buff_sidebar_complete(
     *,
     ambiguous: bool = False,
     has_errors: bool = False,
+    ignored_boxes: Any = (),
 ) -> bool:
     """仅当画面有效、无模板歧义、无识别错误且左侧栏未满格/截断时才判定 buffs_complete=True。"""
     if ambiguous or has_errors:
         return False
-    return not detect_buff_sidebar_truncated(image, matched_boxes)
+    return not detect_buff_sidebar_truncated(image, matched_boxes, ignored_boxes=ignored_boxes)

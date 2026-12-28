@@ -2434,7 +2434,7 @@ class WantedCardSwapTest(unittest.TestCase):
                 rois = []
                 def read(_ctx, _image, roi, expected):
                     self.assertIs(_image, image)
-                    self.assertEqual(expected, r"交換済")
+                    self.assertEqual(expected, action.REDEEMED_EXPECTED)
                     rois.append(roi)
                     return "交換済み"
                 action._read_ocr = read
@@ -2513,8 +2513,11 @@ class WantedCardSwapTest(unittest.TestCase):
               SimpleNamespace(text="0", box=[420, 101, 15, 30])], None),
             ([SimpleNamespace(text="7", box=[389, 100, 21, 20]),
               SimpleNamespace(text="0", box=[411, 117, 21, 20])], None),
-            ([SimpleNamespace(text="70", box=[377, 103, 30, 30]),
-              SimpleNamespace(text="80", box=[409, 103, 30, 30])], None),
+            ([SimpleNamespace(text="1,250", box=[345, 103, 85, 32])], 1250),
+            ([SimpleNamespace(text="10", box=[365, 103, 30, 30]),
+              SimpleNamespace(text="50", box=[397, 103, 30, 30])], 1050),
+            ([SimpleNamespace(text="143", box=[350, 103, 45, 30]),
+              SimpleNamespace(text="120", box=[397, 103, 45, 30])], None),
         ):
             context = SimpleNamespace(run_recognition=lambda *_a, **_kw: SimpleNamespace(hit=True, filtered_results=results))
             with self.subTest(expected=expected, texts=[result.text for result in results]):

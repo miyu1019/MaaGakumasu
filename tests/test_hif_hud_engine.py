@@ -122,7 +122,7 @@ class HudVisionPureAndFailSafeTest(unittest.TestCase):
         from extensions.hif import hud_vision as hv
 
         self.assertEqual(hv.HUD_BUFF_TEMPLATE_SOURCE_COMMIT, "fa3d421934fc0aa73b0018c1c5b38f0e8892ed8d")
-        self.assertEqual(len(hv.HUD_BUFF_TEMPLATES), 8)
+        self.assertEqual(len(hv.HUD_BUFF_TEMPLATES), 9)
         for entry in hv.HUD_BUFF_TEMPLATES:
             rel = entry["template"]
             self.assertTrue(rel.startswith("hif/hud_buffs/"))
@@ -136,6 +136,7 @@ class HudVisionPureAndFailSafeTest(unittest.TestCase):
         readme = (HUD_BUFFS_DIR / "README.md").read_text(encoding="utf-8")
         self.assertIn("fa3d421934fc0aa73b0018c1c5b38f0e8892ed8d", readme)
         self.assertIn("1280×720 240DPI", readme)
+        self.assertIn("concentration_effect.png", readme)
 
     def test_fixed_gauges_all_operators_and_none_failsafe(self):
         from extensions.hif import hud_vision as hv
@@ -374,6 +375,56 @@ class HudVisionPureAndFailSafeTest(unittest.TestCase):
             # 当 slot 0 与 slot 2 均被 matched_boxes 覆盖且其余槽干净时才允许判定完整
             self.assertFalse(hv.detect_buff_sidebar_truncated(unmatched_mid, [[14, 233, 56, 56], [14, 356, 56, 56]]))
             self.assertTrue(hv.is_buff_sidebar_complete(unmatched_mid, [[14, 233, 56, 56], [14, 356, 56, 56]]))
+
+            # P1 回归：全力/強気已识别指针槽 [0, 220, 95, 85] 仅排除槽 0 假占用，绝不掩盖槽 2 未解释图标
+            pointer_slot0 = clean_frame.copy()
+            _draw_fake_buff_badge(pointer_slot0, (14, 233, 60, 60))   # slot 0：指针图标
+            _draw_fake_buff_badge(pointer_slot0, (14, 294, 60, 60))   # slot 1：真实 Buff
+            self.assertFalse(hv.is_buff_sidebar_complete(pointer_slot0, [[14, 294, 56, 56]]))
+            self.assertTrue(
+                hv.is_buff_sidebar_complete(
+                    pointer_slot0,
+                    [[14, 294, 56, 56]],
+                    ignored_boxes=(hv.POINTER_SLOT_ROI,),
+                )
+            )
+            # 若槽 2 也有未解释图标，即使排除了指针槽 0 仍必须判为不完整
+            _draw_fake_buff_badge(pointer_slot0, (14, 356, 60, 60))
+            self.assertFalse(
+                hv.is_buff_sidebar_complete(
+                    pointer_slot0,
+                    [[14, 294, 56, 56]],
+                    ignored_boxes=(hv.POINTER_SLOT_ROI,),
+                )
+            )
+
+    def test_resolve_attribute_and_ring_only_accepts_color_when_ring_succeeds(self):
+        from extensions.hif import battle_vision as bv, hud_vision as hv
+        from test_hif_battle_vision import _make_exam_ring_image
+
+        # 仅有倍率底色（Vo 粉红）但无有效色环：严禁无色环核验直接采信底色
+        color_only = np.full((1280, 720, 3), 180, dtype=np.uint8)
+        px, py, pw, ph = bv.ATTRIBUTE_COLOR_ROI
+        color_only[py : py + ph, px : px + pw] = (160, 80, 240)
+        self.assertEqual(bv.exam_attribute_color(color_only), "Vo")
+        self.assertEqual(hv.resolve_attribute_and_ring(color_only, remaining_turns=7, ocr_attribute=None), {
+            "attribute": None,
+            "ring": None,
+        })
+        self.assertEqual(hv.resolve_attribute_and_ring(color_only, remaining_turns=None, ocr_attribute=None), {
+            "attribute": None,
+            "ring": None,
+        })
+        # OCR 已读出属性时即使色环未解算仍保留 OCR 属性
+        self.assertEqual(
+            hv.resolve_attribute_and_ring(color_only, remaining_turns=None, ocr_attribute="ボーカル")["attribute"],
+            "vocal",
+        )
+        # 完整色环解算成功时才采信底色对应属性
+        ring_img = _make_exam_ring_image(12, 7, [1, 2, 3, 1, 2, 3, 1], panel_attr="Vo")
+        res = hv.resolve_attribute_and_ring(ring_img, remaining_turns=7, ocr_attribute=None)
+        self.assertEqual(res["attribute"], "vocal")
+        self.assertIsNotNone(res["ring"])
 
     def test_extract_required_metrics_empty_and_v2_nested(self):
         from extensions.hif import hud_vision as hv
@@ -639,6 +690,216 @@ class LazyHudSamplerTest(unittest.TestCase):
             full_power_checked=True,
         )
         self.assertEqual(calls, [])
+
+    def test_p0_5_wide_genki_rois_4digit_and_dual_3x_conflict_tie_breaker(self):
+        from extensions.hif import hud_vision as hv
+
+        self.assertEqual(hv.GENKI_ROIS, ((606, 170, 109, 43), (591, 169, 126, 45)))
+        action = self._new_action()
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+
+        # 1) 4 位数元气双宽框一致直接读出
+        def genki_4digit(node, img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            if roi in hv.GENKI_ROIS:
+                return _make_reco([SimpleNamespace(text="1250", score=0.96, box=[0, 0, 60, 24])])
+            return _make_reco([])
+
+        snap_4d = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=genki_4digit), frame, required_metrics={"genki"},
+        )
+        self.assertEqual(snap_4d.genki, 1250)
+
+        # 2) 双框分歧且 weak<0.85, strong>=0.95 -> 触发双 3× 放大仲裁，双 3× 均 >=0.95 且等于 strong 时采信
+        action_tie_ok = self._new_action()
+        enlarged_shapes = []
+
+        def genki_tie_win(node, img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            if img.shape == (1280, 720, 3):
+                if roi == hv.GENKI_ROIS[0]:
+                    return _make_reco([SimpleNamespace(text="250", score=0.78, box=[0, 0, 40, 24])])
+                if roi == hv.GENKI_ROIS[1]:
+                    return _make_reco([SimpleNamespace(text="1250", score=0.97, box=[0, 0, 60, 24])])
+            else:
+                enlarged_shapes.append(img.shape)
+                return _make_reco([SimpleNamespace(text="1250", score=0.96, box=[0, 0, 120, 60])])
+            return _make_reco([])
+
+        snap_tie_ok = action_tie_ok._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=genki_tie_win), frame, required_metrics={"genki"},
+        )
+        self.assertEqual(snap_tie_ok.genki, 1250)
+        self.assertEqual(set(enlarged_shapes), {(43 * 3, 109 * 3, 3), (45 * 3, 126 * 3, 3)})
+
+        # 3) 双 3× 仲裁中任一视图不符或置信度 < 0.95 -> 仍保守返回 None
+        action_tie_no = self._new_action()
+
+        def genki_tie_reject(node, img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            if img.shape == (1280, 720, 3):
+                if roi == hv.GENKI_ROIS[0]:
+                    return _make_reco([SimpleNamespace(text="250", score=0.78, box=[0, 0, 40, 24])])
+                if roi == hv.GENKI_ROIS[1]:
+                    return _make_reco([SimpleNamespace(text="1250", score=0.97, box=[0, 0, 60, 24])])
+            elif img.shape == (43 * 3, 109 * 3, 3):
+                return _make_reco([SimpleNamespace(text="1250", score=0.90, box=[0, 0, 120, 60])])
+            else:
+                return _make_reco([SimpleNamespace(text="1250", score=0.98, box=[0, 0, 120, 60])])
+            return _make_reco([])
+
+        snap_tie_no = action_tie_no._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=genki_tie_reject), frame, required_metrics={"genki"},
+        )
+        self.assertIsNone(snap_tie_no.genki)
+
+        # 4) 双宽框均未读出 -> 放大更宽的 GENKI_ROIS[1] (591, 169, 126, 45) 补读
+        action_miss = self._new_action()
+        miss_enlarged_shapes = []
+
+        def genki_wide_enlarge(node, img, pipeline_override=None):
+            if img.shape != (1280, 720, 3):
+                miss_enlarged_shapes.append(img.shape)
+                return _make_reco([SimpleNamespace(text="1080", score=0.94, box=[0, 0, 120, 60])])
+            return _make_reco([])
+
+        snap_miss_ok = action_miss._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=genki_wide_enlarge), frame, required_metrics={"genki"},
+        )
+        self.assertEqual(snap_miss_ok.genki, 1080)
+        self.assertEqual(miss_enlarged_shapes, [(45 * 3, 126 * 3, 3)])
+
+    def test_p0_6_concentration_effect_above_real_concentration_never_loses_concentration(self):
+        from extensions.hif import hud_vision as hv
+
+        action = self._new_action()
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        top_box = [14, 233, 56, 56]     # 槽 0：集中効果上昇 (25%)
+        bot_box = [14, 294, 56, 56]     # 槽 1：真实 集中 (14)
+        _draw_fake_buff_badge(frame, (14, 233, 60, 60))
+        _draw_fake_buff_badge(frame, (14, 294, 60, 60))
+
+        # 场景 A：两模板均同时命中上下两槽且分差极小 -> value_family 用宽框单位 (% vs 整数) 无歧义拆开，
+        # 上方由 concentration_effect 吸收，下方精准读出 buff:concentration=14 且 buffs_complete=True！
+        def family_reco(node, img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                tpl = spec.get("template")
+                if tpl == "hif/hud_buffs/concentration.png":
+                    return _make_reco([
+                        SimpleNamespace(box=top_box, score=0.975),
+                        SimpleNamespace(box=bot_box, score=0.972),
+                    ])
+                if tpl == "hif/hud_buffs/concentration_effect.png":
+                    return _make_reco([
+                        SimpleNamespace(box=top_box, score=0.970),
+                        SimpleNamespace(box=bot_box, score=0.968),
+                    ])
+                return _make_reco([])
+            roi = tuple(spec.get("roi", ()))
+            if roi[1] < 290:
+                return _make_reco([SimpleNamespace(text="25%", score=0.96, box=[0, 0, 40, 20])])
+            return _make_reco([SimpleNamespace(text="14", score=0.97, box=[0, 0, 30, 20])])
+
+        snap_family = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=family_reco), frame, required_metrics={"buff:concentration"},
+        )
+        self.assertEqual(snap_family.buffs, {"concentration": 14})
+        self.assertTrue(snap_family.buffs_complete)
+
+        # 场景 B：即使 concentration_effect.png 漏检，仅 concentration.png 命中上下两槽且上方分更高 (0.98 > 0.96)，
+        # 上方因 '%' 单位冲突拒收且绝不占用 seen_keys -> 下方真实集中 14 仍精准读出，且 buffs_complete 保守 False！
+        action_single = self._new_action()
+
+        def single_tpl_reco(node, img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/concentration.png":
+                    return _make_reco([
+                        SimpleNamespace(box=top_box, score=0.98),
+                        SimpleNamespace(box=bot_box, score=0.96),
+                    ])
+                return _make_reco([])
+            roi = tuple(spec.get("roi", ()))
+            if roi[1] < 290:
+                return _make_reco([SimpleNamespace(text="25%", score=0.96, box=[0, 0, 40, 20])])
+            return _make_reco([SimpleNamespace(text="14", score=0.97, box=[0, 0, 30, 20])])
+
+        snap_single = action_single._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=single_tpl_reco), frame, required_metrics={"buff:concentration"},
+        )
+        self.assertEqual(snap_single.buffs, {"concentration": 14})
+        self.assertFalse(snap_single.buffs_complete)
+
+        # 场景 C：resolve_buff_template_groups 按匹配分降序，下方高分真槽胜过上方低分同 key 槽
+        conc_def = next(t for t in hv.HUD_BUFF_TEMPLATES if t["id"] == "concentration")
+        ordered, dup = hv.resolve_buff_template_groups([
+            {"box": top_box, "score": 0.95, "definition": conc_def},
+            {"box": bot_box, "score": 0.98, "definition": conc_def},
+        ])
+        self.assertEqual([item["box"] for item in ordered], [bot_box])
+        self.assertTrue(dup)
+
+    def test_p0_7_damaged_hp_battle_start_keeps_stamina_pct_none(self):
+        from extensions.hif import hud_vision as hv
+
+        action = self._new_action()
+        action._battle_stamina_max = None
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+
+        # 残血开战：战斗 HUD 仅显示纯整数 "15"（无 /max）-> 严禁把 15 充作 stamina_max 虚报 100%
+        def plain_stamina_reco(node, img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            if roi == hv.STAMINA_ROI:
+                return _make_reco([SimpleNamespace(text="15", score=0.97, box=[0, 0, 30, 20])])
+            return _make_reco([])
+
+        snap = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=plain_stamina_reco),
+            frame,
+            required_metrics={"stamina", "stamina_pct"},
+        )
+        self.assertEqual(snap.stamina, 15)
+        self.assertIsNone(snap.stamina_max)
+        self.assertIsNone(snap.stamina_pct)
+        self.assertIsNone(action._battle_stamina_max)
+        self.assertFalse(hv.evaluate_condition({"metric": "stamina_pct", "op": "<=", "value": 50}, snap))
+        self.assertFalse(hv.evaluate_condition({"metric": "stamina_pct", "op": ">=", "value": 50}, snap))
+
+        # 若已有显式真实上限（如读到 cur/max 或战前传入），才允许计算 stamina_pct
+        action._battle_stamina_max = 30
+        snap_known = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=plain_stamina_reco),
+            frame,
+            required_metrics={"stamina_pct"},
+        )
+        self.assertEqual(snap_known.stamina_max, 30)
+        self.assertEqual(snap_known.stamina_pct, 50.0)
+
+    def test_p1_buffs_complete_excludes_recognized_pointer_slot0_in_full_power(self):
+        action = self._new_action()
+        action.profession = "全力"
+        action._active_pointer_state = "全力"
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        _draw_fake_buff_badge(frame, (14, 233, 60, 60))   # slot 0：全力指针图标
+        _draw_fake_buff_badge(frame, (14, 294, 60, 60))   # slot 1：好調
+
+        def fp_buff_reco(node, img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/good_condition.png":
+                    return _make_reco([SimpleNamespace(box=[14, 294, 56, 56], score=0.97)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="3ターン", score=0.96, box=[0, 0, 50, 20])])
+
+        snap = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=fp_buff_reco),
+            frame,
+            required_metrics={"buff:good_condition"},
+            pointer_checked=True,
+        )
+        self.assertEqual(snap.buffs, {"good_condition": 3})
+        self.assertTrue(snap.buffs_complete)
 
     def test_conditional_priority_and_use_conditions_with_hud_block_and_profile_hud_drink(self):
         from extensions.hif import hud_vision as hv

@@ -98,27 +98,78 @@ def _load_card_fallback_context(context: Context) -> tuple[str, list[str], list[
     return profession, priority_names, custom_names
 
 
+# 候选卡下方「おすすめ」推荐徽标模板与识别区：
+# 模板 hif/produce/recommend.png 提取自上游提交 fa3d421（assets/resource/base/image/produce/recommend.png），
+# 对应基准分辨率 1280×720（竖屏 720×1280，240DPI，尺寸 115×36）；
+# 换卡三选一与支给三选一中推荐徽标均位于候选卡下方 y=947..1039（对齐上游 ProduceHIFChangeRecommend）。
+RECOMMEND_BADGE_ROI = [60, 947, 600, 92]
+RECOMMEND_BADGE_TEMPLATE = "hif/produce/recommend.png"
+RECOMMEND_BADGE_THRESHOLD = 0.7
+RECOMMEND_BADGE_EXPECTED = "おすすめ"
+RECOMMEND_SLOT_MAX_X_DIST = 95
+
+
+def _nearest_slot_index_for_box(box, slots: list[tuple[int, int]]) -> Optional[int]:
+    if not slots or box is None or len(box) < 4:
+        return None
+    cx = box[0] + box[2] / 2.0
+    nearest_index, nearest_dist = min(
+        ((idx, abs(slot[0] - cx)) for idx, slot in enumerate(slots)),
+        key=lambda item: item[1],
+    )
+    return nearest_index if nearest_dist <= RECOMMEND_SLOT_MAX_X_DIST else None
+
+
 def _detect_recommended_slot(context: Context, slots: list[tuple[int, int]]) -> Optional[int]:
-    """尝试 OCR 候选卡上方「おすすめ」推荐角标并映射到最近卡槽；不可用时返回 None。"""
-    if not slots or not callable(getattr(context, "run_recognition", None)):
+    """定位候选卡下方「おすすめ」推荐徽标（优先模板匹配，未命中回退 OCR）并映射到最近卡槽。"""
+    if not slots or common._hif_stopping(context) or not callable(getattr(context, "run_recognition", None)):
         return None
     controller = getattr(getattr(context, "tasker", None), "controller", None)
     if controller is None or not callable(getattr(controller, "post_screencap", None)):
         return None
     try:
         image = common._hif_nonbattle_screencap(context)
-        results = ui_ops.read_ocr_results(context, image, [80, 740, 560, 110], expected="おすすめ")
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if common._hif_stopping(context):
+        return None
+    try:
+        reco = context.run_recognition(
+            ui_ops.SCORE_NODE,
+            image,
+            pipeline_override={
+                ui_ops.SCORE_NODE: {
+                    "recognition": "TemplateMatch",
+                    "template": RECOMMEND_BADGE_TEMPLATE,
+                    "roi": RECOMMEND_BADGE_ROI,
+                    "threshold": RECOMMEND_BADGE_THRESHOLD,
+                }
+            },
+        )
+        if reco and getattr(reco, "hit", False):
+            filtered = getattr(reco, "filtered_results", None) or []
+            if filtered:
+                best = max(filtered, key=lambda item: getattr(item, "score", 0.0) or 0.0)
+                box = getattr(best, "box", None)
+            else:
+                best_result = getattr(reco, "best_result", None)
+                box = getattr(best_result, "box", None) if best_result is not None else getattr(reco, "box", None)
+            idx = _nearest_slot_index_for_box(box, slots)
+            if idx is not None:
+                return idx
+    except Exception:  # pylint: disable=broad-except
+        pass
+    if common._hif_stopping(context):
+        return None
+    try:
+        results = ui_ops.read_ocr_results(
+            context, image, RECOMMEND_BADGE_ROI, expected=RECOMMEND_BADGE_EXPECTED, log_label="HIF推荐位"
+        )
     except Exception:  # pylint: disable=broad-except
         return None
     if not results:
         return None
-    box = results[0].box
-    cx = box[0] + box[2] / 2.0
-    nearest_index, nearest_dist = min(
-        ((idx, abs(slot[0] - cx)) for idx, slot in enumerate(slots)),
-        key=lambda item: item[1],
-    )
-    return nearest_index if nearest_dist <= 95 else None
+    return _nearest_slot_index_for_box(getattr(results[0], "box", None), slots)
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardSwapAuto")

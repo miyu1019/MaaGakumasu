@@ -185,6 +185,31 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
             self.assertIsNone(action._battle_drink_boxes(context, bar))
 
+        # 2b) P0 #8：已移除死常量 0.65，低分 (<0.80) 或低分差 (<0.05) 均拒绝升格
+        self.assertFalse(hasattr(PRODUCE.ProduceHIF__ProduceCardsAuto, "DRINK_SLOT_WEAK_BODY_SCORE"))
+        for score, margin in ((0.78, 0.25), (0.85, 0.02), (0.80, 0.049)):
+            action._drink_vision = NS(
+                load_drink_templates=lambda *_a: {},
+                classify_battle_slot_drink=lambda *_a, s=score, m=margin, **_k: {
+                    "matched_name": "ジンジャーエール", "score": s, "margin": m, "can_skip": False,
+                    "is_aojiru_candidate": False, "reason": "weak_border",
+                },
+            )
+            with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+                self.assertIsNone(action._battle_drink_boxes(context, bar), (score, margin))
+
+        # 2c) 达到边界 score=0.80 且 margin=0.05 时允许升格
+        action._drink_vision = NS(
+            load_drink_templates=lambda *_a: {},
+            classify_battle_slot_drink=lambda *_a, **_k: {
+                "matched_name": "ジンジャーエール", "score": 0.80, "margin": 0.05, "can_skip": False,
+                "is_aojiru_candidate": False, "reason": "boundary_ok",
+            },
+        )
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+            boxes_ok = action._battle_drink_boxes(context, bar)
+        self.assertEqual([b[0] for b in boxes_ok], [27, 111])
+
         # 3) cv2 is None 时保持 weak 优雅降级
         with patch.object(COMMON.time, "sleep"), hif_patch("cv2", None):
             self.assertIsNone(action._battle_drink_boxes(context, bar))
@@ -359,6 +384,68 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
             self.assertFalse(action._click_running(ctx, 100, 200, delay=0.2))
             self.assertEqual(len(clicks), 1)
         self.assertIs(action._drink_vision_module(), real_dv)
+
+    def test_ring_rarity_wiring_separates_cross_rarity_pair_and_preserves_absent_redline(self):
+        """P1：接通 detect_battle_ring_rarity -> rarity_hint 释放跨稀有度免点跳过，且严守 _drink_absent_names 红线。"""
+        import cv2 as real_cv2
+
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        templates = action._get_drink_vision_templates()
+        bar = np.zeros((1280, 720, 3), dtype=np.uint8)
+        icon = real_cv2.imread(templates["ほうじ茶"]["path"])  # R 级
+        self.assertIsNotNone(icon)
+        inner = real_cv2.resize(icon, (96, 96))[12:84, 12:84]
+        bar[1168:1232, 30:94] = real_cv2.resize(inner, (64, 64))
+
+        def recognize(node, image, pipeline_override=None):
+            if node == "ProduceHIF__ProduceCheckDrinkButton":
+                hit = NS(box=[27, 1165, 70, 70], score=0.92)
+                return NS(hit=True, all_results=[hit], filtered_results=[hit])
+            if node == "ProduceHIF__ProduceDrinkEmptySlot":
+                cups = [NS(box=[x + 19, 1178, 33, 43], score=0.75) for x in (111, 197, 282)]
+                return NS(hit=True, all_results=cups, filtered_results=cups)
+            if node == "ProduceHIF__ProduceIdentityMatch":
+                tpl = (pipeline_override or {}).get(node, {}).get("template")
+                score_map = {
+                    "produce/drink_1.png": 0.92,  # R
+                    "produce/drink_2.png": 0.72,  # SR
+                    "produce/drink_3.png": 0.65,  # SSR
+                }
+                score = score_map.get(tpl, 0.0)
+                hit = NS(box=[27, 1165, 70, 70], score=score)
+                return NS(hit=score >= 0.5, all_results=[hit], filtered_results=[hit])
+            return NS(hit=False, all_results=[], filtered_results=[])
+
+        action._drink_catalog_by_key = {COMMON._hif_drink_name_key(n): n for n in ("ほうじ茶", "ほっと緑茶")}
+        action._drink_imported_names = ["ほうじ茶", "ほっと緑茶"]
+        action._drink_disabled_names = set()
+        action._drinks_unavailable = False
+        action._drink_first_battle_policy = {"enabled": True, "max_uses": -1, "unconfigured_max_uses": -1}
+        action.hif_battle_number = 2
+        action._wait_for_drink_list_stable = lambda *_a, **_k: True
+        action._open_drink_detail = lambda *_a: self.fail("R级圆环分桶应零点击跳过非R目标 ほっと緑茶(SR)")
+
+        controller = NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: bar)))
+        ctx = NS(tasker=NS(controller=controller, stopping=False), run_recognition=recognize)
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", real_cv2):
+            # 目标为 SR 级 ほっと緑茶（与 ほうじ茶 属跨稀有度碰撞对）：通过 R 圆环分桶零点击跳过
+            self.assertFalse(
+                action._consume_battle_drinks(ctx, ["ほっと緑茶"], "rarity_test", max_uses=1, remember_absent=True)
+            )
+        # 绝对红线：经视觉预筛跳过后，严禁写入 _drink_absent_names！
+        self.assertEqual(action._drink_absent_names, set())
+
+    def test_read_juice_label_delegates_to_drink_vision_and_validates_actions(self):
+        """P1：battle_drink._read_juice_label 统一复用 drink_vision.read_juice_label_crop 并校验 actions。"""
+        import cv2 as real_cv2
+        from extensions.hif import drink_vision as real_dv
+
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        crop = np.full((64, 64, 3), 30, dtype=np.uint8)
+        ctx = NS(run_recognition=lambda *_a, **_k: NS(hit=True, filtered_results=[NS(text="青汁", score=0.96)]))
+        bad_catalog = [{"id": 19, "name": "初星スペシャル青汁", "actions": "otherAction"}]
+        with hif_patch("cv2", real_cv2), patch.object(real_dv, "_load_catalog_drinks", return_value=bad_catalog):
+            self.assertIsNone(action._read_juice_label(ctx, crop))
 
 
 if __name__ == "__main__":
