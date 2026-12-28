@@ -216,9 +216,15 @@
   "ProduceHIF__ProduceSkipPreparation": {
     "enabled": false,
     "max_hit": 1,
+    "inverse": true,
     "recognition": {
-      "type": "DirectHit",
-      "param": {}
+      "type": "TemplateMatch",
+      "param": {
+        "template": [
+          "home.png",
+          "home_1.png"
+        ]
+      }
     },
     "action": {
       "type": "DoNothing",

@@ -88,9 +88,11 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
 
     def test_finite_three_rounds_countdown_3_2_1_0_and_cross_task_reset(self):
         ctx, progress_calls, _, _ = self._make_context(loop_max_hit=3, defeat_policy=3)
-        logs: list[str] = []
+        info_logs: list[str] = []
+        debug_logs: list[str] = []
 
-        with patch.object(ENTRY.logger, "info", side_effect=logs.append):
+        with patch.object(ENTRY.logger, "info", side_effect=info_logs.append), \
+                patch.object(ENTRY.logger, "debug", side_effect=debug_logs.append):
             ENTRY.ProduceHIF__ProduceLoopResetAuto().run(
                 ctx, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=3001))
             )
@@ -143,7 +145,9 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
                     "outcome": outcome,
                 },
             )
-            self.assertIn(f"HIF培育次数: 已完成第 {completed}/{total} 局，剩余 {remaining} 局", logs)
+            progress_text = f"HIF培育次数: 已完成第 {completed}/{total} 局，剩余 {remaining} 局"
+            self.assertIn(progress_text, debug_logs)
+            self.assertNotIn(progress_text, info_logs)
 
         ctx2, progress_calls2, _, _ = self._make_context(loop_max_hit=2)
         ENTRY.ProduceHIF__ProduceLoopResetAuto().run(
@@ -164,8 +168,10 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
             with self.subTest(case=case_name):
                 ENTRY.reset_history_session(reset_recall=True, reset_progress=True)
                 ctx, progress_calls, _, _ = self._make_context(loop_max_hit=max_hit_val)
-                logs: list[str] = []
-                with patch.object(ENTRY.logger, "info", side_effect=logs.append):
+                info_logs: list[str] = []
+                debug_logs: list[str] = []
+                with patch.object(ENTRY.logger, "info", side_effect=info_logs.append), \
+                        patch.object(ENTRY.logger, "debug", side_effect=debug_logs.append):
                     for round_idx in (1, 2):
                         ENTRY.ProduceHIF__ProduceLoopResetAuto().run(
                             ctx, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=3100))
@@ -173,7 +179,9 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
                         ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
                             ctx, NS(node_name="ProduceHIF__ProduceHIFFinishedFlag", task_detail=NS(task_id=3100))
                         )
-                        self.assertIn(f"HIF培育次数: 已完成第 {round_idx} 局（无限循环）", logs)
+                        progress_text = f"HIF培育次数: 已完成第 {round_idx} 局（无限循环）"
+                        self.assertIn(progress_text, debug_logs)
+                        self.assertNotIn(progress_text, info_logs)
 
                 self.assertEqual(len(progress_calls), 2)
                 for idx, (node, override) in enumerate(progress_calls, 1):
@@ -549,6 +557,37 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
             "d.cleanup()"
         )
         subprocess.run([sys.executable, "-B", "-c", code], check=True)
+
+    def test_headless_round_progress_logs_info_without_run_task(self):
+        ctx = NS(get_node_data=lambda name: {"max_hit": 2} if name == "ProduceHIF__ProduceLoop" else {})
+        info_logs: list[str] = []
+        debug_logs: list[str] = []
+
+        with patch.object(ENTRY.logger, "info", side_effect=info_logs.append), \
+                patch.object(ENTRY.logger, "debug", side_effect=debug_logs.append):
+            payload = ENTRY._emit_round_progress(
+                ctx,
+                NS(node_name="ProduceHIF__ProduceHIFFinishedFlag", task_detail=NS(task_id=3600)),
+                {"run_id": "headless-1", "outcome": "win"},
+            )
+
+        self.assertIsNotNone(payload)
+        self.assertEqual(info_logs, ["HIF培育次数: 已完成第 1/2 局，剩余 1 局"])
+        self.assertEqual(debug_logs, [])
+
+    def test_skip_preparation_requires_not_on_home_screen(self):
+        hif = _read_content_json("resource/base/pipeline/HIF.json")
+        skip = hif["ProduceHIF__ProduceSkipPreparation"]
+        home = hif["ProduceHIF__ProduceHomeFlag"]
+
+        self.assertIs(skip["enabled"], False)
+        self.assertEqual(skip["max_hit"], 1)
+        self.assertIs(skip["inverse"], True)
+        self.assertEqual(skip["recognition"], home["recognition"])
+        self.assertEqual(skip["recognition"]["type"], "TemplateMatch")
+        self.assertIn("home.png", skip["recognition"]["param"]["template"])
+        self.assertEqual(skip["action"], {"type": "DoNothing", "param": {}})
+        self.assertEqual(skip["next"], ["ProduceHIF__ProduceEntryFlag"])
 
 
 if __name__ == "__main__":

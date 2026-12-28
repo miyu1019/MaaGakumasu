@@ -340,9 +340,9 @@ def _emit_round_progress(context, argv, written: dict[str, Any]) -> Optional[dic
     )
     if event is None:
         return None
-    logger.info(event['log_text'])
     runner = getattr(context, 'run_task', None)
     if callable(runner):
+        logger.debug(event['log_text'])
         try:
             runner(
                 _ROUND_PROGRESS_NODE,
@@ -357,6 +357,8 @@ def _emit_round_progress(context, argv, written: dict[str, Any]) -> Optional[dic
             )
         except Exception as error:  # pylint: disable=broad-except
             logger.warning(f'HIF培育次数: 上报进度失败: {error!r}')
+    else:
+        logger.info(event['log_text'])
     return event['payload']
 
 
