@@ -158,23 +158,44 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             self.CONSULT_FALLBACK_POS, "相谈",
         )
 
+    @staticmethod
+    def _v2_custom_shop(context: Context) -> Optional[dict]:
+        try:
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            return None
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.HIF_DRINK_PROFILES_PATH,
+            default_legacy_name="hif_drink_profiles.json",
+        )
+        return view["schedule"].get("custom_shop") if view is not None else None
+
     def _buy_drinks_enabled(self, context: Context) -> bool:
-        """读取前台“相谈购买饮料”开关；节点未配置时默认不购买。"""
+        """读取前台“相谈购买饮料”开关；节点未开启时回退读取 Schema v2 schedule.custom_shop。"""
         try:
             node = context.get_node_data(self.BUY_DRINK_NODE)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF相谈: 读取购买饮料开关异常 {e!r}")
-            return False
+        shop_cfg = self._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("consult_buy_drink", False))
+        return False
 
     def _buy_custom_end_drinks_enabled(self, context: Context) -> bool:
-        """读取“技能卡定制后购买饮料”开关；未配置时不购买。"""
+        """读取“技能卡定制后购买饮料”开关；节点未开启时回退读取 Schema v2 schedule.custom_shop。"""
         try:
             node = context.get_node_data(self.CUSTOM_END_BUY_DRINK_NODE)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF相谈: 读取技能卡定制后购买饮料开关异常 {e!r}")
-            return False
+        shop_cfg = self._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("custom_end_buy_drink", False))
+        return False
 
     def _read_shop_points(self, context: Context, image) -> Optional[int]:
         try:
@@ -832,7 +853,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         self._load_custom_cards()
 
     def _load_custom_cards(self, profession=ProduceHIF__ProduceCardsAuto.DEFAULT_PROFESSION):
-        """读取当前职业的最新选择；不分职业的旧版选择忽略并提示。"""
+        """读取当前职业的技能卡定制选择；优先消费 Schema v2 整数 card_id，未启用时兼容 v1。"""
         self.custom_cards = {}
         self._catalog_card_names = {}
         try:
@@ -842,6 +863,27 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 re.sub(r"\s+", "", unicodedata.normalize("NFKC", card["name"])): card["name"]
                 for card in catalog
             }
+            view = common._safe_profession_view(profession)
+            if view is not None:
+                catalog_by_id = {card["id"]: card for card in catalog if isinstance(card, dict) and "id" in card}
+                for entry in view["acquisition"].get("customizations", []):
+                    card_id = entry.get("card_id")
+                    targets = entry.get("option_targets") or {}
+                    card = catalog_by_id.get(card_id)
+                    if not card or not any(targets.values()):
+                        continue
+                    options = card["options"]
+                    if len(options) not in (2, 3):
+                        continue
+                    menu = [
+                        {"id": option["id"], "name": option["name"], "pos": self.MENU_ITEMS[index],
+                         "index": index, "max": option["max"], "target": targets[option["id"]]}
+                        for index, option in enumerate(options) if targets.get(option["id"], 0) > 0
+                    ]
+                    if menu:
+                        self.custom_cards[card["name"]] = {"card_id": card_id, "menu": menu}
+                return
+
             selection_path = os.path.join(common.BASE_DIR, "config", "hif", "hif_custom_card_selection.json")
             selected = {}
             if os.path.exists(selection_path):
@@ -990,10 +1032,14 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             return False
         try:
             node = context.get_node_data(self.HEAL_NODE)
-            enabled = bool(node and node.get("enabled"))
+            enabled = bool(node and node.get("enabled") is True)
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF中场回血: 读取开关失败，跳过回血 {e!r}")
             return True
+        if not enabled:
+            shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
+            if shop_cfg is not None:
+                enabled = bool(shop_cfg.get("interval_heal", False))
         if not enabled:
             return True
 
@@ -1070,10 +1116,15 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
     def _customization_enabled(cls, context: Context) -> bool:
         try:
             node = context.get_node_data(cls.CARD_CUSTOM_ENABLED_NODE)
-            return bool(node.get("enabled", True)) if node else True
+            if node is not None and node.get("enabled") is False:
+                return False
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF技能卡定制: 读取开关失败，保持开启 {e!r}")
             return True
+        shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("enabled", True))
+        return bool(node.get("enabled", True)) if node else True
 
     @staticmethod
     def _read_left(context: Context, image, roi) -> Optional[int]:

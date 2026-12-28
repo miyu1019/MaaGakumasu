@@ -27,6 +27,7 @@ public partial class RootViewContent : UserControl
     {
         InitializeComponent();
         InitializeHifStrategyPage();
+        InitializeHifHistoryPage();
     }
 
     private void InitializeHifStrategyPage()
@@ -52,6 +53,31 @@ public partial class RootViewContent : UserControl
     {
         if (HifStrategyHost.Content is HifStrategyView view) return view;
         HifStrategyHost.Content = new HifStrategyView();
+        return null;
+    }
+
+    private void InitializeHifHistoryPage()
+    {
+        HifHistoryMenuItem.IsVisible = HifLayout.IsIndependent;
+        if (!HifLayout.IsIndependent) return;
+        HifHistoryMenuItem.KeepContentAlive = true;
+        HifHistoryView.ShowPage = () =>
+        {
+            if (Navigation.SelectedItem == HifHistoryMenuItem) EnsureHifHistoryPage()?.OnPageEntered();
+            else Navigation.SelectedItem = HifHistoryMenuItem;
+        };
+        Navigation.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == SukiSideMenu.SelectedItemProperty && e.NewValue == HifHistoryMenuItem)
+                EnsureHifHistoryPage()?.OnPageEntered();
+        };
+    }
+
+    /// <summary>首次进入时创建战绩页（构造时已读取战绩，返回 null）；之后复用同一页面并在切入时自动刷新。</summary>
+    private HifHistoryView? EnsureHifHistoryPage()
+    {
+        if (HifHistoryHost.Content is HifHistoryView view) return view;
+        HifHistoryHost.Content = new HifHistoryView();
         return null;
     }
 

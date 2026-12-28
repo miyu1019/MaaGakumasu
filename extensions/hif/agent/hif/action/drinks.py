@@ -21,8 +21,29 @@ from .common import HifDrinkFlowError, _hif_date_interrupt
 def _hif_drink_priority_names(
     context: Context, purchase_only: bool = False, disabled_only: bool = False, include_disabled: bool = False,
 ) -> list[str]:
-    """按前台职业读取饮料名单；购买保护可包含不使用项。"""
+    """按前台职业读取饮料名单；优先消费 Schema v2 整数 drink_id，未启用时兼容 v1；购买保护可包含不使用项。"""
     profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+    view = common._safe_profession_view(
+        profession,
+        legacy_path=common.HIF_DRINK_PROFILES_PATH,
+        default_legacy_name="hif_drink_profiles.json",
+    )
+    if view is not None:
+        drinks_cfg = view["drinks"]
+        disabled_names = list(drinks_cfg.get("disabled_drink_names", []))
+        disabled_set = set(disabled_names)
+        if disabled_only:
+            if purchase_only:
+                return [name for name in drinks_cfg.get("shop_buy_drink_names", []) if name in disabled_set]
+            return disabled_names
+        if purchase_only:
+            base_names = list(drinks_cfg.get("shop_buy_drink_names", []))
+            return base_names if include_disabled else [name for name in base_names if name not in disabled_set]
+        base_names = list(drinks_cfg.get("preferred_drink_names", []))
+        if include_disabled:
+            return list(dict.fromkeys([*base_names, *disabled_names]))
+        return [name for name in base_names if name not in disabled_set]
+
     try:
         with open(common.HIF_DRINK_PROFILES_PATH, encoding="utf-8") as file:
             profiles = json.load(file).get("profiles", {})
@@ -156,9 +177,19 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
     def _priority_enabled(self, context):
         try:
             node = context.get_node_data('ProduceHIF__ProduceHIFKeepDrinkPriority')
-            return bool(node and node.get('enabled') is True)
+            if node and node.get('enabled') is True:
+                return True
         except (AttributeError, RuntimeError):
-            return False
+            pass
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.HIF_DRINK_PROFILES_PATH,
+            default_legacy_name="hif_drink_profiles.json",
+        )
+        if view is not None:
+            return bool(view["schedule"].get("custom_shop", {}).get("keep_drink_by_priority", False))
+        return False
 
     @staticmethod
     def _keep_catalog():
@@ -338,9 +369,23 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
             logger.warning('HIF饮料所持上限页: 未识别到窗口，不执行列表操作')
             return False
         enabled = self._priority_enabled(context)
-        priority = _hif_drink_priority_names(context) if enabled else None
-        disabled = _hif_drink_priority_names(context, disabled_only=True) if enabled else ()
         profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context) if enabled else ''
+        if enabled:
+            view = common._safe_profession_view(
+                profession,
+                legacy_path=common.HIF_DRINK_PROFILES_PATH,
+                default_legacy_name="hif_drink_profiles.json",
+            )
+            if view is not None:
+                drinks_cfg = view["drinks"]
+                priority = list(drinks_cfg.get("keep_drink_names") or drinks_cfg.get("preferred_drink_names") or [])
+                disabled = list(drinks_cfg.get("disabled_drink_names", []))
+            else:
+                priority = _hif_drink_priority_names(context)
+                disabled = _hif_drink_priority_names(context, disabled_only=True)
+        else:
+            priority = None
+            disabled = ()
         logger.info(f'HIF饮料所持上限页: 优先级保留={enabled}，关闭时仅补缺位')
         try:
             return KeepDrinkFlow(self, context, priority, disabled, profession=profession).run()

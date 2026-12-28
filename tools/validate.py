@@ -10,6 +10,7 @@ from pathlib import Path
 FORBIDDEN_INTERFACE_KEYS = ('github', 'mirrorchyan_rid', 'mirrorchyan_multiplatform', 'update', 'url')
 FORBIDDEN_HIF_OPTIONS = {'HIF.培育偶像', 'HIF.培育偶像-zh_CN', 'HIF.培育难度', 'HIF.跳过选择偶像'}
 FORBIDDEN_EXTENSION_ENTRIES = ('resource', 'tasks', 'lang', 'resource-variants.json')
+LEGACY_DEFAULT_FILES = ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json')
 
 
 def read(path):
@@ -121,12 +122,37 @@ def validate(root, native=False):
     if (content / 'resource/base/model/detect/choose.onnx').exists():
         raise ValueError('单层布局下不允许保留未使用的 choose.onnx。')
 
-    # Validate languages
+    # Validate languages and Simplified/Traditional Chinese key parity
+    loaded_langs = {}
     for lang_key, rel in (interface.get('languages') or {}).items():
         lang_path = (content / rel).resolve()
         if not lang_path.is_relative_to(content.resolve()) or not lang_path.is_file():
             raise ValueError(f'语言文件不存在：{lang_key} -> {rel}')
-        read(lang_path)
+        loaded_langs[lang_path.name] = read(lang_path)
+    if 'zh-CN.json' in loaded_langs and 'zh-Hant.json' in loaded_langs:
+        cn_keys = set(loaded_langs['zh-CN.json'])
+        hant_keys = set(loaded_langs['zh-Hant.json'])
+        if cn_keys != hant_keys:
+            missing_hant = sorted(cn_keys - hant_keys)
+            extra_hant = sorted(hant_keys - cn_keys)
+            raise ValueError(f'简繁语言键不一致：zh-Hant 缺失 {missing_hant}，多余 {extra_hant}')
+
+    # Validate Schema v2 public defaults when present
+    defaults_dir = root / 'extensions/hif/defaults'
+    if (defaults_dir / 'strategy_v2.json').is_file():
+        leftover_legacy = [name for name in LEGACY_DEFAULT_FILES if (defaults_dir / name).exists()]
+        if leftover_legacy:
+            raise ValueError('extensions/hif/defaults/ 不得残留废弃 v1 模板：' + ', '.join(leftover_legacy))
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from extensions.hif import strategy_v2
+        catalog_dir = root / 'extensions/hif/catalog'
+        v2_errors = strategy_v2.validate_strategy_v2(
+            read(defaults_dir / 'strategy_v2.json'),
+            catalog_root=catalog_dir if catalog_dir.is_dir() else None,
+        )
+        if v2_errors:
+            raise ValueError('defaults/strategy_v2.json 校验失败：' + '; '.join(v2_errors))
 
     # Validate imports, tasks, and options
     all_tasks = list(interface.get('task', []))

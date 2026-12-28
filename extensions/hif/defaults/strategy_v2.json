@@ -1,0 +1,522 @@
+{
+  "schema_version": 2,
+  "professions": {
+    "好调": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [],
+        "unknown_priority": 11.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": []
+      },
+      "acquisition": {
+        "preferred_card_ids": [],
+        "swap_out_card_ids": [],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [],
+        "keep_drink_ids": [],
+        "shop_buy_drink_ids": [],
+        "disabled_drink_ids": [],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": []
+      }
+    },
+    "集中": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [
+          816,
+          762,
+          818,
+          117,
+          585,
+          165,
+          87,
+          99,
+          163,
+          599,
+          301,
+          111,
+          752
+        ],
+        "unknown_priority": 13.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": [
+          {
+            "id": "seq_kokuminteki_kyakkou",
+            "name": "国民的アイドル+ -> 脚光+",
+            "source_card_id": 163,
+            "target_card_ids": [762],
+            "wait_turns": 3,
+            "wait_after_success": false,
+            "target_policy": "reserve_first",
+            "steps": [
+              {"kind": "card", "card_id": 163},
+              {"kind": "drink", "drink_id": 22},
+              {"kind": "card", "card_id": 762}
+            ],
+            "drinks": {
+              "before": [],
+              "after": [],
+              "waiting": [22],
+              "targets": {
+                "762": {
+                  "before": [],
+                  "after": []
+                }
+              }
+            },
+            "conditions": []
+          }
+        ]
+      },
+      "acquisition": {
+        "preferred_card_ids": [111],
+        "swap_out_card_ids": [667],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [22, 12, 14, 3, 4],
+        "keep_drink_ids": [22, 12, 14],
+        "shop_buy_drink_ids": [22, 12, 14],
+        "disabled_drink_ids": [19],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": [
+          {
+            "id": "dr_22",
+            "drink_id": 22,
+            "trigger": "combo_only",
+            "conditions": [],
+            "retrieve_card_ids": []
+          },
+          {
+            "id": "dr_12",
+            "drink_id": 12,
+            "trigger": "remaining_turn",
+            "turn": 4,
+            "conditions": [],
+            "retrieve_card_ids": []
+          },
+          {
+            "id": "dr_14",
+            "drink_id": 14,
+            "trigger": "remaining_turn",
+            "turn": 6,
+            "conditions": [],
+            "retrieve_card_ids": []
+          },
+          {
+            "id": "dr_3",
+            "drink_id": 3,
+            "trigger": "first_turn",
+            "conditions": [],
+            "retrieve_card_ids": []
+          },
+          {
+            "id": "dr_4",
+            "drink_id": 4,
+            "trigger": "first_turn",
+            "conditions": [],
+            "retrieve_card_ids": []
+          }
+        ]
+      }
+    },
+    "好印象": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [],
+        "unknown_priority": 11.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": []
+      },
+      "acquisition": {
+        "preferred_card_ids": [],
+        "swap_out_card_ids": [],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [],
+        "keep_drink_ids": [],
+        "shop_buy_drink_ids": [],
+        "disabled_drink_ids": [],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": []
+      }
+    },
+    "元気": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [],
+        "unknown_priority": 11.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": []
+      },
+      "acquisition": {
+        "preferred_card_ids": [],
+        "swap_out_card_ids": [],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [],
+        "keep_drink_ids": [],
+        "shop_buy_drink_ids": [],
+        "disabled_drink_ids": [],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": []
+      }
+    },
+    "全力": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [],
+        "unknown_priority": 8.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": []
+      },
+      "acquisition": {
+        "preferred_card_ids": [],
+        "swap_out_card_ids": [],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [],
+        "keep_drink_ids": [],
+        "shop_buy_drink_ids": [],
+        "disabled_drink_ids": [],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": []
+      }
+    },
+    "強気": {
+      "schedule": {
+        "lesson1_attr": "Vo",
+        "lesson1_category": "好调",
+        "lesson2_attr": "Vo",
+        "lesson2_category": "好调",
+        "sp_priority": ["Da", "Vo", "Vi"],
+        "rest_days": [3, 6],
+        "day3_action": "rest",
+        "day6_action": "rest",
+        "teacher_event": false,
+        "lesson_redraw": false,
+        "supply_redraw": false,
+        "second_swap_mode": "none",
+        "exam1_retry_threshold": 0,
+        "exam2_fail_policy": "stop",
+        "recall_swap_mode": "skip",
+        "use_items": {
+          "support_point": false,
+          "note": false
+        },
+        "custom_shop": {
+          "enabled": true,
+          "interval_heal": false,
+          "consult_buy_drink": false,
+          "custom_end_buy_drink": false,
+          "keep_drink_by_priority": false,
+          "drink_fallback_buy": false,
+          "heal_reserve": 0,
+          "drink_reserve": 0
+        }
+      },
+      "battle": {
+        "priority_card_ids": [],
+        "unknown_priority": 11.0,
+        "unconfigured_card_policy": "default",
+        "unconfigured_card_preference": {
+          "mode": "none",
+          "early": "mental",
+          "late": "active",
+          "remaining_turns_lte": 3,
+          "prefer_upgraded": false
+        },
+        "no_extra_turn_card_ids": [],
+        "hold_priority_card_ids": [],
+        "hold_priority_ordered": true,
+        "card_rules": [],
+        "play_sequences": []
+      },
+      "acquisition": {
+        "preferred_card_ids": [],
+        "swap_out_card_ids": [],
+        "swap_out_options": {},
+        "auto_clear_trouble": true,
+        "customizations": []
+      },
+      "drinks": {
+        "preferred_drink_ids": [],
+        "keep_drink_ids": [],
+        "shop_buy_drink_ids": [],
+        "disabled_drink_ids": [],
+        "first_battle_policy": {
+          "enabled": true,
+          "max_uses": -1,
+          "unconfigured_max_uses": -1
+        },
+        "default_timing": {
+          "mode": "remaining_turn",
+          "turn": 4
+        },
+        "battle_rules": []
+      }
+    }
+  }
+}

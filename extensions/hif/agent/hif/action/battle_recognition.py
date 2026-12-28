@@ -1,6 +1,7 @@
 """HIF 本战识别与操作 mixin。"""
 import os
 import re
+import math
 import time
 import unicodedata
 
@@ -120,6 +121,11 @@ class BattleRecognitionMixin:
     def _battle_vision():
         from extensions.hif import battle_vision
         return battle_vision
+
+    @staticmethod
+    def _hud_vision():
+        from extensions.hif import hud_vision
+        return hud_vision
 
     @staticmethod
     def _wait_running(context: Context, seconds: float, step: float = 0.1) -> bool:
@@ -1072,6 +1078,325 @@ class BattleRecognitionMixin:
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF全力值识别异常: {e!r}")
             return None
+
+    def _required_hud_metrics(self) -> set[str]:
+        """静态汇总当前策略全部 HUD 条件引用的指标集合；未引用时为空集以保持 0 额外开销。"""
+        hv = self._hud_vision()
+        metrics: set[str] = set()
+        for source in (
+            getattr(self, "conditional_priority_rules", None),
+            getattr(self, "use_conditions", None),
+            getattr(self, "card_hud_rules", None),
+            getattr(self, "_sequence_conditions", None),
+            getattr(self, "_drink_hud_rules", None),
+        ):
+            if source:
+                metrics |= hv.extract_required_metrics(source)
+        return metrics
+
+    def _ocr_hud_tokens(
+        self,
+        context: Context,
+        image,
+        roi: list[int] | tuple[int, ...],
+        *,
+        expected: str = r"[^\n]+",
+        allow_enlarge: bool = False,
+    ) -> list[dict]:
+        """单帧读取 HUD 局部 OCR token（复用 ROI 缓存；可选 3× 放大补读）。"""
+        if context is None or not callable(getattr(context, "run_recognition", None)):
+            return []
+        hv = self._hud_vision()
+        roi_list = [int(v) for v in roi]
+        try:
+            reco = self._hif_run_ocr_cached(
+                context, "ProduceHIF__ProduceRecognitionScore", image, roi_list, expected,
+            )
+            tokens = hv.normalize_ocr_tokens(reco)
+            if tokens or not allow_enlarge:
+                return tokens
+            enlarged = self._battle_vision().enlarge_roi_crop(image, roi_list, scale=3)
+            if enlarged is None:
+                return []
+            tile, tile_roi = enlarged
+            retry = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                tile,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": tile_roi,
+                        "expected": expected,
+                    }
+                },
+            )
+            return hv.normalize_ocr_tokens(retry)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF HUD OCR异常(roi={roi_list}): {exc!r}")
+            return []
+
+    def _read_hud_stamina(self, context: Context, image) -> tuple[Optional[int], Optional[int]]:
+        """避开左侧爱心 ROI 读取体力，并跟踪本场已观察最高体力作为 stamina_max 基准。"""
+        hv = self._hud_vision()
+        tokens = self._ocr_hud_tokens(context, image, hv.STAMINA_ROI, allow_enlarge=False)
+        stamina, obs_max = hv.parse_stamina_tokens(tokens)
+        if stamina is None and context is not None and callable(getattr(context, "run_recognition", None)):
+            enlarged = self._battle_vision().enlarge_roi_crop(image, hv.STAMINA_ROI, scale=3)
+            if enlarged is not None:
+                tile, tile_roi = enlarged
+                try:
+                    retry = context.run_recognition(
+                        "ProduceHIF__ProduceRecognitionScore",
+                        tile,
+                        pipeline_override={
+                            "ProduceHIF__ProduceRecognitionScore": {
+                                "recognition": "OCR",
+                                "roi": tile_roi,
+                                "expected": r"[^\n]+",
+                            }
+                        },
+                    )
+                    stamina, obs_max = hv.parse_stamina_tokens(hv.normalize_ocr_tokens(retry))
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning(f"HIF HUD体力3×放大补读异常: {exc!r}")
+        prev_max = getattr(self, "_battle_stamina_max", None)
+        if obs_max is not None:
+            self._battle_stamina_max = obs_max
+        elif stamina is not None and (prev_max is None or stamina > prev_max):
+            self._battle_stamina_max = stamina
+        return stamina, getattr(self, "_battle_stamina_max", None)
+
+    def _read_hud_genki(self, context: Context, image) -> Optional[int]:
+        """双 ROI 交叉读取元气值；双框均未读出时尝试 3× 放大补读，分歧保守返回 None。"""
+        hv = self._hud_vision()
+        views = []
+        for roi in hv.GENKI_ROIS:
+            tokens = self._ocr_hud_tokens(context, image, roi, allow_enlarge=False)
+            views.append(hv.parse_number_tokens(tokens, maximum=99999, percent=False))
+        merged = hv.merge_number_views(views)
+        if merged["value"] is not None:
+            return merged["value"]
+        if merged.get("reason") == "conflicting_number_views":
+            return None
+        enlarged = self._battle_vision().enlarge_roi_crop(image, hv.GENKI_ROIS[0], scale=3)
+        if enlarged is None or context is None:
+            return None
+        tile, tile_roi = enlarged
+        try:
+            retry = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                tile,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": tile_roi,
+                        "expected": r"\d+",
+                    }
+                },
+            )
+            return hv.parse_number_tokens(retry, maximum=99999, percent=False)["value"]
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF HUD元气3×放大补读异常: {exc!r}")
+            return None
+
+    def _read_hud_multiplier_and_attribute(
+        self,
+        context: Context,
+        image,
+        *,
+        need_multiplier: bool,
+        need_attribute: bool,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """单次读取左上倍率/属性区，解析绝对百分比倍率并结合色环判定当前审查属性。"""
+        hv = self._hud_vision()
+        tokens = self._ocr_hud_tokens(context, image, hv.MULTIPLIER_ATTR_ROI, allow_enlarge=False)
+        multiplier_pct = hv.parse_multiplier_pct(tokens) if need_multiplier else None
+        if need_multiplier and multiplier_pct is None:
+            enlarged = self._battle_vision().enlarge_roi_crop(image, hv.MULTIPLIER_ATTR_ROI, scale=3)
+            if enlarged is not None and context is not None:
+                tile, tile_roi = enlarged
+                try:
+                    retry = context.run_recognition(
+                        "ProduceHIF__ProduceRecognitionScore",
+                        tile,
+                        pipeline_override={
+                            "ProduceHIF__ProduceRecognitionScore": {
+                                "recognition": "OCR",
+                                "roi": tile_roi,
+                                "expected": r"[^\n]+",
+                            }
+                        },
+                    )
+                    multiplier_pct = hv.parse_multiplier_pct(retry)
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning(f"HIF HUD倍率3×放大补读异常: {exc!r}")
+        attribute = None
+        if need_attribute:
+            ocr_attr = hv.parse_attribute_tokens(tokens)
+            attribute = hv.resolve_attribute_and_ring(image, self._last_turn_count, ocr_attr)["attribute"]
+        return multiplier_pct, attribute
+
+    def _read_hud_buffs(
+        self,
+        context: Context,
+        image,
+        required_buff_keys: set[str],
+    ) -> tuple[dict[str, int], bool]:
+        """仅按需匹配核心 6 职业绿幕 Buff 模板，并应用 08ca400 窄框防粘连复核与栏满截断检测。"""
+        if not required_buff_keys or context is None or not callable(getattr(context, "run_recognition", None)):
+            return {}, False
+        hv = self._hud_vision()
+        templates = hv.templates_for_buff_keys(required_buff_keys)
+        hits: list[dict] = []
+        has_errors = False
+        for entry in templates:
+            margin = float(entry.get("ambiguity_margin", hv.BUFF_AMBIGUITY_MARGIN))
+            search_threshold = max(0.0, float(entry["threshold"]) - margin)
+            try:
+                reco = context.run_recognition(
+                    "ProduceHIF__ProduceIdentityMatch",
+                    image,
+                    pipeline_override={
+                        "ProduceHIF__ProduceIdentityMatch": {
+                            "recognition": "TemplateMatch",
+                            "template": entry["template"],
+                            "roi": list(entry["roi"]),
+                            "threshold": search_threshold,
+                            "method": entry["method"],
+                            "green_mask": True,
+                        }
+                    },
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(f"HIF HUD Buff模板匹配异常({entry['id']}): {exc!r}")
+                has_errors = True
+                continue
+            raw_hits = getattr(reco, "all_results", None) or getattr(reco, "filtered_results", None)
+            if not raw_hits and getattr(reco, "hit", False) and getattr(reco, "best_result", None) is not None:
+                raw_hits = [reco.best_result]
+            for res in raw_hits or ():
+                box = getattr(res, "box", None)
+                score = float(getattr(res, "score", 0.0) or 0.0)
+                if box and len(box) >= 4 and math.isfinite(score) and score >= search_threshold:
+                    hits.append({"box": list(box), "score": score, "definition": entry})
+
+        accepted, had_ambiguity = hv.resolve_buff_template_groups(hits)
+        matched_boxes = [item["box"] for item in accepted]
+        buffs: dict[str, int] = {}
+        for item in accepted:
+            entry = item["definition"]
+            buff_key = entry["buff_key"]
+            if buff_key not in required_buff_keys:
+                continue
+            box = item["box"]
+            wide_views = []
+            for offset_key in ("roi_offset", "second_roi_offset"):
+                offset = entry.get(offset_key)
+                if not offset:
+                    continue
+                roi = hv.compute_offset_roi(box, offset)
+                if roi is not None:
+                    wide_views.append(self._ocr_hud_tokens(context, image, roi, allow_enlarge=False))
+            digits_offset = entry.get("digits_roi_offset")
+            narrow_reader = None
+            if digits_offset:
+                digits_roi = hv.compute_offset_roi(box, digits_offset)
+                if digits_roi is not None:
+                    narrow_reader = lambda r=digits_roi: self._ocr_hud_tokens(  # noqa: E731
+                        context, image, r, expected=r"\d+", allow_enlarge=True,
+                    )
+            resolved = hv.resolve_buff_number_views(wide_views, entry["format"], narrow_reader=narrow_reader)
+            if resolved["value"] is not None:
+                buffs[buff_key] = int(resolved["value"])
+            else:
+                # 已命中图标但数值 OCR 失败/冲突时，必须标记 has_errors 置 buffs_complete=False，
+                # 防止在屏 Buff 被下游规则误判为 0。
+                has_errors = True
+
+        buffs_complete = hv.is_buff_sidebar_complete(
+            image, matched_boxes, ambiguous=had_ambiguity, has_errors=has_errors,
+        )
+        return buffs, buffs_complete
+
+    def _sample_hud_snapshot(
+        self,
+        context: Context,
+        image,
+        required_metrics: Optional[set[str]] = None,
+        *,
+        pointer_checked: bool = False,
+        full_power_checked: bool = False,
+    ):
+        """单帧按需惰性采样 BattleHudSnapshot；未引用任何 HUD 指标时 0 额外 OCR/模板调用。"""
+        hv = self._hud_vision()
+        if required_metrics is not None:
+            req = set(required_metrics)
+        elif getattr(self, "_hud_required_metrics", None) is not None:
+            req = set(self._hud_required_metrics)
+        else:
+            req = self._required_hud_metrics()
+
+        remaining_turns = self._last_turn_count
+        extra_turn = self._pending_extra_turns if self._extra_turn_read_confirmed else None
+        pointer_state = hv.normalize_pointer_state(self._active_pointer_state)
+        full_power = self._full_power_value
+        stamina_max = getattr(self, "_battle_stamina_max", None)
+
+        if not req:
+            return hv.BattleHudSnapshot(
+                remaining_turns=remaining_turns,
+                stamina_max=stamina_max,
+                full_power=full_power,
+                pointer_state=pointer_state,
+                extra_turn=extra_turn,
+                buffs={},
+                buffs_complete=False,
+            )
+
+        if "pointer_state" in req and not pointer_checked and pointer_state is None and self.profession in ("全力", "強気"):
+            raw_pointer = self._read_active_pointer_state(context, image)
+            self._active_pointer_state = raw_pointer
+            pointer_state = hv.normalize_pointer_state(raw_pointer)
+        if "full_power" in req and not full_power_checked and full_power is None and self.profession == "全力":
+            full_power = self._read_full_power_value(context, image)
+            self._full_power_value = full_power
+
+        stamina = None
+        if req & {"stamina", "stamina_max", "stamina_pct"}:
+            stamina, stamina_max = self._read_hud_stamina(context, image)
+
+        genki = self._read_hud_genki(context, image) if "genki" in req else None
+
+        multiplier_pct = None
+        attribute = None
+        if req & {"multiplier_pct", "attribute"}:
+            multiplier_pct, attribute = self._read_hud_multiplier_and_attribute(
+                context,
+                image,
+                need_multiplier=("multiplier_pct" in req),
+                need_attribute=("attribute" in req),
+            )
+
+        req_buffs = {hv.buff_key_from_metric(m) for m in req if hv.is_buff_metric(m)}
+        req_buffs.discard(None)
+        buffs: dict[str, int] = {}
+        buffs_complete = False
+        if req_buffs:
+            buffs, buffs_complete = self._read_hud_buffs(context, image, req_buffs)
+
+        return hv.BattleHudSnapshot(
+            remaining_turns=remaining_turns,
+            stamina=stamina,
+            stamina_max=stamina_max,
+            genki=genki,
+            full_power=full_power,
+            pointer_state=pointer_state,
+            extra_turn=extra_turn,
+            multiplier_pct=multiplier_pct,
+            attribute=attribute,
+            buffs=buffs,
+            buffs_complete=buffs_complete,
+        )
 
     def _play_fallback(self, context: Context, image, results) -> None:
         """兜底出牌：按 fallback 配置跟系统建议或打最高分牌；受组合留卡或使用限制时跳过回合。"""

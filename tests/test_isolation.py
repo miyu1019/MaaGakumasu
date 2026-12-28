@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
+from extensions.hif import strategy_v2  # noqa: E402
 from hif_app import extract_package, read, resource_root, tasks_root, write  # noqa: E402
 from hif_audit import audit_zip  # noqa: E402
 from hif_build import assert_single_layer_source, replace_native_dlls  # noqa: E402
@@ -34,11 +37,12 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 {'name': '官服', 'path': ['./resource/base']},
                 {'name': 'DMM', 'path': ['./resource/base', './resource/DMM']},
             ],
-            'languages': {'zh-CN': './lang/zh-CN.json'},
+            'languages': {'zh-CN': './lang/zh-CN.json', 'zh-Hant': './lang/zh-Hant.json'},
             'task': [{'name': '启动游戏', 'entry': 'StartUp', 'option': []}],
         }
         write(content / 'interface.json', interface)
         write(content / 'lang/zh-CN.json', {'HIF培育': 'HIF培育'})
+        write(content / 'lang/zh-Hant.json', {'HIF培育': 'HIF培育'})
         write(content / 'tasks/produce_hif.json', {
             'task': [{'name': 'HIF培育', 'entry': 'ProduceHIF', 'resource': ['官服', 'DMM'], 'option': ['HIF.培育次数']}],
             'option': {'HIF.培育次数': {'type': 'select', 'cases': [{
@@ -92,6 +96,7 @@ class SingleLayerArchitectureTests(unittest.TestCase):
             '@AgentServer.custom_action("ProduceHIF__ProduceCardsAuto")\nclass H: pass\n',
             encoding='utf-8',
         )
+        write(root / 'extensions/hif/defaults/strategy_v2.json', strategy_v2.blank_strategy_v2())
         return content
 
     def test_release_metadata_and_unified_agent_entry(self):
@@ -138,6 +143,12 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 content / 'interface.json',
                 {**read(content / 'interface.json'), 'agent': {'child_exec': './python/python.exe', 'child_args': ['--hif-only']}}),
              '--hif-only'),
+            ('lang_mismatch', lambda root, content: write(
+                content / 'lang/zh-Hant.json', {'HIF培育': 'HIF培育', '多余键': '多余'}),
+             '简繁语言键不一致'),
+            ('legacy_default', lambda root, content: write(
+                root / 'extensions/hif/defaults/cards_priority.json', {}),
+             '废弃 v1 模板'),
         ]
         for label, mutate, pattern in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory(dir=ROOT / 'temp') as d:
@@ -172,7 +183,7 @@ class SingleLayerArchitectureTests(unittest.TestCase):
             write(root / 'extensions/hif/first-run/config/config.json', {'a': 1})
             write(root / 'extensions/hif/first-run/config/instances/hif.json', {'InstanceName': '一键培育'})
             write(root / 'extensions/hif/first-run/resource/mfa_layout.json', {'rows': 1})
-            write(root / 'extensions/hif/defaults/cards_priority.json', {'priority_profiles': {'集中': {}}})
+            write(root / 'extensions/hif/defaults/strategy_v2.json', strategy_v2.blank_strategy_v2())
             fw_bin = root / 'build/framework-5.16.1/bin'
             fw_bin.mkdir(parents=True)
             (fw_bin / 'MaaFramework.dll').write_bytes(b'pinned-fw')
@@ -185,8 +196,8 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                     zf.writestr('MaaGakumasu-HIF/config/config.json', (root / 'extensions/hif/first-run/config/config.json').read_bytes())
                     zf.writestr('MaaGakumasu-HIF/config/instances/hif.json',
                                 (root / 'extensions/hif/first-run/config/instances/hif.json').read_bytes())
-                    zf.writestr('MaaGakumasu-HIF/config/hif/cards_priority.json',
-                                (root / 'extensions/hif/defaults/cards_priority.json').read_bytes())
+                    zf.writestr('MaaGakumasu-HIF/config/hif/strategy_v2.json',
+                                (root / 'extensions/hif/defaults/strategy_v2.json').read_bytes())
                     zf.writestr('MaaGakumasu-HIF/resource/mfa_layout.json',
                                 (root / 'extensions/hif/first-run/resource/mfa_layout.json').read_bytes())
                     zf.writestr('MaaGakumasu-HIF/interface.json', '{}')

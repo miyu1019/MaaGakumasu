@@ -41,6 +41,17 @@ def _load_card_fallback_context(context: Context) -> tuple[str, list[str], list[
         profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
     except Exception:  # pylint: disable=broad-except
         profession = ""
+    view = common._safe_profession_view(
+        profession,
+        legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+        default_legacy_name="cards_priority.json",
+    )
+    if view is not None:
+        return (
+            profession,
+            list(view["battle"].get("priority_card_names", [])),
+            list(view["acquisition"].get("custom_card_names", [])),
+        )
     priority_names: list[str] = []
     custom_names: list[str] = []
     try:
@@ -171,14 +182,34 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         cls._redraw_exhausted = False
 
     @classmethod
+    def _v2_schedule(cls, context: Context) -> Optional[dict]:
+        try:
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            return None
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        return view.get("schedule") if view is not None else None
+
+    @classmethod
     def redraw_switch_enabled(cls, context: Context, node_name: str, label: str) -> bool:
-        """读取前台授业/支给再抽选开关；读取失败时按关闭处理。"""
+        """读取前台授业/支给再抽选开关；优先消费管线开关，未开启时读 Schema v2 schedule。"""
         try:
             node = context.get_node_data(node_name)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF{label}再抽選: 读取前台开关异常 {e!r}")
-            return False
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            if node_name == cls.LESSON_REDRAW_NODE:
+                return bool(schedule.get("lesson_redraw", False))
+            if node_name == cls.SUPPLY_REDRAW_NODE:
+                return bool(schedule.get("supply_redraw", False))
+        return False
 
     @classmethod
     def note_redraw(cls, label: str) -> None:
@@ -226,23 +257,31 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     @classmethod
     def _delete_card_enabled(cls, context: Context) -> bool:
-        """读取前台「删卡」开关；未配置或读取失败时按关闭处理。"""
+        """读取前台「删卡」开关；未配置时回退读取 Schema v2 schedule.second_swap_mode。"""
         try:
             node = context.get_node_data(cls.SECOND_SWAP_CONSULT_DELETE_NODE)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF删卡: 读取前台开关异常 {e!r}")
-            return False
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return schedule.get("second_swap_mode") == "consult_delete"
+        return False
 
     @classmethod
     def _wanted_card_swap_enabled(cls, context: Context) -> bool:
-        """读取前台「第二次优先获取卡」开关；未配置或读取失败时按关闭处理。"""
+        """读取前台「第二次优先获取卡」开关；未配置时回退读取 Schema v2 schedule.second_swap_mode。"""
         try:
             node = context.get_node_data(cls.SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF第二次优先获取卡: 读取前台开关异常 {e!r}")
-            return False
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return schedule.get("second_swap_mode") == "prefer_first_out"
+        return False
 
     @classmethod
     def _tracked_swap_enabled(cls, context: Context) -> bool:
@@ -251,13 +290,17 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     @classmethod
     def _teacher_event_enabled(cls, context: Context) -> bool:
-        """读取前台「老师活动」开关；未配置或读取失败时保持默认3格。"""
+        """读取前台「老师活动」开关；未配置时回退读取 Schema v2 schedule.teacher_event。"""
         try:
             node = context.get_node_data(cls.TEACHER_EVENT_NODE)
-            return bool(node and node.get("enabled"))
+            if node and node.get("enabled") is True:
+                return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF老师活动: 读取前台开关异常 {e!r}")
-            return False
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return bool(schedule.get("teacher_event", False))
+        return False
 
     @classmethod
     def _candidate_slots(cls, context: Context) -> list:
@@ -325,13 +368,31 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         common.check_stop(context)
 
     def _load_swap_want(self, context: Context) -> list:
-        """读取当前职业的优先获取卡名单。"""
+        """读取当前职业的优先获取卡名单（优先消费 Schema v2 整数 card_id）。"""
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        if view is not None:
+            acq = view["acquisition"]
+            specs = [
+                {"name": name, "card_id": cid}
+                for cid, name in zip(acq.get("preferred_card_ids", []), acq.get("preferred_card_names", []))
+                if name
+            ]
+            wanted_names = [spec["name"] for spec in specs]
+            logger.info(
+                f"HIF换卡: 角色职业={profession}，优先获取卡名单(v2)="
+                f"{wanted_names if wanted_names else '空'}"
+            )
+            return specs
         try:
             cfg = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"HIF换卡: 读取优先获取卡配置失败 {e!r}")
             return []
-        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
         profiles = cfg.get("preferred_acquisition_profiles")
         raw = profiles.get(profession, []) if isinstance(profiles, dict) else []
         specs = []
@@ -786,9 +847,24 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 logger.info(f"HIF换卡记录: 第二次授业换卡，首先查找 a=[{card_a}]")
             else:
                 logger.warning("HIF换卡记录: 第二次授业换卡未记录 a，继续查找面板名单与基本卡")
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        if view is not None:
+            panel_names = []
+            for name in view["acquisition"].get("swap_out_card_names", []):
+                if isinstance(name, str) and name.strip() and not any(
+                    swap.remembered_card_name_hit(name, existing) for existing in targets
+                ):
+                    panel_names.append(name.strip())
+                    targets.append(name.strip())
+            logger.info(f"HIF交换: 职业={profession}，优先换出名单(v2)={panel_names}")
+            return [*targets, self.TARGET]
         try:
             config = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
-            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
             profiles = config.get("swap_out_priority_profiles") or {}
             names = profiles.get(profession, []) if isinstance(profiles, dict) else []
             panel_names = []
@@ -826,10 +902,17 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         return True
 
     def _swap_out_options(self, context: Context) -> dict:
-        """按职业读取逐卡版本规则；两个开关默认开启。"""
+        """按职业读取逐卡版本规则；优先消费 Schema v2（自动纳入 protect_from_swap_out 保护）。"""
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        if view is not None:
+            return dict(view["acquisition"].get("swap_out_options", {}))
         try:
             config = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
-            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
             profiles = config.get("swap_out_options_profiles", {})
             rules = profiles.get(profession, {}) if isinstance(profiles, dict) else {}
             return {

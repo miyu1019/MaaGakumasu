@@ -1,11 +1,12 @@
 import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import cv2
 import numpy as np
-from test_hif_behavior import COMMON, PRODUCE, ROOT
+from test_hif_behavior import COMMON, PRODUCE, ROOT, hif_patch
 from extensions.hif import drink_keep as KEEP
 
 
@@ -308,20 +309,23 @@ class KeepDrinkTest(unittest.TestCase):
         self.assertEqual(len(page.clicks), 1)
         self.assertFalse(page.submitted)
 
-    def test_switch_default_off_and_both_task_entries_have_option(self):
+    def test_switch_default_off_and_migrated_to_strategy_v2(self):
         tasks = json.loads((COMMON.hif_tasks_root() / 'produce_hif.json').read_text(encoding='utf-8'))
         key = 'HIF.所持上限页按优先级保留'
-        self.assertEqual(tasks['option'][key]['default_case'], 'No')
-        # 前台读取 task.option 字符串列表时默认补 index=0；旧任务必须得到关闭分支。
-        cases = tasks['option'][key]['cases']
-        self.assertEqual(cases[0]['name'], 'No')
-        self.assertFalse(cases[0]['pipeline_override']['ProduceHIF__ProduceHIFKeepDrinkPriority']['enabled'])
-        self.assertEqual(cases[1]['name'], 'Yes')
-        self.assertTrue(cases[1]['pipeline_override']['ProduceHIF__ProduceHIFKeepDrinkPriority']['enabled'])
-        self.assertTrue(all(key in t['option'] for t in tasks['task']))
+        self.assertNotIn(key, tasks['option'])
+        self.assertTrue(all(key not in t['option'] for t in tasks['task']))
+        defaults_v2 = json.loads((ROOT / 'extensions/hif/defaults/strategy_v2.json').read_text(encoding='utf-8'))
+        for prof, cfg in defaults_v2['professions'].items():
+            self.assertFalse(cfg['schedule']['custom_shop']['keep_drink_by_priority'], prof)
         action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
         self.assertFalse(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
         self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: {'enabled': True})))
+        with tempfile.TemporaryDirectory() as tmp:
+            v2_path = Path(tmp) / 'strategy_v2.json'
+            defaults_v2['professions']['集中']['schedule']['custom_shop']['keep_drink_by_priority'] = True
+            v2_path.write_text(json.dumps(defaults_v2, ensure_ascii=False), encoding='utf-8')
+            with hif_patch('STRATEGY_V2_CONFIG_PATH', str(v2_path)):
+                self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
 
     def test_information_name_is_read_above_effect_area_and_detail_closed(self):
         self.check_info_detail('初星スペシャル青汁')

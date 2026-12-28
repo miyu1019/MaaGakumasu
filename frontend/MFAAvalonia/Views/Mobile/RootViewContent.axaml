@@ -81,6 +81,15 @@
                                 <ContentControl x:Name="HifStrategyHost" />
                             </suki:SukiSideMenuItem.PageContent>
                         </suki:SukiSideMenuItem>
+                        <!-- HIF 战绩页在首次进入时创建并保持常驻，任务运行期间可随时查看与刷新。 -->
+                        <suki:SukiSideMenuItem x:Name="HifHistoryMenuItem" IsContentMovable="False"
+                                               Header="HIF 战绩"
+                                               Icon="{fluent:FluentIcon Icon=History,
+                                                                IconVariant=Regular}">
+                            <suki:SukiSideMenuItem.PageContent>
+                                <ContentControl x:Name="HifHistoryHost" />
+                            </suki:SukiSideMenuItem.PageContent>
+                        </suki:SukiSideMenuItem>
                         <suki:SukiSideMenuItem IsContentMovable="False"
                                                Header="{markup:I18n {x:Static helper:LangKeys.Monitor}}"
                                                PageContent="{extensions:ServiceProvider ServiceType={x:Type pages:MonitorView}, DeferView=True}">

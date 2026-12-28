@@ -1,12 +1,11 @@
 using System.Collections;
+using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Media.Imaging;
 using Avalonia.Themes.Fluent;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
-using MFAAvalonia.Views.Windows;
 using MFAAvalonia.Extensions.MaaFW;
 using Newtonsoft.Json.Linq;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,9 +21,9 @@ var app = AppBuilder.Configure<Application>().UsePlatformDetect().SetupWithoutSt
 Application.Current!.Styles.Add(new FluentTheme());
 Application.Current.Styles.Add(new SukiUI.SukiTheme());
 var services = new ServiceCollection();
-if (modes.Contains("build-version") || modes.Contains("strategy-page"))
+if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view"))
     services.AddSingleton<MFAAvalonia.ViewModels.Windows.RootViewModel>();
-if (modes.Contains("strategy-page"))
+if (modes.Contains("strategy-page") || modes.Contains("legacy-v1-archive"))
     services.AddSingleton<MFAAvalonia.ViewModels.Other.InstanceTabBarViewModel>();
 services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
 services.AddSingleton<SukiUI.Dialogs.ISukiDialogManager, SukiUI.Dialogs.SukiDialogManager>();
@@ -61,8 +60,28 @@ void CheckHifTask()
 {
     var tasks = MaaProcessor.Interface!.Task!;
     var hifTask = tasks.Single(t => t.Name == "HIF培育");
-    if (hifTask.Entry != "ProduceHIF" || hifTask.Option!.Any(o => o.Name == "HIF.培育难度" || o.Name == "HIF.培育偶像" || o.Name == "HIF.跳过选择偶像"))
-        throw new Exception("Native task import failed");
+    var expectedOptions = new[]
+    {
+        "HIF.培育次数", "HIF.使用体力药", "HIF.使用道具", "HIF.跳过准备阶段",
+        "HIF.选拔回忆", "HIF.角色职业", "HIF.HIF战斗出牌优先级配置",
+        "HIF.SKIP本战1", "HIF.SKIP本战2", "HIF.本战1再挑战", "HIF.重开分数线",
+        "HIF.本战2败退处理", "HIF.HIF Debug"
+    };
+    var actualOptions = hifTask.Option!.Select(o => o.Name).ToArray();
+    if (hifTask.Entry != "ProduceHIF" || !actualOptions.SequenceEqual(expectedOptions))
+        throw new Exception("Slimmed HIF task options mismatch: " + string.Join(", ", actualOptions));
+    var removedOptions = new[]
+    {
+        "HIF.培育难度", "HIF.培育偶像", "HIF.跳过选择偶像",
+        "HIF.老师活动", "HIF.第1次授业属性", "HIF.第2次授业属性",
+        "HIF.HIF优先获取卡配置", "HIF.HIF授业优先换出卡配置", "HIF.HIF饮料配置", "HIF.HIF自定义卡配置",
+        "HIF.HIF中场休息回血", "HIF.HIF技能卡定制", "HIF.所持上限页按优先级保留"
+    };
+    foreach (var removed in removedOptions)
+    {
+        if (actualOptions.Contains(removed) || MaaProcessor.Interface!.Option!.ContainsKey(removed))
+            throw new Exception("Removed HIF option still exposed: " + removed);
+    }
     if (tasks.Any(t => t.Name == "开始培育" || t.Entry == "Produce"))
         throw new Exception("Non-HIF cultivation task was not removed");
     if (tasks.Any(t => t.Name == "支援卡识别" || t.Entry == "SupportCards"))
@@ -83,6 +102,9 @@ foreach (var mode in modes)
         case "drink-limits": DrinkLimitsQa.Run(root); break;
         case "panel-help": PanelHelpQa.Run(root); break;
         case "strategy-page": StrategyPageQa.Run(root); break;
+        case "legacy-v1-archive": LegacyV1ArchiveQa.Run(root); break;
+        case "hud-failsafe": HudFailSafeQa.Run(root); break;
+        case "history-view": HistoryViewQa.Run(root); break;
         case "dashboard-maximize": DashboardMaximizeQa.Run(); break;
         case "keep-alive-page": KeepAlivePageQa.Run(); break;
         case "task-description": TaskDescriptionQa.Run(root); break;
@@ -115,14 +137,29 @@ void FirstRun()
     var tasks = config.GetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>());
     if (tasks.Count != 1 || tasks[0].Entry != "ProduceHIF") throw new Exception("Unexpected initial task list");
     var firstRunExpected = JObject.Parse(File.ReadAllText(Path.Combine(root, "extensions/hif/first-run/config/instances/hif.json")));
+    var expectedOptionArray = (JArray)firstRunExpected["TaskItems"]![0]!["option"]!;
     var selected = JArray.FromObject(tasks[0].Option!);
-    foreach (var option in (JArray)firstRunExpected["TaskItems"]![0]!["option"]!)
+    if (expectedOptionArray.Count != 13 || selected.Count != 13)
+        throw new Exception($"Expected 13 slimmed first-run HIF options, got expected={expectedOptionArray.Count}, actual={selected.Count}");
+    foreach (var option in expectedOptionArray)
     {
         var actual = selected.Single(item => (string?)item["name"] == (string?)option["name"]);
         foreach (var property in ((JObject)option).Properties())
             if (!JToken.DeepEquals(actual[property.Name], property.Value))
                 throw new Exception("Initial HIF option differs: " + property.Name);
     }
+    // Verify Schema v2 default strategy is installed and no legacy v1 defaults exist.
+    var strategyPath = HifLayout.PersonalPath("strategy_v2.json");
+    if (!File.Exists(strategyPath)) throw new Exception("Missing initial config/hif/strategy_v2.json");
+    var strategyDoc = JObject.Parse(File.ReadAllText(strategyPath));
+    if ((int?)strategyDoc["schema_version"] != 2) throw new Exception("Initial strategy_v2.json schema_version != 2");
+    var prioIds = (JArray)strategyDoc["professions"]!["集中"]!["battle"]!["priority_card_ids"]!;
+    if (prioIds.Count == 0 || prioIds.Any(t => t.Type != JTokenType.Integer))
+        throw new Exception("Initial strategy_v2.json 集中 priority_card_ids must be non-empty integers");
+    foreach (var legacy in new[] { "cards_priority.json", "hif_drink_profiles.json", "hif_custom_card_selection.json" })
+        if (File.Exists(HifLayout.PersonalPath(legacy)))
+            throw new Exception("Legacy v1 default must not exist on first run: " + legacy);
+
     var layout = JObject.Parse(File.ReadAllText(Path.Combine(root, "resource/mfa_layout.json")));
     var grid = new MFAAvalonia.Views.UserControls.Dashboard.DashboardCardGrid { GridId = "TaskQueueView" };
     foreach (var name in new[] { "settings", "task_list", "task_desc", "live_view", "log" })
@@ -136,7 +173,7 @@ void FirstRun()
             || card.GridRowSpan != (int)cell["row_span"]! || card.GridColumnSpan != (int)cell["col_span"]!)
             throw new Exception("Initial dashboard layout differs: " + card.CardId);
     }
-    Console.WriteLine("First-run native parser passed: one cultivation instance, only HIF, saved options and dashboard layout.");
+    Console.WriteLine("First-run native parser passed: one cultivation instance, 13 slimmed HIF options, Schema v2 strategy_v2.json and dashboard layout.");
 }
 
 void AgentDemand()
@@ -357,69 +394,110 @@ async Task AgentCleanup()
 }
 
 object Field(object instance, string name) => instance.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(instance)!;
-void Save(object instance, string method) => instance.GetType().GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(instance, null);
+void Save(object instance) => instance.GetType().GetMethod("SaveCore", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(instance, null);
 void Loaded(object window)
 {
     if (!(bool)Field(window, "_loaded")) throw new Exception("Panel failed to load: " + window.GetType().Name + " " + ((TextBlock)Field(window, "_status")).Text);
 }
-void Snapshot(Control panel, string name)
+void Snapshot(Control panel)
 {
     var content = QaHost.Root(panel);
     content.Measure(new Size(1000, 700));
     content.Arrange(new Rect(0, 0, 1000, 700));
-    // Constructors and disk round trips are asserted here; visual layout is unchanged.
 }
 
 void Panels()
 {
-    var priority = new HifPriorityPanel("集中");
-    Loaded(priority);
-    var unknown = (IDictionary)Field(priority, "_unknownPriorities");
-    var expected = (decimal)unknown["集中"]! + 1;
-    unknown["集中"] = expected;
-    ((HashSet<string>)Field(priority, "_changedProfessions")).Add("集中");
-    Save(priority, "SaveConfig");
-    var reopened = new HifPriorityPanel("集中");
-    Loaded(reopened);
-    if ((decimal)((IDictionary)Field(reopened, "_unknownPriorities"))["集中"]! != expected)
-        throw new Exception("Priority save/reopen failed");
-    Snapshot(reopened, "priority");
-    foreach (var (target, swap, name) in new[] { (true, false, "target"), (false, true, "swap") })
+    var strategyPath = HifStrategyV2Store.StrategyPath;
+    var backup = File.ReadAllBytes(strategyPath);
+    try
     {
-        var window = new HifPriorityPanel("集中", swap);
-        Loaded(window);
-        var field = target ? "_targetProfiles" : "_swapOutProfiles";
-        var selected = (List<JObject>)((IDictionary)Field(window, field))["集中"]!;
-        var catalog = (JArray)Field(window, "_targetCatalog");
-        var candidate = catalog.OfType<JObject>().First(card => selected.All(item => (string?)item["name"] != (string?)card["name"]));
-        selected.Insert(0, (JObject)candidate.DeepClone());
-        var expectedNames = selected.Select(card => (string?)card["name"]).ToArray();
-        Save(window, "SaveConfig");
-        var again = new HifPriorityPanel("集中", swap);
-        Loaded(again);
-        var actualNames = ((List<JObject>)((IDictionary)Field(again, field))["集中"]!).Select(card => (string?)card["name"]).ToArray();
-        if (!expectedNames.SequenceEqual(actualNames)) throw new Exception(name + " save/reopen or ordering failed");
-        Snapshot(again, name);
+        // 1. 本战流程面板 (HifSchedulePanel)
+        var schedule = new HifSchedulePanel("集中");
+        Loaded(schedule);
+        var schedStore = (HifStrategyV2Store)Field(schedule, "_store");
+        schedStore.Schedule("集中")["day3_action"] = "supply";
+        schedStore.Schedule("集中")["rest_days"] = new JArray(6);
+        schedStore.Schedule("集中")["exam1_retry_threshold"] = 720000;
+        Save(schedule);
+        var scheduleAgain = new HifSchedulePanel("集中");
+        Loaded(scheduleAgain);
+        var schedAgainStore = (HifStrategyV2Store)Field(scheduleAgain, "_store");
+        if ((string?)schedAgainStore.Schedule("集中")["day3_action"] != "supply"
+            || (int?)schedAgainStore.Schedule("集中")["exam1_retry_threshold"] != 720000)
+            throw new Exception("Schedule save/reopen failed");
+        Snapshot(scheduleAgain);
+
+        // 2. 出牌优先级面板 (HifPriorityPanel)
+        var priority = new HifPriorityPanel("集中");
+        Loaded(priority);
+        var prioStore = (HifStrategyV2Store)Field(priority, "_store");
+        var expectedUnknown = (double)prioStore.Battle("集中")["unknown_priority"]! + 1.0;
+        prioStore.Battle("集中")["unknown_priority"] = expectedUnknown;
+        Save(priority);
+        var reopened = new HifPriorityPanel("集中");
+        Loaded(reopened);
+        var reopenedStore = (HifStrategyV2Store)Field(reopened, "_store");
+        if (Math.Abs((double)reopenedStore.Battle("集中")["unknown_priority"]! - expectedUnknown) > 1e-6)
+            throw new Exception("Priority save/reopen failed");
+        if (((JArray)reopenedStore.Battle("集中")["priority_card_ids"]!).Any(t => t.Type != JTokenType.Integer))
+            throw new Exception("priority_card_ids must remain integer card_id primary keys");
+        Snapshot(reopened);
+
+        // 3 & 4. 优先获取与授业换出整数 card_id 顺序往返
+        foreach (var (target, swap, name) in new[] { (HifLibraryTarget.Acquisition, false, "acquisition"), (HifLibraryTarget.SwapOut, true, "swap") })
+        {
+            var panel = new HifPriorityPanel("集中", swap);
+            Loaded(panel);
+            var candidate = panel.LibraryCards().First(card => panel.CanAdd(target, card) && !panel.InList(target, card.Id));
+            if (!panel.SetInList(target, candidate.Id, true)) throw new Exception($"Failed to add {name} card {candidate.Id}");
+            var store = (HifStrategyV2Store)Field(panel, "_store");
+            var fieldName = target == HifLibraryTarget.Acquisition ? "preferred_card_ids" : "swap_out_card_ids";
+            var expectedIds = ((JArray)store.Acquisition("集中")[fieldName]!).Select(t => (int)t!).ToArray();
+            Save(panel);
+            var again = new HifPriorityPanel("集中", swap);
+            Loaded(again);
+            var againStore = (HifStrategyV2Store)Field(again, "_store");
+            var actualIds = ((JArray)againStore.Acquisition("集中")[fieldName]!).Select(t => (int)t!).ToArray();
+            if (!expectedIds.SequenceEqual(actualIds)) throw new Exception(name + " save/reopen or ordering failed");
+            Snapshot(again);
+        }
+
+        // 5. 饮料面板 (HifDrinkPanel)
+        var drink = new HifDrinkPanel("集中");
+        Loaded(drink);
+        var drinkStore = (HifStrategyV2Store)Field(drink, "_store");
+        drinkStore.Drinks("集中")["default_timing"] = new JObject { ["mode"] = "remaining_turn", ["turn"] = 7 };
+        Save(drink);
+        var drinkAgain = new HifDrinkPanel("集中");
+        Loaded(drinkAgain);
+        var drinkAgainStore = (HifStrategyV2Store)Field(drinkAgain, "_store");
+        if ((int?)drinkAgainStore.Drinks("集中")["default_timing"]!["turn"] != 7)
+            throw new Exception("Drink save/reopen failed");
+        if (((JArray)drinkAgainStore.Drinks("集中")["preferred_drink_ids"]!).Any(t => t.Type != JTokenType.Integer))
+            throw new Exception("preferred_drink_ids must remain integer drink_id primary keys");
+        Snapshot(drinkAgain);
+
+        // 6. 获取与定制面板 (HifCustomCardPanel)
+        var custom = new HifCustomCardPanel("集中");
+        Loaded(custom);
+        custom.SetInList(381, true);
+        var customStore = (HifStrategyV2Store)Field(custom, "_store");
+        var entry = ((JArray)customStore.Acquisition("集中")["customizations"]!).OfType<JObject>()
+            .Single(e => (int)e["card_id"]! == 381);
+        entry["options"] = new JObject { ["65"] = 2 };
+        Save(custom);
+        var customAgain = new HifCustomCardPanel("集中");
+        Loaded(customAgain);
+        var customAgainStore = (HifStrategyV2Store)Field(customAgain, "_store");
+        var restored = ((JArray)customAgainStore.Acquisition("集中")["customizations"]!).OfType<JObject>()
+            .Single(e => (int)e["card_id"]! == 381);
+        if ((int?)restored["options"]!["65"] != 2) throw new Exception("Customization save/reopen failed");
+        Snapshot(customAgain);
+        Console.WriteLine("All six Schema v2 strategy panels loaded and passed integer-key save/reopen, including schedule, priority, acquisition/swap ordering, drinks and customization.");
     }
-
-    var drink = new HifDrinkPanel("集中");
-    Loaded(drink);
-    ((IDictionary)Field(drink, "_defaultTimings"))["集中"] = new JObject { ["mode"] = "remaining_turn", ["turn"] = 7 };
-    Save(drink, "Save");
-    var drinkAgain = new HifDrinkPanel("集中");
-    Loaded(drinkAgain);
-    if ((int?)((JObject)((IDictionary)Field(drinkAgain, "_defaultTimings"))["集中"]!)["turn"] != 7)
-        throw new Exception("Drink save/reopen failed");
-    Snapshot(drinkAgain, "drinks");
-
-    var custom = new HifCustomCardPanel("集中");
-    Loaded(custom);
-    ((IDictionary)((IDictionary)Field(custom, "_profiles"))["集中"]!)[381] = new Dictionary<int, decimal> { [65] = 2 };
-    Save(custom, "Save");
-    var customAgain = new HifCustomCardPanel("集中");
-    Loaded(customAgain);
-    var cards = (IDictionary)((IDictionary)Field(customAgain, "_profiles"))["集中"]!;
-    if (((Dictionary<int, decimal>)cards[381]!)[65] != 2) throw new Exception("Customization save/reopen failed");
-    Snapshot(customAgain, "customization");
-    Console.WriteLine("All five panels loaded and passed save/reopen, including target/swap ordering.");
+    finally
+    {
+        File.WriteAllBytes(strategyPath, backup);
+    }
 }

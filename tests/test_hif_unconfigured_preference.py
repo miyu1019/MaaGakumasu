@@ -72,7 +72,8 @@ class UnconfiguredPreferenceTests(unittest.TestCase):
             self.assertEqual(selected["followup_role"], "target")
 
     def test_old_invalid_and_profession_scoped_configuration(self):
-        config = json.loads((ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8"))
+        from test_hif_behavior import default_v1_cards_config
+        config = default_v1_cards_config()
         config["unconfigured_card_preference_profiles"] = {"集中": {"mode": "mental", "prefer_upgraded": True},
                                                            "全力": {"mode": "invalid"}}
         with tempfile.TemporaryDirectory() as folder:

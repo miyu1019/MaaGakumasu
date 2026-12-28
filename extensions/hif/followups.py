@@ -124,3 +124,37 @@ class Followups:
             self.skips += 1
             if self.skips >= self.rules[self.active]['wait_turns']:
                 self.release()
+
+
+def validate_sequences_v2(play_sequences, *, catalog=None):
+    """校验 Schema v2 整数主键 play_sequences，并投影为按正式卡名索引的编排规则字典。"""
+    from extensions.hif import strategy_v2
+
+    cat = catalog if catalog is not None else strategy_v2.load_catalog()
+    errors = strategy_v2._validate_play_sequences(play_sequences, cat, path="battle.play_sequences")
+    if errors:
+        raise ValueError("; ".join(errors))
+    projected = strategy_v2._project_sequences_to_followups(play_sequences, cat)
+    base_rules = {
+        source: {
+            "targets": rule["targets"],
+            "wait_turns": rule["wait_turns"],
+            "wait_after_success": rule["wait_after_success"],
+            "target_policy": rule["target_policy"],
+            "drinks": rule["drinks"],
+        }
+        for source, rule in projected.items()
+    }
+    validated = validate_sequences(base_rules, set(cat.card_name_to_id), set(cat.drink_name_to_id))
+    for source, rule in validated.items():
+        rule["id"] = projected[source].get("id", "")
+        rule["name"] = projected[source].get("name", "")
+        rule["conditions"] = copy.deepcopy(projected[source].get("conditions", []))
+    return validated
+
+
+def followups_from_v2(play_sequences, *, catalog=None):
+    """从 Schema v2 play_sequences 构造 (全部编排规则, 含后续候选的 Followups 实例)。"""
+    all_rules = validate_sequences_v2(play_sequences, catalog=catalog)
+    active_rules = {source: rule for source, rule in all_rules.items() if rule.get("targets")}
+    return all_rules, Followups(active_rules)

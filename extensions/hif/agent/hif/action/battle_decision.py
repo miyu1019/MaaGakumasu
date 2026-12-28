@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import json
+import pathlib
 import unicodedata
 from typing import TYPE_CHECKING, Optional
 from collections import Counter
@@ -12,6 +13,7 @@ from utils import logger
 if TYPE_CHECKING:
     from maa.context import Context
 
+from extensions.hif import hud_vision
 from extensions.hif.recovery import state as _hif_recovery
 from extensions.hif.followups import Followups, validate_sequences
 
@@ -32,28 +34,321 @@ class BattleDecisionMixin:
         1: "好调", 2: "集中", 3: "好印象", 4: "元気", 5: "全力", 6: "強気",
     }
     DEFAULT_PROFESSION = "集中"
+    _hud_snapshot = None
+    _hud_required_metrics = None
+    card_hud_rules = None
+    _card_played_counts = None
+    _sequence_conditions = None
+    _card_id_to_key = None
+
+    def _current_hud_snapshot(self) -> hud_vision.BattleHudSnapshot:
+        """返回本回合 HUD 快照；独立单测未采样时由已有标量状态即时构造。"""
+        snap = getattr(self, "_hud_snapshot", None)
+        if isinstance(snap, hud_vision.BattleHudSnapshot):
+            return snap
+        if snap is not None and (isinstance(snap, dict) or hasattr(snap, "to_dict")):
+            return hud_vision.BattleHudSnapshot.from_dict(snap)
+        extra_confirmed = bool(getattr(self, "_extra_turn_read_confirmed", False))
+        return hud_vision.BattleHudSnapshot(
+            remaining_turns=getattr(self, "_last_turn_count", None),
+            pointer_state=getattr(self, "_active_pointer_state", None),
+            full_power=getattr(self, "_full_power_value", None),
+            extra_turn=getattr(self, "_pending_extra_turns", None) if extra_confirmed else None,
+        )
+
+    def _card_key_from_id(self, card_id) -> Optional[str]:
+        if not isinstance(card_id, int) or isinstance(card_id, bool):
+            return None
+        mapping = getattr(self, "_card_id_to_key", None) or {}
+        return mapping.get(card_id)
+
+    @staticmethod
+    def _load_card_id_map() -> dict[int, str]:
+        """加载 489 张卡牌的整数 card_id -> 日文正式卡名映射（优先复用 strategy_v2 目录，否则读 hif_priority_card_images.json）。"""
+        catalog_loader = getattr(common, "load_strategy_catalog", None)
+        if callable(catalog_loader):
+            try:
+                cat = catalog_loader()
+                id_to_name = getattr(cat, "card_id_to_name", None)
+                if isinstance(id_to_name, dict) and id_to_name:
+                    return {
+                        int(cid): str(name)
+                        for cid, name in id_to_name.items()
+                        if isinstance(cid, int) and not isinstance(cid, bool) and isinstance(name, str) and name
+                    }
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(f"HIF strategy_v2 卡牌ID目录读取失败，回退本地映射: {exc!r}")
+        images_path = pathlib.Path(common.EXT_DIR) / "catalog" / "hif_priority_card_images.json"
+        try:
+            data = json.loads(images_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(f"HIF卡牌ID映射读取失败: {exc!r}")
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            int(cid): key
+            for key, cid in data.items()
+            if isinstance(key, str) and key and isinstance(cid, int) and not isinstance(cid, bool)
+        }
+
+    def _sequence_hud_allowed(self, start_key: Optional[str]) -> bool:
+        """判断起始卡对应出牌编排的 HUD 触发条件是否满足（无条件时默认放行）。"""
+        if not start_key:
+            return True
+        conds = (getattr(self, "_sequence_conditions", None) or {}).get(start_key)
+        if not conds:
+            return True
+        return hud_vision.evaluate_conditions(conds, self._current_hud_snapshot(), mode="all")
+
+    def _load_v2_profession_view(
+        self,
+        profession: str,
+        *,
+        legacy_path: str,
+        default_legacy_name: str,
+    ) -> Optional[dict]:
+        """懒接 common.load_profession_view（w3-schema-v2）；未启用或旧单测改写 v1 路径时返回 None。"""
+        loader = getattr(common, "load_profession_view", None)
+        if not callable(loader):
+            return None
+        return loader(
+            profession,
+            legacy_path=legacy_path,
+            default_legacy_name=default_legacy_name,
+        )
+
+    def _apply_strategy_v2_battle(
+        self,
+        battle_cfg: dict,
+        *,
+        card_id_to_key: Optional[dict[int, str]] = None,
+    ) -> None:
+        """应用 strategy_v2 的 battle 配置或投影视图（支持 card_name/card_id、priority_boost/override 与编排条件）。"""
+        if not isinstance(battle_cfg, dict):
+            raise HifConfigError("HIF strategy_v2 战斗策略不是对象")
+        id_map = card_id_to_key if card_id_to_key is not None else (getattr(self, "_card_id_to_key", None) or {})
+        if card_id_to_key is not None:
+            self._card_id_to_key = dict(card_id_to_key)
+
+        if isinstance(battle_cfg.get("priority_entries"), list):
+            new_priority = {}
+            for idx, entry in enumerate(battle_cfg["priority_entries"]):
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("key") or entry.get("card_name") or id_map.get(entry.get("card_id"))
+                if key and key not in new_priority:
+                    pr = entry.get("priority", idx)
+                    new_priority[key] = pr if isinstance(pr, (int, float)) and not isinstance(pr, bool) else idx
+            self.priority_index = new_priority
+        elif isinstance(battle_cfg.get("priority_card_names"), list):
+            self.priority_index = {
+                key: idx
+                for idx, key in enumerate(dict.fromkeys(k for k in battle_cfg["priority_card_names"] if isinstance(k, str) and k))
+            }
+        elif "priority_card_ids" in battle_cfg:
+            raw_ids = battle_cfg["priority_card_ids"]
+            if not isinstance(raw_ids, list):
+                raise HifConfigError("HIF strategy_v2 priority_card_ids 必须为数组")
+            new_priority = {}
+            for idx, cid in enumerate(raw_ids):
+                key = id_map.get(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
+                if key and key not in new_priority:
+                    new_priority[key] = idx
+            self.priority_index = new_priority
+
+        default_unknown = 8 if self.profession == "全力" else 11
+        if "unknown_priority" in battle_cfg:
+            unknown = battle_cfg["unknown_priority"]
+            if isinstance(unknown, (int, float)) and not isinstance(unknown, bool) and unknown >= 0:
+                self.unknown_priority = unknown
+            else:
+                self.unknown_priority = default_unknown
+
+        pref = battle_cfg.get("unconfigured_card_preference")
+        if isinstance(pref, dict) and (
+            pref.get("mode", "none") in ("none", "mental", "active", "remaining_turns")
+            and pref.get("early", "mental") in ("none", "mental", "active")
+            and pref.get("late", "active") in ("none", "mental", "active")
+            and type(pref.get("remaining_turns_lte", 3)) is int
+            and 1 <= pref.get("remaining_turns_lte", 3) <= 99
+            and type(pref.get("prefer_upgraded", False)) is bool
+            and not set(pref) - {"mode", "early", "late", "remaining_turns_lte", "prefer_upgraded"}
+        ):
+            self.unconfigured_card_preference = dict(pref)
+        else:
+            policy = battle_cfg.get("unconfigured_card_policy")
+            if isinstance(policy, str):
+                if policy in ("none", "mental", "active", "default"):
+                    self.unconfigured_card_preference = {"mode": "none" if policy == "default" else policy}
+                elif policy == "prefer_upgraded":
+                    self.unconfigured_card_preference = {"mode": "none", "prefer_upgraded": True}
+
+        if isinstance(battle_cfg.get("no_extra_turn_names"), list):
+            self.no_extra_turn_keys = {k for k in battle_cfg["no_extra_turn_names"] if isinstance(k, str) and k}
+        elif isinstance(battle_cfg.get("no_extra_turn_card_ids"), list):
+            self.no_extra_turn_keys = {
+                key
+                for cid in battle_cfg["no_extra_turn_card_ids"]
+                if isinstance(cid, int) and not isinstance(cid, bool) and (key := id_map.get(cid))
+            }
+
+        if self.profession in ("全力", "強気"):
+            if isinstance(battle_cfg.get("hold_priority_names"), list):
+                self.hold_priority_keys = list(
+                    dict.fromkeys(k for k in battle_cfg["hold_priority_names"] if isinstance(k, str) and k.strip())
+                )
+            elif isinstance(battle_cfg.get("hold_priority_card_ids"), list):
+                self.hold_priority_keys = list(
+                    dict.fromkeys(
+                        key
+                        for cid in battle_cfg["hold_priority_card_ids"]
+                        if isinstance(cid, int) and not isinstance(cid, bool) and (key := id_map.get(cid))
+                    )
+                )
+            if isinstance(battle_cfg.get("hold_priority_ordered"), bool):
+                self.hold_priority_ordered = battle_cfg["hold_priority_ordered"]
+        else:
+            self.hold_priority_keys, self.hold_priority_ordered = [], False
+
+        parsed_rules: dict[str, list[dict]] = {}
+        raw_rules = battle_cfg.get("card_rules") or []
+        if not isinstance(raw_rules, list):
+            raise HifConfigError("HIF strategy_v2 card_rules 必须为数组")
+        for idx, rule in enumerate(raw_rules):
+            if not isinstance(rule, dict):
+                raise HifConfigError(f"HIF card_rules 第{idx + 1}条不是对象")
+            key = rule.get("card_name") or rule.get("key")
+            if not isinstance(key, str) or not key:
+                key = id_map.get(rule.get("card_id"))
+            if not key:
+                continue
+            raw_boost = rule.get("priority_boost")
+            boost = 0 if raw_boost is None else raw_boost
+            if not isinstance(boost, (int, float)) or isinstance(boost, bool):
+                raise HifConfigError(f"HIF card_rules「{key}」priority_boost 无效: {raw_boost!r}")
+            override = rule.get("priority_override")
+            if override is not None and (
+                not isinstance(override, (int, float)) or isinstance(override, bool) or override < 0
+            ):
+                raise HifConfigError(f"HIF card_rules「{key}」priority_override 无效: {override!r}")
+            max_uses = rule.get("max_uses_per_battle")
+            if max_uses is not None and (not isinstance(max_uses, int) or isinstance(max_uses, bool) or max_uses < 0):
+                raise HifConfigError(f"HIF card_rules「{key}」max_uses_per_battle 无效: {max_uses!r}")
+            conds = rule.get("conditions") or []
+            errors = hud_vision.validate_hud_conditions(conds)
+            if errors:
+                raise HifConfigError(f"HIF card_rules「{key}」HUD条件无效: {'; '.join(errors)}")
+            parsed_rules.setdefault(key, []).append({
+                "key": key,
+                "card_id": rule.get("card_id"),
+                "priority_boost": boost,
+                "priority_override": override,
+                "max_uses_per_battle": max_uses,
+                "conditions": list(conds),
+                "gate": bool(rule.get("gate", False)),
+            })
+        self.card_hud_rules = parsed_rules
+
+        seq_conds = dict(getattr(self, "_sequence_conditions", None) or {})
+        raw_followups = battle_cfg.get("followup_rules")
+        if isinstance(raw_followups, dict):
+            for start_key, rule in raw_followups.items():
+                if not isinstance(rule, dict):
+                    continue
+                conds = rule.get("conditions") or []
+                if not conds:
+                    continue
+                errors = hud_vision.validate_hud_conditions(conds)
+                if errors:
+                    raise HifConfigError(f"HIF followup_rules「{start_key}」HUD条件无效: {'; '.join(errors)}")
+                seq_conds[start_key] = list(conds)
+        raw_seqs = battle_cfg.get("play_sequences") or []
+        if isinstance(raw_seqs, list):
+            for seq in raw_seqs:
+                if not isinstance(seq, dict):
+                    continue
+                conds = seq.get("conditions") or []
+                if not conds:
+                    continue
+                errors = hud_vision.validate_hud_conditions(conds)
+                if errors:
+                    raise HifConfigError(f"HIF play_sequences「{seq.get('id', '?')}」HUD条件无效: {'; '.join(errors)}")
+                start_key = seq.get("start_key") or id_map.get(seq.get("source_card_id"))
+                if not start_key:
+                    for step in seq.get("steps") or ():
+                        if isinstance(step, dict) and step.get("kind") == "card":
+                            start_key = step.get("card_name") or step.get("key") or id_map.get(step.get("card_id"))
+                            if start_key:
+                                break
+                if start_key:
+                    seq_conds[start_key] = list(conds)
+        self._sequence_conditions = seq_conds
+        self._hud_required_metrics = None
 
     def _load_hif_sequences(self) -> None:
-        """读取当前职业的出牌编排：组合衔接交给 Followups，编排用饮按起始卡查找。"""
+        """读取当前职业的出牌编排：优先接入 strategy_v2 职业视图，未启用时兼容旧版配置。"""
+        self._sequence_conditions = {}
+        self._hud_required_metrics = None
         try:
-            config = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
+            v2_view = self._load_v2_profession_view(
+                self.profession,
+                legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+                default_legacy_name="cards_priority.json",
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(f'HIF出牌编排: strategy_v2 读取失败，本战不按编排衔接和用饮；原因={exc}')
+            self._sequences = {}
+            self._followups = Followups({})
+            return
+
+        try:
+            # 保持 v1 路径下「个人配置 → 卡目录 → 饮料目录」的原始读取顺序，兼容旧单测文件流打桩。
+            config = None if v2_view is not None else common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
             with open(common.HIF_PRIORITY_CATALOG_PATH, encoding='utf-8') as file:
                 catalog = json.load(file)
             with open(common.HIF_DRINK_CATALOG_PATH, encoding='utf-8') as file:
                 drinks = {item['name'] for item in json.load(file)['drinks']}
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise HifConfigError(f'HIF出牌编排配置读取失败: {exc}') from exc
-        if 'followup_profiles' in config:
-            # 旧版后续卡组合不迁移，需要在出牌编排中重新设置。
-            common._hif_note_incompatible('后续卡')
-        profiles = config.get('play_sequence_profiles', {})
-        try:
+
+        if v2_view is not None:
+            raw_prof = (v2_view.get("battle") or {}).get("followup_rules") or {}
+        else:
+            if 'followup_profiles' in config:
+                # 旧版后续卡组合不迁移，需要在出牌编排中重新设置。
+                common._hif_note_incompatible('后续卡')
+            profiles = config.get('play_sequence_profiles', {})
             if not isinstance(profiles, dict):
-                raise ValueError('出牌编排配置不是对象')
-            sequences = validate_sequences(profiles.get(self.profession, {}), catalog, drinks)
+                logger.warning('HIF出牌编排: 本职业配置无效，本战不按编排衔接和用饮，出牌优先级与使用限制照常；原因=出牌编排配置不是对象')
+                self._sequences = {}
+                self._followups = Followups({})
+                return
+            raw_prof = profiles.get(self.profession, {})
+
+        try:
+            cleaned_prof = raw_prof
+            if isinstance(raw_prof, dict):
+                cleaned_prof = {}
+                for start_key, rule in raw_prof.items():
+                    if isinstance(rule, dict):
+                        if 'conditions' in rule:
+                            conds = rule['conditions']
+                            errors = hud_vision.validate_hud_conditions(conds)
+                            if errors:
+                                raise ValueError(f'编排「{start_key}」HUD条件无效: {"; ".join(errors)}')
+                            if conds:
+                                self._sequence_conditions[start_key] = list(conds)
+                        cleaned_prof[start_key] = {
+                            k: v for k, v in rule.items() if k not in ('conditions', 'id', 'name')
+                        }
+                    else:
+                        cleaned_prof[start_key] = rule
+            sequences = validate_sequences(cleaned_prof, catalog, drinks)
         except ValueError as exc:
             logger.warning(f'HIF出牌编排: 本职业配置无效，本战不按编排衔接和用饮，出牌优先级与使用限制照常；原因={exc}')
             sequences = {}
+            self._sequence_conditions = {}
         self._sequences = sequences
         self._followups = Followups({key: rule for key, rule in sequences.items() if rule['targets']})
 
@@ -80,7 +375,51 @@ class BattleDecisionMixin:
         return cls.DEFAULT_PROFESSION
 
     def _load_config(self, profession: str = DEFAULT_PROFESSION) -> None:
-        """按当前职业加载卡名、模板和出牌优先级。"""
+        """按当前职业加载卡名、模板和出牌优先级；优先接入 strategy_v2 职业视图，未启用时兼容旧版配置。"""
+        try:
+            v2_view = self._load_v2_profession_view(
+                profession,
+                legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+                default_legacy_name="cards_priority.json",
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            raise HifConfigError(f"HIF strategy_v2 配置读取失败: {exc}") from exc
+
+        if v2_view is not None:
+            self.profession = profession
+            self.fallback = "suggestion"
+            self.unconfigured_card_preference = {}
+            self.conditional_priority_rules = {}
+            self.use_conditions = {}
+            self.no_extra_turn_keys = set()
+            self.hold_priority_keys, self.hold_priority_ordered = [], False
+            self.priority_index = {}
+            self.unknown_priority = 8 if profession == "全力" else 11
+            self._hif_card_types = {}
+            try:
+                with open(os.path.join(common.EXT_DIR, "catalog", "hif_target_card_catalog.json"), encoding="utf-8") as f:
+                    self._hif_card_types = {self._hif_card_name(card["name"]): card["type"] for card in json.load(f)}
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                logger.warning(f"HIF卡牌类型目录读取失败: {e}，本次不应用类型偏好")
+            try:
+                with open(common.HIF_PRIORITY_CATALOG_PATH, encoding="utf-8") as f:
+                    catalog = json.load(f)
+            except (OSError, json.JSONDecodeError) as e:
+                logger.warning(f"HIF卡目录读取失败: {e}，使用当前优先级表识别")
+                catalog = {}
+            self._card_id_to_key = self._load_card_id_map()
+            self.card_hud_rules = {}
+            self._sequence_conditions = {}
+            battle_view = v2_view.get("battle") or {}
+            if isinstance(battle_view.get("fallback"), str):
+                self.fallback = battle_view["fallback"]
+            self._apply_strategy_v2_battle(battle_view)
+            self._hif_name_index = {}
+            for key in dict.fromkeys([*self.priority_index, *catalog]):
+                if key:
+                    self._hif_name_index.setdefault(self._hif_card_name(key), [key])
+            return
+
         try:
             cfg = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
         except (OSError, json.JSONDecodeError) as e:
@@ -150,7 +489,7 @@ class BattleDecisionMixin:
             if not isinstance(clauses, list) or len(clauses) > 3 or any(
                 not isinstance(clause, dict)
                 or not clause
-                or set(clause) - {"state", "remaining_turns_lte"}
+                or set(clause) - {"state", "remaining_turns_lte", "conditions"}
                 or ("state" in clause and (
                     profession not in ("全力", "強気")
                     or clause["state"] not in ("全力", "強気", "温存")
@@ -159,6 +498,11 @@ class BattleDecisionMixin:
                     not isinstance(clause["remaining_turns_lte"], int)
                     or isinstance(clause["remaining_turns_lte"], bool)
                     or not 1 <= clause["remaining_turns_lte"] <= 99
+                ))
+                or ("conditions" in clause and (
+                    not isinstance(clause["conditions"], list)
+                    or not clause["conditions"]
+                    or bool(hud_vision.validate_hud_conditions(clause["conditions"]))
                 ))
                 for clause in clauses
             ):
@@ -178,6 +522,12 @@ class BattleDecisionMixin:
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"HIF卡目录读取失败: {e}，使用当前优先级表识别")
             catalog = {}
+        self._card_id_to_key = self._load_card_id_map()
+        self.card_hud_rules = {}
+        self._hud_required_metrics = None
+        card_rule_profiles = cfg.get("card_rules_profiles")
+        if isinstance(card_rule_profiles, dict) and profession in card_rule_profiles:
+            self._apply_strategy_v2_battle({"card_rules": card_rule_profiles[profession]})
         self._hif_name_index = {}
         for key in dict.fromkeys([*(entry.get("key") for entry in priority), *catalog]):
             if key:
@@ -272,13 +622,64 @@ class BattleDecisionMixin:
             return "兜底（暂未识别）"
         return "卡牌配置" if key in self.priority_index else "兜底（未单独配置）"
 
+    def _apply_card_hud_priority_boosts(
+        self,
+        key: Optional[str],
+        effective: int | float,
+        reason: str,
+        snapshot: hud_vision.BattleHudSnapshot,
+    ) -> tuple[int | float, str]:
+        """叠加 strategy_v2 card_rules 中的 HUD 条件 priority_boost（正值提权、负值降权）。"""
+        if not key:
+            return effective, reason
+        rules = (getattr(self, "card_hud_rules", None) or {}).get(key)
+        if not rules:
+            return effective, reason
+        applied = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            raw_boost = rule.get("priority_boost")
+            boost = 0 if raw_boost is None else raw_boost
+            override = rule.get("priority_override")
+            has_boost = isinstance(boost, (int, float)) and not isinstance(boost, bool) and boost != 0
+            has_override = (
+                override is not None
+                and isinstance(override, (int, float))
+                and not isinstance(override, bool)
+                and override >= 0
+            )
+            if not has_boost and not has_override:
+                continue
+            conds = rule.get("conditions") or []
+            if hud_vision.validate_hud_conditions(conds):
+                continue
+            if hud_vision.evaluate_conditions(conds, snapshot, mode="all"):
+                if has_override:
+                    effective = override
+                    applied.append(f"覆写={override:g}")
+                if has_boost:
+                    effective -= boost
+                    applied.append(f"{boost:+g}")
+        if not applied:
+            return effective, reason
+        boost_note = f"HUD提权({','.join(applied)})"
+        return effective, boost_note if reason == "未设置" else f"{reason}; {boost_note}"
+
     def _full_power_priority(self, card: dict, remaining_turns: Optional[int]) -> tuple:
         """返回基础优先级、生效优先级和条件优先级状态。"""
         key = card["key"]
         base = self.priority_index.get(key, self.unknown_priority) if key else self.unknown_priority
+        snapshot = self._current_hud_snapshot()
+        if remaining_turns is not None and snapshot.remaining_turns != remaining_turns:
+            snapshot = hud_vision.BattleHudSnapshot.from_dict({
+                **snapshot.to_dict(),
+                "remaining_turns": remaining_turns,
+            })
         rule = self.conditional_priority_rules.get(key) if key else None
         if not isinstance(rule, dict):
-            return base, base, "未设置"
+            effective, reason = self._apply_card_hud_priority_boosts(key, base, "未设置", snapshot)
+            return base, effective, reason
         value = rule.get("priority")
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             return base, base, "规则无效"
@@ -310,6 +711,12 @@ class BattleDecisionMixin:
                 return base, base, "规则无效"
             checks.append(self._active_pointer_state in states)
             descriptions.append(f"指针={'/'.join(states)}")
+        if "conditions" in rule:
+            conds = rule["conditions"]
+            if not isinstance(conds, list) or not conds or hud_vision.validate_hud_conditions(conds):
+                return base, base, "规则无效"
+            checks.append(hud_vision.evaluate_conditions(conds, snapshot, mode="all"))
+            descriptions.append(f"HUD条件({len(conds)}项)")
         mode = rule.get("mode", "any")
         if not checks or mode not in ("any", "all"):
             return base, base, "规则无效"
@@ -317,7 +724,10 @@ class BattleDecisionMixin:
         reason = (" 或 " if mode == "any" else " 且 ").join(descriptions)
         hits = "、".join(label for label, hit in zip(descriptions, checks) if hit) or "无"
         status = "已触发" if matched else "未触发"
-        return base, value if matched else base, f"{status}(规则={reason}; 命中={hits})"
+        effective = value if matched else base
+        summary = f"{status}(规则={reason}; 命中={hits})"
+        effective, summary = self._apply_card_hud_priority_boosts(key, effective, summary, snapshot)
+        return base, effective, summary
 
     def _decide_full_power(self, identified: list, hand_keys=None) -> dict:
         """全力职业的卡牌优先级及依赖同手牌、剩余回合的使用条件。"""
@@ -428,7 +838,7 @@ class BattleDecisionMixin:
             return {'type': 'skip'}
         decision = (self._decide_full_power(candidates, {card['key'] for card in identified if card['key']})
                     if self.profession == '全力' else self._decide_legacy(context, candidates))
-        if decision['type'] == 'play' and decision.get('key') in state.rules:
+        if decision['type'] == 'play' and decision.get('key') in state.rules and self._sequence_hud_allowed(decision.get('key')):
             decision['followup_role'] = 'start'
         return decision
 
@@ -488,6 +898,32 @@ class BattleDecisionMixin:
         if key in self.no_extra_turn_keys and (not self._extra_turn_read_confirmed or self._pending_extra_turns != 0):
             status = f'尚有+{self._pending_extra_turns}额外回合' if self._extra_turn_read_confirmed and self._pending_extra_turns is not None else '额外回合标记未确认'
             return False, f'有额外回合时不使用({status})'
+        snapshot = self._current_hud_snapshot()
+        card_rules = (getattr(self, "card_hud_rules", None) or {}).get(key) if key else None
+        if card_rules:
+            played_counts = getattr(self, "_card_played_counts", None) or {}
+            used = int(played_counts.get(key, 0))
+            gate_rules = []
+            for rule in card_rules:
+                if not isinstance(rule, dict):
+                    continue
+                limit = rule.get("max_uses_per_battle")
+                if isinstance(limit, int) and not isinstance(limit, bool) and used >= limit:
+                    return False, f"已达本场使用上限({used}/{limit})"
+                conds = rule.get("conditions") or []
+                raw_boost = rule.get("priority_boost")
+                boost = 0 if raw_boost is None else raw_boost
+                override = rule.get("priority_override")
+                if conds and (rule.get("gate") or (boost == 0 and override is None)):
+                    gate_rules.append(conds)
+            if gate_rules:
+                matched_gate = any(
+                    not hud_vision.validate_hud_conditions(conds)
+                    and hud_vision.evaluate_conditions(conds, snapshot, mode="all")
+                    for conds in gate_rules
+                )
+                if not matched_gate:
+                    return False, "未满足HUD使用条件"
         clauses = self.use_conditions.get(key) if key else None
         if not clauses:
             return True, "未设置"
@@ -503,6 +939,15 @@ class BattleDecisionMixin:
                 checks.append(
                     self._last_turn_count is not None
                     and self._last_turn_count <= clause["remaining_turns_lte"]
+                )
+            if "conditions" in clause:
+                conds = clause["conditions"]
+                labels.append(f"HUD({len(conds) if isinstance(conds, list) else 0}项)")
+                checks.append(
+                    isinstance(conds, list)
+                    and bool(conds)
+                    and not hud_vision.validate_hud_conditions(conds)
+                    and hud_vision.evaluate_conditions(conds, snapshot, mode="all")
                 )
             description = "且".join(labels)
             groups.append(description)

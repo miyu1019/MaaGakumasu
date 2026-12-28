@@ -306,3 +306,73 @@ def choose_copy_candidate(
             else:
                 best_reason = "first_slot"
     return {"index": best_index, "reason": best_reason}
+
+
+def load_card_metadata_by_id(catalog_root=None) -> dict[int, dict]:
+    """按整数 card_id 加载 489 张卡元数据索引（Schema v2 主键访问，零 maa 依赖）。"""
+    from extensions.hif import strategy_v2
+
+    return dict(strategy_v2.load_catalog(catalog_root).card_id_to_meta)
+
+
+def resolve_card_names_from_ids(card_ids: Iterable[int], *, catalog=None) -> list[str]:
+    """将 Schema v2 整数 card_id 列表解析为目录正式卡名列表。"""
+    from extensions.hif import strategy_v2
+
+    cat = catalog if catalog is not None else strategy_v2.load_catalog()
+    return [name for cid in card_ids if (name := cat.card_name(cid))]
+
+
+def choose_removal_candidate_v2(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    custom_card_ids: Iterable[int] = (),
+    priority_card_ids: Iterable[int] = (),
+    catalog=None,
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """Schema v2 删卡/换出兜底：直接接受整数 custom_card_ids 与 priority_card_ids。"""
+    return choose_removal_candidate(
+        candidates,
+        profession=profession,
+        custom_card_names=resolve_card_names_from_ids(custom_card_ids, catalog=catalog),
+        priority_card_names=resolve_card_names_from_ids(priority_card_ids, catalog=catalog),
+        metadata=metadata,
+    )
+
+
+def choose_acquisition_candidate_v2(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    priority_card_ids: Iterable[int] = (),
+    recommended_index: Optional[int] = None,
+    catalog=None,
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """Schema v2 换入/支给兜底：直接接受整数 priority_card_ids。"""
+    return choose_acquisition_candidate(
+        candidates,
+        profession=profession,
+        priority_card_names=resolve_card_names_from_ids(priority_card_ids, catalog=catalog),
+        recommended_index=recommended_index,
+        metadata=metadata,
+    )
+
+
+def choose_copy_candidate_v2(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    priority_card_ids: Iterable[int] = (),
+    catalog=None,
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """Schema v2 复制卡兜底：直接接受整数 priority_card_ids。"""
+    return choose_copy_candidate(
+        candidates,
+        profession=profession,
+        priority_card_names=resolve_card_names_from_ids(priority_card_ids, catalog=catalog),
+        metadata=metadata,
+    )

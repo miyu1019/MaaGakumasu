@@ -15,6 +15,7 @@ from typing import Optional
 from utils import logger
 from maa.context import Context
 
+from extensions.hif import hud_vision
 from extensions.hif.recovery import state as _hif_recovery
 
 from . import common
@@ -246,6 +247,8 @@ class BattleDrinkMixin:
         rule = sequences.get(key)
         if rule is None:
             return None
+        if hasattr(self, "_sequence_hud_allowed") and not self._sequence_hud_allowed(key):
+            return None
         return {'before': rule['drinks']['before'], 'after': rule['drinks']['after'],
                 'move_targets': rule['targets'] or None, 'label': f'HIF出牌编排「{key}」'}
 
@@ -361,12 +364,15 @@ class BattleDrinkMixin:
     def _describe_drink_timing(mode: str, turn=None) -> str:
         """日志用的饮料时机文字。"""
         return {
-            "first_turn": "开场第1回合", "never": "不使用", "combo_only": "只在出牌编排中使用",
+            "first_turn": "开场第1回合",
+            "never": "不使用",
+            "combo_only": "只在出牌编排中使用",
+            "hud_condition": "HUD条件用饮",
         }.get(mode, f"剩余{turn}回合" if mode == "remaining_turn" else str(mode))
 
     @staticmethod
     def _valid_battle_drink_timing(
-        value, allow_never: bool = False, allow_combo_only: bool = False,
+        value, allow_never: bool = False, allow_combo_only: bool = False, allow_hud_condition: bool = False,
     ) -> bool:
         if not isinstance(value, dict):
             return False
@@ -375,6 +381,26 @@ class BattleDrinkMixin:
             return set(value) == {"mode"}
         if allow_combo_only and mode == "combo_only":
             return set(value) == {"mode"}
+        if allow_hud_condition and mode == "hud_condition":
+            if set(value) - {"mode", "id", "conditions", "retrieve_cards", "trigger", "turn"}:
+                return False
+            conds = value.get("conditions")
+            if not isinstance(conds, list) or not conds or hud_vision.validate_hud_conditions(conds):
+                return False
+            if "id" in value and (not isinstance(value["id"], str) or not value["id"].strip()):
+                return False
+            if "retrieve_cards" in value and (
+                not isinstance(value["retrieve_cards"], list)
+                or any(not isinstance(item, str) or not item.strip() for item in value["retrieve_cards"])
+            ):
+                return False
+            trigger = value.get("trigger", "hud_condition")
+            if trigger not in ("hud_condition", "any_turn", "first_turn", "remaining_turn"):
+                return False
+            if trigger == "remaining_turn":
+                turn = value.get("turn")
+                return isinstance(turn, int) and not isinstance(turn, bool) and 1 <= turn <= 99
+            return "turn" not in value
         if mode == "first_turn":
             return set(value) == {"mode"}
         turn = value.get("turn")
@@ -382,6 +408,209 @@ class BattleDrinkMixin:
             mode == "remaining_turn" and set(value) == {"mode", "turn"}
             and isinstance(turn, int) and not isinstance(turn, bool) and 1 <= turn <= 99
         )
+
+    def _register_hud_drink_rule(
+        self,
+        rule: dict,
+        *,
+        drink_id_to_name: Optional[dict[int, str]] = None,
+        card_id_to_key: Optional[dict[int, str]] = None,
+        fallback_index: int = 0,
+    ) -> bool:
+        """校验并登记单条依赖 HUD 的条件用饮规则；规则无效时保守跳过。"""
+        if not isinstance(rule, dict):
+            return False
+        name = rule.get("drink_name") or rule.get("name")
+        if not isinstance(name, str) or not name.strip():
+            did = rule.get("drink_id")
+            if isinstance(did, int) and not isinstance(did, bool) and drink_id_to_name:
+                name = drink_id_to_name.get(did)
+        if not isinstance(name, str) or not name.strip():
+            return False
+        conds = rule.get("conditions")
+        if not isinstance(conds, list) or not conds:
+            return False
+        errors = hud_vision.validate_hud_conditions(conds)
+        if errors:
+            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」条件无效，已忽略: {'; '.join(errors)}")
+            return False
+        trigger = rule.get("trigger", "hud_condition")
+        if trigger not in ("hud_condition", "any_turn", "first_turn", "remaining_turn"):
+            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」trigger无效={trigger!r}，已忽略")
+            return False
+        turn = rule.get("turn")
+        if trigger == "remaining_turn":
+            has_turn_cond = any(isinstance(c, dict) and c.get("metric") == "remaining_turns" for c in conds)
+            if turn is None:
+                if not has_turn_cond:
+                    logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」缺少 turn 或 remaining_turns 条件，已忽略")
+                    return False
+            elif not isinstance(turn, int) or isinstance(turn, bool) or not 1 <= turn <= 99:
+                logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」turn无效={turn!r}，已忽略")
+                return False
+        first_enabled = rule.get("first_battle_enabled", True)
+        second_enabled = rule.get("second_battle_enabled", True)
+        if not isinstance(first_enabled, bool) or not isinstance(second_enabled, bool):
+            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」一二战开关无效，已忽略")
+            return False
+        if not first_enabled and not second_enabled:
+            return False
+        rule_id = rule.get("id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            rule_id = f"hud_drink_{fallback_index}_{name}"
+        retrieve_names: list[str] = []
+        raw_names = rule.get("retrieve_card_names") or rule.get("retrieve_cards") or []
+        if isinstance(raw_names, list):
+            retrieve_names.extend(item for item in raw_names if isinstance(item, str) and item.strip())
+        raw_ids = rule.get("retrieve_card_ids") or []
+        id_map = card_id_to_key if card_id_to_key is not None else (getattr(self, "_card_id_to_key", None) or {})
+        if isinstance(raw_ids, list) and id_map:
+            for cid in raw_ids:
+                if isinstance(cid, int) and not isinstance(cid, bool) and cid in id_map:
+                    key = id_map[cid]
+                    if key not in retrieve_names:
+                        retrieve_names.append(key)
+        rules = self.__dict__.setdefault("_drink_hud_rules", [])
+        rules.append({
+            "id": rule_id.strip(),
+            "name": name.strip(),
+            "trigger": trigger,
+            "turn": turn if trigger == "remaining_turn" else None,
+            "conditions": list(conds),
+            "retrieve_card_names": retrieve_names,
+            "first_battle_enabled": first_enabled,
+            "second_battle_enabled": second_enabled,
+        })
+        self._hud_required_metrics = None
+        return True
+
+    def _apply_strategy_v2_drinks(
+        self,
+        drinks_cfg: dict,
+        drink_id_to_name: dict[int, str],
+        card_id_to_key: Optional[dict[int, str]] = None,
+    ) -> None:
+        """应用 strategy_v2 drinks 分区（含禁用名单、一战策略、默认时机与单条/多条 battle_rules）。"""
+        if not isinstance(drinks_cfg, dict):
+            return
+        self._drink_hud_rules = []
+        preferred_names = drinks_cfg.get("preferred_drink_names")
+        if isinstance(preferred_names, list):
+            self._drink_imported_names = list(dict.fromkeys(n for n in preferred_names if isinstance(n, str) and n))
+        elif isinstance(drinks_cfg.get("preferred_drink_ids"), list):
+            self._drink_imported_names = list(
+                dict.fromkeys(
+                    name
+                    for did in drinks_cfg["preferred_drink_ids"]
+                    if isinstance(did, int) and not isinstance(did, bool) and (name := drink_id_to_name.get(did))
+                )
+            )
+
+        disabled_names = drinks_cfg.get("disabled_drink_names")
+        if isinstance(disabled_names, list):
+            self._drink_disabled_names |= {n for n in disabled_names if isinstance(n, str) and n}
+        if isinstance(drinks_cfg.get("disabled_drink_ids"), list):
+            for did in drinks_cfg["disabled_drink_ids"]:
+                if isinstance(did, int) and not isinstance(did, bool) and (name := drink_id_to_name.get(did)):
+                    self._drink_disabled_names.add(name)
+
+        if "first_battle_policy" in drinks_cfg:
+            fbp = drinks_cfg["first_battle_policy"]
+            if (
+                not isinstance(fbp, dict)
+                or not isinstance(fbp.get("enabled", True), bool)
+                or any(not self._valid_drink_use_limit(fbp.get(k, -1)) for k in ("max_uses", "unconfigured_max_uses"))
+            ):
+                raise ValueError(f"{self.profession}一战饮料配置无效")
+            self._drink_first_battle_policy.update(fbp)
+
+        if "default_timing" in drinks_cfg:
+            dt = drinks_cfg["default_timing"]
+            if not self._valid_battle_drink_timing(dt, allow_never=True):
+                raise ValueError(f"{self.profession}未指定饮料使用时机无效")
+            self._drink_default_timing = dict(dt)
+
+        raw_rules = drinks_cfg.get("battle_rules") or []
+        if not isinstance(raw_rules, list):
+            raise ValueError("饮料 battle_rules 不是数组")
+        # 同一种饮料可能配置多条规则：单条规则非法仅跳过该条，绝不把整瓶饮料误加入 _drink_disabled_names。
+        rules_by_drink: dict[str, list[dict]] = {}
+        for idx, rule in enumerate(raw_rules):
+            if not isinstance(rule, dict):
+                continue
+            did = rule.get("drink_id")
+            name = rule.get("drink_name") or rule.get("name") or (
+                drink_id_to_name.get(did) if isinstance(did, int) and not isinstance(did, bool) else None
+            )
+            if not isinstance(name, str) or not name.strip():
+                continue
+            name = name.strip()
+            rules_by_drink.setdefault(name, []).append((idx, rule))
+
+        for name, indexed_rules in rules_by_drink.items():
+            if name not in self._drink_imported_names:
+                self._drink_imported_names.append(name)
+            first_flags = []
+            second_flags = []
+            for idx, rule in indexed_rules:
+                first_en = rule.get("first_battle_enabled", True)
+                second_en = rule.get("second_battle_enabled", True)
+                if not isinstance(first_en, bool) or not isinstance(second_en, bool):
+                    logger.warning(f"HIF本战饮料: 规则「{rule.get('id', name)}」一二战开关无效，跳过该条")
+                    continue
+                limit = rule.get("first_battle_max_uses", -1)
+                if not self._valid_drink_use_limit(limit):
+                    logger.warning(f"HIF本战饮料: 规则「{rule.get('id', name)}」一战上限无效，跳过该条")
+                    continue
+                if not first_en and not second_en:
+                    first_flags.append(False)
+                    second_flags.append(False)
+                    continue
+                trigger = rule.get("trigger")
+                conds = rule.get("conditions") or []
+                accepted = False
+                if trigger == "never":
+                    self._drink_specific_timings.setdefault(name, {"mode": "never"})
+                    accepted = True
+                elif trigger == "combo_only":
+                    self._drink_specific_timings.setdefault(name, {"mode": "combo_only"})
+                    accepted = True
+                elif conds:
+                    if self._register_hud_drink_rule(
+                        {**rule, "drink_name": name},
+                        drink_id_to_name=drink_id_to_name,
+                        card_id_to_key=card_id_to_key,
+                        fallback_index=idx,
+                    ):
+                        self._drink_specific_timings.setdefault(name, {"mode": "hud_condition"})
+                        accepted = True
+                elif trigger == "first_turn":
+                    self._drink_specific_timings[name] = {"mode": "first_turn"}
+                    accepted = True
+                elif (
+                    trigger == "remaining_turn"
+                    and isinstance(rule.get("turn"), int)
+                    and not isinstance(rule.get("turn"), bool)
+                    and 1 <= rule["turn"] <= 99
+                ):
+                    self._drink_specific_timings[name] = {"mode": "remaining_turn", "turn": rule["turn"]}
+                    accepted = True
+                if not accepted:
+                    continue
+                if limit >= 0:
+                    prev_limit = self._drink_first_battle_limits.get(name, -1)
+                    self._drink_first_battle_limits[name] = limit if prev_limit < 0 else min(prev_limit, limit)
+                else:
+                    self._drink_first_battle_limits.setdefault(name, -1)
+                first_flags.append(first_en)
+                second_flags.append(second_en)
+            if first_flags:
+                self._drink_first_battle_enabled[name] = any(first_flags)
+            if second_flags and not any(second_flags):
+                self._drink_second_battle_disabled.add(name)
+            if first_flags and second_flags and not any(first_flags) and not any(second_flags):
+                self._drink_disabled_names.add(name)
+        self._hud_required_metrics = None
 
     @staticmethod
     def _valid_drink_use_limit(value) -> bool:
@@ -410,15 +639,39 @@ class BattleDrinkMixin:
         self._drink_first_battle_limits = {}
         self._drink_first_battle_enabled = {}
         self._drink_second_battle_disabled = set()
+        self._drink_hud_rules = []
+        self._hud_required_metrics = None
         self._drinks_unavailable = False
         try:
             with open(common.HIF_DRINK_CATALOG_PATH, encoding="utf-8") as file:
                 catalog = json.load(file)["drinks"]
-            config = common._hif_load_personal_config(common.HIF_DRINK_PROFILES_PATH)
             by_id = {item["id"]: item["name"] for item in catalog}
             self._drink_catalog_by_key = {
                 common._hif_drink_name_key(name): name for name in by_id.values()
             }
+            v2_loader = getattr(common, "load_profession_view", None)
+            v2_view = (
+                v2_loader(
+                    self.profession,
+                    legacy_path=common.HIF_DRINK_PROFILES_PATH,
+                    default_legacy_name="hif_drink_profiles.json",
+                )
+                if callable(v2_loader)
+                else None
+            )
+            if v2_view is not None:
+                self._apply_strategy_v2_drinks(
+                    v2_view.get("drinks") or {},
+                    by_id,
+                    getattr(self, "_card_id_to_key", None),
+                )
+                logger.info(
+                    f"HIF本战饮料(v2): 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
+                    f"不使用={len(self._drink_disabled_names)}，HUD条件规则={len(self._drink_hud_rules)}，"
+                    f"未指定饮料时机={self._describe_drink_timing(self._drink_default_timing['mode'], self._drink_default_timing.get('turn'))}"
+                )
+                return
+            config = common._hif_load_personal_config(common.HIF_DRINK_PROFILES_PATH)
             profiles = config.get("profiles", {})
             defaults = config.get("default_use_timing_profiles", {})
             if not isinstance(profiles, dict) or not isinstance(defaults, dict):
@@ -467,12 +720,30 @@ class BattleDrinkMixin:
                     # 旧版关联卡牌不迁移；出牌前用饮改在出牌编排中设置。
                     common._hif_note_incompatible("饮料")
                 if timing is not None:
-                    # 「只在出牌编排中使用」(combo_only) 对所有饮料开放。
-                    if self._valid_battle_drink_timing(timing, allow_combo_only=True):
-                        self._drink_specific_timings[name] = timing
+                    # 「只在出牌编排中使用」(combo_only) 与「HUD条件用饮」(hud_condition) 对所有饮料开放。
+                    if self._valid_battle_drink_timing(timing, allow_combo_only=True, allow_hud_condition=True):
+                        if timing["mode"] == "hud_condition":
+                            self._drink_specific_timings[name] = {"mode": "hud_condition"}
+                            self._register_hud_drink_rule(
+                                {**timing, "name": name},
+                                drink_id_to_name=by_id,
+                                fallback_index=len(self._drink_hud_rules),
+                            )
+                        else:
+                            self._drink_specific_timings[name] = timing
                     else:
                         self._drink_disabled_names.add(name)
                         logger.warning(f"HIF本战饮料: 「{name}」使用时机无效，停止自动使用该饮料")
+            hud_profiles = config.get("hud_drink_rule_profiles")
+            if isinstance(hud_profiles, dict):
+                raw_hud_rules = hud_profiles.get(self.profession, [])
+                if isinstance(raw_hud_rules, list):
+                    for idx, rule in enumerate(raw_hud_rules):
+                        self._register_hud_drink_rule(
+                            rule,
+                            drink_id_to_name=by_id,
+                            fallback_index=len(self._drink_hud_rules) + idx,
+                        )
             logger.info(
                 f"HIF本战饮料: 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
                 f"不使用={len(self._drink_disabled_names)}，未指定饮料时机="
@@ -489,6 +760,7 @@ class BattleDrinkMixin:
             self._drink_first_battle_limits = {}
             self._drink_first_battle_enabled = {}
             self._drink_second_battle_disabled = set()
+            self._drink_hud_rules = []
             logger.warning(f"HIF本战饮料: 配置读取失败，停止自动使用饮料: {exc!r}")
 
     @classmethod
@@ -814,6 +1086,73 @@ class BattleDrinkMixin:
         self._drink_attempted_triggers.add(trigger)
         logger.info(f"HIF本战饮料: 时机={self._describe_drink_timing(*trigger)}，准备按配置扫描{len(due)}种饮料")
         return self._consume_battle_drinks(context, due, "HIF本战饮料")
+
+    def _is_hud_first_turn(self, turn: int) -> bool:
+        """精确判定是否处于本场第 1 回合（区分本战1=9/本战2=12，且尚未确认出牌）。"""
+        if getattr(self, "_battle_confirmed_plays", 0) > 0:
+            return False
+        if self.hif_battle_number == 1:
+            return turn == 9
+        if self.hif_battle_number == 2:
+            return turn == 12
+        return turn in self.BATTLE_START_TURNS
+
+    def _process_hud_drink_rules(self, context: Context, snapshot: Optional[hud_vision.BattleHudSnapshot]) -> bool:
+        """在手牌稳定并取得完整 BattleHudSnapshot 后执行 HUD 条件用饮，按 (turn, rule_id) 同回合去重。
+
+        红线：
+        - 绝不在手牌稳定前调用；
+        - 按 (turn, rule_id) 去重，避免同回合重复触发或无限循环；
+        - 仍通过 _consume_battle_drinks 执行，严格保留 _drink_absent_names 安全红线。
+        """
+        rules = getattr(self, "_drink_hud_rules", None) or []
+        if not rules or self._drinks_unavailable or snapshot is None:
+            return False
+        snap = snapshot if isinstance(snapshot, hud_vision.BattleHudSnapshot) else hud_vision.BattleHudSnapshot.from_dict(snapshot)
+        turn = snap.remaining_turns if snap.remaining_turns is not None else self._last_turn_count
+        if turn is None:
+            return False
+        attempted = self.__dict__.setdefault("_drink_hud_attempted", set())
+        for rule in rules:
+            if context is not None and getattr(context.tasker, "stopping", False):
+                break
+            rule_id = rule["id"]
+            name = rule["name"]
+            dedup_key = (turn, rule_id)
+            if dedup_key in attempted:
+                continue
+            if self.hif_battle_number == 2:
+                if rule.get("second_battle_enabled") is False:
+                    continue
+            elif rule.get("first_battle_enabled") is False:
+                continue
+            if name in self._drink_disabled_names or self._battle_drink_limit_reached(name):
+                continue
+            trigger = rule.get("trigger", "hud_condition")
+            if trigger == "first_turn" and not self._is_hud_first_turn(turn):
+                continue
+            if trigger == "remaining_turn" and rule.get("turn") is not None and rule.get("turn") != turn:
+                continue
+            conds = rule.get("conditions") or []
+            if not conds or not hud_vision.evaluate_conditions(conds, snap, mode="all"):
+                continue
+            attempted.add(dedup_key)
+            logger.info(f"HIF本战HUD条件用饮: 规则={rule_id}, 剩余回合={turn}, 饮料=「{name}」满足条件，开始执行用饮")
+            move_targets = rule.get("retrieve_card_names") or None
+            self._followup_move_targets = list(move_targets) if move_targets else None
+            try:
+                used = self._consume_battle_drinks(
+                    context,
+                    [name],
+                    f"HIF条件用饮[{rule_id}]「{name}」",
+                    max_uses=1,
+                    remember_absent=True,
+                )
+            finally:
+                self._followup_move_targets = None
+            if used:
+                return True
+        return False
 
     def _find_drink_detail_actions(self, context: Context, image) -> dict:
         """返回当前详情窗中可点击的操作按钮文本框。"""

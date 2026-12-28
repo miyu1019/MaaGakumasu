@@ -162,10 +162,12 @@ class DrinkVisionAndPolicyTest(unittest.TestCase):
         self.assertEqual(kept, {2, 3})
 
     def test_default_drink_profiles_has_no_legacy_disabled_field(self):
-        raw = json.loads((ROOT / "extensions/hif/defaults/hif_drink_profiles.json").read_text(encoding="utf-8"))
-        for prof, entries in raw.get("profiles", {}).items():
-            for entry in entries:
+        raw = json.loads((ROOT / "extensions/hif/defaults/strategy_v2.json").read_text(encoding="utf-8"))
+        for prof, cfg in raw.get("professions", {}).items():
+            drinks_cfg = cfg.get("drinks", {})
+            for entry in drinks_cfg.get("battle_rules", []):
                 self.assertNotIn("disabled", entry, f"{prof} 含遗留 disabled 字段: {entry}")
+        self.assertEqual(raw["professions"]["集中"]["drinks"]["disabled_drink_ids"], [19])
 
     def test_supply_drink_receive_uses_effect_fallback_without_reviving_disabled(self):
         action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()

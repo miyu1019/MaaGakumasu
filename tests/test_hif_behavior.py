@@ -1,5 +1,6 @@
 import sys
 import json
+import atexit
 import types
 import pathlib
 import tempfile
@@ -85,8 +86,51 @@ def hif_patch(name, new=DEFAULT, **kwargs):
         yield new
 
 
-# Regression fixtures must not depend on private runtime strategies.
-COMMON.CARDS_PRIORITY_CONFIG_PATH = str(ROOT / 'extensions/hif/defaults/cards_priority.json')
+def default_v1_cards_config():
+    """Synthesize a v1 cards_priority.json fixture from defaults/strategy_v2.json for legacy-path regression tests."""
+    from extensions.hif import strategy_v2
+    v2 = json.loads((ROOT / "extensions/hif/defaults/strategy_v2.json").read_text(encoding="utf-8"))
+    cat = strategy_v2.load_catalog()
+    profs = strategy_v2.PROFESSIONS
+    priority_profiles = {}
+    preferred_profiles = {}
+    swap_out_profiles = {}
+    play_sequence_profiles = {}
+    no_extra_turn_profiles = {}
+    for prof in profs:
+        view = strategy_v2.project_profession_view(v2["professions"][prof], prof, catalog=cat)
+        priority_profiles[prof] = [
+            {"key": e["key"], "template": "", "priority": e["priority"], "name": e["name"]}
+            for e in view["battle"]["priority_entries"]
+        ]
+        preferred_profiles[prof] = [{"name": n} for n in view["acquisition"]["preferred_card_names"]]
+        swap_out_profiles[prof] = list(view["acquisition"]["swap_out_card_names"])
+        play_sequence_profiles[prof] = {
+            src: {k: v for k, v in rule.items() if k in ("targets", "wait_turns", "wait_after_success", "target_policy", "drinks")}
+            for src, rule in view["battle"]["followup_rules"].items()
+        }
+        no_extra_turn_profiles[prof] = list(view["battle"]["no_extra_turn_names"])
+    return {
+        "fallback": "suggestion",
+        "match_threshold": 0.7,
+        "unknown_priority_profiles": {"集中": v2["professions"]["集中"]["battle"]["unknown_priority"]},
+        "use_condition_profiles": {p: {} for p in profs},
+        "conditional_priority_profiles": {"全力": {}},
+        "swap_out_priority_profiles": swap_out_profiles,
+        "preferred_acquisition_profiles": preferred_profiles,
+        "priority_profiles": priority_profiles,
+        "recognition_profiles": {p: [e["key"] for e in priority_profiles[p]] for p in profs},
+        "play_sequence_profiles": play_sequence_profiles,
+        "no_extra_turn_profiles": no_extra_turn_profiles,
+    }
+
+
+# Regression fixtures must not depend on private runtime strategies or removed v1 default templates.
+_DEFAULT_V1_TMPDIR = tempfile.TemporaryDirectory()
+atexit.register(_DEFAULT_V1_TMPDIR.cleanup)
+_DEFAULT_V1_CARDS_PATH = pathlib.Path(_DEFAULT_V1_TMPDIR.name) / "cards_priority.json"
+_DEFAULT_V1_CARDS_PATH.write_text(json.dumps(default_v1_cards_config(), ensure_ascii=False), encoding="utf-8")
+COMMON.CARDS_PRIORITY_CONFIG_PATH = str(_DEFAULT_V1_CARDS_PATH)
 
 
 class _Context:
@@ -1003,9 +1047,7 @@ class WantedCardSwapTest(unittest.TestCase):
                 self.assertEqual(action._confirm_completed(context, Pixels()), expected)
 
     def test_full_power_zenshin_zenrei_template_and_priority(self):
-        config = json.loads(
-            (ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8")
-        )
+        config = default_v1_cards_config()
         # Exercise editable full-power support with synthetic data. Public defaults
         # intentionally contain only the concentration profession.
         zenshin = {"key": "全身全霊+", "priority": 10, "template": "hif/cards/zenshin_zenrei_hand.png"}
@@ -1028,7 +1070,7 @@ class WantedCardSwapTest(unittest.TestCase):
 
     def test_hif_card_templates_follow_current_profession(self):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
-        config = json.loads((ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8"))
+        config = default_v1_cards_config()
         profiles = config["priority_profiles"]
         for profession in cards.PROFESSION_BY_MAX_HIT.values():
             cards._load_config(profession)
@@ -1068,7 +1110,7 @@ class WantedCardSwapTest(unittest.TestCase):
         self.assertEqual(cards._identify_card(context, object(), box)[0], "ジャストアピール+")
 
     def test_removing_priority_keeps_card_recognition(self):
-        config = json.loads((ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8"))
+        config = default_v1_cards_config()
         key = config["priority_profiles"]["集中"][0]["key"]
         config["priority_profiles"]["集中"] = [
             item for item in config["priority_profiles"]["集中"] if item["key"] != key
@@ -1182,7 +1224,7 @@ class WantedCardSwapTest(unittest.TestCase):
     def test_full_power_has_no_implicit_use_conditions(self):
         action = PRODUCE.ProduceHIF__ProduceCardsAuto()
         with tempfile.TemporaryDirectory(dir=ROOT / 'temp') as directory:
-            config = json.loads((ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8"))
+            config = default_v1_cards_config()
             config["use_condition_profiles"] = {}
             path = pathlib.Path(directory) / "cards_priority.json"
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -1197,7 +1239,7 @@ class WantedCardSwapTest(unittest.TestCase):
         self.assertEqual(action._decide_full_power(wind)["key"], "わたしは、風！+")
 
         with tempfile.TemporaryDirectory(dir=ROOT / 'temp') as directory:
-            config = json.loads((ROOT / "extensions/hif/defaults/cards_priority.json").read_text(encoding="utf-8"))
+            config = default_v1_cards_config()
             config["use_condition_profiles"]["全力"]["わたしは、風！+"] = []
             path = pathlib.Path(directory) / "cards_priority.json"
             path.write_text(json.dumps(config), encoding="utf-8")

@@ -107,7 +107,7 @@ def run(runtime, frontend, output, startup_failure=False):
         assert read(current / 'config/config.json')['EnableAutoUpdateResource'] is False
         assert Path(operation['settings_backup']).is_file()
         with zipfile.ZipFile(operation['settings_backup']) as backup:
-            for name in ('config/hif/cards_priority.json', 'config/hif/smoke-personal.json'):
+            for name in ('config/hif/strategy_v2.json', 'config/hif/smoke-personal.json'):
                 assert backup.read(name) == (current / name).read_bytes(), name
         result = {'native_frontend_preparation': True, 'native_idle_countdown_exit': True,
                   'detached_install_and_restart': True, 'new_frontend_acknowledged': True,

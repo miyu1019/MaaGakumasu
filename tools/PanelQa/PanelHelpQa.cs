@@ -2,11 +2,9 @@ using System.Reflection;
 using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
 
 internal static class PanelHelpQa
@@ -30,6 +28,7 @@ internal static class PanelHelpQa
         sequences.SetMode(false, true);
         var panels = new (string Name, HifStrategyPanel Panel)[]
         {
+            ("schedule", new HifSchedulePanel("集中")),
             ("priority", new HifPriorityPanel("集中")),
             ("swap-out", new HifPriorityPanel("集中", true)),
             ("sequences", sequences),
@@ -49,6 +48,6 @@ internal static class PanelHelpQa
         }
         foreach (var (path, hash) in before)
             Check(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) == hash, "Help changed configuration: " + path);
-        Console.WriteLine("Panel help passed: five panels incl. play sequences and acquire-and-customize expose drawer help without help/import buttons; configuration unchanged.");
+        Console.WriteLine("Panel help passed: all six v2 strategy panels expose drawer help without help/import buttons; configuration unchanged.");
     }
 }

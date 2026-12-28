@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
     cv2 = None
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from pathlib import Path
 from functools import wraps
 
@@ -24,16 +24,21 @@ from utils import logger
 if TYPE_CHECKING:
     from maa.context import Context
 
+from extensions.hif import strategy_v2 as _strategy_v2
 from extensions.hif.recovery import state as _hif_recovery
 
 BASE_DIR = str(Path(__file__).resolve().parents[5])
 EXT_DIR = os.path.join(BASE_DIR, "extensions", "hif")
 CARDS_PRIORITY_CONFIG_PATH = os.path.join(BASE_DIR, "config", "hif", "cards_priority.json")
+STRATEGY_V2_CONFIG_PATH = os.path.join(BASE_DIR, "config", "hif", "strategy_v2.json")
 HIF_PRIORITY_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_priority_card_catalog.json")
 HIF_DRINK_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_drink_catalog.json")
 HIF_DRINK_PROFILES_PATH = os.path.join(BASE_DIR, "config", "hif", "hif_drink_profiles.json")
 HIF_CARD_RENAMES_PATH = os.path.join(EXT_DIR, "catalog", "hif_card_renames.json")
 PRODUCE_FRAME_SIZE = (720, 1280)
+
+_INITIAL_BASE_DIR = BASE_DIR
+_INITIAL_STRATEGY_V2_PATH = STRATEGY_V2_CONFIG_PATH
 
 
 def hif_resource_root() -> Path:
@@ -90,6 +95,133 @@ def hif_lang_root() -> Path:
 def hif_catalog_root() -> Path:
     """解析 HIF 静态目录路径（extensions/hif/catalog）。"""
     return Path(EXT_DIR) / "catalog"
+
+
+def _same_path(left: str | Path, right: str | Path) -> bool:
+    return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+
+
+def _active_strategy_v2_path(
+    *,
+    legacy_path: Optional[str | Path] = None,
+    default_legacy_name: Optional[str] = None,
+) -> Optional[Path]:
+    """解析当前激活的 strategy_v2.json；若旧单测显式重定向了 v1 路径且未改写 v2 路径，则返回 None 走 v1 兼容。"""
+    if not _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
+        explicit = Path(STRATEGY_V2_CONFIG_PATH)
+        return explicit if explicit.is_file() else None
+    candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
+    if not candidate.is_file():
+        return None
+    if _same_path(BASE_DIR, _INITIAL_BASE_DIR) and legacy_path is not None and default_legacy_name is not None:
+        expected_legacy = Path(BASE_DIR) / "config" / "hif" / default_legacy_name
+        if not _same_path(legacy_path, expected_legacy):
+            return None
+    return candidate
+
+
+def ensure_strategy_v2(root=None, *, defaults_path=None, now=None) -> dict:
+    """确保 config/hif/strategy_v2.json 存在；检测到旧 v1 策略文件时原样归档至 backup/legacy_v1_<ts>/。"""
+    target_root = BASE_DIR if root is None else root
+    return _strategy_v2.ensure_strategy_v2(target_root, defaults_path=defaults_path, now=now)
+
+
+def read_legacy_archive_marker(root=None) -> Optional[dict]:
+    """读取旧 v1 归档横幅元数据；不存在时返回 None。"""
+    return _strategy_v2.read_legacy_archive_marker(BASE_DIR if root is None else root)
+
+
+def load_strategy_catalog(catalog_root=None):
+    """加载 489 卡 / 28 饮整数 ID 双向映射目录。"""
+    return _strategy_v2.load_catalog(hif_catalog_root() if catalog_root is None else catalog_root)
+
+
+def load_strategy_v2(
+    profession: Optional[str] = None,
+    *,
+    root=None,
+    path=None,
+    auto_ensure: bool = False,
+    legacy_path=None,
+    default_legacy_name: Optional[str] = None,
+    catalog=None,
+):
+    """读取并校验 Schema v2 配置；传 profession 时返回该职业策略对象，未启用时返回 None。"""
+    target_root = Path(BASE_DIR if root is None else root)
+    cat = load_strategy_catalog() if catalog is None else catalog
+    if path is not None:
+        target_path = Path(path)
+    elif root is not None:
+        if auto_ensure:
+            _strategy_v2.ensure_strategy_v2(target_root)
+        target_path = target_root / _strategy_v2.STRATEGY_V2_REL_PATH
+    else:
+        target_path = _active_strategy_v2_path(legacy_path=legacy_path, default_legacy_name=default_legacy_name)
+        if target_path is None and auto_ensure and _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
+            _strategy_v2.ensure_strategy_v2(target_root)
+            target_path = _active_strategy_v2_path(legacy_path=legacy_path, default_legacy_name=default_legacy_name)
+        if target_path is None:
+            return None
+    if not target_path.is_file():
+        return None
+    return _strategy_v2.load_strategy_v2(
+        target_root,
+        profession=profession,
+        path=target_path,
+        auto_ensure=False,
+        catalog=cat,
+    )
+
+
+def load_profession_view(
+    profession: str,
+    *,
+    root=None,
+    path=None,
+    auto_ensure: bool = False,
+    legacy_path=None,
+    default_legacy_name: Optional[str] = None,
+    catalog=None,
+):
+    """读取 Schema v2 并投影指定职业的规范化运行视图（整数 ID 已解析为日文正式名/OCR 词）。"""
+    cat = load_strategy_catalog() if catalog is None else catalog
+    prof_cfg = load_strategy_v2(
+        profession,
+        root=root,
+        path=path,
+        auto_ensure=auto_ensure,
+        legacy_path=legacy_path,
+        default_legacy_name=default_legacy_name,
+        catalog=cat,
+    )
+    if prof_cfg is None:
+        return None
+    return _strategy_v2.project_profession_view(prof_cfg, profession, catalog=cat)
+
+
+def _safe_profession_view(
+    profession: str,
+    *,
+    legacy_path=None,
+    default_legacy_name: Optional[str] = None,
+) -> Optional[dict]:
+    """动作模块容错读取 Schema v2 职业视图；未启用返回 None，配置无效时记日志返回 None。"""
+    if not profession or profession not in _strategy_v2.PROFESSIONS:
+        return None
+    try:
+        return load_profession_view(
+            profession,
+            legacy_path=legacy_path,
+            default_legacy_name=default_legacy_name,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(f"HIF Schema v2 配置读取失败（职业={profession}）: {exc!r}")
+        return None
+
+
+def extract_required_hud_metrics(profession_cfg) -> set[str]:
+    """静态扫描 battle.card_rules / battle.play_sequences / drinks.battle_rules 引用的 HUD 指标集合。"""
+    return _strategy_v2.extract_required_hud_metrics(profession_cfg)
 
 
 def _hif_card_renames() -> dict:

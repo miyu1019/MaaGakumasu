@@ -31,6 +31,7 @@ ROOT_FILES = (
     'recover_update_恢复更新.bat',
 )
 FORBIDDEN_EXTENSION_ENTRIES = ('resource', 'tasks', 'lang', 'resource-variants.json')
+LEGACY_DEFAULT_FILES = ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json')
 
 
 def run(command, cwd=ROOT):
@@ -142,6 +143,11 @@ def assert_single_layer_source(root=ROOT):
         raise ValueError('单层布局下不允许保留未使用的 choose.onnx')
     if not (root / 'assets/tasks/produce_hif.json').is_file():
         raise ValueError('缺少单层任务文件：assets/tasks/produce_hif.json')
+    if not (root / 'extensions/hif/defaults/strategy_v2.json').is_file():
+        raise ValueError('缺少 Schema v2 默认策略模板：extensions/hif/defaults/strategy_v2.json')
+    for legacy in LEGACY_DEFAULT_FILES:
+        if (root / 'extensions/hif/defaults' / legacy).exists():
+            raise ValueError('不允许残留已废弃的 v1 默认模板：extensions/hif/defaults/' + legacy)
 
 
 def replace_native_dlls(native, bin_dir):

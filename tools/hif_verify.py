@@ -35,7 +35,8 @@ RUN_TEST_FILES = (
 
 PANEL_QA_MODES = (
     'build-version', 'first-run', 'panels', 'sequences', 'priority-share', 'custom-counts', 'drink-limits',
-    'panel-help', 'strategy-page', 'dashboard-maximize', 'task-description', 'task-list-layout',
+    'panel-help', 'strategy-page', 'legacy-v1-archive', 'hud-failsafe', 'history-view',
+    'dashboard-maximize', 'task-description', 'task-list-layout',
     'instance-layout', 'live-view-off', 'keep-alive-page',
 )
 PANEL_QA_AGENT_MODES = ('agent-cleanup', 'agent-demand', 'repair', 'full-update-policy', 'swap-out-options')
@@ -90,6 +91,9 @@ def main():
     assert not (runtime / 'resource/base/model/detect/choose.onnx').exists(), 'choose.onnx must not be packaged'
     assert (runtime / 'runtimes/win-x64/native/plugins').is_dir(), 'runtimes/win-x64/native/plugins/ must exist'
     assert (runtime / 'data').is_dir(), 'data/ must exist'
+    assert (runtime / 'config/hif/strategy_v2.json').is_file(), 'config/hif/strategy_v2.json must be initialized'
+    for legacy in ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json'):
+        assert not (runtime / 'config/hif' / legacy).exists(), 'legacy v1 default must not be packaged: ' + legacy
 
     tracked = ('agent', 'extensions', 'config', 'resource', 'tasks', 'lang', 'python', 'libs', 'runtimes')
     before = {name: digest_tree(runtime / name) for name in tracked}
@@ -148,6 +152,10 @@ def main():
         'native_play_sequences_and_save_reopen': True,
         'native_drink_limits_and_panel_help': True,
         'native_strategy_page': True,
+        'native_legacy_v1_archive_banner': True,
+        'native_hud_failsafe': True,
+        'native_history_view': True,
+        'panel_qa_modes_count': len(PANEL_QA_MODES) + len(PANEL_QA_AGENT_MODES),
         'native_task_description_settings': True,
         'native_task_list_small_window_layout': True,
         'native_instance_layouts_and_global_panel_switches': True,

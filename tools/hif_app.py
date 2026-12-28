@@ -76,13 +76,12 @@ def sync_interface_version(root=ROOT):
 
 
 def initialize_defaults(root=ROOT):
-    """Install public templates only when the user's file does not exist."""
+    """Ensure config/hif/strategy_v2.json exists; archive legacy v1 files to backup/legacy_v1_<ts>/."""
     root = Path(root)
-    for source in (root / 'extensions/hif/defaults').glob('*.json'):
-        target = root / 'config/hif' / source.name
-        if not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from extensions.hif.strategy_v2 import ensure_strategy_v2
+    return ensure_strategy_v2(root)
 
 
 _HTTPS_CONTEXT = None

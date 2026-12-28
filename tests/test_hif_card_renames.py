@@ -84,7 +84,8 @@ class CardRenameTest(unittest.TestCase):
             self.assertEqual(COMMON._hif_card_renames(), {})
 
     def test_agent_keeps_priority_and_sequences_configured_under_retired_name(self):
-        config = json.loads((ROOT / 'extensions/hif/defaults/cards_priority.json').read_text(encoding='utf-8'))
+        from test_hif_behavior import default_v1_cards_config
+        config = default_v1_cards_config()
         config['priority_profiles']['集中'].append({'key': OLD, 'template': '', 'priority': 0.5, 'name': '愛を'})
         config['use_condition_profiles']['集中'] = {OLD: [{'remaining_turns_lte': 2}]}
         config['play_sequence_profiles']['集中'][OLD] = {'targets': ['脚光+'], 'wait_turns': 2,

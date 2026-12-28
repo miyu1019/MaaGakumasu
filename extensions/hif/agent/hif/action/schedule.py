@@ -35,8 +35,21 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
     PREFERENCE_LIST = ["Da", "Vi", "Vo"]
 
+    @staticmethod
+    def _v2_schedule(context: Context) -> Optional[dict]:
+        try:
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            return None
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        return view.get("schedule") if view is not None else None
+
     def _get_preference(self, context: Context) -> dict:
-        """获取偏好设置：读前台「SP第一优先级/第二优先级」选项，读不到时用默认 Da / Vo。
+        """获取偏好设置：优先读管线「SP第一/第二优先级」，未配置时读 Schema v2 schedule.sp_priority，兜底 Da / Vo。
 
         前台 SP 优先级选项按**定制卡同款设计**：每个属性占位节点(ProduceHIF__ProduceHIFSPFirstDa/Vo/Vi 等)用 enabled
         布尔承载选中值，代码读哪个节点 enabled(与 _item_enabled 一致)。别用非 enabled 字段(占位节点不落位)。
@@ -52,6 +65,14 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
         first = _enabled_attr("ProduceHIF__ProduceHIFSPFirst")
         second = _enabled_attr("ProduceHIF__ProduceHIFSPSecond")
+        if first not in self.PREFERENCE_LIST or second not in self.PREFERENCE_LIST:
+            schedule = self._v2_schedule(context)
+            sp = schedule.get("sp_priority") if isinstance(schedule, dict) else None
+            if isinstance(sp, list) and len(sp) >= 2:
+                if first not in self.PREFERENCE_LIST and sp[0] in self.PREFERENCE_LIST:
+                    first = sp[0]
+                if second not in self.PREFERENCE_LIST and sp[1] in self.PREFERENCE_LIST:
+                    second = sp[1]
         return {"first": first if first in self.PREFERENCE_LIST else "Da",
                 "second": second if second in self.PREFERENCE_LIST else "Vo"}
 
@@ -175,7 +196,7 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
         return False
 
     def _read_lesson_attr(self, context, node: str) -> Optional[str]:
-        """读前台「授业选属性」下拉框选中的属性(经 max_hit 编码)。读不到返回 None。"""
+        """读前台「授业选属性」下拉框选中的属性(经 max_hit 编码)，未配置时读 Schema v2 schedule。"""
         try:
             nd = context.get_node_data(node)
             if nd is not None and nd.get("max_hit"):
@@ -184,6 +205,12 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
                     return attr
         except Exception as e:
             logger.info(f"HIF授业: 读前台属性配置异常 {e!r}")
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_attr" if node == self.MAXHIT_NODE["lesson2"] else "lesson1_attr"
+            attr = schedule.get(key)
+            if attr in self.ATTRS:
+                return attr
         return None
 
     @classmethod
@@ -388,7 +415,8 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
     def _enabled(context: Context, node_name: str) -> bool:
         """读取前台动作选项；节点缺失或读取失败时保持默认休息。"""
         try:
-            return bool(context.get_node_data(node_name).get("enabled"))
+            node = context.get_node_data(node_name)
+            return bool(node and node.get("enabled"))
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF行动: 读{node_name}选项异常 {e!r}")
             return False
@@ -445,11 +473,18 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         _hif_recovery.bind(argv).progress(('行动日期', day))
         n = 7 - day
         # 第3天仅可支给/休息；支给按钮由 OCR 直接定位，未命中时安全回退休息。
-        if day == 4 and self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply"):
+        schedule = self._v2_schedule(context)
+        day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply") or (
+            isinstance(schedule, dict) and schedule.get("day3_action") == "supply"
+        )
+        if day == 4 and day3_supply:
             if self._click_day3_supply(context, image):
                 return True
         # 第6天仅可相谈/休息，默认休息。
-        if day == 1 and self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult"):
+        day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult") or (
+            isinstance(schedule, dict) and schedule.get("day6_action") == "consult"
+        )
+        if day == 1 and day6_consult:
             # 相谈(仅第6天, 计数1)：由专用动作从行动页进入商店并在返回管线前完成购饮/终了。
             # 若只在这里点相談后返回，入口中的 ProduceHIF__ProduceHIFEndFlag 会在商店页抢先点終了。
             logger.info(f"HIF第6天行动: 计数={day}，选择相谈并进入商店处理流程")
@@ -519,7 +554,7 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
         return False
 
     def _read_category(self, context: Context) -> str:
-        """读取本次授业的卡类别；无法确认次数时使用第一次配置。"""
+        """读取本次授业的卡类别；管线未配置时回退读取 Schema v2 schedule。"""
         try:
             node = context.get_node_data(self.CATEGORY_NODES[1 if self._lesson_index == 2 else 0])
             if node is not None and node.get("max_hit"):
@@ -528,6 +563,12 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
                     return category
         except Exception as e:  # pylint: disable=broad-except
             logger.info(f"HIF授业选项: 读前台类别配置异常 {e!r}")
+        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_category" if self._lesson_index == 2 else "lesson1_category"
+            category = schedule.get(key)
+            if category in self.OPTION_POSITIONS:
+                return category
         return self.DEFAULT_CATEGORY
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
@@ -793,13 +834,18 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         return None
 
     def _read_threshold(self, context) -> int:
-        """读 MAA 前台「重开分数线」输入值(存于 ReChallengeFlag.max_hit)；读不到回退 700000。"""
+        """读 MAA 前台「重开分数线」输入值(存于 ReChallengeFlag.max_hit)，未配置时读 Schema v2 schedule，兜底 700000。"""
         try:
             nd = context.get_node_data("ProduceHIF__ProduceHIFReChallengeFlag")
             if nd is not None and nd.get("max_hit"):
                 return int(nd["max_hit"])
         except Exception:
             pass
+        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
+        if isinstance(schedule, dict):
+            thr = schedule.get("exam1_retry_threshold")
+            if type(thr) is int and thr > 0:
+                return thr
         return self.THRESHOLD
 
     def run(self, context, argv) -> bool:

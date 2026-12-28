@@ -1,4 +1,6 @@
 """HIF 本战出牌动作：组合识别、用饮、决策三个 mixin 并运行主循环。"""
+from collections import Counter
+
 from utils import logger
 from maa.context import Context
 from maa.custom_action import CustomAction
@@ -37,6 +39,15 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self.hold_priority_ordered = False
         self._active_pointer_state = None
         self._full_power_value = None
+        self._hud_snapshot = None
+        self._hud_required_metrics = None
+        self._battle_stamina_max = None
+        self._card_played_counts = Counter()
+        self.card_hud_rules = {}
+        self._sequence_conditions = {}
+        self._card_id_to_key = {}
+        self._drink_hud_rules = []
+        self._drink_hud_attempted = set()
         self._pending_card_hand = None
         self._pending_card_hand_count = 0
         self._pending_card_hand_started_at = None
@@ -119,6 +130,11 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
             self._extra_turn_transition = False
             self._extra_rollover_seen = None
             self._extra_rollover_reserve = None
+            self._hud_snapshot = None
+            self._hud_required_metrics = None
+            self._battle_stamina_max = None
+            self._drink_hud_attempted = set()
+            self._card_played_counts = Counter()
 
     def _run_battle(self, context: Context, argv: CustomAction.RunArg) -> bool:
         self._hif_debug_enabled = self._load_hif_debug(context)
@@ -152,6 +168,13 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self._last_battle_transition_tap = 0.0
         self._active_pointer_state = None
         self._full_power_value = None
+        self._hud_snapshot = None
+        self._battle_stamina_max = None
+        self._drink_hud_attempted = set()
+        self._card_played_counts = Counter()
+        self._hud_required_metrics = self._required_hud_metrics()
+        if self._hud_required_metrics:
+            logger.info(f"HIF HUD惰性观测: 本场按需采样指标={sorted(self._hud_required_metrics)}")
         self._hold_source = None
         self._move_drink_source = None
         self._reset_card_hand_stability()
@@ -350,13 +373,24 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 self._reset_card_hand_stability()
                 continue
 
+            pointer_checked = self.profession in ("全力", "強気")
+            full_power_checked = self.profession == "全力"
             self._active_pointer_state = (
                 self._read_active_pointer_state(context, image)
-                if self.profession in ("全力", "強気")
+                if pointer_checked
                 else None
             )
-            if self.profession == "全力":
+            if full_power_checked:
                 self._full_power_value = self._read_full_power_value(context, image)
+            self._hud_snapshot = self._sample_hud_snapshot(
+                context,
+                image,
+                pointer_checked=pointer_checked,
+                full_power_checked=full_power_checked,
+            )
+            if self._paired_card is None and self._process_hud_drink_rules(context, self._hud_snapshot):
+                self._reset_hif_recognition()
+                continue
             decision = self._decide(context, identified)
             if decision['type'] == 'play' and self._prepare_sequence_before(context, decision):
                 self._reset_hif_recognition()
@@ -373,6 +407,9 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 if not played:
                     self._hold_source = before_play
                     continue
+                played_key = decision.get("key")
+                if played_key:
+                    self._card_played_counts[played_key] += 1
                 self._paired_card = None
                 self._paired_deadline = None
                 self._schedule_sequence_after(decision)

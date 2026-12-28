@@ -6,12 +6,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
-from test_hif_behavior import PRODUCE, ROOT, hif_patch
+from test_hif_behavior import PRODUCE, ROOT, default_v1_cards_config, hif_patch
 
 
 class TurnRangeTest(unittest.TestCase):
     def test_each_profession_loads_its_own_rule_and_selects_by_inclusive_interval(self):
-        config = json.loads((ROOT / 'extensions/hif/defaults/cards_priority.json').read_text(encoding='utf-8'))
+        config = default_v1_cards_config()
         professions = ('好调', '集中', '好印象', '元気', '全力', '強気')
         config['conditional_priority_profiles'] = {p: {'脚光+': {
             'priority': i, 'remaining_turns_gte': 3, 'remaining_turns_lte': 6, 'mode': 'any'

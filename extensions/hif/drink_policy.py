@@ -179,3 +179,88 @@ def rank_keep_drinks(
         return (tier, sub, entry.get("group") != "held", i)
 
     return set(sorted(range(len(entries)), key=sort_key)[:capacity])
+
+
+@lru_cache(maxsize=8)
+def _load_catalog_by_id_cached(path_str: str) -> dict[int, dict]:
+    try:
+        with open(path_str, encoding="utf-8") as file:
+            drinks = json.load(file).get("drinks", [])
+    except (OSError, ValueError, TypeError):
+        return {}
+    by_id: dict[int, dict] = {}
+    for item in drinks:
+        if isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0:
+            by_id[item["id"]] = item
+    return by_id
+
+
+def load_drink_catalog_by_id(catalog_path=None) -> dict[int, dict]:
+    """按整数 drink_id 索引本地 28 瓶饮料目录（Schema v2 主键访问）。"""
+    path = Path(catalog_path).resolve() if catalog_path is not None else (_EXT_DIR / "catalog" / "hif_drink_catalog.json").resolve()
+    return dict(_load_catalog_by_id_cached(str(path)))
+
+
+def score_drink_id(drink_id: int, profession: str = "", *, catalog_by_id=None) -> tuple[int, int, int]:
+    """按整数 drink_id 计算 (效果分, 稀有度分, 计划匹配分)；未收录返回 (0, 0, 0)。"""
+    if type(drink_id) is not int:
+        return (0, 0, 0)
+    by_id = load_drink_catalog_by_id() if catalog_by_id is None else catalog_by_id
+    item = by_id.get(drink_id)
+    if not item or not item.get("name"):
+        return (0, 0, 0)
+    return score_drink(str(item["name"]), profession, catalog=list(by_id.values()))
+
+
+def choose_fallback_drink_id(
+    candidate_ids: Iterable[int],
+    profession: str = "",
+    *,
+    disabled_ids: Iterable[int] = (),
+    catalog_by_id=None,
+) -> Optional[int]:
+    """按整数 drink_id 在候选中按流派效果评分择优；严禁选入 disabled_ids。"""
+    disabled = {did for did in disabled_ids if type(did) is int}
+    by_id = load_drink_catalog_by_id() if catalog_by_id is None else catalog_by_id
+    best_index: Optional[int] = None
+    best_key = None
+    for index, did in enumerate(candidate_ids):
+        if type(did) is not int or did in disabled or did not in by_id:
+            continue
+        score = score_drink_id(did, profession, catalog_by_id=by_id)
+        rank = (score[0], score[1], score[2], -index)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_index = index
+    return best_index
+
+
+def rank_keep_drinks_v2(
+    entries: list[dict],
+    capacity: int,
+    keep_drink_ids: Iterable[int],
+    disabled_drink_ids: Iterable[int] = (),
+    profession: str = "",
+    *,
+    catalog_by_id=None,
+) -> set[int]:
+    """Schema v2 满栏保留集选择：以整数 drink_id 解析名称后复用 rank_keep_drinks 分层逻辑。"""
+    by_id = load_drink_catalog_by_id() if catalog_by_id is None else catalog_by_id
+    priority_names = [str(by_id[did]["name"]) for did in keep_drink_ids if did in by_id and by_id[did].get("name")]
+    disabled_names = [str(by_id[did]["name"]) for did in disabled_drink_ids if did in by_id and by_id[did].get("name")]
+    normalized_entries = []
+    for entry in entries:
+        if entry.get("name"):
+            normalized_entries.append(entry)
+        else:
+            did = entry.get("drink_id")
+            name = str(by_id[did]["name"]) if type(did) is int and did in by_id and by_id[did].get("name") else ""
+            normalized_entries.append({**entry, "name": name})
+    return rank_keep_drinks(
+        normalized_entries,
+        capacity,
+        priority_names,
+        disabled_names,
+        profession=profession,
+        catalog=list(by_id.values()),
+    )

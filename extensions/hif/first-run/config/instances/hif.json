@@ -38,87 +38,15 @@
           "index": 1
         },
         {
+          "name": "HIF.选拔回忆",
+          "index": 0
+        },
+        {
           "name": "HIF.角色职业",
           "index": 1
         },
         {
           "name": "HIF.HIF战斗出牌优先级配置",
-          "index": 0
-        },
-        {
-          "name": "HIF.HIF优先获取卡配置",
-          "index": 0
-        },
-        {
-          "name": "HIF.HIF授业优先换出卡配置",
-          "index": 0
-        },
-        {
-          "name": "HIF.HIF饮料配置",
-          "index": 0
-        },
-        {
-          "name": "HIF.HIF自定义卡配置",
-          "index": 0
-        },
-        {
-          "name": "HIF.老师活动",
-          "index": 1
-        },
-        {
-          "name": "HIF.第1次授业属性",
-          "index": 0
-        },
-        {
-          "name": "HIF.第1次授业卡类别",
-          "index": 0
-        },
-        {
-          "name": "HIF.第2次授业属性",
-          "index": 0
-        },
-        {
-          "name": "HIF.第2次授业卡类别",
-          "index": 0
-        },
-        {
-          "name": "HIF.SP第一优先级",
-          "index": 0
-        },
-        {
-          "name": "HIF.SP第二优先级",
-          "index": 1
-        },
-        {
-          "name": "HIF.第3天行动",
-          "index": 0
-        },
-        {
-          "name": "HIF.第6天行动",
-          "index": 0
-        },
-        {
-          "name": "HIF.第二次授业：优先换出首次换入卡",
-          "index": 0
-        },
-        {
-          "name": "HIF.第二次授业：相谈删除本次换入卡",
-          "index": 1
-        },
-        {
-          "name": "HIF.相谈购买饮料",
-          "index": 1
-        },
-        {
-          "name": "HIF.自定义卡后购买饮料",
-          "index": 0
-        },
-        {
-          "name": "HIF.HIF中场休息回血",
-          "index": 1
-        },
-        {
-          "name": "HIF.HIF技能卡定制",
           "index": 0
         },
         {
@@ -141,12 +69,12 @@
           }
         },
         {
-          "name": "HIF.HIF Debug",
-          "index": 1
+          "name": "HIF.本战2败退处理",
+          "index": 0
         },
         {
-          "name": "HIF.所持上限页按优先级保留",
-          "index": 0
+          "name": "HIF.HIF Debug",
+          "index": 1
         }
       ],
       "pipeline_override": {
@@ -180,6 +108,7 @@
             "[JumpBack]ProduceHIF__ProduceNetworkRetry",
             "ProduceHIF__DateRecover",
             "ProduceHIF__ProduceLackAP",
+            "ProduceHIF__RecallSwapPause",
             "ProduceHIF__ProduceChooseIdolNext"
           ]
         },

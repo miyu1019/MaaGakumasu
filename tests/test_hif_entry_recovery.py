@@ -126,6 +126,7 @@ class EntryRecoveryAndRecoTest(unittest.TestCase):
         self.assertEqual(cleared, ["ProduceHIF__ProduceLastPage", "ProduceHIF__ProduceNextPage"])
         obs_cls._cleared_task_id = None
         PRODUCE._hif_recovery.reset(None)
+        MODULES["entry_recovery"].reset_history_session(reset_recall=True)
 
     def test_show_end_has_no_click_1_side_effect(self):
         cls = _load_reco_class("ProduceHIF__ProduceShowEnd")
@@ -193,6 +194,28 @@ class EntryRecoveryAndRecoTest(unittest.TestCase):
     def test_dead_choose_options_auto_is_removed(self):
         self.assertFalse(hasattr(MODULES["schedule"], "ProduceHIF__ProduceChooseOptionsAuto"))
         self.assertFalse(hasattr(PRODUCE, "ProduceHIF__ProduceChooseOptionsAuto"))
+
+    def test_loop_reset_initializes_fresh_run_session_without_disk_writes(self):
+        entry_mod = MODULES["entry_recovery"]
+        entry_mod.reset_history_session(reset_recall=True)
+        try:
+            ctx = NS(
+                tasker=NS(stopping=False),
+                clear_hit_count=lambda _n: None,
+                get_node_data=lambda n: {"max_hit": 3} if n == "ProduceHIF__ProduceHIFProfessionFlag" else {},
+            )
+            argv1 = NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=910))
+            self.assertTrue(entry_mod.ProduceHIF__ProduceLoopResetAuto().run(ctx, argv1))
+            first = entry_mod.get_active_run()
+            self.assertIsNotNone(first)
+            self.assertEqual(first.profession, "好印象")
+            self.assertEqual(first.task_id, 910)
+
+            self.assertTrue(entry_mod.ProduceHIF__ProduceLoopResetAuto().run(ctx, argv1))
+            second = entry_mod.get_active_run()
+            self.assertIsNot(first, second)
+        finally:
+            entry_mod.reset_history_session(reset_recall=True)
 
 
 if __name__ == "__main__":

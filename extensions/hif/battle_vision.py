@@ -43,8 +43,10 @@ def _has_cv2_resize() -> bool:
 
 
 def _is_bgr_image(image) -> bool:
+    ndarray = getattr(np, "ndarray", None)
     return (
-        isinstance(image, np.ndarray)
+        ndarray is not None
+        and isinstance(image, ndarray)
         and image.ndim == 3
         and image.shape[0] > 0
         and image.shape[1] > 0

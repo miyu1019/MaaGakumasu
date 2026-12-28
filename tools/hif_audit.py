@@ -9,23 +9,36 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from hif_app import read, write  # noqa: E402
 from hif_update import AUTOBUILD_PACKAGE, AUTOBUILD_TAG, LAYOUT_VERSION  # noqa: E402
+from extensions.hif import strategy_v2  # noqa: E402
+
+LEGACY_DEFAULT_FILES = ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json')
 
 
-def verify_defaults(priority, drinks, custom):
-    for field in ('priority_profiles', 'preferred_acquisition_profiles', 'swap_out_priority_profiles',
-                  'recognition_profiles', 'use_condition_profiles', 'unknown_priority_profiles',
-                  'play_sequence_profiles', 'no_extra_turn_profiles'):
-        for profession, value in priority[field].items():
-            assert profession == '集中' or not value, (field, profession)
-    assert priority['conditional_priority_profiles'] == {'全力': {}}
-    for profession, entries in drinks['profiles'].items():
-        assert profession == '集中' or not entries
-    assert not custom.get('cards')
-    for profession, entries in custom.get('profiles', {}).items():
-        assert profession == '集中' or not entries
+def verify_defaults(defaults_dir):
+    defaults_dir = Path(defaults_dir)
+    json_files = sorted(p.name for p in defaults_dir.glob('*.json'))
+    assert json_files == ['strategy_v2.json'], f'Unexpected files in defaults/: {json_files}'
+    data = read(defaults_dir / 'strategy_v2.json')
+    errors = strategy_v2.validate_strategy_v2(data)
+    assert not errors, f'Invalid defaults/strategy_v2.json: {errors}'
+    professions = data['professions']
+    assert professions['集中']['battle']['priority_card_ids'], '集中 battle priority_card_ids must not be empty'
+    assert professions['集中']['drinks']['preferred_drink_ids'], '集中 drinks preferred_drink_ids must not be empty'
+    for profession, cfg in professions.items():
+        if profession == '集中':
+            continue
+        for section, fields in (
+            ('battle', ('priority_card_ids', 'card_rules', 'play_sequences', 'no_extra_turn_card_ids', 'hold_priority_card_ids')),
+            ('acquisition', ('preferred_card_ids', 'swap_out_card_ids', 'swap_out_options', 'customizations')),
+            ('drinks', ('preferred_drink_ids', 'keep_drink_ids', 'shop_buy_drink_ids', 'disabled_drink_ids', 'battle_rules')),
+        ):
+            for field in fields:
+                assert not cfg[section][field], (profession, section, field)
 
 
 def audit_single_layer_source(root=ROOT):
@@ -42,6 +55,9 @@ def audit_single_layer_source(root=ROOT):
         assert not (root / 'extensions/hif' / forbidden).exists(), 'legacy dual-layer path exists: ' + forbidden
     assert (root / 'assets/interface.json').is_file(), 'missing assets/interface.json'
     assert (root / 'assets/tasks/produce_hif.json').is_file(), 'missing assets/tasks/produce_hif.json'
+    assert (root / 'extensions/hif/defaults/strategy_v2.json').is_file(), 'missing defaults/strategy_v2.json'
+    for legacy in LEGACY_DEFAULT_FILES:
+        assert not (root / 'extensions/hif/defaults' / legacy).exists(), 'legacy v1 default exists: ' + legacy
 
 
 def audit_zip(package, root=ROOT):
@@ -141,8 +157,7 @@ def main():
     assert len(instance['TaskItems']) == 1 and instance['TaskItems'][0]['entry'] == 'ProduceHIF'
     assert instance['CurrentTasks'] == ['HIF培育<|||>ProduceHIF']
     assert not any('Position' in key or 'Instance.' in key for key in read(first_run / 'config/config.json'))
-    verify_defaults(*(read(defaults / name) for name in
-                      ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json')))
+    verify_defaults(defaults)
     audit_single_layer_source(ROOT)
     result = {'source_files': len(names), 'source_clean': True, 'public_defaults_concentration_only': True,
               'single_layer_layout': True, 'layout_version': LAYOUT_VERSION, 'remote_uploaded': False}
