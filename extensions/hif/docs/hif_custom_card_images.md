@@ -4,6 +4,6 @@
 
 ## 目录约定
 
-- 共享卡图：`extensions/hif/resource/base/image/hif/hif_card_icons/<id>.webp`，技能卡定制、卡库、出牌优先级面板共用，来源与 SHA-256 记录在 `extensions/hif/catalog/hif_card_icon_sources.json`，由 `tests/test_hif_card_catalogs.py` 校验。更新卡图按 [新卡更新流程](hif_new_card_update.md) 的「选择共享缩略图」进行。
+- 共享卡图：`assets/resource/base/image/hif/hif_card_icons/<id>.webp`，技能卡定制、卡库、出牌优先级面板共用，来源与 SHA-256 记录在 `extensions/hif/catalog/hif_card_icon_sources.json`，由 `tests/test_hif_card_catalogs.py` 校验。更新卡图按 [新卡更新流程](hif_new_card_update.md) 的「选择共享缩略图」进行。
 
-最早 14 张卡留下的旧卡面模板目录（`cards_customize.json`、`custom_card_images.json`）已移除；手牌出牌与技能卡定制均已改用卡名 OCR 与共享缩略图识别，不再新增或使用 `extensions/hif/resource/base/image/hif/cards/` 下的卡牌识别模板。
+最早 14 张卡留下的旧卡面模板目录（`cards_customize.json`、`custom_card_images.json`）与旧 `hif/cards/` 手牌模板均已移除；手牌出牌与技能卡定制均已改用卡名 OCR 与共享缩略图识别，不再新增或使用手牌图片识别模板。

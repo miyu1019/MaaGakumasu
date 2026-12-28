@@ -59,8 +59,175 @@ class BattleDrinkMixin:
     DRINK_SLOT_TOLERANCE = 8
     DRINK_EMPTY_CUP_DX = 19                 # 空杯模板 drink_empty_slot.png 相对槽框左边缘的偏移
     DRINK_SLOT_WEAK_SCORE = 0.6             # 圆环分低于此值又无命中视为空槽；0.6~0.8 且无空杯为不确定
+    DRINK_SLOT_WEAK_BODY_SCORE = 0.65       # weak 槽瓶身直查升格为 drink 的最低相似度门槛
     DRINK_SLOT_MIN_FRAMES = 3
     DRINK_SLOT_MAX_FRAMES = 10
+    AOJIRU_NAME = "初星スペシャル青汁"
+    AOJIRU_OCR_SIZE = 126
+    AOJIRU_OCR_ROI = [38, 43, 49, 47]
+    AOJIRU_OCR_MIN_SCORE = 0.9
+
+    def _drink_vision_module(self):
+        """懒加载 drink_vision（支持单测注入或独立工作副本未合并时平滑降级）。"""
+        override = self.__dict__.get("_drink_vision")
+        if override is not None:
+            return override
+        try:
+            from extensions.hif import drink_vision
+            return drink_vision
+        except ImportError:
+            return None
+
+    def _drink_vision_usable(self) -> bool:
+        return (
+            cv2 is not None
+            and callable(getattr(cv2, "resize", None))
+            and self._drink_vision_module() is not None
+        )
+
+    @staticmethod
+    def _drink_icon_root() -> Optional[str]:
+        resource_root = getattr(common, "hif_resource_root", None)
+        candidates = []
+        if callable(resource_root):
+            candidates.append(os.path.join(str(resource_root()), "image", "hif", "hif_drink_icons"))
+        candidates.extend([
+            os.path.join(common.BASE_DIR, "resource", "base", "image", "hif", "hif_drink_icons"),
+            os.path.join(common.EXT_DIR, "resource", "base", "image", "hif", "hif_drink_icons"),
+            os.path.join(common.BASE_DIR, "assets", "resource", "base", "image", "hif", "hif_drink_icons"),
+        ])
+        for path in candidates:
+            if os.path.isdir(path):
+                return path
+        return None
+
+    def _get_drink_vision_templates(self):
+        cache = self.__dict__.get("_drink_vision_templates")
+        if cache is not None:
+            return cache
+        dv = self._drink_vision_module()
+        if dv is None or not callable(getattr(dv, "load_drink_templates", None)):
+            return None
+        try:
+            templates = dv.load_drink_templates()
+            if not templates:
+                root = self._drink_icon_root()
+                if root is not None:
+                    templates = dv.load_drink_templates(root)
+            if templates:
+                self._drink_vision_templates = templates
+            return templates or None
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战饮料: 饮料图标模板加载失败，降级详情OCR: {exc!r}")
+            return None
+
+    def _read_juice_label(self, context: Context, crop) -> Optional[str]:
+        """深色青汁罐身与图库图不同：将已定位饮料格缩至 126×126，仅在罐身局部核对「青汁」OCR。"""
+        if (context is None or not callable(getattr(context, "run_recognition", None))
+                or cv2 is None or not callable(getattr(cv2, "resize", None))):
+            return None
+        bv = self._battle_vision()
+        if not bv._is_bgr_image(crop):
+            return None
+        try:
+            interpolation = getattr(cv2, "INTER_CUBIC", getattr(cv2, "INTER_LINEAR", 1))
+            tile = cv2.resize(crop, (self.AOJIRU_OCR_SIZE, self.AOJIRU_OCR_SIZE), interpolation=interpolation)
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore", tile,
+                pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
+                    "recognition": "OCR", "roi": self.AOJIRU_OCR_ROI, "expected": "青汁",
+                }},
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战饮料: 青汁罐身OCR异常 {exc!r}")
+            return None
+        results = reco.filtered_results if reco and reco.hit and reco.filtered_results else []
+        matched = any(
+            (getattr(r, "text", None) or "").strip() == "青汁"
+            and (getattr(r, "score", 1.0) if getattr(r, "score", None) is not None else 1.0) >= self.AOJIRU_OCR_MIN_SCORE
+            for r in results
+        )
+        if not matched:
+            return None
+        if self._drink_catalog_by_key:
+            candidates = sorted({name for name in self._drink_catalog_by_key.values() if "青汁" in name})
+            if candidates != [self.AOJIRU_NAME]:
+                return None
+        return self.AOJIRU_NAME
+
+    def _confirm_weak_drink_slot(self, context: Context, image, slot_x: int) -> bool:
+        """浅色圆环处于 weak 区间且无空杯时，用槽内瓶身直查补强，确认有瓶才升为 drink。"""
+        if not self._drink_vision_usable():
+            return False
+        crop = self._battle_vision().battle_slot_crop(image, slot_x, self.DRINK_SLOT_BOX_Y, self.DRINK_SLOT_SIZE, inset=3)
+        if crop is None:
+            return False
+        dv = self._drink_vision_module()
+        if dv is None or not callable(getattr(dv, "classify_battle_slot_drink", None)):
+            return False
+        try:
+            result = dv.classify_battle_slot_drink(
+                crop, target_names=set(), templates=self._get_drink_vision_templates(),
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战饮料: weak槽瓶身直查异常 {exc!r}")
+            return False
+        if not isinstance(result, dict):
+            return False
+        if result.get("matched_name") and (
+            result.get("can_skip") or float(result.get("score") or 0.0) >= self.DRINK_SLOT_WEAK_BODY_SCORE
+        ):
+            return True
+        if result.get("is_aojiru_candidate") and self._read_juice_label(context, crop):
+            return True
+        return False
+
+    def _prescreen_battle_drink_slot(self, context: Context, image, box: list, wanted: set[str]) -> Optional[dict]:
+        """零点击视觉预筛单槽饮料：仅在非目标高置信且全部目标均低分差时允许跳过详情。"""
+        if not self._drink_vision_usable() or image is None:
+            return None
+        crop = self._battle_vision().battle_slot_crop(image, box[0], box[1], box[2], inset=3)
+        if crop is None:
+            return None
+        dv = self._drink_vision_module()
+        if dv is None or not callable(getattr(dv, "classify_battle_slot_drink", None)):
+            return None
+        try:
+            result = dv.classify_battle_slot_drink(
+                crop, target_names=set(wanted), templates=self._get_drink_vision_templates(),
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战饮料: 槽位视觉预筛异常，回退详情OCR: {exc!r}")
+            return None
+        if not isinstance(result, dict):
+            return None
+        verdict = dict(result)
+        if verdict.get("is_aojiru_candidate") and not verdict.get("can_skip"):
+            juice = self._read_juice_label(context, crop)
+            if juice:
+                verdict["matched_name"] = juice
+                verdict["reason"] = "aojiru_label_ocr"
+                verdict["can_skip"] = juice not in wanted
+        if verdict.get("matched_name") in wanted:
+            verdict["can_skip"] = False
+        return verdict
+
+    def _drink_prescreen_image(self, context: Context):
+        """优先复用 _battle_drink_boxes 刚截的 BGR 图；非 ndarray 时按需补截一帧。"""
+        bv = self._battle_vision()
+        last = self.__dict__.get("_last_drink_bar_image")
+        if bv._is_bgr_image(last):
+            return last
+        if not self._drink_vision_usable():
+            return None
+        controller = getattr(getattr(context, "tasker", None), "controller", None)
+        if controller is None or not callable(getattr(controller, "post_screencap", None)):
+            return None
+        try:
+            image = controller.post_screencap().wait().get()
+            return image if bv._is_bgr_image(image) else None
+        except Exception:  # pylint: disable=broad-except
+            return None
 
     def _sequence_play_plan(self, decision: dict) -> Optional[dict]:
         """这次出牌对应的编排用饮：衔接打出的后续卡用该候选位置的饮料，其余用这张卡自己的编排。"""
@@ -366,7 +533,8 @@ class BattleDrinkMixin:
             except Exception as exc:  # pylint: disable=broad-except
                 logger.warning(f"HIF本战饮料: 详情读名异常 {exc!r}")
             if attempt == 0:
-                time.sleep(0.2)
+                if not self._wait_running(context, 0.2):
+                    return None, raw
         return None, raw
 
     def _drink_slot_states(self, context: Context, image) -> list[str]:
@@ -384,6 +552,8 @@ class BattleDrinkMixin:
                 states.append('cup')
             elif score < self.DRINK_SLOT_WEAK_SCORE:
                 states.append('low')
+            elif self._confirm_weak_drink_slot(context, image, x):
+                states.append('drink')
             else:
                 states.append('weak')
         return states
@@ -406,14 +576,20 @@ class BattleDrinkMixin:
 
     def _battle_drink_boxes(self, context: Context, image=None) -> Optional[list]:
         """指定 image 时只读单帧；否则按物理槽汇总多帧。证据不足返回 None，调用方不得据此计数或点击。"""
+        self._last_drink_bar_image = None
+        bv = self._battle_vision()
         try:
             if image is not None:
+                if bv._is_bgr_image(image):
+                    self._last_drink_bar_image = image
                 return self._drink_slot_boxes([self._merge_slot_evidence({s}) for s in self._drink_slot_states(context, image)])
             seen = [set() for _ in self.DRINK_SLOT_XS]
             for frame in range(self.DRINK_SLOT_MAX_FRAMES):
                 if context.tasker.stopping:
                     return None
                 image = context.tasker.controller.post_screencap().wait().get()
+                if bv._is_bgr_image(image):
+                    self._last_drink_bar_image = image
                 for slot, state in zip(seen, self._drink_slot_states(context, image)):
                     slot.add(state)
                 states = [self._merge_slot_evidence(s) for s in seen]
@@ -421,7 +597,8 @@ class BattleDrinkMixin:
                     boxes = self._drink_slot_boxes(states)
                     if boxes is not None:
                         return boxes
-                time.sleep(self.DRINK_LIST_STABLE_POLL_INTERVAL)
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return None
             logger.warning(f"HIF本战饮料: 饮料栏四槽证据不足 {[sorted(s) for s in seen]}，不据此计数")
             return None
         except Exception as exc:  # pylint: disable=broad-except
@@ -443,13 +620,16 @@ class BattleDrinkMixin:
                   and not self._battle_drink_limit_reached(name)}
         if self._drinks_unavailable or not wanted:
             return False
-        time.sleep(self.DRINK_ACTION_PRE_DELAY)
+        if not self._wait_running(context, self.DRINK_ACTION_PRE_DELAY):
+            return False
         if not self._wait_for_drink_list_stable(context):
             return False
         used = False
         used_count = 0
         rescans = 0
         skipped_boxes = []
+        # 绝对安全红线：凡本轮存在经视觉预筛跳过的槽位，严禁写入 _drink_absent_names。
+        any_visual_skipped = False
         for _ in range(max_uses + self.DRINK_DETAIL_RESCAN_ATTEMPTS):
             if used_count >= max_uses:
                 return used
@@ -462,6 +642,7 @@ class BattleDrinkMixin:
                 # 瓶数不明时既不能选瓶也无法核对用后少一瓶，本轮不用饮料。
                 logger.warning(f"{label}: 饮料栏复读后仍有不确定槽位，本轮不用饮料")
                 return used
+            bar_image = self._drink_prescreen_image(context)
             before_count = len(boxes)
             # 只复用本批次已读名并关闭详情的连续前缀；补位后仍核对其位置。
             if self._drink_list_signature(boxes[:len(skipped_boxes)]) != self._drink_list_signature(skipped_boxes):
@@ -474,6 +655,19 @@ class BattleDrinkMixin:
                 box = boxes[index]
                 if context.tasker.stopping:
                     return used
+                prescreen = self._prescreen_battle_drink_slot(context, bar_image, box, wanted)
+                if prescreen and prescreen.get("can_skip"):
+                    any_visual_skipped = True
+                    skipped_name = prescreen.get("matched_name") or "非目标"
+                    logger.info(
+                        f"{label}: 第{index + 1}瓶 视觉预筛=[{skipped_name}]"
+                        f"(score={float(prescreen.get('score') or 0.0):.2f}, "
+                        f"margin={float(prescreen.get('margin') or 0.0):.2f}, "
+                        f"reason={prescreen.get('reason', '')}) → 跳过详情"
+                    )
+                    if prescreen.get("matched_name") and index == len(skipped_boxes):
+                        skipped_boxes.append(list(box))
+                    continue
                 pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
                 if not self._open_drink_detail(context, pos, f"{label}第{index + 1}瓶"):
                     skipped_boxes = []
@@ -547,7 +741,7 @@ class BattleDrinkMixin:
                     skipped_boxes = []
                     continue
                 missing = {name for name in wanted if not self._battle_drink_limit_reached(name)}
-                if remember_absent and missing and not open_failed and not uncertain:
+                if remember_absent and missing and not open_failed and not uncertain and not any_visual_skipped:
                     self._drink_absent_names |= missing
                     logger.info(f"{label}: 饮料栏已确认没有「{'、'.join(sorted(missing))}」，本场不再为它扫描")
                 return used
@@ -581,7 +775,10 @@ class BattleDrinkMixin:
                     if handled_move:
                         logger.info("HIF本战饮料: 已返回战斗页，继续当前用饮批次")
                     return True
-            time.sleep(self.DRINK_LIST_STABLE_POLL_INTERVAL)
+            if not self._wait_running(
+                context, self.DRINK_LIST_STABLE_POLL_INTERVAL, step=self.DRINK_LIST_STABLE_POLL_INTERVAL,
+            ):
+                return False
         return False
 
     def _due_battle_drink_names(self, turn: Optional[int], first_turn: bool = False) -> list[str]:
@@ -671,12 +868,14 @@ class BattleDrinkMixin:
             if matches:
                 stable += 1
                 if stable >= required:
-                    if should_be_open:
-                        time.sleep(self.DRINK_DETAIL_SETTLE_DELAY)
+                    if should_be_open and not self._wait_running(context, self.DRINK_DETAIL_SETTLE_DELAY):
+                        return False
                     return True
             else:
                 stable = 0
-            time.sleep(max(.25, self.DRINK_DETAIL_POLL_INTERVAL) if confirmation_count else self.DRINK_DETAIL_POLL_INTERVAL)
+            interval = max(.25, self.DRINK_DETAIL_POLL_INTERVAL) if confirmation_count else self.DRINK_DETAIL_POLL_INTERVAL
+            if not self._wait_running(context, interval):
+                return False
         return False
 
     def _drink_list_signature(self, boxes) -> tuple:
@@ -708,13 +907,15 @@ class BattleDrinkMixin:
                 logger.warning(f"HIF本战饮料: 饮料栏识别异常 {e!r}")
                 stable = 0
                 previous = None
-                time.sleep(self.DRINK_LIST_STABLE_POLL_INTERVAL)
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return False
                 continue
 
             if expected_count is not None and len(boxes) != expected_count:
                 previous = None
                 stable = 0
-                time.sleep(self.DRINK_LIST_STABLE_POLL_INTERVAL)
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return False
                 continue
             signature = self._drink_list_signature(boxes)
             if signature == previous:
@@ -726,7 +927,8 @@ class BattleDrinkMixin:
             else:
                 previous = signature
                 stable = 1
-            time.sleep(self.DRINK_LIST_STABLE_POLL_INTERVAL)
+            if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                return False
 
         waited = f"降至{expected_count}瓶并" if expected_count is not None else ""
         logger.warning(
@@ -738,7 +940,8 @@ class BattleDrinkMixin:
     def _open_drink_detail(self, context: Context, pos, label: str) -> bool:
         """点同一饮料并等详情稳定；失败时有限重试，调用方再决定是否重扫。"""
         for attempt in range(1, self.DRINK_DETAIL_OPEN_ATTEMPTS + 1):
-            context.tasker.controller.post_click(pos[0], pos[1]).wait()
+            if not self._click_running(context, pos[0], pos[1]):
+                return False
             if self._wait_for_drink_detail(
                 context, should_be_open=True, timeout=self.DRINK_DETAIL_OPEN_TIMEOUT
             ):
@@ -768,8 +971,7 @@ class BattleDrinkMixin:
                 f"使用已有兼容坐标 @ ({x}, {y})"
             )
         self._drink_detail_last_click = (x, y)
-        context.tasker.controller.post_click(x, y).wait()
-        return True
+        return self._click_running(context, x, y)
 
     def _drink_detail_click_note(self) -> str:
         point = self.__dict__.pop("_drink_detail_last_click", None)

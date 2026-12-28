@@ -6,7 +6,7 @@ from pathlib import Path
 
 from hif_app import read, write
 from hif_build import ROOT, frontend_fingerprint
-from hif_update import AUTOBUILD_PACKAGE, AUTOBUILD_TAG, prepare_update, verify_manifest, version
+from hif_update import AUTOBUILD_PACKAGE, AUTOBUILD_TAG, LAYOUT_VERSION, prepare_update, verify_manifest, version
 
 
 def check_release(installed, incoming, allow_upgrade=False, allow_release_change=False):
@@ -24,8 +24,12 @@ def check_release(installed, incoming, allow_upgrade=False, allow_release_change
 
 def prepare_sync(built, root, package=None, *, allow_upgrade=False, allow_release_change=False, notes=None):
     incoming = read(built / 'hif-release.json')
+    if incoming.get('layout_version') != LAYOUT_VERSION:
+        raise ValueError(f'仅支持单层布局（layout_version={LAYOUT_VERSION}）的本地同步。')
     check_release(read(root / 'hif-release.json'), incoming, allow_upgrade, allow_release_change)
     info = read(built / 'hif-build-info.json')
+    if info.get('layout_version') != LAYOUT_VERSION:
+        raise ValueError(f'本次构建的布局版本不符（layout_version={info.get("layout_version")}）。')
     if info.get('frontend_source_sha256') != frontend_fingerprint():
         raise ValueError('本次构建的前台源码指纹与仓库不一致。')
     manifest = verify_manifest(built, incoming['version'])
@@ -45,6 +49,11 @@ def prepare_sync(built, root, package=None, *, allow_upgrade=False, allow_releas
     layout = root / 'resource/mfa_layout.json'
     if layout.is_file():
         personal['resource/mfa_layout.json'] = hashlib.sha256(layout.read_bytes()).hexdigest()
+    data_dir = root / 'data'
+    if data_dir.is_dir():
+        for path in data_dir.rglob('*'):
+            if path.is_file():
+                personal[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     result = prepare_update(root, package, expected_version=incoming['version'], reinstall=True,
                             expected_manifest=manifest, release_notes=notes)
     if result.get('state') != 'prepared':

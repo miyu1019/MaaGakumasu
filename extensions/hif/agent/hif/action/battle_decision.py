@@ -524,33 +524,39 @@ class BattleDecisionMixin:
         return False
 
     @staticmethod
-    def _get_card_info(results: list):
+    def _get_card_info(results: list, *, y_min: int = 840, y_max: int = 1000):
         """
-        从识别结果中获取卡牌信息
+        从手牌 Y 轴有效范围内的识别结果中获取卡牌信息，忽略越界误检。
 
         Args:
             results (list): 识别结果列表
+            y_min (int): 手牌区域最小 Y 坐标
+            y_max (int): 手牌区域最大 Y 坐标
 
         Returns:
             suggestions (int): 建议牌数量
             useless (int): 无用牌数量
             cards (int): 可用牌数量
-            suggestions_box (list): 建议牌区域，格式为[x, y, w, h]（x、y为区域左上角的坐标）
-            best_box (list): 可用牌区域，格式为[x, y, w, h]（x、y为区域左上角的坐标）
+            suggestions_box (list): 最高分建议牌区域，格式为[x, y, w, h]
+            best_box (list): 最高分可用牌区域，格式为[x, y, w, h]
         """
         label_counts = Counter()
         suggestions_box = [0, 0, 1, 1]
         best_box = [0, 0, 1, 1]
-        best_score = 0
-        for result in results:
+        suggestions_score = -1.0
+        best_score = -1.0
+        for result in results or ():
+            box = getattr(result, "box", None)
+            if not box or len(box) < 4 or not (y_min <= box[1] <= y_max):
+                continue
             label_counts[result.label] += 1
-            if result.label == "suggestions":
-                suggestions_box = result.box
-            if result.label == "cards":
-                # 选出识别分数最高分的卡牌，避免错误
-                if result.score > best_score:
-                    best_score = result.score
-                    best_box = result.box
+            score = getattr(result, "score", 0.0) or 0.0
+            if result.label == "suggestions" and score > suggestions_score:
+                suggestions_score = score
+                suggestions_box = box
+            elif result.label == "cards" and score > best_score:
+                best_score = score
+                best_box = box
         suggestions = label_counts["suggestions"]
         useless = label_counts["useless"]
         cards = label_counts["cards"]

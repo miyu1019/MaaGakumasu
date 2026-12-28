@@ -1,16 +1,54 @@
 """Vision and selection rules for the HIF checkbox drink-cap page."""
-import cv2
-import numpy as np
 import time
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
+import numpy as np
+
+from extensions.hif import drink_policy, drink_vision
+
 VIEW = (53, 273, 667, 1067)
-INFO_GLYPH = cv2.imread(str(Path(__file__).parent / 'resource/base/image/hif/produce/hif_drink_info.png'), cv2.IMREAD_GRAYSCALE)
+_EXT_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _EXT_DIR.parent.parent
+
+
+def _resolve_resource_root() -> Path:
+    runtime = _REPO_ROOT / 'resource' / 'base'
+    if runtime.is_dir():
+        return runtime
+    single = _REPO_ROOT / 'assets' / 'resource' / 'base'
+    legacy = _EXT_DIR / 'resource' / 'base'
+    if (single / 'image' / 'hif').is_dir() or not legacy.is_dir():
+        return single
+    return legacy
+
+
+def _load_info_glyph():
+    path = _resolve_resource_root() / 'image' / 'hif' / 'produce' / 'hif_drink_info.png'
+    if not path.is_file() or cv2 is None or not hasattr(cv2, 'imread'):
+        return None
+    return cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+
+
+def _normalize_frame(image):
+    shape = getattr(image, 'shape', None)
+    if not isinstance(shape, tuple) or len(shape) != 3 or shape[0] <= 0 or shape[1] <= 0 or shape[2] != 3:
+        return image
+    height, width = int(shape[0]), int(shape[1])
+    if width == 720 and height == 1280:
+        return image
+    if abs(width / height - 720 / 1280) <= 0.005 and cv2 is not None and hasattr(cv2, 'resize'):
+        return cv2.resize(image, (720, 1280))
+    return image
+
+
+INFO_GLYPH = _load_info_glyph()
 
 
 def page_rows(image):
     """Read only complete rows; a white tick inside a gray box is unselected."""
+    image = _normalize_frame(image)
     x0, y0, x1, y1 = VIEW
     strip = image[y0:y1, 608:650].astype(np.int16)
     b, g, r = strip[..., 0], strip[..., 1], strip[..., 2]
@@ -62,6 +100,7 @@ def page_rows(image):
 
 
 def scrollbar(image):
+    image = _normalize_frame(image)
     strip = image[VIEW[1]:VIEW[3], 676:684].astype(np.int16)
     mask = ((strip.max(axis=2) - strip.min(axis=2) < 40)
             & (strip[..., 2] > 65) & (strip[..., 2] < 205))
@@ -74,8 +113,10 @@ def scrollbar(image):
 
 
 def view_stable(first, second):
-    if first is None:
+    if first is None or second is None:
         return False
+    first = _normalize_frame(first)
+    second = _normalize_frame(second)
     x0, y0, x1, y1 = VIEW
     a, b = first[y0:y1, x0:x1], second[y0:y1, x0:x1]
     return a.shape == b.shape and np.abs(a.astype(np.int16) - b.astype(np.int16)).mean() <= 2.5
@@ -83,6 +124,8 @@ def view_stable(first, second):
 
 def scroll_delta(first, second, direction):
     """Measure content displacement from overlapping edges, rejecting ambiguous matches."""
+    first = _normalize_frame(first)
+    second = _normalize_frame(second)
     _, y0, _, y1 = VIEW
     before = cv2.GaussianBlur(cv2.Canny(cv2.cvtColor(first[y0:y1, 58:605], cv2.COLOR_BGR2GRAY), 40, 110), (5, 5), 0)
     after = cv2.GaussianBlur(cv2.Canny(cv2.cvtColor(second[y0:y1, 58:605], cv2.COLOR_BGR2GRAY), 40, 110), (5, 5), 0)
@@ -117,15 +160,8 @@ def merge_rows(entries, rows, offset, headers):
     entries.sort(key=lambda e: e['position'])
 
 
-def keep_indices(entries, capacity, priority, disabled=()):
-    ranks = {name: i for i, name in enumerate(priority)}
-    disabled = set(disabled)
-    def key(i):
-        entry = entries[i]
-        name = entry['name']
-        rank = len(ranks) + 1 if name in disabled else ranks.get(name, len(ranks))
-        return rank, entry['group'] != 'held', i
-    return set(sorted(range(len(entries)), key=key)[:capacity])
+def keep_indices(entries, capacity, priority, disabled=(), profession=''):
+    return drink_policy.rank_keep_drinks(entries, capacity, priority, disabled=disabled, profession=profession)
 
 
 @lru_cache(maxsize=128)
@@ -161,7 +197,10 @@ def icon_name(icon, catalog, image_root):
     scores = icon_scores(icon, catalog, image_root)
     if len(scores) < 2:
         return None
-    (top, name), (second, _) = scores[0], scores[1]
+    (top, name), (second, second_name) = scores[0], scores[1]
+    # 5 组高相似瓶身必须拉开安全分差，否则回退至白色 i 详情页确认，不误判。
+    if drink_vision._in_collision_pair(name, second_name) and (top - second < 0.14 or second >= 0.75):
+        return None
     # 白色 i 角标会压住图标右上角：实测 20261101 初星スーパーソーダ 0.783、第二名 0.40。
     # 模板之间互相误配最高约 0.76，因此较低分数必须同时大幅领先第二名。
     if (top >= 0.82 and top - second >= 0.04) or (top >= 0.72 and top - second >= 0.20):
@@ -179,9 +218,9 @@ class KeepDrinkFlow:
     MAX_SWIPES = 12
     MAX_KEEP_ATTEMPTS = 6
 
-    def __init__(self, action, context, priority=None, disabled=()):
+    def __init__(self, action, context, priority=None, disabled=(), profession=''):
         self.action, self.context = action, context
-        self.priority, self.disabled = priority, disabled
+        self.priority, self.disabled, self.profession = priority, disabled, profession
         self.entries, self.offset, self.headers = [], 0, {}
         self.capacity = None
         self.step = (VIEW[3] - VIEW[1]) // 6
@@ -192,8 +231,17 @@ class KeepDrinkFlow:
         self.action._log_throttled(message, 'info', 'HIF饮料所持上限页: ' + message)
 
     def check_stop(self):
-        if getattr(self.context.tasker, 'stopping', False):
+        if getattr(getattr(self.context, 'tasker', None), 'stopping', False):
             raise KeepPageError('任务已停止，取消后续点击')
+
+    def _wait(self, seconds):
+        remaining = float(seconds)
+        while remaining > 0:
+            self.check_stop()
+            step = min(remaining, 0.2)
+            time.sleep(step)
+            remaining -= step
+        self.check_stop()
 
     def capture(self):
         self.check_stop()
@@ -209,7 +257,7 @@ class KeepDrinkFlow:
                 if not self.action._window_open(self.context, image):
                     raise KeepPageError('扫描期间已离开所持上限页')
                 return image
-            time.sleep(0.2)
+            self._wait(0.2)
         raise KeepPageError('列表未在8秒内稳定')
 
     def remaining(self, image):
@@ -312,7 +360,7 @@ class KeepDrinkFlow:
             if row is None:
                 # 勾选动画的过渡帧可能暂时没有完整框；不据此重复点击。
                 stable, previous = 0, None
-                time.sleep(.2)
+                self._wait(.2)
                 image = self.capture()
                 row = next((r for r in page_rows(image) if abs(r['y'] + self.offset - entry['position']) <= 12), None)
                 continue
@@ -326,9 +374,10 @@ class KeepDrinkFlow:
                     self.log(f'{entry["group"]}条目{entry["position"]}: 已确认勾选={selected}，剩余={expected_remaining}')
                     return
                 if row['selected'] != selected and key[1] == before and attempts < 2 and time.monotonic() - clicked >= 1:
+                    self.check_stop()
                     self.context.tasker.controller.post_click(position[0] + position[2] // 2, position[1] + position[3] // 2).wait()
                     attempts, clicked, stable = attempts + 1, time.monotonic(), 0
-            time.sleep(0.2)
+            self._wait(0.2)
             image = self.capture()
             row = next((r for r in page_rows(image) if abs(r['y'] + self.offset - entry['position']) <= 12), None)
         raise KeepPageError('勾选状态或选择数未确认，停止重复切换')
@@ -359,7 +408,7 @@ class KeepDrinkFlow:
                 if not entry['name']:
                     self.log('身份未全部确认，保留初始选择并转基础补选')
                     return False
-            keep = keep_indices(self.entries, self.capacity, self.priority, self.disabled)
+            keep = keep_indices(self.entries, self.capacity, self.priority, self.disabled, profession=self.profession)
             for selected in (False, True):
                 for i, entry in enumerate(self.entries):
                     desired = i in keep
@@ -410,7 +459,7 @@ class KeepDrinkFlow:
                 self.keep_clicked_at = time.monotonic()
                 self.log(f'点击残す，第{self.keep_clicks}/{self.MAX_KEEP_ATTEMPTS}次；等待页面结果')
                 break
-            time.sleep(0.2)
+            self._wait(0.2)
         else:
             raise KeepPageError('剩余数为0及残す可用未同时确认')
     def submit(self):
@@ -433,7 +482,7 @@ class KeepDrinkFlow:
                 self.log('提交后正在连接，等待网络恢复，不重复提交或跳过动画')
                 deadline = min(limit, time.monotonic() + self.STEP_TIMEOUT)
                 stable, previous = 0, None
-                time.sleep(0.2)
+                self._wait(0.2)
                 continue
             if state != previous:
                 stable, deadline = 0, time.monotonic() + self.STEP_TIMEOUT
@@ -468,7 +517,7 @@ class KeepDrinkFlow:
                     self.log('残す提交一次后，领取动画已结束，下一可操作页面已稳定')
                     return True
             previous, previous_image = state, image
-            time.sleep(0.2)
+            self._wait(0.2)
         if self.action._window_open(self.context, image):
             self.log('提交后页面分类未确定，但上限页仍可识别；重新扫描当前页')
             return False

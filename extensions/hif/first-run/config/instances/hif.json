@@ -165,43 +165,30 @@
           }
         },
         "ProduceHIF__ProduceChooseDifficulty": {
-          "expected": "本",
+          "recognition": {
+            "param": {
+              "roi": [
+                523,
+                860,
+                95,
+                58
+              ],
+              "expected": "本[戦战戰]?"
+            }
+          },
           "next": [
+            "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+            "ProduceHIF__DateRecover",
             "ProduceHIF__ProduceLackAP",
             "ProduceHIF__ProduceChooseIdolNext"
           ]
         },
         "ProduceHIF__ProduceChooseIdolNext": {
           "next": [
+            "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+            "ProduceHIF__DateRecover",
             "ProduceHIF__ProduceUseItem"
           ]
-        },
-        "ProduceHIF__ProduceUseNote": {
-          "recognition": {
-            "param": {
-              "roi": [
-                528,
-                942,
-                78,
-                60
-              ]
-            }
-          }
-        },
-        "ProduceHIF__ProduceUsePt": {
-          "recognition": {
-            "param": {
-              "roi": [
-                610,
-                942,
-                80,
-                60
-              ]
-            }
-          }
-        },
-        "ProduceHIF__ProduceEntryFlag": {
-          "next": "ProduceHIF__ProduceEntryHIF"
         }
       }
     }

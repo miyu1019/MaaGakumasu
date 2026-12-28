@@ -12,7 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hif_app import install_composition, read, write
+from hif_app import read, sync_interface_version, write
 from hif_update import package_manifest
 
 
@@ -50,27 +50,30 @@ def run(runtime, frontend, output, startup_failure=False):
         shutil.copy2(ROOT / name, current / name)
     write(current / 'appsettings.json', {'NoAutoStart': 'True', 'ShowGui': 'False'})
     write(current / 'config/hif/smoke-personal.json', {'personal': 'preserve exactly'})
+    write(current / 'data/hif/smoke-history.jsonl', {'run': 1})
     old = read(current / 'hif-release.json')
     package_manifest(current, old['version'])
     candidate = output / 'candidate'
-    shutil.copytree(current, candidate, ignore=shutil.ignore_patterns('appsettings.json'))
+    shutil.copytree(current, candidate, ignore=shutil.ignore_patterns('appsettings.json', 'data'))
     write(candidate / 'config/hif/smoke-personal.json', {'personal': 'public default must not replace user'})
     incoming = {**old, 'version': 'v261009.99'}
     write(candidate / 'hif-release.json', incoming)
     info = read(candidate / 'hif-build-info.json')
     info['version'] = incoming['version']
     write(candidate / 'hif-build-info.json', info)
-    task_path = candidate / 'extensions/hif/tasks/produce_hif.json'
+    task_path = candidate / 'tasks/produce_hif.json'
     tasks = read(task_path)
     tasks['option']['HIF.QA新增选项'] = {'cases': [{'name': '关闭'}, {'name': '开启'}], 'default_case': '开启'}
     tasks['task'][0]['option'].append('HIF.QA新增选项')
     write(task_path, tasks)
-    install_composition(candidate)
+    sync_interface_version(candidate)
     if startup_failure:
         (candidate / 'MFAAvalonia.dll').write_bytes(b'injected managed entrypoint startup failure')
     manifest = package_manifest(candidate, incoming['version'])
     package = output / ('MaaGakumasu-HIF-win-x64-' + incoming['version'] + '.zip')
     with zipfile.ZipFile(package, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        archive.writestr('MaaGakumasu-HIF/runtimes/win-x64/native/plugins/', '')
+        archive.writestr('MaaGakumasu-HIF/data/', '')
         for name in sorted(set(manifest['files']) | set(manifest['defaults']) | {'hif-package-manifest.json'}):
             archive.write(candidate / name, 'MaaGakumasu-HIF/' + name)
     package.with_suffix('.zip.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest() + '  ' + package.name)
@@ -99,6 +102,7 @@ def run(runtime, frontend, output, startup_failure=False):
         assert start.wait(timeout=15) == 0
         assert read(current / 'hif-release.json')['version'] == (old['version'] if startup_failure else incoming['version'])
         assert read(current / 'config/hif/smoke-personal.json') == {'personal': 'preserve exactly'}
+        assert read(current / 'data/hif/smoke-history.jsonl') == {'run': 1}
         assert read(current / 'config/config.json')['EnableCheckVersion'] is True
         assert read(current / 'config/config.json')['EnableAutoUpdateResource'] is False
         assert Path(operation['settings_backup']).is_file()

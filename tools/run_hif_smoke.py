@@ -9,7 +9,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hif_app import read, write
+from hif_app import read, resource_root, tasks_root, write
 from maa.agent_client import AgentClient
 from maa.controller import AdbController
 from maa.context import ContextEventSink
@@ -99,7 +99,7 @@ def main():
     args = parser.parse_args()
     config = read(ROOT / 'config/instances' / (args.instance + '.json'))
     saved = next(t for t in config['TaskItems'] if t['entry'] == 'ProduceHIF')
-    document = read(ROOT / 'extensions/hif/tasks/produce_hif.json')
+    document = read(tasks_root(ROOT) / 'produce_hif.json')
     spec = next(t for t in document['task'] if t['name'] == saved['name'])
     task = {**spec, 'option': saved['option']}
     parameters = selected_parameters(task, document['option'])
@@ -112,7 +112,7 @@ def main():
         parameters['ProduceHIF__ProduceSkipPreparation'] = {'enabled': True}
     Toolkit.init_option(str(ROOT))
     resource = Resource()
-    path = ROOT / 'extensions/hif/resource/base'
+    path = resource_root(ROOT) / 'base'
     assert resource.post_bundle(path).wait().succeeded, path
     device = config['AdbDevice']
     controller = AdbController(device['AdbPath'], device['AdbSerial'],
@@ -126,7 +126,7 @@ def main():
     assert client.bind(resource)
     log = (ROOT / 'debug' / ('agent-smoke-' + stamp + '.log')).open('w', encoding='utf-8')
     from hif_app import python_executable
-    process = subprocess.Popen([str(python_executable(ROOT)), '-u', str(ROOT / 'tools/agent_entry.py'), '--hif-only', client.identifier],
+    process = subprocess.Popen([str(python_executable(ROOT)), '-u', str(ROOT / 'tools/agent_entry.py'), client.identifier],
                                cwd=ROOT, stdout=log, stderr=log, creationflags=0x08000000 if sys.platform == 'win32' else 0)
     if not client.connect():
         process.terminate()

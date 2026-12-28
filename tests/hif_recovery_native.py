@@ -58,7 +58,8 @@ def main():
     recovery = 'ProduceHIF__ProduceHIFEntryRecovery'
     expired = 'ProduceHIF__ProduceHIFRecoveryExpired'
     home = 'ProduceHIF__ProduceHIFMainScreenFlag'
-    base = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+    resource_root = action.hif_resource_root()
+    base = json.loads((resource_root / 'pipeline/HIF.json').read_text(encoding='utf-8'))
     parameters = {
         entry: {**base[entry], 'timeout': 1, 'rate_limit': 0, 'next': ['FixtureReady']},
         recovery: base[recovery], expired: base[expired],
@@ -90,7 +91,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='hif-recovery-native-', ignore_cleanup_errors=True) as folder:
         Toolkit.init_option(folder)
         resource, screen, tasker, events = Resource(), Screen(), Tasker(), Events()
-        assert resource.post_bundle(ROOT / 'extensions/hif/resource/base').wait().succeeded
+        assert resource.post_bundle(resource_root).wait().succeeded
         callbacks = {
             'ProduceHIF__ProduceHIFEntryObserveAuto': action.ProduceHIF__ProduceHIFEntryObserveAuto(),
             'ProduceHIF__ProduceHIFEntryRecoveryAuto': action.ProduceHIF__ProduceHIFEntryRecoveryAuto(),

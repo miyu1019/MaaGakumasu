@@ -13,6 +13,29 @@ from .common import _hif_date_interrupt
 from .schedule import ProduceHIF__ProduceHIFTrainAuto, ProduceHIF__ProduceHIFLessonAuto, ProduceHIF__ProduceHIFOptionAuto
 
 
+def _clear_loop_page_hit_counts(context) -> None:
+    """清空换页节点命中计数，避免单次续跑/循环重入时卡在 ProduceLastPage/ProduceNextPage 上限。"""
+    clear = getattr(context, 'clear_hit_count', None)
+    if not callable(clear):
+        return
+    for node in ('ProduceHIF__ProduceLastPage', 'ProduceHIF__ProduceNextPage'):
+        try:
+            clear(node)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f'HIF入口循环重置: 清理 {node} 命中计数失败 {error!r}')
+
+
+@AgentServer.custom_action('ProduceHIF__ProduceLoopResetAuto')
+@_hif_date_interrupt
+class ProduceHIF__ProduceLoopResetAuto(CustomAction):
+    """培育循环节点（ProduceLoop）入口重置：清理翻页节点的 max_hit 计数。"""
+
+    def run(self, context, argv):
+        common.check_stop(context)
+        _clear_loop_page_hit_counts(context)
+        return True
+
+
 @AgentServer.custom_action('ProduceHIF__DateRecoverAuto')
 class ProduceHIF__DateRecoverAuto(CustomAction):
     def run(self, context, argv):
@@ -94,10 +117,10 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                         if not act('ProduceHIF__ProduceChooseContinue', result):
                             break
                         phase = 'verify'
-                    elif common._hif_safe_scene(context, image, exclude=('ProduceHIFMainScreenFlag',)):
+                    elif common._hif_safe_scene(context, image, exclude=('ProduceHIFMainScreenFlag', 'ProduceContinue')):
                         phase = 'verify'
                 else:
-                    scene = common._hif_safe_scene(context, image, exclude=('ProduceHIFMainScreenFlag',))
+                    scene = common._hif_safe_scene(context, image, exclude=('ProduceHIFMainScreenFlag', 'ProduceContinue'))
                     stable = stable + 1 if scene and scene == previous else (1 if scene else 0)
                     previous = scene
                     if stable >= 3:
@@ -106,7 +129,9 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                         state.reset(state.task_id)
                         logger.info(f'HIF日期恢复成功: 已确认育成画面 {scene}，重新进入HIF识别')
                         return True
-                time.sleep(0.5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not common.wait_running(context, min(0.5, remaining)):
+                    break
         except Exception as error:
             return common._hif_failure(context, argv.node_name, '日期恢复', f'恢复异常: {error!r}')
         if common._hif_stopping(context):
@@ -117,10 +142,15 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
 @AgentServer.custom_action('ProduceHIF__ProduceHIFEntryObserveAuto')
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFEntryObserveAuto(CustomAction):
+    _cleared_task_id = None
+
     def run(self, context, argv):
-        _hif_recovery.bind(argv)
+        state = _hif_recovery.bind(argv)
         if common._hif_stopping(context):
             return True
+        if state.task_id is not None and self.__class__._cleared_task_id != state.task_id:
+            _clear_loop_page_hit_counts(context)
+            self.__class__._cleared_task_id = state.task_id
         if _hif_recovery.pending:
             return common._hif_failure(context, argv.node_name, _hif_recovery.pending, '提交结果未确认，禁止入口重放')
         if _hif_recovery.deadline is not None and _hif_recovery.now() >= _hif_recovery.deadline:
@@ -167,7 +197,8 @@ class ProduceHIF__ProduceHIFEntryRecoveryAuto(CustomAction):
                 state.entry_scene = scene
                 logger.warning(f'HIF重新识别: 主入口超时后已稳定确认 {scene}，返回入口；不执行恢复点击')
                 return True
-            time.sleep(0.5)
+            if not common.wait_running(context, 0.5):
+                break
         if common._hif_stopping(context):
             return True
         return common._hif_timeout(context, argv.node_name, str(state.step), '主入口30秒恢复未确认安全页面')

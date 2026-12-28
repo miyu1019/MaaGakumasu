@@ -11,7 +11,7 @@
 ## 2. 更新 HIF 目录与识别
 
 - `extensions/hif/catalog/hif_target_card_catalog.json`：卡库可加入的强化卡，以及无强化版的 LR 卡；保留稀有度、计划、分类和来源字段。
-- `extensions/hif/catalog/hif_priority_card_catalog.json` 与 `extensions/hif/catalog/hif_priority_card_images.json`：加入同名键、去掉末尾 `+` 的完整卡名 OCR 名称与准确卡牌 ID；战斗手牌识别已改用卡名 OCR 与详情补认，不再制作 `extensions/hif/resource/base/image/hif/cards/` 手牌识别模板，`template` 字段留空以保持配置格式兼容，并检查 OCR 前缀冲突。展示图仅用于前台面板与定制缩略图，不作为游戏识别模板。
+- `extensions/hif/catalog/hif_priority_card_catalog.json` 与 `extensions/hif/catalog/hif_priority_card_images.json`：加入同名键、去掉末尾 `+` 的完整卡名 OCR 名称与准确卡牌 ID；战斗手牌识别已改用卡名 OCR 与详情补认，不再制作手牌图片识别模板，`template` 字段留空以保持配置格式兼容，并检查 OCR 前缀冲突。展示图仅用于前台面板与定制缩略图，不作为游戏识别模板。
 - `extensions/hif/catalog/hif_customization_catalog.json`：仅收录在上游 `customizations.csv` 中有定制项目的强化卡。同步脚本不会增删卡牌：新卡条目（卡牌 ID、名称、筛选字段、按游戏菜单顺序的项目 ID 与名称）需手工加入，再更新 `sync_hif_customization_catalog.py` 的固定修订并运行脚本写入逐项 `max`，保持定制项目的上游 ID 与顺序。当前通用 HIF 菜单只验证过 2～3 项；若新卡项目数或布局不同，先标出并补充界面证据，不能直接套用现有坐标。
 - `extensions/hif/catalog/hif_card_renames.json`：上游修正已收录卡的名称时，在此登记「旧名 → 正式名」（目录键名，含末尾 `+`）。Agent 读取 `cards_priority.json`、`hif_drink_profiles.json` 时，以及优先级面板、饮料面板、职业配置导入时按此表把旧名换成正式名，面板保存时写回新名；新旧名并存时保留已有的正式名条目。不登记时，引用旧名的个人配置会失去优先级与使用限制，出牌编排中的旧名会使该职业的编排被忽略。正式名不能再出现在表的旧名一侧，OCR 词也不能与旧名相同。
 - 只更新卡库目录与识别资料；`config/hif/cards_priority.json` 的 `priority_profiles`、`recognition_profiles`、`preferred_acquisition_profiles`、`swap_out_priority_profiles`、`use_condition_profiles` 和 `config/hif/hif_custom_card_selection.json` 中的用户选择按原样保留。卡库复用优先获取卡及优先级目录（含「眠気」），新卡会自动成为候选，不自动加入职业名单。新增卡由用户在「卡库」加入、设置并保存。
@@ -29,7 +29,7 @@
 
 每张卡使用准确的同 ID 图源。优先 `gk-img/docs/skill_cards/icons/<id>.webp`；只有同 ID 无后缀图不存在、该 ID 仅有 `_1`～`_13` 等人物变体时，才选 `<id>_8.webp`。不要任取其他人物变体，也不要把 `details/<id>.webp` 当作缩略图。两种文件同时存在时必须用无后缀图，它们的角标数值和画面可能不同。若两者均无合适图，查用户指定的 game8 等补充来源并核对卡名、强化状态和画面；仍找不到时报告缺图，不伪造映射。
 
-把源文件名、固定 `gk-img` 修订及 SHA-256 写入 `extensions/hif/catalog/hif_card_icon_sources.json`，本地统一保存为 `extensions/hif/resource/base/image/hif/hif_card_icons/<id>.webp`。保持 `extensions/hif/catalog/hif_priority_card_images.json` 与图源清单 ID 完全一致（由 `tests/test_hif_card_catalogs.py` 检查）；将缺少无后缀图的卡更新到 `extensions/hif/docs/hif_icons_without_plain_source.md`。增量操作前后核对重复 ID、WebP 内容及哈希。
+把源文件名、固定 `gk-img` 修订及 SHA-256 写入 `extensions/hif/catalog/hif_card_icon_sources.json`，本地统一保存为 `assets/resource/base/image/hif/hif_card_icons/<id>.webp`。保持 `extensions/hif/catalog/hif_priority_card_images.json` 与图源清单 ID 完全一致（由 `tests/test_hif_card_catalogs.py` 检查）；将缺少无后缀图的卡更新到 `extensions/hif/docs/hif_icons_without_plain_source.md`。增量操作前后核对重复 ID、WebP 内容及哈希。
 
 ## 4. 验证和交付
 

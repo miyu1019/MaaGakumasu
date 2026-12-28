@@ -54,6 +54,7 @@ public partial class App : Application
         "MaaWin32ControlUnit.dll",
         "onnxruntime_maa.dll",
         "opencv_world4_maa.dll",
+        "webgpu_dawn_maa.dll",
         "MaaFramework.Binding.Native.dll",
     ];
 

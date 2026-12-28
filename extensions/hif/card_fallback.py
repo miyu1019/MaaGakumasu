@@ -1,0 +1,308 @@
+"""HIF 卡牌零外部库智能兜底引擎（零 maa 依赖，消费本地 target + priority 目录）。
+
+核心约束（与 #85/#88 契约严格一致）：
+1. 合并 hif_target_card_catalog.json（488 卡）与 hif_priority_card_catalog.json（含 眠気 type=trouble），
+   统一按 canonical_card_name（规范化 + rstrip('+＋')）建基础名索引，解决 186/187 pIdol 固有卡带 '+' 导致
+   未强化版漏匹配的问题；
+2. 删卡/换出兜底分级：障碍牌（眠気/trouble）> 基础牌（基本/default，未强化优先）> 非保护普通卡（N>R>SR>SSR>L）
+   > 受保护层（目录未收录/OCR 异常卡、高优核心卡、待定制卡、pIdol 固有卡）——严禁未收录新卡或固有卡高于基础/低稀有度被误删；
+3. 换入/支给兜底：优先游戏「おすすめ」推荐位，其次用户高优出牌卡与本地目录元数据（同计划/强化/高稀有度），最后首格；
+4. 复制卡兜底：优先用户高优出牌卡，其次高稀有度非基本非障碍卡，最后非基本卡或首格。
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
+from typing import Iterable, Optional
+
+_EXT_DIR = Path(__file__).resolve().parent
+
+PROFESSION_PLAN: dict[str, str] = {
+    "好调": "sense",
+    "集中": "sense",
+    "好印象": "logic",
+    "元気": "logic",
+    "全力": "anomaly",
+    "強気": "anomaly",
+}
+
+ACQUIRE_RARITY_RANK: dict[str, int] = {"L": 5, "LR": 5, "SSR": 4, "SR": 3, "R": 2, "N": 1}
+REMOVE_RARITY_RANK: dict[str, int] = {"N": 40, "R": 30, "SR": 20, "SSR": 10, "L": 5, "LR": 5}
+
+
+def canonical_card_name(name_text: str) -> str:
+    """清理 OCR 附带的费用/属性前后缀与末尾 +，返回可跨界面比对的基础卡名。"""
+    name = "".join(unicodedata.normalize("NFKC", name_text or "").split())
+    name = re.sub(r"^[A-Za-z0-9]+(?=[^\x00-\x7f])", "", name)
+    name = re.sub(r"(?:[A-Za-z])?[+-][A-Za-z0-9]+[+＋]?$", "", name)
+    return name.rstrip("+＋")
+
+
+def is_upgraded_card_name(name_text: str) -> bool:
+    """判断原始卡名是否带强化标记 +/＋（剔除费用尾缀后检查）。"""
+    name = "".join(unicodedata.normalize("NFKC", name_text or "").split())
+    name = re.sub(r"^[A-Za-z0-9]+(?=[^\x00-\x7f])", "", name)
+    name = re.sub(r"(?:[A-Za-z])?[+-][A-Za-z0-9]+$", "", name)
+    return name.endswith("+") or name.endswith("＋")
+
+
+@lru_cache(maxsize=8)
+def _load_metadata_cached(catalog_root_str: str) -> dict[str, dict]:
+    root = Path(catalog_root_str)
+    index: dict[str, dict] = {}
+    target_path = root / "hif_target_card_catalog.json"
+    try:
+        target_cards = json.loads(target_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        target_cards = []
+    if isinstance(target_cards, list):
+        for card in target_cards:
+            if not isinstance(card, dict) or not card.get("name"):
+                continue
+            base = canonical_card_name(str(card["name"]))
+            if not base:
+                continue
+            index[base] = {
+                "id": card.get("id"),
+                "name": str(card["name"]),
+                "base_name": base,
+                "rarity": str(card.get("rarity", "") or ""),
+                "plan": str(card.get("plan", "") or ""),
+                "type": str(card.get("type", "") or ""),
+                "sourceType": str(card.get("sourceType", "") or ""),
+            }
+    priority_path = root / "hif_priority_card_catalog.json"
+    try:
+        priority_cards = json.loads(priority_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        priority_cards = {}
+    if isinstance(priority_cards, dict):
+        for raw_name, entry in priority_cards.items():
+            if not isinstance(entry, dict):
+                continue
+            base = canonical_card_name(str(raw_name))
+            if not base:
+                continue
+            card_type = str(entry.get("type", "") or "")
+            if base not in index:
+                index[base] = {
+                    "id": None,
+                    "name": str(raw_name),
+                    "base_name": base,
+                    "rarity": "",
+                    "plan": "free",
+                    "type": card_type or ("trouble" if base == "眠気" else ""),
+                    "sourceType": "trouble" if card_type == "trouble" or base == "眠気" else "",
+                }
+            elif card_type == "trouble":
+                index[base]["type"] = "trouble"
+    return index
+
+
+def load_card_metadata(catalog_root=None) -> dict[str, dict]:
+    """加载合并后的基础名卡库索引（自动缓存）。"""
+    root = Path(catalog_root).resolve() if catalog_root is not None else (_EXT_DIR / "catalog").resolve()
+    return dict(_load_metadata_cached(str(root)))
+
+
+def rank_removal_candidate(
+    name: str,
+    *,
+    profession: str = "",
+    custom_card_names: Iterable[str] = (),
+    priority_card_names: Iterable[str] = (),
+    metadata: Optional[dict[str, dict]] = None,
+) -> tuple[int, str]:
+    """返回 (移除优先分, 原因)；分数越高越优先删除/换出，负分表示受保护卡。"""
+    base = canonical_card_name(name)
+    upgraded = is_upgraded_card_name(name)
+    if not base:
+        return (-250, "unknown_card_protected")
+    meta_map = load_card_metadata() if metadata is None else metadata
+    meta = meta_map.get(base)
+    if meta is None:
+        # 含「基本」字样的卡按基础牌处理，其余目录未收录的新卡/OCR 异常卡强制保守保护（高于普通优先级卡）。
+        if "基本" in base:
+            return (205 if not upgraded else 200, "basic_card")
+        return (-250, "unknown_card_protected")
+
+    if meta.get("type") == "trouble" or base == "眠気":
+        return (300, "trouble_card")
+
+    custom_set = {canonical_card_name(c) for c in custom_card_names if c}
+    priority_set = {canonical_card_name(c) for c in priority_card_names if c}
+
+    if meta.get("sourceType") == "pIdol":
+        return (-300, "pidol_unique_protected")
+    if base in custom_set:
+        return (-200, "custom_target_protected")
+
+    if meta.get("sourceType") == "default" or "基本" in base:
+        return (205 if not upgraded else 200, "basic_card")
+
+    if base in priority_set:
+        return (-150, "priority_card_protected")
+
+    rarity_score = REMOVE_RARITY_RANK.get(meta.get("rarity", ""), 15)
+    prof_plan = PROFESSION_PLAN.get(profession, "")
+    plan_bonus = 3 if prof_plan and meta.get("plan") not in ("", "free", prof_plan) else 0
+    upgrade_bonus = 2 if not upgraded else 0
+    return (100 + rarity_score + plan_bonus + upgrade_bonus, f"normal_{meta.get('rarity') or 'unknown'}")
+
+
+def choose_removal_candidate(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    custom_card_names: Iterable[str] = (),
+    priority_card_names: Iterable[str] = (),
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """从无名单命中的候选中选择最安全可删除/换出的一张卡。"""
+    meta_map = load_card_metadata() if metadata is None else metadata
+    best_index: Optional[int] = None
+    best_score = None
+    best_reason = "empty"
+    for index, name in enumerate(candidates):
+        score, reason = rank_removal_candidate(
+            name,
+            profession=profession,
+            custom_card_names=custom_card_names,
+            priority_card_names=priority_card_names,
+            metadata=meta_map,
+        )
+        rank = (score, -index)
+        if best_score is None or rank > best_score:
+            best_score = rank
+            best_index = index
+            best_reason = reason
+    if best_index is None:
+        return {"index": None, "score": -999, "reason": "empty", "protected_fallback": True}
+    score_val = best_score[0]
+    return {
+        "index": best_index,
+        "score": score_val,
+        "reason": best_reason,
+        "protected_fallback": score_val < 0,
+    }
+
+
+def choose_acquisition_candidate(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    priority_card_names: Iterable[str] = (),
+    recommended_index: Optional[int] = None,
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """换入三选一/支给领卡未命中优先获取名单时的兜底选择：推荐位 > 出牌高优卡 > 本地目录元数据 > 首张。"""
+    names = list(candidates)
+    if not names:
+        return {"index": None, "reason": "empty"}
+    if recommended_index is not None and 0 <= recommended_index < len(names):
+        return {"index": recommended_index, "reason": "game_recommended"}
+
+    meta_map = load_card_metadata() if metadata is None else metadata
+    prof_plan = PROFESSION_PLAN.get(profession, "")
+    prio_rank = {}
+    for rank, pname in enumerate(priority_card_names):
+        base = canonical_card_name(pname)
+        if base and base not in prio_rank:
+            prio_rank[base] = rank
+
+    best_index = 0
+    best_key = None
+    best_reason = "first_slot"
+    for index, raw_name in enumerate(names):
+        base = canonical_card_name(raw_name)
+        meta = meta_map.get(base) if base else None
+        is_trouble = bool(meta and meta.get("type") == "trouble") or base == "眠気"
+        is_basic = bool(meta and meta.get("sourceType") == "default") or ("基本" in base)
+        in_prio = base in prio_rank
+        prio_score = (len(prio_rank) - prio_rank[base]) if in_prio else 0
+        rarity_score = ACQUIRE_RARITY_RANK.get(meta.get("rarity", ""), 0) if meta else 0
+        plan_score = 0
+        if meta:
+            plan_score = 2 if prof_plan and meta.get("plan") == prof_plan else (1 if meta.get("plan") == "free" else 0)
+        upgraded_score = 1 if is_upgraded_card_name(raw_name) else 0
+        known_score = 1 if meta is not None else 0
+        sort_key = (
+            int(not is_trouble),
+            int(in_prio),
+            prio_score,
+            int(not is_basic),
+            known_score,
+            plan_score,
+            upgraded_score,
+            rarity_score,
+            -index,
+        )
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            best_index = index
+            if in_prio:
+                best_reason = "priority_profile_card"
+            elif meta is not None and not is_trouble and not is_basic:
+                best_reason = f"catalog_{meta.get('rarity') or 'card'}"
+            else:
+                best_reason = "first_slot"
+    return {"index": best_index, "reason": best_reason}
+
+
+def choose_copy_candidate(
+    candidates: Iterable[str],
+    *,
+    profession: str = "",
+    priority_card_names: Iterable[str] = (),
+    metadata: Optional[dict[str, dict]] = None,
+) -> dict:
+    """复制卡事件未命中优先获取名单时的兜底选择：高优出牌卡 > 高稀有度非基本卡 > 非基本卡 > 首张。"""
+    names = list(candidates)
+    if not names:
+        return {"index": None, "reason": "empty"}
+    meta_map = load_card_metadata() if metadata is None else metadata
+    prof_plan = PROFESSION_PLAN.get(profession, "")
+    prio_rank = {}
+    for rank, pname in enumerate(priority_card_names):
+        base = canonical_card_name(pname)
+        if base and base not in prio_rank:
+            prio_rank[base] = rank
+
+    best_index = 0
+    best_key = None
+    best_reason = "first_slot"
+    for index, raw_name in enumerate(names):
+        base = canonical_card_name(raw_name)
+        meta = meta_map.get(base) if base else None
+        is_trouble = bool(meta and meta.get("type") == "trouble") or base == "眠気"
+        is_basic = bool(meta and meta.get("sourceType") == "default") or ("基本" in base)
+        in_prio = base in prio_rank and not is_trouble and not is_basic
+        prio_score = (len(prio_rank) - prio_rank[base]) if in_prio else 0
+        rarity_score = ACQUIRE_RARITY_RANK.get(meta.get("rarity", ""), 0) if meta else 0
+        plan_score = 0
+        if meta:
+            plan_score = 2 if prof_plan and meta.get("plan") == prof_plan else (1 if meta.get("plan") == "free" else 0)
+        upgraded_score = 1 if is_upgraded_card_name(raw_name) else 0
+        sort_key = (
+            int(not is_trouble),
+            int(not is_basic),
+            int(in_prio),
+            prio_score,
+            rarity_score,
+            upgraded_score,
+            plan_score,
+            -index,
+        )
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            best_index = index
+            if in_prio:
+                best_reason = "priority_profile_card"
+            elif not is_trouble and not is_basic:
+                best_reason = f"non_basic_{meta.get('rarity') if meta else 'card'}"
+            else:
+                best_reason = "first_slot"
+    return {"index": best_index, "reason": best_reason}

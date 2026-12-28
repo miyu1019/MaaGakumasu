@@ -104,6 +104,7 @@ public static class HifUpdateService
                 var release = JObject.Parse(File.ReadAllText(Path.Combine(AppPaths.DataRoot, "hif-release.json")));
                 if (release.Value<string>("version") != op.Value<string>("version") || MaaProcessor.Interface?.Task == null
                     || MaaProcessorManager.Instance.Current.ViewModel == null) throw new IOException("新版实例或任务定义尚未加载。");
+                VerifyPackagedFrameworkVersion(release);
                 foreach (var file in Directory.EnumerateFiles(AppPaths.ConfigDirectory, "*.json", SearchOption.AllDirectories))
                     JToken.Parse(File.ReadAllText(file));
                 var stage = Path.GetDirectoryName(restartOperation)!;
@@ -392,8 +393,26 @@ public static class HifUpdateService
                 + (download.Value<string>("incremental_error") is { Length: > 0 } reason ? "；未增量下载：" + reason : "。"));
     }
 
+    internal static void VerifyPackagedFrameworkVersion(JObject release)
+    {
+        var expectedFramework = release.Value<string>("framework_version")?.Trim().TrimStart('v');
+        if (string.IsNullOrWhiteSpace(expectedFramework))
+            throw new IOException("缺少预期的 MaaFramework 版本声明。");
+        string actualFramework;
+        try
+        {
+            actualFramework = (MaaFramework.Binding.Interop.Native.MaaUtility.MaaVersion() ?? string.Empty).Trim().TrimStart('v');
+        }
+        catch (Exception ex)
+        {
+            throw new IOException($"无法读取已安装的 MaaFramework 原生版本：{ex.Message}", ex);
+        }
+        if (!string.Equals(actualFramework, expectedFramework, StringComparison.Ordinal))
+            throw new IOException($"MaaFramework 原生版本不匹配：预期 {expectedFramework}，实际 {actualFramework}。");
+    }
+
     public static bool AllInstancesIdle() => MaaProcessor.Processors.All(p =>
-        p.TaskQueue.Count == 0 && !p.IsTaskRunActive && !p.IsConnecting && !p.IsIndependentHifRunning
+        p.TaskQueue.Count == 0 && !p.IsTaskRunActive && !p.IsConnecting && !p.IsHifRunning
         && p.MaaTasker?.IsRunning != true && p.MaaTasker?.IsStopping != true
         && p.ViewModel?.IsRunning != true && p.ViewModel?.Idle != false);
 

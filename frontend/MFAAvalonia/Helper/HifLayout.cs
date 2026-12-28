@@ -8,11 +8,24 @@ using System.Threading.Tasks;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>Local composition owns HIF data; manual updates use this Fork's HIF Releases.</summary>
+/// <summary>Single-layer HIF layout owns tasks/resources; manual updates use this Fork's HIF Releases.</summary>
 public static class HifLayout
 {
-    public static bool IsIndependent => File.Exists(Path.Combine(AppPaths.DataRoot, "extensions", "hif", "tasks", "produce_hif.json"));
-    public static string ImageRoot => Path.Combine(AppPaths.DataRoot, "extensions", "hif", "resource", "base", "image");
+    public static bool IsIndependent =>
+        File.Exists(Path.Combine(AppPaths.DataRoot, "tasks", "produce_hif.json"))
+        || File.Exists(Path.Combine(AppPaths.DataRoot, "assets", "tasks", "produce_hif.json"))
+        || File.Exists(Path.Combine(AppPaths.DataRoot, "hif-build-info.json"));
+
+    public static string ImageRoot
+    {
+        get
+        {
+            var runtime = Path.Combine(AppPaths.DataRoot, "resource", "base", "image");
+            if (Directory.Exists(runtime)) return runtime;
+            var source = Path.Combine(AppPaths.DataRoot, "assets", "resource", "base", "image");
+            return Directory.Exists(source) ? source : runtime;
+        }
+    }
     public static string PersonalPath(string name) => Path.Combine(AppPaths.DataRoot, "config", "hif", name);
     public static string CatalogPath(string name) => Path.Combine(AppPaths.DataRoot, "extensions", "hif", "catalog", name);
     public static string? LegacyOptionName(string? name) => name?.StartsWith("HIF.", StringComparison.Ordinal) == true ? name[4..] : name;
@@ -60,16 +73,6 @@ public static class HifLayout
             LoggerHelper.Warning($"读取测试版构建标识失败：{ex.Message}");
             return version;
         }
-    }
-    public static System.Collections.Generic.List<string> ResourcePaths(string? resource)
-    {
-        var variants = JObject.Parse(File.ReadAllText(Path.Combine(AppPaths.DataRoot, "extensions", "hif", "resource-variants.json")));
-        var layers = variants[resource ?? "官服"]?.ToObject<string[]>()
-            ?? throw new InvalidOperationException("HIF 不支持所选资源");
-        var paths = new System.Collections.Generic.List<string>();
-        foreach (var layer in layers)
-            paths.Add(Path.Combine(AppPaths.DataRoot, "extensions", "hif", "resource", layer));
-        return paths;
     }
 
     public static async Task RunManualUpdateAsync(string command, string? package = null)

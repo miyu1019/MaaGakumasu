@@ -23,7 +23,7 @@ from maa.agent.agent_server import AgentServer
 
 from extensions.hif.recovery import state as _hif_recovery
 
-from . import common, drinks
+from . import common, drinks, ui_ops
 from .deck import ProduceHIF__ProduceHIFCardSwapAuto, ProduceHIF__ProduceHIFCardDeleteAuto
 from .battle import ProduceHIF__ProduceCardsAuto
 from .common import _hif_date_interrupt
@@ -38,7 +38,11 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     CLICK_DELAY = 0.8
     # 从行动页进入商店时，必须先同时看到左上「相谈」和中央兑换说明，才说明真正
     # 进入了商店；随后饮料格仍会播放展开动画。不能从点击相谈起直接计时。
+    SHOP_READY_MIN_DELAY = 1.5
     SHOP_READY_DELAY = 10.0
+    SHOP_SHELF_VIEW = (50, 620, 670, 845)
+    CONSULT_POST_EXCHANGE_TIMEOUT = 5.0
+    CONSULT_POST_EXCHANGE_POLL = 0.25
     # 入店前每秒点左上角跳过卡/饮料获得演出；选择页交给对应节点。
     SHOP_READY_TAP_POS = (10, 20)
     SHOP_READY_TAP_INTERVAL = 1.0
@@ -99,8 +103,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     def _click(context: Context, pos, delay=None) -> None:
         if common._hif_stopping(context):
             return
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(delay if delay is not None else ProduceHIF__ProduceHIFConsultAuto.CLICK_DELAY)
+        delay_s = delay if delay is not None else ProduceHIF__ProduceHIFConsultAuto.CLICK_DELAY
+        common.click_running(context, pos[0], pos[1], delay=delay_s)
 
     @classmethod
     def _shop_finish_guard_active(cls) -> bool:
@@ -210,7 +214,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if common._hif_stopping(context):
                 return None
             if attempt:
-                time.sleep(0.25)
+                if not common.wait_running(context, 0.25):
+                    return None
                 image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return None
@@ -230,8 +235,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         """购买后固定等待动画，再点屏幕并等待インターバル商店恢复。"""
         if common._hif_stopping(context):
             return False
-        time.sleep(self.CUSTOM_END_POST_EXCHANGE_DELAY)
-        if common._hif_stopping(context):
+        if not common.wait_running(context, self.CUSTOM_END_POST_EXCHANGE_DELAY):
             return False
         logger.info("HIF技能卡定制后购饮: 购买动画等待完成 → 点屏幕继续")
         self._click(context, self.CUSTOM_END_CONTINUE_POS, delay=1.0)
@@ -242,7 +246,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return False
             if self._shop_main_visible(context, image):
                 return True
-            time.sleep(self.CUSTOM_END_POST_EXCHANGE_POLL)
+            if not common.wait_running(context, self.CUSTOM_END_POST_EXCHANGE_POLL):
+                return False
         logger.warning("HIF技能卡定制后购饮: 交易后未确认返回商店，停止后续购买")
         return False
 
@@ -276,7 +281,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 logger.info(f"HIF商店饮料: 点击确认交换 @ {pos}")
                 self._click(context, pos, delay=1.0)
                 return True
-            time.sleep(self.CUSTOM_END_POST_EXCHANGE_POLL)
+            if not common.wait_running(context, self.CUSTOM_END_POST_EXCHANGE_POLL):
+                return False
         logger.info("HIF商店饮料: 交换确认弹窗未出现，停止购买")
         return False
 
@@ -289,7 +295,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             logger.info("HIF技能卡定制后购饮: 当前职业饮料名单为空，不购买")
             return
         refresh_count = 0
-        while not context.tasker.stopping:
+        while not common._hif_stopping(context):
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return
@@ -305,7 +311,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 logger.info(f"HIF技能卡定制后购饮: P 点={points_before}，不足{self.CUSTOM_END_MIN_POINTS} P，停止")
                 return
             chosen = self._select_priority_shop_drink(
-                context, self.CUSTOM_END_DRINK_SLOTS, priority_names
+                context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before
             )
             if common._hif_stopping(context):
                 return
@@ -384,12 +390,20 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     def _read_shop_drink(self, context: Context, pos, index: int):
         """跳过已兑换格；选中后只读名称，未选中时不沿用旧详情。"""
         for attempt in range(1, self.DRINK_DETAIL_MAX_ATTEMPTS + 1):
+            if common._hif_stopping(context):
+                return "", None
             image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return "", None
             if self._shop_slot_redeemed(context, image, pos):
                 logger.info(f"HIF商店饮料: 第{index + 1}格已兑换，跳过")
                 return "", None
             self._click(context, pos, delay=self.DRINK_DETAIL_WAIT)
+            if common._hif_stopping(context):
+                return "", None
             image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return "", None
             if not self._shop_slot_selected(image, pos):
                 if self._shop_slot_redeemed(context, image, pos):
                     logger.info(f"HIF商店饮料: 第{index + 1}格已兑换，停止重试")
@@ -403,6 +417,31 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return name, image
         return "", None
 
+    def _read_slot_price(self, context: Context, image, pos) -> Optional[int]:
+        """读取单个饮料货位下方的 P 点价格；SALE 出现原价+现价时取最右侧折后价，不可读返回 None。"""
+        if context is None or image is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        roi = [max(0, int(pos[0]) - 68), int(pos[1]) + 55, 136, 65]
+        results = ui_ops.read_ocr_results(context, image, roi, r"[0-9０-９]+", log_label="HIF商店饮料价格")
+        if not results:
+            return None
+        parsed = []
+        for res in results:
+            text = unicodedata.normalize("NFKC", getattr(res, "text", "") or "")
+            digits = re.findall(r"[0-9]+", text)
+            if not digits:
+                continue
+            value = int(digits[-1])
+            if 1 <= value <= 999:
+                box = getattr(res, "box", None)
+                x = box[0] + box[2] / 2.0 if box is not None and len(box) >= 4 else 0.0
+                parsed.append((x, value))
+        if not parsed:
+            return None
+        # SALE 时原价在左、折后现价在右，取最右侧数值。
+        parsed.sort(key=lambda item: item[0])
+        return parsed[-1][1]
+
     def _shop_slot_redeemed(self, context: Context, image, pos) -> bool:
         """只读当前格的兑换标记；空白名称或未选中边框不代表已兑换。"""
         shape = getattr(image, "shape", ())
@@ -412,19 +451,36 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         roi = [pos[0] - 65, pos[1] + 20, 130, 55]
         return bool(self._read_ocr(context, image, roi, r"交換済"))
 
-    def _select_priority_shop_drink(self, context: Context, slots, priority_names: list[str]):
-        """读完本页饮料格并择优；None=无名单命中，False=复选未确认。"""
+    def _select_priority_shop_drink(
+        self, context: Context, slots, priority_names: list[str], available_points: Optional[int] = None,
+    ):
+        """读完本页饮料格并择优；传入 available_points 时跳过余额不足项；None=无名单命中，False=复选未确认。"""
         priority = {common._hif_drink_name_key(name): rank for rank, name in enumerate(priority_names)}
         candidates = []
         blocked = False
         for index, pos in enumerate(slots):
+            if common._hif_stopping(context):
+                return None
             name, image = self._read_shop_drink(context, pos, index)
+            if common._hif_stopping(context):
+                return None
             rank = priority.get(common._hif_drink_name_key(name))
             if rank is None or image is None:
                 continue
+            if available_points is not None:
+                price = self._read_slot_price(context, image, pos)
+                if price is not None and price > available_points:
+                    logger.info(
+                        f"HIF商店饮料: 第{index + 1}格「{name}」价格={price}P > 当前P点={available_points}P，余额不足跳过"
+                    )
+                    continue
             candidates.append((rank, index, pos, name))
         for rank, index, pos, name in sorted(candidates):
+            if common._hif_stopping(context):
+                return None
             selected_name, image = self._read_shop_drink(context, pos, index)
+            if common._hif_stopping(context):
+                return None
             if image is not None and common._hif_drink_name_key(selected_name) == common._hif_drink_name_key(name):
                 logger.info(f"HIF商店饮料: 比较后选择第{index + 1}格「{name}」(名单第{rank + 1}位，待交换确认)")
                 return name
@@ -433,13 +489,18 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         return False if blocked else None
 
     def _finish_consult(self, context: Context) -> None:
+        if common._hif_stopping(context):
+            return
         # 先打开门控再点击，覆盖点击到实际退场之间仍可见商店标题的动画帧。
         self.__class__._shop_finished_until = time.time() + self.SHOP_FINISHED_GUARD_SECONDS
         image = common._hif_nonbattle_screencap(context)
+        if common._hif_stopping(context):
+            return
         self._click_ocr_or_fallback(
             context, image, self.END_ROI, self.END_EXPECTED,
             self.END_FALLBACK_POS, "终了",
         )
+
     def _shop_visible(self, context: Context, image) -> bool:
         """左上标题和中央兑换说明必须同时出现，前置事件不算商店。"""
         return bool(self._read_ocr(context, image, self.SHOP_TITLE_ROI, self.SHOP_TITLE_EXPECTED)
@@ -448,11 +509,54 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     def _end_visible(self, context: Context, image) -> bool:
         return bool(self._read_ocr(context, image, self.END_ROI, self.END_EXPECTED))
 
+    @staticmethod
+    def _shop_shelf_rendered(image) -> bool:
+        """检测下排饮料货架与价格条是否已展开（仅在 720×1280 图像帧上启用，其余返回 False 走 10s 兜底）。"""
+        frame = common.normalized_image(image)
+        if frame is None:
+            return False
+        try:
+            strip = frame[760:840, 50:670]
+            if strip.size == 0:
+                return False
+            return float((strip.min(axis=2) > 200).mean()) > 0.08
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return False
+
+    def _wait_after_consult_exchange(self, context: Context) -> bool:
+        """相谈连购后的只读稳态等待（严禁盲点 (360, 640)）：确认商店标题与货架稳定恢复后再买下一瓶。"""
+        deadline = time.monotonic() + self.CONSULT_POST_EXCHANGE_TIMEOUT
+        stable = 0
+        previous_image = None
+        while not common._hif_stopping(context) and time.monotonic() < deadline:
+            image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return False
+            visible = self._shop_visible(context, image)
+            frame = common.normalized_image(image)
+            if visible and frame is not None:
+                still = previous_image is not None and common._hif_list_still(previous_image, frame, self.SHOP_SHELF_VIEW)
+                stable = stable + 1 if still else 1
+                previous_image = frame
+            elif visible:
+                stable += 1
+            else:
+                stable = 0
+                previous_image = None
+            if stable >= 2:
+                return True
+            if not common.wait_running(context, self.CONSULT_POST_EXCHANGE_POLL):
+                return False
+        if not common._hif_stopping(context):
+            logger.warning("HIF相谈: 购买后未确认商店稳定恢复，停止后续购买")
+        return False
+
     def _wait_for_shop_ready(self, context: Context, finish_only: bool = False) -> bool:
-        """先推进入店事件/饮料选择，确认商店后只观察商品展开；仅终了时只确认终了按钮。"""
+        """先推进入店事件/饮料选择，确认商店后动态等待货架展开稳定（最短 1.5s，上限 10s 兜底）；仅终了时只确认终了按钮。"""
         ready_delay = 0.0 if finish_only else self.SHOP_READY_DELAY
         deadline = time.monotonic() + self.SHOP_READY_TIMEOUT
         next_tap, shop_since, stable = 0.0, None, 0
+        shelf_stable, prev_shelf_image = 0, None
         handled_receive = None
         receive_nodes = (
             "ProduceHIF__ProduceHIFDrinkFullKeepFlag",
@@ -469,13 +573,28 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if self._shop_visible(context, image):
                 if shop_since is None:
                     shop_since = time.monotonic()
+                    shelf_stable, prev_shelf_image = 0, None
                     logger.info("HIF相谈: 标题及兑换说明已确认，" + ("不购买也不删卡，确认终了按钮后退出" if finish_only
                                 else "等待商店商品展开") + "，不再点击跳过")
                 stable = stable + 1 if not finish_only or self._end_visible(context, image) else 0
-                if stable >= 3 and time.monotonic() - shop_since >= ready_delay:
+                elapsed = time.monotonic() - shop_since
+                if not finish_only:
+                    frame = common.normalized_image(image)
+                    if frame is not None and self._shop_shelf_rendered(frame):
+                        if prev_shelf_image is not None and common._hif_list_still(prev_shelf_image, frame, self.SHOP_SHELF_VIEW):
+                            shelf_stable += 1
+                        else:
+                            shelf_stable = 1
+                        prev_shelf_image = frame
+                    else:
+                        shelf_stable, prev_shelf_image = 0, None
+                    if stable >= 3 and shelf_stable >= 3 and elapsed >= self.SHOP_READY_MIN_DELAY:
+                        logger.info(f"HIF相谈: 商店货架已展开稳定（{elapsed:.1f}s），提前结束等待")
+                        return True
+                if stable >= 3 and elapsed >= ready_delay:
                     return True
             else:
-                shop_since, stable = None, 0
+                shop_since, stable, shelf_stable, prev_shelf_image = None, 0, 0, None
                 for node in receive_nodes:
                     result = context.run_recognition(node, image)
                     if result and result.hit:
@@ -504,7 +623,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                             return False
                         self._click(context, self.SHOP_READY_TAP_POS, delay=0)
                         next_tap = time.monotonic() + self.SHOP_READY_TAP_INTERVAL
-            time.sleep(self.SHOP_READY_POLL_INTERVAL)
+            if not common.wait_running(context, self.SHOP_READY_POLL_INTERVAL):
+                return False
         logger.warning(f"HIF相谈: {self.SHOP_READY_TIMEOUT:.1f}秒内未完成前置事件及商店稳定确认，保留现场")
         return False
 
@@ -514,6 +634,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
 
     def run_shop(self, context: Context, wait_for_ready: bool = False) -> bool:
         """处理已经进入的相谈商店；供行动页入口和商店页恢复节点共同调用。"""
+        if common._hif_stopping(context):
+            return False
         if self._shop_finish_guard_active():
             logger.info("HIF相谈: 已完成商店处理，忽略退出动画中的商店残留识别")
             return True
@@ -537,6 +659,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         if delete_card:
             if not self._delete_remembered_card(context):
                 return False
+            common.check_stop(context)
         if not buy_drinks:
             logger.info("HIF相谈: 删卡流程结束，前台未开启购买饮料 → 终了")
             self._finish_consult(context)
@@ -547,29 +670,54 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             self._finish_consult(context)
             return True
         for purchase_index in range(self.MAX_PURCHASES):
+            if common._hif_stopping(context):
+                return False
             image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return False
             if ProduceHIF__ProduceHIFDrinkAuto._bar_full(image):
                 logger.info("HIF相谈: 左下饮料栏已满 → 终了")
                 break
-            logger.info(f"HIF相谈: 饮料未满，检查商店饮料（第{purchase_index + 1}次购买）")
-            if not self._select_priority_shop_drink(context, self.DRINK_SLOTS, priority_names):
+            available_points = self._read_shop_points(context, image)
+            logger.info(
+                f"HIF相谈: 饮料未满，检查商店饮料（第{purchase_index + 1}次购买，当前P点="
+                f"{available_points if available_points is not None else '未知'}）"
+            )
+            chosen = self._select_priority_shop_drink(context, self.DRINK_SLOTS, priority_names, available_points)
+            if common._hif_stopping(context):
+                return False
+            if not chosen:
                 logger.info("HIF相谈: 商店无可购买的名单饮料 → 终了")
                 break
             image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return False
             self._click_ocr_or_fallback(
                 context, image, self.EXCHANGE_ROI, self.EXCHANGE_EXPECTED,
                 self.EXCHANGE_FALLBACK_POS, "交换する",
             )
+            if common._hif_stopping(context):
+                return False
             if not self._confirm_exchange(context):
+                if common._hif_stopping(context):
+                    return False
                 logger.warning("HIF相谈: 未确认交换弹窗，停止购买")
+                break
+            if purchase_index + 1 < self.MAX_PURCHASES and not self._wait_after_consult_exchange(context):
+                if common._hif_stopping(context):
+                    return False
                 break
         else:
             logger.warning("HIF相谈: 已达到单次相谈购买上限，终了以避免循环")
+        if common._hif_stopping(context):
+            return False
         self._finish_consult(context)
         return True
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
         self._open_consult(context)
+        common.check_stop(context)
         return self.run_shop(context, wait_for_ready=True)
 
 
@@ -688,7 +836,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         self.custom_cards = {}
         self._catalog_card_names = {}
         try:
-            with open(os.path.join(common.EXT_DIR, "catalog", "hif_customization_catalog.json"), encoding="utf-8") as f:
+            with open(common.hif_catalog_root() / "hif_customization_catalog.json", encoding="utf-8") as f:
                 catalog = json.load(f)["cards"]
             self._catalog_card_names = {
                 re.sub(r"\s+", "", unicodedata.normalize("NFKC", card["name"])): card["name"]
@@ -754,8 +902,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
     def _click(context: Context, pos, delay=None):
         if common._hif_stopping(context):
             return
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(delay if delay is not None else ProduceHIF__ProduceHIFCardCustomAuto.CLICK_DELAY)
+        delay_s = delay if delay is not None else ProduceHIF__ProduceHIFCardCustomAuto.CLICK_DELAY
+        common.click_running(context, pos[0], pos[1], delay=delay_s)
 
     @staticmethod
     def _heal_dialog_visible(context: Context, image) -> bool:
@@ -774,7 +922,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             "ProduceHIF__ProduceRecognitionScore", image,
             pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
                 "recognition": "TemplateMatch", "roi": [500, 820, 180, 250],
-                "template": "hif/shopping_plus.png", "threshold": 0.85,
+                "template": "shopping_plus.png", "threshold": 0.85,
             }},
         )
         if result and result.hit and result.box:
@@ -824,7 +972,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
     def _wait_heal_shop(context: Context) -> bool:
         stable = 0
         for _ in range(30):
-            if context.tasker.stopping:
+            if common._hif_stopping(context):
                 return False
             image = common._hif_nonbattle_screencap(context)
             shop = context.run_recognition("ProduceHIF__ProduceHIFCardCustomFlag", image)
@@ -832,7 +980,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             # 商店按钮会先于回体退出动画出现；连续四帧（至少1.5秒）后再点击。
             if stable >= 4:
                 return True
-            time.sleep(0.5)
+            if not common.wait_running(context, 0.5):
+                return False
         return False
 
     def _heal_before_customization(self, context: Context) -> bool:
@@ -852,18 +1001,20 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             logger.info(f"HIF中场回血: 点回復打开弹窗（第{attempt + 1}次）")
             self._click(context, self.HEAL_OPEN_POS, delay=1.5)
             for _ in range(6):
-                if context.tasker.stopping:
+                if common._hif_stopping(context):
                     return False
                 image = common._hif_nonbattle_screencap(context)
                 if self._heal_dialog_visible(context, image):
-                    time.sleep(0.5)  # 弹窗标题可能先于按钮动画出现
+                    if not common.wait_running(context, 0.5):  # 弹窗标题可能先于按钮动画出现
+                        return False
                     break
                 if self._heal_full_health_visible(context, image):
                     shop = context.run_recognition("ProduceHIF__ProduceHIFCardCustomFlag", image)
                     if shop and shop.hit:
                         logger.info("HIF中场回血: 体力已满，跳过回血并继续商店流程")
                         return True
-                time.sleep(0.5)
+                if not common.wait_running(context, 0.5):
+                    return False
             else:
                 shop = context.run_recognition("ProduceHIF__ProduceHIFCardCustomFlag", image)
                 if not (shop and shop.hit):
@@ -965,10 +1116,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             return "refresh"
         logger.info(f"HIF技能卡定制: 可选0张，刷新前P点={before} → 尝试一次刷新")
         self._click(context, self.REFRESH_POS, delay=1.0)
-        if common._hif_stopping(context):
-            return "stopped"
-        time.sleep(2.0)
-        if common._hif_stopping(context):
+        if common._hif_stopping(context) or not common.wait_running(context, 2.0):
             return "stopped"
         image = common._hif_nonbattle_screencap(context)
         after = consult._wait_shop_points(context, image)
@@ -993,7 +1141,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             previous = left
             if stable >= 2:
                 return "refresh"
-            time.sleep(0.25)
+            if not common.wait_running(context, 0.25):
+                return "stopped"
         self._end_customization("刷新成功，但定制名额显示未确认，不再刷新")
         return "refresh"
 
@@ -1035,7 +1184,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         if left > 0:
             logger.info(f"HIF技能卡定制: 主界面 点スキルカードカスタマイズ @ {self.CUSTOMIZE_POS}")
             self._click(context, self.CUSTOMIZE_POS, delay=1.0)   # 点绿钮后等选卡界面过渡稳定
-            time.sleep(0.5)
+            if not common.wait_running(context, 0.5):
+                return "stopped"
             image = common._hif_nonbattle_screencap(context)
             shop = context.run_recognition("ProduceHIF__ProduceHIFCardCustomFlag", image)
             if shop and shop.hit:
@@ -1140,8 +1290,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         self._try_idx = self._next_selectable_card(image, self._try_idx + 1)
         if self._try_idx >= len(self.CARD_GRID):
             return self._finish_select_scan(context)
-        time.sleep(0.4)
-        if getattr(getattr(context, "tasker", None), "stopping", False):
+        if not common.wait_running(context, 0.4):
             return "stopped"
         self._click(context, self.CARD_GRID[self._try_idx])
         logger.info(f"HIF技能卡定制: {reason}, 点下一候选{self._slot_label(self._try_idx)} @ {self.CARD_GRID[self._try_idx]}")
@@ -1198,24 +1347,22 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                time.sleep(min(self.SELECT_CONFIRM_POLL, remaining))
-                if context.tasker.stopping:
+                if not common.wait_running(context, min(self.SELECT_CONFIRM_POLL, remaining)):
                     return "stopped", None
                 image = common._hif_nonbattle_screencap(context)
-            if context.tasker.stopping:
+            if common._hif_stopping(context):
                 return "stopped", None
             if attempt == 0:
                 self._save_unconfirmed_slot(context)
-                if context.tasker.stopping:
+                if common._hif_stopping(context):
                     return "stopped", None
                 if selected_seen:
                     logger.info(f"HIF技能卡定制: {self._slot_label(self._try_idx)}已选中，继续复核卡名，不重复点击")
                     continue
                 first_state = self._selection_state(context, image)
-                if context.tasker.stopping:
+                if common._hif_stopping(context):
                     return "stopped", None
-                time.sleep(self.SELECT_CONFIRM_POLL)
-                if context.tasker.stopping:
+                if not common.wait_running(context, self.SELECT_CONFIRM_POLL):
                     return "stopped", None
                 image = common._hif_nonbattle_screencap(context)
                 if context.tasker.stopping:
@@ -1406,8 +1553,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 if remaining <= 0:
                     network_timeout = True
                     break
-                time.sleep(min(0.5, remaining))
-                if context.tasker.stopping:
+                if not common.wait_running(context, min(0.5, remaining)):
                     return "stopped"
                 image = common._hif_nonbattle_screencap(context, retry_limit=1)
                 continue
@@ -1457,8 +1603,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             remaining = min(deadline - _hif_recovery.now(), wall_deadline - time.monotonic())
             if remaining <= 0:
                 break
-            time.sleep(min(0.5, remaining))
-            if context.tasker.stopping:
+            if not common.wait_running(context, min(0.5, remaining)):
                 return "stopped"
             image = common._hif_nonbattle_screencap(context, retry_limit=1)
         if context.tasker.stopping:
@@ -1530,8 +1675,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             remaining_time = deadline - time.monotonic()
             if remaining_time <= 0:
                 return None
-            time.sleep(min(0.5, remaining_time))
-            if context.tasker.stopping:
+            if not common.wait_running(context, min(0.5, remaining_time)):
                 return None
             image = common._hif_nonbattle_screencap(context)
         return None
@@ -1779,7 +1923,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 if unknown >= self.BETWEEN_LIMIT:
                     logger.warning("HIF技能卡定制: 自定义入口未能进入选卡页，停止后续点击")
                     return self._skip_customization(context, '自定义入口未能进入选卡页')
-                time.sleep(0.5)
+                if not common.wait_running(context, 0.5):
+                    return True
                 continue
             if stage == "select":
                 act = self._handle_select(context, image)

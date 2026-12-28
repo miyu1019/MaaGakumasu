@@ -1,23 +1,23 @@
-import hashlib
 import io
-import json
 import os
-from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
+import json
 import time
-import unittest
-from unittest.mock import patch
 import uuid
+import shutil
+import hashlib
 import zipfile
+import tempfile
+import unittest
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-import hif_update as updater
-import sync_runtime_prepare as sync
-from hif_app import write, digest_tree
+import hif_update as updater  # noqa: E402
+import sync_runtime_prepare as sync  # noqa: E402
+from hif_app import digest_tree, write  # noqa: E402
 
 
 @unittest.skipUnless(os.name == 'nt', 'Full-package installation is Windows x64 only')
@@ -29,31 +29,38 @@ class FullUpdateTests(unittest.TestCase):
         self.base = Path(self.directory.name)
         self.root = self.base / '旧版 with spaces [2] !'
         self.root.mkdir()
-        self.current = {'version': 'v261008.2', 'repository': updater.REPOSITORY, 'upstream_commit': 'original',
-                        **{k: 'old' for k in updater.COMPONENTS}}
-        self.incoming = {**self.current, 'version': 'v261009.1', 'upstream_commit': 'new',
-                         **{k: 'new' for k in updater.COMPONENTS}}
+        self.current = {
+            'version': 'v261008.2', 'repository': updater.REPOSITORY, 'layout_version': updater.LAYOUT_VERSION,
+            **{k: 'old' for k in updater.COMPONENTS},
+        }
+        self.incoming = {
+            **self.current, 'version': 'v261009.1',
+            **{k: 'new' for k in updater.COMPONENTS},
+        }
         write(self.root / 'hif-release.json', self.current)
         write(self.root / 'config/config.json', {'theme': 'personal'})
         write(self.root / 'config/hif/cards_priority.json', {'priority_profiles': {'focus': {'card': 9}}})
         write(self.root / 'appsettings.json', {'Instances.List': 'personal', 'Timer.Timer1.Schedule': 'daily'})
         write(self.root / 'resource/mfa_layout.json', {'layout': 'personal'})
+        (self.root / 'data/hif').mkdir(parents=True, exist_ok=True)
+        (self.root / 'data/hif/run_history.jsonl').write_text('{"run": 1}\n', encoding='utf-8')
+        (self.root / 'runtimes/win-x64/native/plugins').mkdir(parents=True, exist_ok=True)
         for name in ('hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
             (self.root / 'tools').mkdir(exist_ok=True)
             shutil.copy2(ROOT / 'tools' / name, self.root / 'tools' / name)
         self.candidate = self.base / 'candidate'
         self.candidate.mkdir()
-        for name in ('MaaGakumasu.exe', 'python/python.exe', 'tools/validate.py', 'extensions/hif/tasks/produce_hif.json'):
+        for name in ('MaaGakumasu.exe', 'python/python.exe', 'tools/validate.py', 'interface.json',
+                     'tasks/produce_hif.json', 'resource/base/pipeline/HIF.json'):
             path = self.candidate / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'new program')
         for name in ('hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
             shutil.copy2(ROOT / 'tools' / name, self.candidate / 'tools' / name)
-        (self.candidate / 'upstream').mkdir()
         write(self.candidate / 'hif-release.json', self.incoming)
         write(self.candidate / 'hif-build-info.json', self.incoming)
-        write(self.candidate / 'upstream-provenance.json', {'commit': 'new', 'files': {}})
-        write(self.candidate / 'MFAAvalonia.runtimeconfig.json', {'runtimeOptions': {'framework': {'name': 'Microsoft.NETCore.App', 'version': '10.0.0'}}})
+        write(self.candidate / 'MFAAvalonia.runtimeconfig.json',
+              {'runtimeOptions': {'framework': {'name': 'Microsoft.NETCore.App', 'version': '10.0.0'}}})
         write(self.candidate / 'config/config.json', {'theme': 'public'})
         write(self.candidate / 'config/new-feature.json', {'new': True})
         updater.package_manifest(self.candidate, self.incoming['version'])
@@ -68,7 +75,8 @@ class FullUpdateTests(unittest.TestCase):
         return path
 
     def prepare(self):
-        with patch.object(updater, 'runtime_prerequisites'), patch.object(updater.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+        with patch.object(updater, 'runtime_prerequisites'), \
+                patch.object(updater.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
             return updater.prepare_update(self.root, self.package())
 
     def test_preparation_accepts_frontend_runtime_changes_and_preserves_personal_bytes(self):
@@ -78,12 +86,62 @@ class FullUpdateTests(unittest.TestCase):
         operation = json.loads(Path(result['operation']).read_text(encoding='utf-8'))
         self.assertEqual(operation['version'], 'v261009.1')
         self.assertIn('python/python.exe', operation['files'])
+        self.assertIn('resource/base/pipeline/HIF.json', operation['files'])
+        self.assertIn('tasks/produce_hif.json', operation['files'])
         self.assertIn('config/new-feature.json', operation['defaults'])
         self.assertNotIn('config/config.json', operation['files'])
+        self.assertNotIn('resource/mfa_layout.json', operation['files'])
+        self.assertFalse(any(name.startswith('data/') for name in operation['files']))
         for name, digest in before.items():
             self.assertEqual(hashlib.sha256((self.root / name).read_bytes()).hexdigest(), digest)
         self.assertTrue((Path(operation['stage']) / 'hif_update_runner.ps1').is_file())
         self.assertFalse((self.root / 'backup').exists())
+
+    def test_private_data_and_mfa_layout_excluded_from_managed_while_resource_base_is_managed(self):
+        self.assertTrue(updater.managed_file('resource/base/pipeline/HIF.json'))
+        self.assertTrue(updater.managed_file('resource/DMM/pipeline/StartUp.json'))
+        self.assertTrue(updater.managed_file('tasks/produce_hif.json'))
+        self.assertFalse(updater.managed_file('resource/mfa_layout.json'))
+        self.assertFalse(updater.managed_file('data/hif/run_history.jsonl'))
+        self.assertFalse(updater.managed_file('config/hif/cards_priority.json'))
+        self.assertFalse(updater.managed_file('appsettings.json'))
+        write(self.candidate / 'resource/mfa_layout.json', {'layout': 'public'})
+        (self.candidate / 'data/hif').mkdir(parents=True, exist_ok=True)
+        (self.candidate / 'data/hif/should-not-package.jsonl').write_text('x', encoding='utf-8')
+        manifest = updater.package_manifest(self.candidate, self.incoming['version'])
+        self.assertIn('resource/base/pipeline/HIF.json', manifest['files'])
+        self.assertNotIn('resource/mfa_layout.json', manifest['files'])
+        self.assertIn('resource/mfa_layout.json', manifest['defaults'])
+        self.assertFalse(any(name.startswith('data/') for name in manifest['files']))
+        self.assertFalse(any(name.startswith('data/') for name in manifest['defaults']))
+
+    def test_single_layer_layout_rejects_v1_or_upstream_packages(self):
+        # Missing / wrong layout_version is rejected cleanly.
+        legacy = {**self.incoming, 'layout_version': 1}
+        write(self.candidate / 'hif-release.json', legacy)
+        write(self.candidate / 'hif-build-info.json', legacy)
+        updater.package_manifest(self.candidate, legacy['version'])
+        with self.assertRaisesRegex(ValueError, '布局版本'):
+            self.prepare()
+
+        # Package carrying deprecated upstream/ files is rejected even with layout_version=2.
+        write(self.candidate / 'hif-release.json', self.incoming)
+        write(self.candidate / 'hif-build-info.json', self.incoming)
+        write(self.candidate / 'upstream/interface.json', {'interface_version': 2})
+        updater.package_manifest(self.candidate, self.incoming['version'])
+        with self.assertRaisesRegex(ValueError, 'upstream'):
+            self.prepare()
+
+    def test_vc_runtime_prerequisite_detects_missing_atomic_wait_dll(self):
+        empty_win = self.base / 'fake-windows'
+        (empty_win / 'System32').mkdir(parents=True)
+        with patch.dict(os.environ, {'SystemRoot': str(empty_win), 'WINDIR': str(empty_win)}), \
+                patch('ctypes.WinDLL', side_effect=OSError('missing dll')):
+            with self.assertRaisesRegex(ValueError, r'MSVCP140_ATOMIC_WAIT\.dll.*vc_redist\.x64\.exe'):
+                updater.check_vc_runtime(self.candidate)
+        (empty_win / 'System32' / updater.REQUIRED_VC_DLL).write_bytes(b'dll')
+        with patch.dict(os.environ, {'SystemRoot': str(empty_win), 'WINDIR': str(empty_win)}):
+            updater.check_vc_runtime(self.candidate)
 
     def test_changed_release_requires_another_confirmation_before_downloading(self):
         with patch.object(updater, 'latest_release', return_value={'tag_name': 'v261009.3'}), \
@@ -96,11 +154,12 @@ class FullUpdateTests(unittest.TestCase):
     def test_manifest_rejects_private_paths_duplicates_and_tampering(self):
         path = self.candidate / updater.MANIFEST
         manifest = json.loads(path.read_text(encoding='utf-8'))
-        manifest['files']['config/config.json'] = manifest['defaults']['config/config.json']
-        write(path, manifest)
-        with self.assertRaisesRegex(ValueError, '个人文件'):
-            updater.verify_manifest(self.candidate)
-        manifest['files'].pop('config/config.json')
+        for private_path in ('config/config.json', 'data/hif/run_history.jsonl', 'resource/mfa_layout.json'):
+            tampered = json.loads(json.dumps(manifest))
+            tampered['files'][private_path] = manifest['defaults']['config/config.json']
+            write(path, tampered)
+            with self.subTest(private_path=private_path), self.assertRaisesRegex(ValueError, '个人文件'):
+                updater.verify_manifest(self.candidate)
         manifest['files']['maaGakumasu.exe'] = manifest['files']['MaaGakumasu.exe']
         write(path, manifest)
         with self.assertRaisesRegex(ValueError, '重复'):
@@ -189,7 +248,6 @@ class FullUpdateTests(unittest.TestCase):
         write(self.root / 'hif-build-info.json', info)
         write(self.candidate / 'hif-build-info.json', {**info, 'source_dirty': True})
         write(self.candidate / 'hif-release.json', self.current)
-        write(self.candidate / 'upstream-provenance.json', {'commit': self.current['upstream_commit'], 'files': {}})
         updater.package_manifest(self.candidate, self.current['version'])
         archive = self.package().rename(self.base / updater.AUTOBUILD_PACKAGE)
         checksum = archive.with_suffix('.zip.sha256')
@@ -199,6 +257,8 @@ class FullUpdateTests(unittest.TestCase):
             result = sync.prepare_sync(self.candidate, self.root, archive)
             operation = json.loads(Path(result['operation']).read_text(encoding='utf-8'))
             prepared = Path(operation['candidate'])
+            personal_before = json.loads((Path(result['operation']).parent / 'personal-before.json').read_text(encoding='utf-8'))
+            self.assertIn('data/hif/run_history.jsonl', personal_before)
             self.assertEqual(operation['download']['mode'], 'full')
             self.assertEqual(operation['display_version'], self.current['version'] + ' · AutoBuild · eeeeeee（含本地修改）')
             self.assertIn('未提交', operation['release_notes'])
@@ -271,14 +331,24 @@ exit 7
             deadline = time.monotonic() + 10
             while not (self.root / 'closed').exists() and time.monotonic() < deadline:
                 time.sleep(.1)
+            # wait.ps1 writes 'closed' just before process exit; wait briefly for its inherited stderr handle to close.
+            stderr_log = self.root / 'install.stderr.log'
+            while stderr_log.exists() and time.monotonic() < deadline:
+                try:
+                    stderr_log.unlink()
+                    break
+                except PermissionError:
+                    time.sleep(.05)
         self.assertTrue((self.root / 'closed').is_file())
 
     def test_latest_release_and_existing_dependencies(self):
         with patch.object(updater, 'latest_release', return_value={'tag_name': 'v261008.2'}):
             self.assertTrue(updater.prepare_update(self.root)['skipped'])
-        with patch.object(updater.subprocess, 'check_output', return_value='Microsoft.NETCore.App 10.0.12 [cached]\n'):
+        with patch.object(updater, 'check_vc_runtime'), \
+                patch.object(updater.subprocess, 'check_output', return_value='Microsoft.NETCore.App 10.0.12 [cached]\n'):
             updater.runtime_prerequisites(self.candidate)
-        with patch.object(updater.subprocess, 'check_output', return_value='Microsoft.NETCore.App 8.0.12 [cached]\n'):
+        with patch.object(updater, 'check_vc_runtime'), \
+                patch.object(updater.subprocess, 'check_output', return_value='Microsoft.NETCore.App 8.0.12 [cached]\n'):
             with self.assertRaisesRegex(ValueError, '请先安装'):
                 updater.runtime_prerequisites(self.candidate)
 
@@ -289,6 +359,7 @@ exit 7
             for name in (package.name, package.name + '.sha256')]}
         payloads = {package.name: package.read_bytes(), package.name + '.sha256': package.with_suffix('.zip.sha256').read_bytes()}
         requests = []
+
         def response(request, **kwargs):
             name = request.full_url.rsplit('/', 1)[-1]
             requests.append(name)
@@ -304,8 +375,10 @@ exit 7
         self.assertEqual(result['download']['mode'], 'full')
         self.assertIn('不支持分段', result['download']['incremental_error'])
         original = (self.root / 'config/config.json').read_bytes()
+
         class CancelResponse(io.BytesIO):
             headers = {'Content-Length': '100'}
+
             def read(inner, size):
                 pointer = json.loads((self.root / 'temp/hif-update-pending.json').read_text(encoding='utf-8'))
                 (Path(pointer['operation']).parent / 'cancel').write_bytes(b'cancel')
@@ -413,7 +486,7 @@ if ([System.IO.File]::ReadAllText($target) -ne 'new' -or @(Get-ChildItem -Litera
         self.assertFalse((self.root / 'backup').exists())
 
     @unittest.skipUnless(shutil.which('powershell.exe'), 'Windows required')
-    def test_installer_replaces_only_changed_files_and_prunes_finished_updates(self):
+    def test_installer_replaces_only_changed_files_and_prunes_finished_updates_and_empty_dirs(self):
         where = Path(os.environ['SystemRoot']) / 'System32/where.exe'
         for directory in (self.root, self.candidate):
             shutil.copy2(where, directory / 'MaaGakumasu.exe')
@@ -421,10 +494,17 @@ if ([System.IO.File]::ReadAllText($target) -ne 'new' -or @(Get-ChildItem -Litera
         (self.root / 'python/python.exe').write_bytes(b'new program')
         (self.root / 'tools/validate.py').write_bytes(b'old validator')
         (self.root / 'old-only.txt').write_bytes(b'removed in the new version')
+        (self.root / 'resource/base/image/old_group/gone.png').parent.mkdir(parents=True, exist_ok=True)
+        (self.root / 'resource/base/image/old_group/gone.png').write_bytes(b'obsolete')
+        (self.root / 'runtimes/win-x64/native/obsolete.dll').write_bytes(b'old dll')
+        (self.root / 'python/Lib/site-packages/maafw-5.14.2.dist-info').mkdir(parents=True, exist_ok=True)
+        (self.root / 'python/Lib/site-packages/maafw-5.16.1.dist-info').mkdir(parents=True, exist_ok=True)
+        (self.root / 'python/Lib/site-packages/maafw-5.16.1.dist-info/METADATA').write_text('Version: 5.16.1\n', encoding='utf-8')
         (self.root / 'unlisted-personal-plugin.txt').write_bytes(b'personal plugin')
         updater.package_manifest(self.candidate, self.incoming['version'])
         # The installed manifest is only a list of owned files; hashes come from the installed files themselves.
-        owned = ('MaaGakumasu.exe', 'python/python.exe', 'tools/validate.py', 'old-only.txt')
+        owned = ('MaaGakumasu.exe', 'python/python.exe', 'tools/validate.py', 'old-only.txt',
+                 'resource/base/image/old_group/gone.png', 'runtimes/win-x64/native/obsolete.dll')
         write(self.root / updater.MANIFEST, {'format': 1, 'version': self.current['version'], 'repository': updater.REPOSITORY,
                                              'files': {name: '0' * 64 for name in owned}, 'defaults': {}})
         stamp = 1_600_000_000
@@ -470,8 +550,16 @@ if ([System.IO.File]::ReadAllText($target) -ne 'new' -or @(Get-ChildItem -Litera
         self.assertEqual(os.stat(self.root / 'python/python.exe').st_mtime, stamp)
         self.assertEqual((after['changed_files'], after['unchanged_files']), (len(journal), 5))
         self.assertEqual((self.root / 'tools/validate.py').read_bytes(), b'new program')
+        self.assertEqual((self.root / 'resource/base/pipeline/HIF.json').read_bytes(), b'new program')
         self.assertEqual((backup / 'old/tools/validate.py').read_bytes(), b'old validator')
         self.assertFalse((self.root / 'old-only.txt').exists())
+        self.assertFalse((self.root / 'resource/base/image/old_group').exists())
+        self.assertFalse((self.root / 'runtimes/win-x64/native/obsolete.dll').exists())
+        self.assertTrue((self.root / 'runtimes/win-x64/native/plugins').is_dir())
+        self.assertFalse((self.root / 'python/Lib/site-packages/maafw-5.14.2.dist-info').exists())
+        self.assertTrue((self.root / 'python/Lib/site-packages/maafw-5.16.1.dist-info/METADATA').is_file())
+        self.assertEqual((self.root / 'data/hif/run_history.jsonl').read_text(encoding='utf-8'), '{"run": 1}\n')
+        self.assertEqual(json.loads((self.root / 'resource/mfa_layout.json').read_text(encoding='utf-8-sig')), {'layout': 'personal'})
         self.assertEqual((backup / 'old/old-only.txt').read_bytes(), b'removed in the new version')
         self.assertEqual((self.root / 'unlisted-personal-plugin.txt').read_bytes(), b'personal plugin')
         self.assertEqual(json.loads((self.root / 'config/config.json').read_text(encoding='utf-8-sig')), {'theme': 'personal'})
@@ -550,6 +638,8 @@ if ([System.IO.File]::ReadAllText($target) -ne 'new' -or @(Get-ChildItem -Litera
                 self.assertEqual(hashlib.sha256((self.root / name).read_bytes()).hexdigest(), digest, name)
             self.assertFalse((self.root / 'config/new-feature.json').exists())
             self.assertFalse((self.root / updater.MANIFEST).exists())
+            self.assertTrue((self.root / 'runtimes/win-x64/native/plugins').is_dir())
+            self.assertEqual((self.root / 'data/hif/run_history.jsonl').read_text(encoding='utf-8'), '{"run": 1}\n')
             self.assertTrue(Path(after['settings_backup']).is_file())
         finally:
             locker.communicate('\n', timeout=10)
@@ -580,6 +670,7 @@ if ([System.IO.File]::ReadAllText($target) -ne 'new' -or @(Get-ChildItem -Litera
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertEqual((self.root / 'hif-release.json').read_bytes(), original)
         self.assertFalse((self.root / 'config/created-during-startup.json').exists())
+        self.assertEqual((self.root / 'data/hif/run_history.jsonl').read_text(encoding='utf-8'), '{"run": 1}\n')
 
 
 if __name__ == '__main__':

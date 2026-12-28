@@ -39,7 +39,7 @@
 | 系统 | Windows x64 |
 | 模拟器 | MuMu 模拟器，分辨率 `1280x720 (240DPI)` |
 | 游戏版本 | 官服已在 MuMu 完成育成测试；DMM 尚未完整验证；不支持插件版汉化 |
-| 运行库 | 若无法启动，请安装 [VC++ 可再发行程序包](https://aka.ms/vs/17/release/vc_redist.x64.exe) 与 [.NET 桌面运行时 10](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0) |
+| 运行库 | 若无法启动，请安装 [VC++ 2015–2022 (x64, v14.28+) 可再发行程序包](https://aka.ms/vs/17/release/vc_redist.x64.exe) 与 [.NET 桌面运行时 10](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0) |
 
 ## 快速开始
 
@@ -60,10 +60,11 @@
 
 本客户端只从本 Fork 的 Releases 更新，不提供 Mirror 酱下载源，也不跟随原版 MaaGakumasu 更新。
 
-## 配置文件
+## 配置文件与用户数据
 
 - 个人策略：`config/hif/`（如 `cards_priority.json`），策略页与脚本共用；
-- 实例、任务与连接：`config/instances/`。
+- 实例、任务与连接：`config/instances/`；
+- 运行数据：`data/`（应用内更新与本地同步保留，不随设置导出脚本打包）。
 
 默认模板只在文件不存在时复制，不会覆盖已有设置。仅兼容 v261015.1 及之后版本的配置；更早的旧格式内容会被忽略，并在策略页顶部提示所属模块。
 
@@ -87,14 +88,15 @@ python tools/hif_verify.py           # 完整验证
 python tools/hif_build.py package    # 打包到 dist/
 ```
 
-固定版本：MaaFramework 5.16.1、MFAAvalonia v2.16.4（定制源码位于 `frontend/`）、Python 3.12.9。上游同步、前台升级与发布流程见[使用与构建](docs/hif/使用与构建.md)。
+固定版本：单层布局 `layout_version: 2`、MaaFramework 5.16.1、MFAAvalonia v2.16.4（定制源码位于 `frontend/`）、Python 3.12.9。前台升级与发布流程见[使用与构建](docs/hif/使用与构建.md)。
 
 | 目录 | 内容 |
 | --- | --- |
-| `extensions/hif/` | HIF 动作与识别、流水线、任务定义、卡牌目录、默认策略 |
+| `assets/` | 单层资源与任务真源（`interface.json`、日常/`IdolRoad`/HIF 流水线与图片、唯一 `cards.onnx`、中繁双语） |
+| `agent/` | 日常任务与独立 `idol_road` 自定义回调（与 HIF 同进程注册） |
+| `extensions/hif/` | HIF 动作与识别、纯 Python 引擎、卡牌目录、默认策略与首次启动模板 |
 | `frontend/` | 定制的 MFAAvalonia 前台，含「HIF 策略」页 |
-| `agent/`、`assets/` | 原版 MaaGakumasu v1.5.1 脚本与资源，保持与上游一致 |
-| `tools/`、`tests/` | 构建、验证、更新与同步工具；回归测试 |
+| `tools/`、`tests/` | 构建、单层校验、更新器、三源目录同步工具；回归测试 |
 
 ## 文档
 
@@ -106,7 +108,7 @@ python tools/hif_build.py package    # 打包到 dist/
 
 ## 与上游的关系
 
-本项目 Fork 自 [SuperWaterGod/MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu)，只开发 HIF 路线。原版的日常、商店、竞赛、初/NIA 培育等功能来自上游、不在本 Fork 维护；如需这些功能请使用原版。原版的下载、交流群与 Mirror 酱渠道均不对应本 Fork。
+本项目 Fork 自 [SuperWaterGod/MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu)，聚焦 HIF 本战培育路线，并保留常用日常任务与「偶像之路（`IdolRoad`）」。本 Fork 不包含初/NIA 培育、插件版汉化及原版支援卡识别；如需这些功能请使用原版。原版的下载、交流群与 Mirror 酱渠道均不对应本 Fork。
 
 ## 免责声明
 

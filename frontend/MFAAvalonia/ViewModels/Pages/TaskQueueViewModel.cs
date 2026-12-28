@@ -3651,10 +3651,10 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
                 {
                     if (Processor.HandleScreencapStatus(status.Value))
                     {
-                        if (Processor.IsIndependentHifRunning)
+                        if (Processor.IsHifRunning)
                         {
                             // Preview failure is independent of the running cultivation controller.
-                            // Main capture failures have their own bounded 30-second watchdog.
+                            // Main capture failures have their own bounded 120-second watchdog.
                             LoggerHelper.Warning("HIF 实时画面截图暂不可用，重建预览连接，培育控制器保持原样。");
                             Processor.ResetLiveViewTasker();
                             _ = UpdateLiveViewImageAsync(null);

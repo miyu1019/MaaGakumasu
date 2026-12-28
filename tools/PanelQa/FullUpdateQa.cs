@@ -31,6 +31,28 @@ static class FullUpdateQa
         active.SetValue(second, 1);
         if (HifUpdateService.AllInstancesIdle()) throw new Exception("Executing task with empty queue was ignored");
         active.SetValue(second, 0);
+        using (var resource = new MaaFramework.Binding.MaaResource())
+        using (var tasker = new MaaFramework.Binding.MaaTasker { Resource = resource, Controller = MaaFramework.Binding.MaaController.Null, DisposeOptions = (MaaFramework.Binding.DisposeOptions)0 })
+        {
+            var hifTasker = typeof(MaaProcessor).GetField("_activeHifTasker", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            hifTasker.SetValue(second, tasker);
+            if (HifUpdateService.AllInstancesIdle()) throw new Exception("Active HIF task on main tasker was ignored");
+            hifTasker.SetValue(second, null);
+        }
+        var manifest = (string[])typeof(MFAAvalonia.App).GetField("WindowsMaaNativeLibraryManifest", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        if (!manifest.Contains("webgpu_dawn_maa.dll")) throw new Exception("WindowsMaaNativeLibraryManifest missing webgpu_dawn_maa.dll");
+        var verifyFramework = typeof(HifUpdateService).GetMethod("VerifyPackagedFrameworkVersion", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var release = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "hif-release.json")));
+        verifyFramework.Invoke(null, [release]);
+        foreach (var bad in new[] { new Newtonsoft.Json.Linq.JObject { ["framework_version"] = "0.0.0" }, new Newtonsoft.Json.Linq.JObject() })
+        {
+            try
+            {
+                verifyFramework.Invoke(null, [bad]);
+                throw new Exception("Mismatched or missing MaaFramework version passed startup verification");
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is IOException) { }
+        }
         typeof(HifUpdateService).GetProperty(nameof(HifUpdateService.IsCommitting))!.GetSetMethod(true)!.Invoke(null, [true]);
         var begin = typeof(MaaProcessor).GetMethod("TryBeginTaskRun", BindingFlags.Instance | BindingFlags.NonPublic)!;
         if ((bool)begin.Invoke(second, null)!) throw new Exception("A new task crossed the installation barrier");

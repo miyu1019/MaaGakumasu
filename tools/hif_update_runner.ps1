@@ -37,6 +37,51 @@ function Target-Path([string]$Base, [string]$Name) {
     }
     return $path
 }
+$privateDirs = @('config','data','plugins','logs','debug','backup','temp','tests')
+$privateFiles = @('appsettings.json','resource/mfa_layout.json')
+$protectedEmptyDirs = @('runtimes/win-x64/native/plugins','data')
+function Is-PrivatePath([string]$Name) {
+    $lower = $Name.Replace('\', '/').Trim('/').ToLowerInvariant()
+    return ($lower.Split('/')[0] -in $privateDirs) -or ($lower -in $privateFiles)
+}
+function Is-ProtectedDir([string]$RelativeDir) {
+    $lower = $RelativeDir.Replace('\', '/').Trim('/').ToLowerInvariant()
+    if (-not $lower) { return $true }
+    if ($lower.Split('/')[0] -in $privateDirs) { return $true }
+    if ($lower -in $protectedEmptyDirs) { return $true }
+    return $false
+}
+function Remove-EmptyManagedParents([string]$RelativeFile) {
+    $parts = $RelativeFile.Replace('\', '/').Trim('/').Split('/')
+    if ($parts.Length -le 1) { return }
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    for ($depth = $parts.Length - 1; $depth -ge 1; $depth--) {
+        $relDir = ($parts[0..($depth - 1)] -join '/')
+        if (Is-ProtectedDir $relDir) { break }
+        $fullDir = Target-Path $root $relDir
+        if (-not $fullDir.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+        if (-not [System.IO.Directory]::Exists($fullDir)) { continue }
+        if ([System.IO.File]::GetAttributes($fullDir) -band [System.IO.FileAttributes]::ReparsePoint) { break }
+        if (@([System.IO.Directory]::EnumerateFileSystemEntries($fullDir)).Count -gt 0) { break }
+        try { [System.IO.Directory]::Delete($fullDir, $false) } catch { break }
+    }
+}
+function Remove-EmptyDistInfo {
+    $sitePackages = Join-Path $root 'python/Lib/site-packages'
+    if (-not [System.IO.Directory]::Exists($sitePackages)) { return 0 }
+    if ([System.IO.File]::GetAttributes($sitePackages) -band [System.IO.FileAttributes]::ReparsePoint) { return 0 }
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $removed = 0
+    foreach ($dir in [System.IO.Directory]::GetDirectories($sitePackages, '*.dist-info')) {
+        $full = [System.IO.Path]::GetFullPath($dir)
+        if (-not $full.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ([System.IO.File]::GetAttributes($full) -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if (@([System.IO.Directory]::EnumerateFileSystemEntries($full)).Count -eq 0) {
+            try { [System.IO.Directory]::Delete($full, $false); $removed++ } catch { }
+        }
+    }
+    return $removed
+}
 function Hash-File([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $stream = [System.IO.File]::OpenRead($Path)
@@ -387,7 +432,10 @@ function Restore-Original {
             if ($record.existed) {
                 $saved = Target-Path (Join-Path $backup 'old') $record.name
                 if (-not (Test-Path -LiteralPath $target -PathType Leaf) -or (Hash-File $target) -ne (Hash-File $saved)) { Atomic-Copy $saved $target }
-            } elseif (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target -Force }
+            } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+                Remove-Item -LiteralPath $target -Force
+                Remove-EmptyManagedParents $record.name
+            }
         }
     }
     if ($op.settings_backup -and (Test-Path -LiteralPath $op.settings_backup)) {
@@ -504,10 +552,9 @@ try {
     }
     $manifest = Get-Content -LiteralPath (Join-Path $candidate 'hif-package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.format -ne 1 -or $manifest.version -ne $op.version -or $manifest.repository -ne 'miyu1019/MaaGakumasu') { throw 'Invalid package manifest.' }
-    $private = @('config','resource','appsettings.json','plugins','logs','debug','backup','temp','tests')
     $seen = @{}
     foreach ($name in $op.files) {
-        if ($name.Split('/')[0] -in $private -or $seen.ContainsKey($name)) { throw "Invalid program plan: $name" }
+        if ((Is-PrivatePath $name) -or $seen.ContainsKey($name)) { throw "Invalid program plan: $name" }
         $seen[$name] = $true
         $null = Target-Path $root $name
     }
@@ -518,7 +565,7 @@ try {
         $oldManifest = Get-Content -LiteralPath $oldManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($oldManifest.format -ne 1 -or $oldManifest.repository -ne 'miyu1019/MaaGakumasu' -or $oldManifest.version -ne $op.from_version) { throw 'Invalid installed program manifest.' }
         foreach ($property in $oldManifest.files.PSObject.Properties) {
-            if ($property.Name.Split('/')[0] -in $private) { throw 'Installed program manifest contains private files.' }
+            if (Is-PrivatePath $property.Name) { throw 'Installed program manifest contains private files.' }
             $allowed[$property.Name]=$true
         }
     }
@@ -588,8 +635,12 @@ try {
         }
         Record-Change $name $existed
         if (Test-Path -LiteralPath $source -PathType Leaf) { Atomic-Copy $source $target }
-        elseif ($existed) { Remove-Item -LiteralPath $target -Force }
+        elseif ($existed) {
+            Remove-Item -LiteralPath $target -Force
+            Remove-EmptyManagedParents $name
+        }
     }
+    $null = Remove-EmptyDistInfo
     Show-UpdateProgress config '正在导回个人配置'
     & (Join-Path $stage 'import_settings.ps1') -Root $root -ArchivePath $op.settings_backup -UseExistingBackup
     Save-State 'starting'

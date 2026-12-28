@@ -3,6 +3,7 @@ using System.Reflection;
 using MaaFramework.Binding;
 using MFAAvalonia.Configuration;
 using MFAAvalonia.Extensions.MaaFW;
+using MFAAvalonia.Helper;
 using Newtonsoft.Json.Linq;
 
 static class LiveRotationQa
@@ -28,9 +29,12 @@ static class LiveRotationQa
         var configIndex = Array.IndexOf(args, "--device-config");
         if (configIndex < 0) throw new ArgumentException("--device-config is required; no device settings are embedded in this test");
         var device = JObject.Parse(File.ReadAllText(args[configIndex + 1]))["AdbDevice"]!;
+        var agentBinary = Path.Combine(AppPaths.DataRoot, "libs", "MaaAgentBinary");
+        if (!Directory.Exists(agentBinary))
+            agentBinary = Path.Combine(AppContext.BaseDirectory, "libs", "MaaAgentBinary");
         using var controller = new MaaAdbController(device["AdbPath"]!.Value<string>()!, device["AdbSerial"]!.Value<string>()!,
             AdbScreencapMethods.EmulatorExtras, AdbInputMethods.EmulatorExtras, device["Config"]!.Value<string>()!,
-            Path.Combine(AppContext.BaseDirectory, "MaaAgentBinary"));
+            agentBinary);
         if (controller.LinkStart().Wait() != MaaJobStatus.Succeeded) throw new Exception("Cannot connect main SDK controller");
         using var resource = new MaaResource();
         using var tasker = new MaaTasker { Controller = controller, Resource = resource, DisposeOptions = (DisposeOptions)0 };

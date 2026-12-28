@@ -114,6 +114,69 @@ class BattleRecognitionMixin:
     MOVE_SUBMIT_ATTEMPTS = 3                 # 点「移動」后仍停在移动页时最多补点到这个次数
     MOVE_SUBMIT_CONFIRM_TIMEOUT = 2.0        # 每次点击后等待离开移动页的时间
     MOVE_SUBMIT_POLL = 0.25
+    OCR_CACHE_MAX = 256
+
+    @staticmethod
+    def _battle_vision():
+        from extensions.hif import battle_vision
+        return battle_vision
+
+    @staticmethod
+    def _wait_running(context: Context, seconds: float, step: float = 0.1) -> bool:
+        """优先调用 common.wait_running；未合并时分片睡眠并随时响应 stopping。"""
+        if common._hif_stopping(context):
+            return False
+        if seconds <= 0:
+            return True
+        fn = getattr(common, "wait_running", None)
+        if callable(fn):
+            return bool(fn(context, seconds, step=step))
+        remaining = float(seconds)
+        while remaining > 1e-9:
+            if common._hif_stopping(context):
+                return False
+            chunk = min(step, remaining)
+            common.time.sleep(chunk)
+            remaining -= chunk
+        return not common._hif_stopping(context)
+
+    @staticmethod
+    def _click_running(context: Context, x: int, y: int, *, delay: float = 0.0, source_size=None) -> bool:
+        """优先调用 common.click_running；未合并时检查 stopping 后点击并等待。"""
+        if common._hif_stopping(context):
+            return False
+        fn = getattr(common, "click_running", None)
+        if callable(fn):
+            return bool(fn(context, x, y, delay=delay, source_size=source_size))
+        job = context.tasker.controller.post_click(x, y)
+        job.wait()
+        if getattr(job, "succeeded", True) is False:
+            return False
+        return BattleRecognitionMixin._wait_running(context, delay) if delay > 0 else True
+
+    def _hif_run_ocr_cached(self, context: Context, node_name: str, image, roi: list, expected: str, **extra):
+        """按 ROI 像素 SHA-256 短期缓存 OCR；非 ndarray 测试对象直接透传不缓存。"""
+        cache = self.__dict__.setdefault("_hif_ocr_cache", {})
+        bv = self._battle_vision()
+        digest = bv.crop_hash(image, roi)
+        cache_key = None
+        if digest is not None:
+            cache_key = (node_name, tuple(roi), expected, tuple(sorted(extra.items())), digest)
+            if cache_key in cache:
+                return cache[cache_key]
+        reco = context.run_recognition(
+            node_name, image,
+            pipeline_override={node_name: {"recognition": "OCR", "roi": roi, "expected": expected, **extra}},
+        )
+        if cache_key is not None:
+            if len(cache) >= self.OCR_CACHE_MAX:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = reco
+        return reco
+
+    def _is_hand_flashing(self, image, kept: list) -> bool:
+        """检测抽牌或支援强化白光动画帧，避免把白光卡送入 OCR/详情补认。"""
+        return self._battle_vision().is_hand_flash_frame(image, kept)
 
     @staticmethod
     def _load_hif_battle_skip(context: Context, battle_number: Optional[int]) -> bool:
@@ -144,7 +207,8 @@ class BattleRecognitionMixin:
                 )
                 return battle_number
             if attempt < 2:
-                time.sleep(0.4)
+                if not self._wait_running(context, 0.4):
+                    return None
                 current_image = context.tasker.controller.post_screencap().wait().get()
         logger.warning(
             f"HIF战斗: 初始剩余回合数非9/12（含本战2开场回退11/10）或未读到"
@@ -176,6 +240,8 @@ class BattleRecognitionMixin:
         self._hif_unselected_count = 0
         self._hif_diagnostic_saved = False
         self._hif_selection_pair_saved = False
+        self._hif_ocr_cache = {}
+        self._hif_last_title_cache = {}
         self._reset_card_hand_stability()
 
     def _hif_card_boxes(self, results: list) -> list:
@@ -243,6 +309,7 @@ class BattleRecognitionMixin:
         previous_keys = dict(self._hif_detail_keys)
         previous_upgraded = dict(self._hif_detail_upgraded)
         previous_attempted = set(self._hif_detail_attempted)
+        previous_titles = dict(getattr(self, "_hif_last_title_cache", {}))
         # 同一手牌中的漏框只暂存身份；恢复到可见卡位后才能参与决策或点击。
         for box, key, attempted in self._hif_missing_cards:
             old = len(previous_boxes)
@@ -273,6 +340,7 @@ class BattleRecognitionMixin:
         self._hif_detail_keys = {new: previous_keys[old] for new, old in mapping.items() if old in previous_keys}
         self._hif_detail_upgraded = {new: previous_upgraded[old] for new, old in mapping.items() if old in previous_upgraded}
         self._hif_detail_attempted = {new for new, old in mapping.items() if old in previous_attempted}
+        self._hif_last_title_cache = {new: previous_titles[old] for new, old in mapping.items() if old in previous_titles}
         self._hif_selection_index = next((new for new, old in mapping.items()
                                          if old == self._hif_selection_index), None)
         self._hif_hand_geometry = current
@@ -469,6 +537,8 @@ class BattleRecognitionMixin:
 
     @staticmethod
     def _hif_click_card(context: Context, box: list, index: int, phase: str, attempt: int) -> bool:
+        if common._hif_stopping(context):
+            return False
         point = (box[0] + box[2] // 2, box[1] + box[3] // 2)
         job_id = None
         try:
@@ -515,7 +585,8 @@ class BattleRecognitionMixin:
                 clicked = True
                 self._hif_selection_index = index
                 self._hif_unselected_count = 0
-                time.sleep(0.4)
+                if not self._wait_running(context, 0.4):
+                    return None
             else:
                 logger.info(f"HIF选中: 第{index + 1}张已处于选中状态，不再点击")
             deadline = time.time() + self.HIF_CARD_STATE_TIMEOUT
@@ -526,7 +597,8 @@ class BattleRecognitionMixin:
                 target = self._hif_preview_box(boxes, index, context=context, image=image)
                 if target is None:
                     stable = missed = 0
-                    time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                    if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                        return None
                     continue
                 target_selected = self._hif_has_select(context, image, target)
                 stable = stable + 1 if target_selected and (cv2 is None or self._hif_panel_top(image) is not None) else 0
@@ -542,7 +614,8 @@ class BattleRecognitionMixin:
                     observed = self._hif_selected_index(context, image, boxes, pending=False)
                     playable = context.run_recognition("ProduceHIF__ProduceRecognitionSkipRound", image)
                     missed = missed + 1 if observed != -2 and playable and playable.hit else 0
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return None
             if missed < 2 or context.tasker.stopping:
                 break
             self._hif_selection_index = None
@@ -567,7 +640,8 @@ class BattleRecognitionMixin:
             target = self._hif_preview_box(boxes, index, context=context, image=image)
             if target is None:
                 count = 0
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return None, ""
                 continue
             text = ""
             if top is not None and self._hif_has_select(context, image, target):
@@ -581,7 +655,8 @@ class BattleRecognitionMixin:
             previous = normalized
             if count >= 2:
                 return self._hif_name_key(text), text
-            time.sleep(self.CARD_HAND_POLL_INTERVAL)
+            if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                return None, ""
         return None, ""
 
     def _hif_probe_unknowns(self, context: Context, image, identified: list, *, detection_results: list) -> bool:
@@ -637,10 +712,12 @@ class BattleRecognitionMixin:
         # 第0轮只看画面：首帧仍选中才点左上角；之后每次点击等满状态超时再判断。
         for attempt in range(self.HIF_CARD_CLICK_ATTEMPTS + 1):
             if attempt:
-                context.tasker.controller.post_click(*self.HIF_DESELECT_POS).wait()
+                if not self._click_running(context, *self.HIF_DESELECT_POS):
+                    return False
                 retry = f" (第{attempt}次)" if attempt > 1 else ""
                 logger.info(f"HIF取消选中: 点左上角 @ {self.HIF_DESELECT_POS}{retry}")
-                time.sleep(0.4)
+                if not self._wait_running(context, 0.4):
+                    return False
             deadline = time.time() + self.HIF_CARD_STATE_TIMEOUT
             clear = 0
             while time.time() < deadline and not context.tasker.stopping:
@@ -652,7 +729,8 @@ class BattleRecognitionMixin:
                     return True
                 if not attempt and not clear:
                     break
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return False
             if context.tasker.stopping:
                 return False
         logger.warning("HIF取消选中未确认，暂不按当前手牌决策，重新识别")
@@ -676,6 +754,9 @@ class BattleRecognitionMixin:
             self._reset_card_hand_stability()
             if boxes:
                 self._hif_bind_hand(boxes)
+            return False
+        if not self._hif_verify_play_target(context, image, boxes, index):
+            self._reset_hif_recognition()
             return False
         image = self._hif_select_card(context, image, index)
         if image is None:
@@ -704,7 +785,8 @@ class BattleRecognitionMixin:
                     self._reset_hif_recognition()
                     self._wait_until_playable(context, confirmation_count=self.SKIP_STABLE_COUNT)
                     return True
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return False
             target = self._hif_preview_box(self._hif_frame_boxes(context, image), index, context=context, image=image)
             if still_selected < 2 or target is None or context.tasker.stopping:
                 break
@@ -786,6 +868,55 @@ class BattleRecognitionMixin:
         union = aw * ah + bw * bh - inter
         return inter / union if union > 0 else 0.0
 
+    def _hif_verify_play_target(self, context: Context, image, boxes: list, index: int) -> bool:
+        """出牌前用标题内区 NCC 复核目标未换卡；字形变化时回落单次 OCR 核实。"""
+        entry = getattr(self, "_hif_last_title_cache", {}).get(index)
+        if not entry:
+            return True
+        target = self._hif_preview_box(boxes, index)
+        if target is None or target[1] <= 875:
+            return True
+        _, roi, expected_key, _, ref_image = entry
+        bv = self._battle_vision()
+        if not (bv._is_bgr_image(ref_image) and bv._is_bgr_image(image)):
+            return True
+        if bv.title_glyph_unchanged(ref_image, image, roi):
+            return True
+        cx = target[0] + target[2] // 2
+        right_edges = [
+            box[0] for box, _ in boxes
+            if box[0] + box[2] // 2 > cx + 40 and target[0] < box[0] < target[0] + target[2]
+        ]
+        label_right = min(right_edges) if right_edges else None
+        observed_key = self._identify_by_name(context, image, target, label_right=label_right)
+        if observed_key != expected_key:
+            logger.warning(
+                f"HIF出牌前复核: 第{index + 1}张字形变化且OCR读为「{observed_key or '未识别'}」≠「{expected_key}」，取消本次出牌"
+            )
+            return False
+        return True
+
+    def _identify_card_cached(self, context: Context, image, index: int, box: list, label_right: Optional[int] = None):
+        """优先用标题内区 NCC 复用上一帧同槽卡名，字形变化或首次观测再调用 OCR。"""
+        bv = self._battle_vision()
+        cache = self.__dict__.setdefault("_hif_last_title_cache", {})
+        cx = box[0] + box[2] // 2
+        cached = cache.get(index)
+        if cached:
+            old_cx, old_roi, old_key, old_upgraded, ref_image = cached
+            if (old_key and abs(old_cx - cx) <= self.CARD_HAND_X_TOLERANCE
+                    and bv.title_glyph_unchanged(ref_image, image, old_roi)):
+                self._hif_last_upgraded = old_upgraded
+                return old_key, 0.0
+        key, score = self._identify_card(context, image, box, label_right)
+        if key and bv._is_bgr_image(image):
+            roi = bv.title_strip_roi(box, label_right)
+            if roi is not None:
+                cache[index] = (cx, roi, key, self._hif_last_upgraded, image)
+        elif index in cache:
+            cache.pop(index, None)
+        return key, score
+
     def _identify_card(self, context: Context, image, box: list, label_right: Optional[int] = None):
         """
         识别单张手牌；HIF 只读卡名，未识别时交给详情补认。
@@ -840,8 +971,7 @@ class BattleRecognitionMixin:
             rois = [[max(0, box[0]), bottom - 32, width, 32],
                     [max(0, box[0]), box[1] + box[3] - 52, max(int(box[2] * 0.75), 78), 58]]
             for roi in rois:
-                reco = context.run_recognition("ProduceHIF__ProduceIdentityName", image, pipeline_override={
-                    "ProduceHIF__ProduceIdentityName": {"recognition": "OCR", "roi": roi, "expected": r"[^\n]+"}})
+                reco = self._hif_run_ocr_cached(context, "ProduceHIF__ProduceIdentityName", image, roi, r"[^\n]+")
                 texts = [r.text or "" for r in (reco.filtered_results if reco and reco.hit else [])]
                 keys = {self._hif_name_key(text, partial=True) for text in texts}
                 keys.discard(None)
@@ -897,7 +1027,16 @@ class BattleRecognitionMixin:
         return None
 
     def _read_full_power_value(self, context: Context, image) -> Optional[int]:
-        """读取当前指针右侧灰色框中的全力值；失败时不触发动态提权。"""
+        """读取当前指针右侧灰色框中的全力值；主读失败时以 3× 放大补读，失败不触发提权。"""
+        def parse_values(reco) -> list[int]:
+            if not (reco and reco.hit and reco.filtered_results):
+                return []
+            return [
+                int(value)
+                for result in reco.filtered_results
+                for value in re.findall(r"\d+", result.text or "")
+            ]
+
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -910,17 +1049,29 @@ class BattleRecognitionMixin:
                     }
                 },
             )
+            values = parse_values(reco)
+            if values:
+                return max(values)
+            enlarged = self._battle_vision().enlarge_roi_crop(image, self.FULL_POWER_VALUE_ROI, scale=3)
+            if enlarged is None:
+                return None
+            tile, tile_roi = enlarged
+            retry = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                tile,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": tile_roi,
+                        "expected": r"\d+",
+                    }
+                },
+            )
+            values = parse_values(retry)
+            return max(values) if values else None
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF全力值识别异常: {e!r}")
             return None
-        if not (reco and reco.hit and reco.filtered_results):
-            return None
-        values = [
-            int(value)
-            for result in reco.filtered_results
-            for value in re.findall(r"\d+", result.text or "")
-        ]
-        return max(values) if values else None
 
     def _play_fallback(self, context: Context, image, results) -> None:
         """兜底出牌：按 fallback 配置跟系统建议或打最高分牌；受组合留卡或使用限制时跳过回合。"""
@@ -1047,8 +1198,8 @@ class BattleRecognitionMixin:
         if not chosen:
             if multi and keys:
                 logger.info(f"{label}: 名单卡都未找到 → 点取消 @ {self.HOLD_CANCEL_POS}")
-                context.tasker.controller.post_click(*self.HOLD_CANCEL_POS).wait()
-                time.sleep(0.8)
+                if not self._click_running(context, *self.HOLD_CANCEL_POS, delay=0.8):
+                    return False
                 return True
             first = (0, self.MOVE_GRID[0] if not self._move_low_layout else (self.MOVE_COLUMN_X[0], self.MOVE_ROW0_Y))
             logger.info(f"{label}: {'名单为空' if not keys else '名单卡都未找到'} → 选首格")
@@ -1058,7 +1209,8 @@ class BattleRecognitionMixin:
             self._move_tap(context, pos, first)
             if multi:
                 self._move_tap(context, pos, first)
-            time.sleep(0.8)
+            if not self._wait_running(context, 0.8):
+                return False
             return self._submit_move(context, label)
         for location, title in chosen:
             pos = self._move_ensure_visible(context, location)
@@ -1073,7 +1225,8 @@ class BattleRecognitionMixin:
                 return False
             if multi:
                 self._move_tap(context, pos, None)
-                time.sleep(0.8)
+                if not self._wait_running(context, 0.8):
+                    return False
             logger.info(f"{label}: 选择「{title}」")
         if not multi and not self._wait_for_move_enabled(context):
             return False
@@ -1092,9 +1245,8 @@ class BattleRecognitionMixin:
             deadline = time.time() + self.MOVE_SUBMIT_CONFIRM_TIMEOUT
             image = None
             while time.time() < deadline:
-                if context.tasker.stopping:
+                if not self._wait_running(context, self.MOVE_SUBMIT_POLL):
                     return False
-                time.sleep(self.MOVE_SUBMIT_POLL)
                 image = context.tasker.controller.post_screencap().wait().get()
                 page = context.run_recognition("ProduceHIF__ProduceRecognitionChooseMoveCards", image)
                 if not (page and page.hit):
@@ -1107,8 +1259,8 @@ class BattleRecognitionMixin:
         return False
 
     def _move_tap(self, context: Context, pos, location) -> None:
-        context.tasker.controller.post_click(*pos).wait()
-        self._move_last_tap = location
+        if self._click_running(context, *pos):
+            self._move_last_tap = location
 
     def _move_has_panel(self, image) -> bool:
         """首行上方探测带为浅灰空详情板时，卡组首行在 y≈569 且可滚动；无法判断时按当前版式处理。"""
@@ -1123,7 +1275,8 @@ class BattleRecognitionMixin:
         deadline = time.time() + self.MOVE_NAME_TIMEOUT
         last, count = None, 0
         while time.time() < deadline and not context.tasker.stopping:
-            time.sleep(self.CARD_HAND_POLL_INTERVAL)
+            if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                break
             image = context.tasker.controller.post_screencap().wait().get()
             title = self._read_hif_move_card_title(context, image)
             if title and title == last:
@@ -1212,7 +1365,8 @@ class BattleRecognitionMixin:
         deadline = time.time() + self.MOVE_SCROLL_SETTLE_TIMEOUT
         last = None
         while time.time() < deadline:
-            time.sleep(self.CARD_HAND_POLL_INTERVAL)
+            if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                return None
             image = self._move_list_image(context)
             if image is None:
                 return None
@@ -1277,6 +1431,8 @@ class BattleRecognitionMixin:
         deadline = time.time() + self.MOVE_ENABLED_TIMEOUT
         stable_count = 0
         while time.time() < deadline:
+            if common._hif_stopping(context):
+                return False
             image = context.tasker.controller.post_screencap().wait().get()
             reco = context.run_recognition("ProduceHIF__ProduceMoveCards", image)
             if reco and reco.hit:
@@ -1285,7 +1441,8 @@ class BattleRecognitionMixin:
                     return True
             else:
                 stable_count = 0
-            time.sleep(self.MOVE_ENABLED_POLL)
+            if not self._wait_running(context, self.MOVE_ENABLED_POLL):
+                return False
         logger.warning("HIF移动界面: 点选后移动按钮未稳定可用，不执行移动")
         return False
 
@@ -1407,7 +1564,7 @@ class BattleRecognitionMixin:
         self._battle_transition_taps += 1
         self._last_battle_transition_tap = now
         logger.info(f"HIF最后一回合过场: 战斗HUD已消失，点击跳过 ({self._battle_transition_taps}/{self.BATTLE_TRANSITION_MAX_TAPS})")
-        context.tasker.controller.post_click(360, 640).wait()
+        self._click_running(context, 360, 640)
 
     @classmethod
     def _looks_like_turn_seven(cls, image) -> bool:
@@ -1440,23 +1597,21 @@ class BattleRecognitionMixin:
 
     @classmethod
     def _read_extra_turn_count(cls, context: Context, image) -> Optional[int]:
-        """读取尚未转入倒计时的 +N；0 表示标记不存在，None 表示无法确认。"""
-        if not isinstance(image, getattr(np, 'ndarray', ())) or image.ndim != 3:
-            return None
-        x, y, w, h = cls.EXTRA_TURN_ROI
-        crop = image[y:y + h, x:x + w, :3]
-        if crop.shape != (h, w, 3):
-            return None
-        white = np.all(crop > 225, axis=2)
-        blue = (crop[:, :, 0] > 170) & (crop[:, :, 1] > 130) & (crop[:, :, 2] < 110)
-        # 同时要求白底和蓝色字，避免识别环、分数或天空背景中的数字。
-        if white.mean() < 0.35 or blue.sum() < 12:
+        """双阈值三态读取尚未转入倒计时的 +N：0=明确无徽标，正整数=+N，None=半遮挡/闪白/未确认。"""
+        bv = cls._battle_vision()
+        state = bv.extra_turn_badge_state(image, roi=cls.EXTRA_TURN_ROI)
+        if state == "absent":
             return 0
+        if state != "present":
+            return None
         try:
-            reco = context.run_recognition('ProduceHIF__ProduceExtraTurnNumber', image,
+            reco = context.run_recognition(
+                'ProduceHIF__ProduceExtraTurnNumber', image,
                 pipeline_override={'ProduceHIF__ProduceExtraTurnNumber': {
                     'recognition': 'OCR', 'roi': cls.EXTRA_TURN_ROI,
-                    'expected': r'^\s*[+＋]\s*[1-9]\d?\s*$', 'only_rec': True, 'threshold': 0.75}})
+                    'expected': r'^\s*[+＋]\s*[1-9]\d?\s*$', 'only_rec': True, 'threshold': 0.75,
+                }},
+            )
             if not (reco and reco.hit and reco.filtered_results):
                 return None
             text = ''.join(r.text or '' for r in sorted(reco.filtered_results, key=lambda r: r.box[0]))
@@ -1512,8 +1667,27 @@ class BattleRecognitionMixin:
                 logger.warning(f"HIF剩余回合OCR复核异常: {e!r}")
                 return None
             if not (reco and reco.hit and reco.filtered_results):
-                return None
-            logger.info(f"HIF剩余回合OCR复核: 直接读取为空，文字检测补读={[result.text for result in reco.filtered_results]}")
+                # 常规两路均未读出时，对小号描边数字做 3× 放大补读；仍受 1/7 纠错与单步跳变约束。
+                enlarged = self._battle_vision().enlarge_roi_crop(image, self.TURN_COUNT_ROI, scale=3)
+                if enlarged is None:
+                    return None
+                tile, tile_roi = enlarged
+                try:
+                    reco = context.run_recognition(
+                        "ProduceHIF__ProduceRecognitionScore", tile,
+                        pipeline_override={"ProduceHIF__ProduceRecognitionScore": {
+                            "recognition": "OCR", "roi": tile_roi,
+                            "expected": r"^[1-9]\d?$", "only_rec": False, "threshold": 0.5,
+                        }},
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(f"HIF剩余回合OCR 3×放大复核异常: {e!r}")
+                    return None
+                if not (reco and reco.hit and reco.filtered_results):
+                    return None
+                logger.info(f"HIF剩余回合OCR 3×放大补读: {[result.text for result in reco.filtered_results]}")
+            else:
+                logger.info(f"HIF剩余回合OCR复核: 直接读取为空，文字检测补读={[result.text for result in reco.filtered_results]}")
         candidates = []
         digit_parts = []
         results = sorted(
@@ -1567,19 +1741,22 @@ class BattleRecognitionMixin:
             self._pending_extra_turns = extra
         return turn
 
-    def _wait_until_playable(self, context: Context, confirmation_count=1):
+    def _wait_until_playable(self, context: Context, confirmation_count=1, *, allow_health_exit: bool = True):
         """
         等待直到处于可出牌状态
 
         Args:
             context: maa的Context类
             confirmation_count：重复核对的次数，用来应对识别对象一闪而过的假True情况（主要存在于喝饮料的时候）
+            allow_health_exit：是否允许连续 2 帧 miss 血条时早退；开场等待应置 False，
+                防止开场动画或卡牌特性遮挡绿心导致在 SKIP 稳定前提前退出。
 
         Returns:
             bool: 处于出牌场景时，返回True；不处于出牌场景时，返回False
         """
         count_playable = 0
         count_exit = 0
+        battle_end_count = [0]
         deadline = time.monotonic() + self.TIME_OUT
         while True:
             if context.tasker.stopping:
@@ -1600,16 +1777,19 @@ class BattleRecognitionMixin:
             else:
                 count_playable = 0  # 未连续命中：一 miss 即清零，确保是连续稳定
 
-            # 检测血条是否存在，如连续n次检查不到血条，则认为已退出出牌场景
-            # 如果识别时间太长，2次就够了，主要避免CLEAR效果遮住血条的情况
-            # 如果识别时间太短，导致提前出函数，CLEAR转PERFECT的那一回合出牌计时会差很远。如果出现这种情况，就设置为3次
-            reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionHealthFlag", image)
-            if not (reco_detail and reco_detail.hit):
-                count_exit += 1
-                if count_exit >= 2:
-                    return False
-            else:
-                count_exit = 0
+            if allow_health_exit:
+                # 检测血条是否存在，如连续n次检查不到血条，则认为已退出出牌场景
+                # 如果识别时间太长，2次就够了，主要避免CLEAR效果遮住血条的情况
+                # 如果识别时间太短，导致提前出函数，CLEAR转PERFECT的那一回合出牌计时会差很远。如果出现这种情况，就设置为3次
+                reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionHealthFlag", image)
+                if not (reco_detail and reco_detail.hit):
+                    count_exit += 1
+                    if count_exit >= 2:
+                        return False
+                else:
+                    count_exit = 0
+            elif self._is_battle_end(context, image, consecutive=battle_end_count):
+                return False
 
             if context.tasker.stopping:
                 return False
@@ -1623,10 +1803,8 @@ class BattleRecognitionMixin:
             if self._handle_move_cards(context, image):
                 count_playable = 0
                 count_exit = 0
+                battle_end_count[0] = 0
 
             # 检测任务中止的情况，防止卡死，检测成功时返回False
-            if context.tasker.stopping:
+            if not self._wait_running(context, 1):
                 return False
-
-            # 睡一会
-            time.sleep(1)

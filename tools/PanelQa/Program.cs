@@ -59,11 +59,16 @@ void EnsureNative()
 }
 void CheckHifTask()
 {
-    var hifTask = MaaProcessor.Interface!.Task!.Single(t => t.Name == "HIF培育");
+    var tasks = MaaProcessor.Interface!.Task!;
+    var hifTask = tasks.Single(t => t.Name == "HIF培育");
     if (hifTask.Entry != "ProduceHIF" || hifTask.Option!.Any(o => o.Name == "HIF.培育难度" || o.Name == "HIF.培育偶像" || o.Name == "HIF.跳过选择偶像"))
         throw new Exception("Native task import failed");
-    if (MaaProcessor.Interface.Task!.Single(t => t.Name == "开始培育").Entry != "Produce")
-        throw new Exception("Upstream task changed");
+    if (tasks.Any(t => t.Name == "开始培育" || t.Entry == "Produce"))
+        throw new Exception("Non-HIF cultivation task was not removed");
+    if (tasks.Any(t => t.Name == "支援卡识别" || t.Entry == "SupportCards"))
+        throw new Exception("SupportCards task was not removed");
+    if (!tasks.Any(t => t.Entry != "ProduceHIF"))
+        throw new Exception("Daily tasks were not loaded");
 }
 
 foreach (var mode in modes)
@@ -91,7 +96,6 @@ foreach (var mode in modes)
         case "first-run": EnsureNative(); FirstRun(); break;
         case "agent-demand": EnsureNative(); AgentDemand(); break;
         case "agent-cleanup": EnsureNative(); await AgentCleanup(); break;
-        case "new-scenario": EnsureNative(); CheckHifTask(); NewScenario(); break;
         case "panels": EnsureNative(); CheckHifTask(); Panels(); break;
         default: throw new Exception("Unknown PanelQa mode: " + mode);
     }
@@ -137,6 +141,11 @@ void FirstRun()
 
 void AgentDemand()
 {
+    var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+    if (typeof(MaaProcessor).GetMethod("RunIndependentHifTaskAsync", flags) != null
+        || typeof(MaaProcessor).GetMethod("EnsureTaskAgentAsync", flags) != null
+        || typeof(MaaProcessor).GetMethod("StopTaskAgent", flags) != null)
+        throw new Exception("Legacy dual-Agent split methods were not removed");
     using var resource = new MaaFramework.Binding.MaaResource();
     using var tasker = new MaaFramework.Binding.MaaTasker
     {
@@ -144,42 +153,56 @@ void AgentDemand()
         DisposeOptions = (MaaFramework.Binding.DisposeOptions)0
     };
     var processor = new MaaProcessor("agent-demand-qa") { MaaTasker = tasker };
-    var ensure = typeof(MaaProcessor).GetMethod("EnsureTaskAgentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-    var stop = typeof(MaaProcessor).GetMethod("StopTaskAgent", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    var startMain = typeof(MaaProcessor).GetMethod("StartMainAgentsAsync", flags)!;
     var contexts = (List<AgentContext>)Field(processor, "_agentContexts");
-    void StartAgent(CancellationToken token, Action? whileStarting = null)
+    bool StartAgent(CancellationToken token, Action? whileStarting = null)
     {
-        var startup = (Task)ensure.Invoke(processor, [tasker, token])!;
+        var startup = (Task<bool>)startMain.Invoke(processor, [tasker, token])!;
         var deadline = DateTime.UtcNow.AddSeconds(20);
         while (!startup.IsCompleted)
         {
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             whileStarting?.Invoke();
-            if (DateTime.UtcNow > deadline) throw new Exception("Agent demand check timed out");
+            if (DateTime.UtcNow > deadline) throw new Exception("Agent startup check timed out");
             Thread.Sleep(10);
         }
-        startup.GetAwaiter().GetResult();
+        return startup.GetAwaiter().GetResult();
     }
-    void StopAgent() => stop.Invoke(processor, null);
+    void StopAgent()
+    {
+        processor.MaaTasker = null;
+        processor.SetTasker();
+        processor.MaaTasker = tasker;
+    }
     try
     {
-        if (contexts.Count != 0) throw new Exception("Idle instance started an Agent");
+        if (contexts.Count != 0 || (bool)Field(processor, "_agentStarted"))
+            throw new Exception("Idle instance started an Agent");
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         try { StartAgent(canceled.Token); throw new Exception("Canceled request started an Agent"); }
         catch (OperationCanceledException) { }
-        if (contexts.Count != 0) throw new Exception("Canceled request leaked an Agent");
-        StartAgent(CancellationToken.None);
+        if (((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0 || (bool)Field(processor, "_agentStarted"))
+            throw new Exception("Canceled request leaked an Agent");
+        if (!StartAgent(CancellationToken.None))
+            throw new Exception("Single main Agent failed to start");
         contexts = (List<AgentContext>)Field(processor, "_agentContexts");
         if (contexts.Count != 1 || contexts[0].Config!.ChildArgs!.Contains("--hif-only"))
-            throw new Exception("Upstream task did not start exactly one upstream Agent");
+            throw new Exception("Main tasker did not start exactly one unified Agent");
         var processId = contexts[0].Process!.Id;
-        StartAgent(CancellationToken.None);
+        if (!StartAgent(CancellationToken.None))
+            throw new Exception("Adjacent tasks failed to reuse main Agent");
         if (contexts.Count != 1 || contexts[0].Process!.Id != processId)
-            throw new Exception("Adjacent upstream tasks restarted the Agent");
+            throw new Exception("Adjacent tasks restarted the shared main Agent");
         StopAgent();
-        if (contexts.Count != 0 || (bool)Field(processor, "_agentStarted"))
-            throw new Exception("Switch/end cleanup retained an Agent");
+        if (((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0 || (bool)Field(processor, "_agentStarted"))
+            throw new Exception("SetTasker cleanup retained an Agent");
+        try
+        {
+            using var remaining = System.Diagnostics.Process.GetProcessById(processId);
+            if (!remaining.HasExited) throw new Exception("SetTasker cleanup leaked main Agent process");
+        }
+        catch (ArgumentException) { }
         var originalAgents = MaaProcessor.Interface!.Agent;
         var failureScript = Path.Combine(root, "temp", "agent-failure.py");
         File.WriteAllText(failureScript, "import os\nfrom pathlib import Path\nPath('temp/failed-agent-pids.txt').open('a').write(str(os.getpid())+'\\n')\nraise SystemExit(7)\n");
@@ -224,7 +247,8 @@ void AgentDemand()
             }
             catch (OperationCanceledException) { }
             if (!File.Exists(canceledPidFile)
-                || ((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0)
+                || ((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0
+                || (bool)Field(processor, "_agentStarted"))
                 throw new Exception("Startup cancellation was not exercised or retained an Agent");
             try
             {
@@ -234,13 +258,18 @@ void AgentDemand()
             catch (ArgumentException) { }
         }
         finally { MaaProcessor.Interface.Agent = originalAgents; }
-        StartAgent(CancellationToken.None);
+        if (!StartAgent(CancellationToken.None))
+            throw new Exception("Main Agent failed to restart after cleanup");
         contexts = (List<AgentContext>)Field(processor, "_agentContexts");
         if (contexts.Count != 1 || contexts[0].Process!.Id == processId)
-            throw new Exception("Upstream Agent did not restart after switching back");
-        Console.WriteLine("Demand loading passed: idle/canceled=0, upstream=1, reuse, switch cleanup, startup failure and restart.");
+            throw new Exception("Main Agent did not restart with a fresh process");
+        Console.WriteLine("Single main Agent lifecycle passed: idle/canceled=0, unified=1, reuse, SetTasker cleanup, startup failure and restart.");
     }
-    finally { StopAgent(); }
+    finally
+    {
+        processor.MaaTasker = null;
+        processor.SetTasker();
+    }
     tasker.Dispose();
 }
 
@@ -263,7 +292,6 @@ async Task AgentCleanup()
             RedirectStandardOutput = true, RedirectStandardError = true
         };
         start.ArgumentList.Add(Path.Combine(root, "tools", "agent_entry.py"));
-        start.ArgumentList.Add("--hif-only");
         start.ArgumentList.Add(client.Id ?? throw new Exception("Missing Agent identifier"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         if (!client.LinkStart(start, timeout.Token)) throw new Exception("Fixture Agent failed to connect");
@@ -287,13 +315,6 @@ async Task AgentCleanup()
         await Task.WhenAll(stdout, stderr);
         Console.WriteLine($"Agent cleanup passed (already exited: {alreadyExited}); native disposal completed; process exited.");
     }
-}
-
-void NewScenario()
-{
-    if (!MaaProcessor.Interface!.Option!["培育难度"].Cases!.Any(c => c.Name == "QA新增剧本"))
-        throw new Exception("New upstream scenario was not loaded by native front end");
-    Console.WriteLine("New upstream scenario and isolated HIF task loaded by native front-end parser.");
 }
 
 object Field(object instance, string name) => instance.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(instance)!;

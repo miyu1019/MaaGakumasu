@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 import cv2
 import numpy as np
-from test_hif_behavior import PRODUCE, ROOT
+from test_hif_behavior import COMMON, PRODUCE, ROOT
 from extensions.hif import drink_keep as KEEP
 
 
@@ -85,7 +85,7 @@ def action_for(page):
 class DrinkIconCacheTest(unittest.TestCase):
     def setUp(self):
         self.catalog = json.loads((ROOT / 'extensions/hif/catalog/hif_drink_catalog.json').read_text('utf-8'))['drinks'][:2]
-        self.image_root = ROOT / 'extensions/hif/resource/base/image/hif/hif_drink_icons'
+        self.image_root = COMMON.hif_resource_root() / 'image/hif/hif_drink_icons'
         self.icons = [cv2.imread(str(self.image_root / (str(drink['id']) + '.webp'))) for drink in self.catalog]
         self.assertTrue(all(icon is not None for icon in self.icons))
         KEEP._icon_templates.cache_clear()
@@ -309,7 +309,7 @@ class KeepDrinkTest(unittest.TestCase):
         self.assertFalse(page.submitted)
 
     def test_switch_default_off_and_both_task_entries_have_option(self):
-        tasks = json.loads((ROOT / 'extensions/hif/tasks/produce_hif.json').read_text(encoding='utf-8'))
+        tasks = json.loads((COMMON.hif_tasks_root() / 'produce_hif.json').read_text(encoding='utf-8'))
         key = 'HIF.所持上限页按优先级保留'
         self.assertEqual(tasks['option'][key]['default_case'], 'No')
         # 前台读取 task.option 字符串列表时默认补 index=0；旧任务必须得到关闭分支。

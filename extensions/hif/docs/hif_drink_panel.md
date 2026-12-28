@@ -22,7 +22,7 @@
 
 单项时机「只在出牌编排中使用」保存为 `use_timing: {"mode": "combo_only"}`，所有饮料可选，默认时机不能选。选择后普通回合和开场时机都不会使用它，只在出牌编排的前置、后置或等待用饮中喝；两战都关闭时编排也不喝。未选择此模式时，编排用到的饮料照常按时机使用，可能在编排需要前就被喝掉，此时编排跳过它。旧的普通饮料、全力茶及センブリソーダ专用触发路径已删除。**领取页满4瓶时按面板目标名单进行普通饮料栏舍弃。**
 
-目录 `extensions/hif/catalog/hif_drink_catalog.json` 固定 [Gakumas Tools 饮料数据](https://github.com/surisuririsu/gakumas-tools/blob/9ff4610011feb395e363d86d7c961e4da68b6deb/packages/gakumas-data/json/p_drinks.json) 的 ID、名称、稀有度、计划与效果表达式，配套图标取自 [gk-img](https://github.com/surisuririsu/gk-img/tree/ac065b770d3d79bd8f01e179a88f613fcfbf24ae/docs/p_drinks/icons)，本地保存在 `extensions/hif/resource/base/image/hif/hif_drink_icons/<id>.webp`。目录记录逐图 SHA-256（`icon_sha256`），`tests/test_hif_card_catalogs.py` 校验对应关系。效果表达式目前作为原始资料保存，未转换为游戏内说明。展示图不直接作为游戏画面识别模板。
+目录 `extensions/hif/catalog/hif_drink_catalog.json` 固定 [Gakumas Tools 饮料数据](https://github.com/surisuririsu/gakumas-tools/blob/9ff4610011feb395e363d86d7c961e4da68b6deb/packages/gakumas-data/json/p_drinks.json) 的 ID、名称、稀有度、计划与效果表达式，配套图标取自 [gk-img](https://github.com/surisuririsu/gk-img/tree/ac065b770d3d79bd8f01e179a88f613fcfbf24ae/docs/p_drinks/icons)，本地保存在 `assets/resource/base/image/hif/hif_drink_icons/<id>.webp`。目录记录逐图 SHA-256（`icon_sha256`），`tests/test_hif_card_catalogs.py` 校验对应关系。效果表达式目前作为原始资料保存，未转换为游戏内说明。展示图不直接作为游戏画面识别模板。
 
 本战逐瓶展开详情，先通过底部「使う／キャンセル」按钮确认弹窗稳定打开，再在 `[20,560,680,430]` 广域 OCR 中定位左侧「Pドリンク」，从标题下方 50～110 像素的名称行与目录做完整名称匹配。「詳細」被拆为独立 OCR 框或读成「7詳細」不影响名称定位；读到到期且允许使用的饮料后，直接点击当前详情中的「使う」，不先取消再重新打开复核。日志会区分已导入、未导入、不使用和无法识别；无法确认身份的饮料不使用。领取满栏舍弃流程已用 2026-10-09 的四张连续截图做原生 OCR 离线重放，完整自动点击仍需实机回归。领取、购买和本战使用的实际结果由用户在 MuMu 验证。
 

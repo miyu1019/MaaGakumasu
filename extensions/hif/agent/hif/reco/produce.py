@@ -1,7 +1,8 @@
-import os
 import re
 import time
-from typing import Tuple, Union, Optional
+from typing import Union, Optional
+
+import numpy as np
 
 from utils import logger
 from maa.define import RectType
@@ -57,6 +58,7 @@ class ProduceHIF__ProduceShowStart(CustomRecognition):
         argv: CustomRecognition.AnalyzeArg,
     ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
         image = argv.image
+        # 审计保留：ProduceEntryHIF 尚未在 ProduceExit 前置显式演出前点按节点，保留该点击待 MuMu 实机核验。
         context.run_action("ProduceHIF__Click_1")
         height, width = image.shape[0], image.shape[1]
         if height < width:
@@ -71,7 +73,7 @@ class ProduceHIF__ProduceShowStart(CustomRecognition):
 @AgentServer.custom_recognition("ProduceHIF__ProduceShowEnd")
 class ProduceHIF__ProduceShowEnd(CustomRecognition):
     """
-    检测通过屏幕是否旋转判断演出结束
+    检测通过屏幕是否旋转判断演出结束（只读识别，不执行 Click_1 副作用；跳过点击由显式节点负责）。
     """
 
     def analyze(
@@ -81,12 +83,92 @@ class ProduceHIF__ProduceShowEnd(CustomRecognition):
     ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
         image = argv.image
         height, width = image.shape[0], image.shape[1]
-        context.run_action("ProduceHIF__Click_1")
         if height > width:
             if unrotated_show(image):
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "竖屏演出播放中"})
             return CustomRecognition.AnalyzeResult(box=[0, 0, 1, 1], detail={"detail": "屏幕旋转"})
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "屏幕未旋转"})
+
+
+@AgentServer.custom_recognition("ProduceHIF__ProduceHideNotice")
+class ProduceHIF__ProduceHideNotice(CustomRecognition):
+    """识别纯日文弹窗「次回以降表示しない」左侧未勾选灰底方框，避开饮料上限页彩色与右边缘复选框。"""
+
+    NOTICE_EXPECTED = "次回以降表示しない"
+    MIN_OCR_SCORE = 0.8
+    GREY_PTP_LIMIT = 24
+    MAX_COLOR_PIXEL_RATIO = 0.1
+    RIGHT_TEXT_OFFSET_X = 14
+    MIN_RIGHT_SPACE = 125
+    MAX_OCR_WIDTH = 375
+    OCR_HALF_HEIGHT = 32
+    MAX_HORIZONTAL_GAP = 35
+    MAX_VERTICAL_DELTA = 15
+
+    def analyze(
+        self,
+        context: Context,
+        argv: CustomRecognition.AnalyzeArg,
+    ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        image = getattr(argv, "image", None)
+        shape = getattr(image, "shape", None)
+        if not isinstance(shape, tuple) or len(shape) != 3 or shape[2] != 3:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+
+        marks = context.run_recognition("ProduceHIF__ProduceRecognitionUncheckedMark", image)
+        if not (marks and marks.hit):
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到未勾选框"})
+        raw_marks = list(getattr(marks, "filtered_results", None) or ())
+        mark_boxes = [res.box for res in raw_marks if getattr(res, "box", None)]
+        if not mark_boxes and getattr(marks, "box", None):
+            mark_boxes = [marks.box]
+        if not mark_boxes:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未勾选框无坐标"})
+
+        height, width = int(shape[0]), int(shape[1])
+        for mark_box in mark_boxes:
+            mx, my, mw, mh = int(mark_box[0]), int(mark_box[1]), int(mark_box[2]), int(mark_box[3])
+            cx = mx + mw // 2
+            cy = my + mh // 2
+            # 先做灰底过滤，彩色复选框（如饮料上限页橙框）零 OCR 直接跳过。
+            patch = image[max(0, cy - 10):min(height, cy + 10), max(0, cx - 10):min(width, cx + 10)]
+            if patch.size == 0:
+                continue
+            if float((np.ptp(patch, axis=2) > self.GREY_PTP_LIMIT).mean()) > self.MAX_COLOR_PIXEL_RATIO:
+                continue
+            # 右侧剩余宽度不足以容纳「次回以降表示しない」（如饮料页右边缘 x≈608..650 灰框）直接零 OCR 跳过。
+            left = cx + self.RIGHT_TEXT_OFFSET_X
+            if width - left < self.MIN_RIGHT_SPACE:
+                continue
+            top = max(0, cy - self.OCR_HALF_HEIGHT)
+            roi = [left, top, min(self.MAX_OCR_WIDTH, width - left), min(self.OCR_HALF_HEIGHT * 2, height - top)]
+            ocr = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": roi,
+                        "expected": self.NOTICE_EXPECTED,
+                    }
+                },
+            )
+            if not (ocr and ocr.hit):
+                continue
+            for res in getattr(ocr, "filtered_results", None) or ():
+                box = getattr(res, "box", None)
+                score = getattr(res, "score", 1.0)
+                text = re.sub(r"\s+", "", getattr(res, "text", "") or "")
+                if box is None or score < self.MIN_OCR_SCORE or self.NOTICE_EXPECTED not in text:
+                    continue
+                tx, ty, _tw, th = box
+                cy_text = ty + th / 2.0
+                if tx <= left + self.MAX_HORIZONTAL_GAP and abs(cy_text - cy) <= self.MAX_VERTICAL_DELTA:
+                    return CustomRecognition.AnalyzeResult(
+                        box=[max(0, cx - 5), max(0, cy - 5), 10, 10],
+                        detail={"detail": "识别到次回以降表示しない未勾选框"},
+                    )
+        return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未匹配灰底未勾选框与提示文字"})
 
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFCardsFlagAuto")

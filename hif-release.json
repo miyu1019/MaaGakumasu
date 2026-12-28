@@ -1,7 +1,7 @@
 {
   "version": "v261228.1",
   "repository": "miyu1019/MaaGakumasu",
-  "upstream_commit": "3fde881ee8a87335067a76cd0ffe563ac74aa30c",
+  "layout_version": 2,
   "frontend_commit": "edfb87ac7a049a50b7921658cc206265c8b9e4e5",
   "frontend_version": "2.16.4",
   "framework_version": "5.16.1",

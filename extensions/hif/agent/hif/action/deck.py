@@ -21,16 +21,93 @@ from maa.context import Context
 from maa.custom_action import CustomAction
 from maa.agent.agent_server import AgentServer
 
+from extensions.hif import card_fallback
 from extensions.hif.recovery import state as _hif_recovery
 
-from . import common
+from . import common, ui_ops
 from .battle import ProduceHIF__ProduceCardsAuto
 from .common import _hif_date_interrupt
 from .drinks import ProduceHIF__ProduceHIFDrinkAuto
 
 
-class _ExchangeStopped(Exception):
+class _ExchangeStopped(common.HifTaskStopped):
     """用户停止任务时中断交换页扫描，保留现场。"""
+
+
+def _load_card_fallback_context(context: Context) -> tuple[str, list[str], list[str]]:
+    """安全读取当前职业、高优出牌卡名与待定制卡名，供 card_fallback 兜底评估使用。"""
+    profession = ""
+    try:
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+    except Exception:  # pylint: disable=broad-except
+        profession = ""
+    priority_names: list[str] = []
+    custom_names: list[str] = []
+    try:
+        cfg = common._hif_load_personal_config(common.CARDS_PRIORITY_CONFIG_PATH)
+        if isinstance(cfg, dict):
+            profiles = cfg.get("priority_profiles")
+            raw = profiles.get(profession, []) if isinstance(profiles, dict) else []
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict) and item.get("key"):
+                        priority_names.append(str(item["key"]))
+                    elif isinstance(item, str) and item:
+                        priority_names.append(item)
+    except (OSError, ValueError, TypeError):
+        pass
+    selection_path = os.path.join(common.BASE_DIR, "config", "hif", "hif_custom_card_selection.json")
+    try:
+        if os.path.exists(selection_path):
+            with open(selection_path, encoding="utf-8") as file:
+                custom_cfg = json.load(file)
+            profiles = custom_cfg.get("profiles") if isinstance(custom_cfg, dict) else None
+            cards = profiles.get(profession, {}) if isinstance(profiles, dict) else {}
+            if isinstance(cards, dict) and cards:
+                id_to_name: dict[str, str] = {}
+                try:
+                    with open(common.hif_catalog_root() / "hif_customization_catalog.json", encoding="utf-8") as cfile:
+                        for item in json.load(cfile).get("cards", []):
+                            if isinstance(item, dict) and item.get("id") is not None and item.get("name"):
+                                id_to_name[str(item["id"])] = str(item["name"])
+                except (OSError, ValueError, TypeError):
+                    pass
+                for card_key, entry in cards.items():
+                    if not isinstance(card_key, str) or not card_key:
+                        continue
+                    if isinstance(entry, dict):
+                        if entry.get("enabled") is False:
+                            continue
+                        if not any(isinstance(v, int) and v > 0 for v in entry.values()):
+                            continue
+                    resolved = id_to_name.get(card_key, card_key)
+                    custom_names.append(resolved)
+    except (OSError, ValueError, TypeError):
+        pass
+    return profession, priority_names, custom_names
+
+
+def _detect_recommended_slot(context: Context, slots: list[tuple[int, int]]) -> Optional[int]:
+    """尝试 OCR 候选卡上方「おすすめ」推荐角标并映射到最近卡槽；不可用时返回 None。"""
+    if not slots or not callable(getattr(context, "run_recognition", None)):
+        return None
+    controller = getattr(getattr(context, "tasker", None), "controller", None)
+    if controller is None or not callable(getattr(controller, "post_screencap", None)):
+        return None
+    try:
+        image = common._hif_nonbattle_screencap(context)
+        results = ui_ops.read_ocr_results(context, image, [80, 740, 560, 110], expected="おすすめ")
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if not results:
+        return None
+    box = results[0].box
+    cx = box[0] + box[2] / 2.0
+    nearest_index, nearest_dist = min(
+        ((idx, abs(slot[0] - cx)) for idx, slot in enumerate(slots)),
+        key=lambda item: item[1],
+    )
+    return nearest_index if nearest_dist <= 95 else None
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardSwapAuto")
@@ -116,10 +193,10 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
     def locate_redraw(self, context: Context, roi: list) -> Optional[tuple]:
         """多帧 OCR 定位「再抽選」按钮中心；均未命中返回 None(按钮已消失)。"""
         for attempt in range(self.REDRAW_LOCATE_ATTEMPTS):
-            if getattr(getattr(context, "tasker", None), "stopping", False):
+            if common._hif_stopping(context):
                 return None
-            if attempt:
-                time.sleep(self.REDRAW_LOCATE_INTERVAL)
+            if attempt and not common.wait_running(context, self.REDRAW_LOCATE_INTERVAL):
+                return None
             try:
                 image = common._hif_nonbattle_screencap(context)
                 reco = context.run_recognition(
@@ -242,8 +319,10 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         return bool(name and wanted and name == wanted)
 
     def _click(self, context: Context, pos, delay=None) -> None:
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(delay if delay is not None else self.CLICK_DELAY)
+        common.check_stop(context)
+        delay_s = delay if delay is not None else self.CLICK_DELAY
+        common.click_running(context, pos[0], pos[1], delay=delay_s)
+        common.check_stop(context)
 
     def _load_swap_want(self, context: Context) -> list:
         """读取当前职业的优先获取卡名单。"""
@@ -293,7 +372,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         stable_count = 0
         last_image = None
         while time.time() < deadline:
-            if getattr(getattr(context, "tasker", None), "stopping", False):
+            if common._hif_stopping(context):
                 return last_image, ""
             last_image = common._hif_nonbattle_screencap(context)
             name = self._read_ocr(context, last_image, self.NAME_ROI, self.OCR_ALL)
@@ -308,7 +387,8 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
                 stable_count = 0
             if stable_count >= self.DETAIL_STABLE_COUNT:
                 return last_image, name
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                return last_image, ""
         logger.warning("HIF换卡选卡: 候选卡名在等待时间内未稳定，本次按未识别处理")
         return last_image, ""
 
@@ -324,12 +404,13 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             return True
         deadline = time.time() + self.REDRAW_REFRESH_TIMEOUT
         while time.time() < deadline:
-            if context.tasker.stopping:
+            if common._hif_stopping(context):
                 return False
             current = self._candidate_region(common._hif_nonbattle_screencap(context))
             if current is not None and cv2.norm(current, before, cv2.NORM_L1) / current.size >= self.REDRAW_CHANGED_DIFF:
                 return True
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                return False
         return False
 
     def _wait_candidate_page_ready(self, context: Context) -> bool:
@@ -338,7 +419,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         previous = None
         stable = 0
         while time.time() < deadline:
-            if context.tasker.stopping:
+            if common._hif_stopping(context):
                 return False
             image = common._hif_nonbattle_screencap(context)
             ready = self._read_ocr(context, image, self.NEXT_ROI, self.NEXT_EXPECTED)
@@ -352,7 +433,8 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             if stable >= 3:
                 logger.info("HIF换卡: 候选页按钮和卡面已连续稳定")
                 return True
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                return False
         logger.warning("HIF换卡: 候选页仍未稳定，限时等待结束，进入逐格复核")
         return False
 
@@ -423,12 +505,17 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         self._click(context, self.NEXT_POS)
 
     def _scan(self, context: Context, specs: list, swap_index: Optional[int]) -> bool:
-        """依次扫描当前布局的候选卡；命中名单后点次へ。"""
+        """依次扫描当前布局的候选卡；命中名单后点次へ，未命中时保留本轮扫描结果供兜底评分。"""
+        scanned: list[tuple[tuple[int, int], str]] = []
+        self._last_scanned_candidates = scanned
         for i, pos in enumerate(self._candidate_slots(context)):
+            if common._hif_stopping(context):
+                return False
             name_text = self._read_candidate_card(context, pos)
+            scanned.append((pos, name_text or ""))
             if not name_text:
                 logger.warning(f"HIF换卡: 第{i + 1}张 @ {pos} 复核后仍未识别卡名，按非目标卡处理")
-                if getattr(getattr(context, "tasker", None), "stopping", False):
+                if common._hif_stopping(context):
                     return False
                 continue
             card = self._match_wanted(name_text, specs)
@@ -440,6 +527,27 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             logger.info(f"HIF换卡: 第{i + 1}张 卡名=[{name_text}] → 非需要卡")
         return False
 
+    def _choose_fallback_slot(self, context: Context) -> tuple[int, int]:
+        """未命中优先获取名单时：结合游戏おすすめ与本地目录元数据择优兜底。"""
+        slots = self._candidate_slots(context)
+        scanned = getattr(self, "_last_scanned_candidates", None) or []
+        if not scanned or not any(name for _, name in scanned):
+            return slots[0]
+        profession, priority_names, _ = _load_card_fallback_context(context)
+        recommended_idx = _detect_recommended_slot(context, [pos for pos, _ in scanned])
+        choice = card_fallback.choose_acquisition_candidate(
+            [name for _, name in scanned],
+            profession=profession,
+            priority_card_names=priority_names,
+            recommended_index=recommended_idx,
+        )
+        index = choice.get("index")
+        if index is None or not (0 <= index < len(scanned)):
+            return slots[0]
+        pos, name = scanned[index]
+        logger.info(f"HIF换卡: 兜底选择第{index + 1}张「{name}」@ {pos}（原因={choice.get('reason')}）")
+        return pos
+
     def _scan_delete_card_target(self, context: Context, swap_index: int) -> bool:
         """直接选卡并记录 a/b；老师活动固定使用第4张。"""
         slots = list(enumerate(self._candidate_slots(context), start=1))
@@ -447,18 +555,19 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             slots = slots[-1:]
             logger.info("HIF换卡记录: 老师活动已开启，本次固定选择第4张候选卡")
         for number, pos in slots:
+            common.check_stop(context)
             name_text = self._read_candidate_card(context, pos)
+            common.check_stop(context)
             card_name = "".join((name_text or "").split())
             if not card_name:
                 logger.warning(f"HIF换卡选卡: 第{number}张 @ {pos} 未识别到精确卡名")
-                if getattr(getattr(context, "tasker", None), "stopping", False):
-                    return True
                 continue
             self._remember_delete_card_target(swap_index, name_text)
             label = "a" if swap_index == 0 else "b"
             logger.info(f"HIF换卡选卡: 第{number}张 卡名=[{name_text}] → 记为本次目标 {label}，点次へ确认")
             self._click_next(context)
             return True
+        common.check_stop(context)
         # 所有候选均没有卡名 OCR 时仍离开该页，避免阻塞培养；不会伪造 a/b，
         # 后续第二次交换会按规则安全回退到基础卡。
         logger.warning("HIF换卡选卡: 本次目标候选卡未识别到卡名 → 接受当前选中卡但不记录目标")
@@ -466,6 +575,8 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         return True
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
+        self._last_scanned_candidates = []
         delete_card = self._delete_card_enabled(context)
         wanted_card_swap = self._wanted_card_swap_enabled(context)
         swap_index = self._begin_delete_card_swap(delete_card or wanted_card_swap)
@@ -482,6 +593,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         result = self._scan(context, specs, remember_index)
         if result:
             return True
+        common.check_stop(context)
         # 再抽選与支给共用游戏内次数：每次重抽后重扫，命中→次へ；按钮消失→次へ兜底
         if not self.redraw_switch_enabled(context, self.LESSON_REDRAW_NODE, "授业"):
             logger.info("HIF换卡: 授业再抽选已关闭，不重抽")
@@ -489,6 +601,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             logger.info("HIF换卡: 本轮「再抽選」按钮已消失，不再重抽")
         else:
             for _ in range(self.REDRAW_PAGE_SAFETY_MAX):
+                common.check_stop(context)
                 logger.info("HIF换卡: 候选卡均非需要卡 → 点再抽選重抽再扫")
                 if not self._click_redraw(context):
                     break
@@ -496,11 +609,11 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
                     return True
             else:
                 logger.warning(f"HIF换卡: 本页已重抽{self.REDRAW_PAGE_SAFETY_MAX}次仍可见再抽選，按保险上限停止")
-        if getattr(getattr(context, "tasker", None), "stopping", False):
-            return False
-        first_pos = self._candidate_slots(context)[0]
-        logger.info(f"HIF换卡: 无需要卡 → 选择最后一轮第一张 @ {first_pos}")
-        self._click(context, first_pos)
+        common.check_stop(context)
+        fallback_pos = self._choose_fallback_slot(context)
+        logger.info(f"HIF换卡: 无需要卡 → 选择最后一轮兜底卡 @ {fallback_pos}")
+        self._click(context, fallback_pos)
+        common.check_stop(context)
         self._click_next(context)
         return True
 
@@ -585,6 +698,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
 
     def _click_text(self, context, image, roi, expected, fallback) -> bool:
         """OCR 定位 expected 文本并点击其框中心；失败回退 fallback。返回是否 OCR 命中。"""
+        self._check_stop(context)
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore", image,
@@ -595,14 +709,14 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 x = box[0] + box[2] // 2
                 y = box[1] + box[3] // 2
                 logger.info(f"HIF交换: 点击「{expected}」 @ ({x}, {y})")
-                context.tasker.controller.post_click(x, y).wait()
-                time.sleep(self.CLICK_DELAY)
+                common.click_running(context, x, y, delay=self.CLICK_DELAY)
+                self._check_stop(context)
                 return True
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF交换: {expected} OCR异常 {e!r}")
         logger.info(f"HIF交换: 未识别到「{expected}」, 回退 @ {fallback}")
-        context.tasker.controller.post_click(fallback[0], fallback[1]).wait()
-        time.sleep(self.CLICK_DELAY)
+        common.click_running(context, fallback[0], fallback[1], delay=self.CLICK_DELAY)
+        self._check_stop(context)
         return False
 
     def _wait_stable_name(self, context: Context) -> tuple:
@@ -626,7 +740,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 stable_count = 0
             if stable_count >= self.DETAIL_STABLE_COUNT:
                 return last_image, name
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                raise _ExchangeStopped()
         logger.warning("HIF交换: 被换卡名在等待时间内未稳定，本格按未识别处理")
         return last_image, ""
 
@@ -644,6 +759,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         deadline = time.time() + self.PAGE_CLOSE_TIMEOUT
         closed_count = 0
         while time.time() < deadline:
+            self._check_stop(context)
             image = common._hif_nonbattle_screencap(context)
             if not self._exchange_page_visible(context, image):
                 closed_count += 1
@@ -651,7 +767,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                     return True
             else:
                 closed_count = 0
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                raise _ExchangeStopped()
         return False
 
     def _replacement_targets(self, context: Context, include_recorded_a: bool = True) -> list:
@@ -754,7 +871,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         deadline = time.time() + self.SCROLL_SETTLE_TIMEOUT
         last = None
         while time.time() < deadline:
-            time.sleep(self.DETAIL_POLL_INTERVAL)
+            self._check_stop(context)
+            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+                raise _ExchangeStopped()
             image = self._list_image(context)
             if image is None:
                 return None
@@ -778,9 +897,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             logger.warning(f"HIF交换: 保存滚动截图失败 {e!r}")
 
     def _swipe_list(self, context: Context, direction: int) -> bool:
+        self._check_stop(context)
         start, end = self.SWIPE_SPAN if direction > 0 else self.SWIPE_SPAN[::-1]
-        job = context.tasker.controller.post_swipe(self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION).wait()
-        return getattr(job, "succeeded", True) is not False
+        return common.swipe_running(context, self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION)
 
     def _recover_top(self, context: Context) -> None:
         """位移无法确认时列表可能已移动：上滑到列表不再移动，重新以顶部为基准；仍无法确认时不再按坐标点卡。"""
@@ -890,8 +1009,19 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         targets = self._replacement_targets(context)
         primary_targets = targets[:-1]
         fallback_target = targets[-1]
+        profession, priority_names, custom_names = _load_card_fallback_context(context)
+        card_meta = card_fallback.load_card_metadata()
         # 卡格位置记为 (扫描时列表偏移, 坐标)，滚动后按实测偏移换算，不沿用旧坐标。
-        state = {"fallback": None, "fallback_version": None, "safe": None, "safe_name": "", "safe_version": None, "best": None}
+        state = {
+            "fallback": None,
+            "fallback_version": None,
+            "safe": None,
+            "safe_name": "",
+            "safe_version": None,
+            "safe_rank": None,
+            "safe_reason": "",
+            "best": None,
+        }
         recorded_a = bool(
             ProduceHIF__ProduceHIFCardSwapAuto._tracked_swap_enabled(context)
             and ProduceHIF__ProduceHIFCardSwapAuto._delete_card_exchange_count == 1
@@ -913,8 +1043,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             if self._empty_cell(self._list_image(context), pos):
                 logger.info(f"HIF交换: {label}为空位，不点开")
                 return False
-            context.tasker.controller.post_click(pos[0], pos[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+            common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
+            self._check_stop(context)
             image, name = self._wait_stable_name(context)
             if self._empty_cell(image, pos):
                 # 末行空位点了不换选中卡，详情仍是上一张，不能记成该位置的卡。
@@ -925,8 +1055,22 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 logger.info(f"HIF交换: {label} 卡名=[{name}] → 跳过")
                 return False
             location = (self._list_offset, pos)
-            if state["safe"] is None or (swap.remembered_card_name_hit(name, state["safe_name"]) and version < state["safe_version"]):
-                state.update(safe=location, safe_name=name, safe_version=version)
+            removal_score, removal_reason = card_fallback.rank_removal_candidate(
+                name,
+                profession=profession,
+                custom_card_names=custom_names,
+                priority_card_names=priority_names,
+                metadata=card_meta,
+            )
+            candidate_rank = (-removal_score, version)
+            if state["safe"] is None or candidate_rank < state["safe_rank"]:
+                state.update(
+                    safe=location,
+                    safe_name=name,
+                    safe_version=version,
+                    safe_rank=candidate_rank,
+                    safe_reason=removal_reason,
+                )
             normalized_name = "".join((name or "").split())
             rank = next((rank for rank, target in enumerate(primary_targets)
                          if ProduceHIF__ProduceHIFCardSwapAuto.remembered_card_name_hit(name, target)), None)
@@ -987,8 +1131,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 logger.warning(f"HIF交换: 无法把{label}滚回可点范围，停止本次换出以免换错卡")
                 return None
             self._check_stop(context)
-            context.tasker.controller.post_click(pos[0], pos[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+            common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
+            self._check_stop(context)
             return self._wait_stable_name(context)
 
         if state["best"] is not None:
@@ -1082,43 +1226,32 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
     LOG_LABEL = "HIF删卡"
 
     def _click_box_center(self, context: Context, box) -> None:
+        common.check_stop(context)
         x = box[0] + box[2] // 2
         y = box[1] + box[3] // 2
-        logger.info(f"HIF删卡: 点击 @ ({x}, {y})")
-        context.tasker.controller.post_click(x, y).wait()
-        time.sleep(self.CLICK_DELAY)
+        logger.info(f"{self.LOG_LABEL}: 点击 @ ({x}, {y})")
+        common.click_running(context, x, y, delay=self.CLICK_DELAY)
+        common.check_stop(context)
 
     def _read_ocr(self, context: Context, image, roi: list, expected: str) -> str:
-        try:
-            reco = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionScore",
-                image,
-                pipeline_override={
-                    "ProduceHIF__ProduceRecognitionScore": {
-                        "recognition": "OCR", "roi": roi, "expected": expected,
-                    }
-                },
-            )
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF删卡: OCR异常 roi={roi} {e!r}")
-            return ""
-        if not (reco and reco.hit and reco.filtered_results):
-            return ""
-        return "".join(result.text for result in reco.filtered_results)
+        return ui_ops.read_ocr(context, image, roi, expected, log_label=self.LOG_LABEL)
 
     def _wait_for_text(self, context: Context, roi: list, expected: str, timeout=None):
         """等待指定文字连续稳定出现，成功返回最后一帧，超时返回 None。"""
         deadline = time.time() + (timeout or self.STATE_TIMEOUT)
         stable_count = 0
         while time.time() < deadline:
+            common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
             if self._read_ocr(context, image, roi, expected):
                 stable_count += 1
                 if stable_count >= self.STABLE_COUNT:
                     return image
             else:
                 stable_count = 0
-            time.sleep(self.POLL_INTERVAL)
+            if not common.wait_running(context, self.POLL_INTERVAL):
+                raise common.HifTaskStopped()
         return None
 
     def wait_for_delete_page(self, context: Context) -> bool:
@@ -1138,7 +1271,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         last_name = ""
         last_image = None
         while time.time() < deadline:
+            common.check_stop(context)
             last_image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
             name = self._read_ocr(context, last_image, self.CARD_NAME_ROI, self.OCR_ALL)
             normalized = "".join((name or "").split())
             if normalized and normalized == last_name:
@@ -1151,7 +1286,8 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
                 stable_count = 0
             if stable_count >= self.DETAIL_STABLE_COUNT:
                 return last_image, name
-            time.sleep(self.POLL_INTERVAL)
+            if not common.wait_running(context, self.POLL_INTERVAL):
+                raise common.HifTaskStopped()
         logger.warning("HIF相谈删卡: 卡名在等待时间内未稳定，本格按未识别处理")
         return last_image, ""
 
@@ -1181,7 +1317,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         last_state = None
         stable_count = 0
         while time.time() < deadline:
+            common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
             state = self._detect_state(context, image)
             if state in expected_states and state == last_state:
                 stable_count += 1
@@ -1193,32 +1331,17 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
                 stable_count = 0
             if stable_count >= self.STABLE_COUNT:
                 return state
-            time.sleep(self.POLL_INTERVAL)
+            if not common.wait_running(context, self.POLL_INTERVAL):
+                raise common.HifTaskStopped()
         return None
 
     def _click_ocr_or_fallback(self, context: Context, image, roi: list, expected: str, fallback, label: str) -> None:
-        try:
-            reco = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionScore",
-                image,
-                pipeline_override={
-                    "ProduceHIF__ProduceRecognitionScore": {
-                        "recognition": "OCR", "roi": roi, "expected": expected,
-                    }
-                },
-            )
-            if reco and reco.hit and reco.filtered_results:
-                box = reco.filtered_results[0].box
-                pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
-                logger.info(f"HIF删卡: 点击{label} @ {pos}")
-                context.tasker.controller.post_click(pos[0], pos[1]).wait()
-                time.sleep(self.CLICK_DELAY)
-                return
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF删卡: {label} OCR异常 {e!r}")
-        logger.info(f"HIF删卡: 未识别到{label}，回退点击 @ {fallback}")
-        context.tasker.controller.post_click(fallback[0], fallback[1]).wait()
-        time.sleep(self.CLICK_DELAY)
+        common.check_stop(context)
+        ui_ops.click_ocr_or_fallback(
+            context, image, roi, expected, fallback,
+            delay=self.CLICK_DELAY, label=f"{self.LOG_LABEL}:{label}",
+        )
+        common.check_stop(context)
 
     def _click_required_ocr(self, context: Context, roi: list, expected: str, label: str) -> bool:
         """连续稳定识别按钮后才点击；用于不可逆的删除操作，不使用坐标兜底。"""
@@ -1226,7 +1349,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         stable_count = 0
         last_box = None
         while time.time() < deadline:
+            common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
             try:
                 reco = context.run_recognition(
                     "ProduceHIF__ProduceRecognitionScore",
@@ -1238,7 +1363,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
                     },
                 )
             except Exception as e:  # pylint: disable=broad-except
-                logger.warning(f"HIF删卡: 等待{label}异常 {e!r}")
+                logger.warning(f"{self.LOG_LABEL}: 等待{label}异常 {e!r}")
                 reco = None
             if reco and reco.hit and reco.filtered_results:
                 last_box = reco.filtered_results[0].box
@@ -1249,8 +1374,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             else:
                 stable_count = 0
                 last_box = None
-            time.sleep(self.POLL_INTERVAL)
-        logger.warning(f"HIF删卡: 超时未稳定识别到{label}，不执行点击")
+            if not common.wait_running(context, self.POLL_INTERVAL):
+                raise common.HifTaskStopped()
+        logger.warning(f"{self.LOG_LABEL}: 超时未稳定识别到{label}，不执行点击")
         return False
 
     @classmethod
@@ -1271,6 +1397,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         确认弹窗的「キャンセル」只会退回删卡选卡页；必须再取消一次才会回到相谈。
         """
         for _ in range(3):
+            common.check_stop(context)
             state = self._wait_for_state(context, ("confirm", "delete", "consult"))
             if state == "consult":
                 return True
@@ -1285,6 +1412,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         return False
 
     def _recover_delete(self, context: Context, from_consult: bool) -> bool:
+        common.check_stop(context)
         if from_consult:
             return self._cancel_to_consult(context)
         # 纯删卡事件需要选卡完成；只取消确认弹窗，不退出事件选择页。
@@ -1298,7 +1426,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         deadline = time.time() + self.STATE_TIMEOUT
         closed_count = 0
         while time.time() < deadline:
+            common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
             try:
                 page = context.run_recognition(self.EVENT_FLAG_NODE, image)
                 visible = page is None or page.hit or self._detect_state(context, image) == "confirm"
@@ -1308,7 +1438,8 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             closed_count = 0 if visible else closed_count + 1
             if closed_count >= self.STABLE_COUNT:
                 return True
-            time.sleep(self.POLL_INTERVAL)
+            if not common.wait_running(context, self.POLL_INTERVAL):
+                raise common.HifTaskStopped()
         logger.warning(f"{self.LOG_LABEL}: 确认后事件页未稳定关闭")
         return False
 
@@ -1316,6 +1447,29 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
     def _fallback_card(name: str) -> bool:
         """名单未命中时的次选卡：删卡事件优先删除基本卡。"""
         return "基本" in name
+
+    def _select_fallback_candidate(
+        self, context: Context, scanned_entries: list[tuple[tuple[int, int], str]],
+    ) -> Optional[tuple[tuple[int, int], str]]:
+        """无显式名单命中时，调用 card_fallback 选择最安全删除目标。"""
+        if not scanned_entries:
+            return None
+        profession, priority_names, custom_names = _load_card_fallback_context(context)
+        choice = card_fallback.choose_removal_candidate(
+            [name for _, name in scanned_entries],
+            profession=profession,
+            custom_card_names=custom_names,
+            priority_card_names=priority_names,
+        )
+        index = choice.get("index")
+        if index is None or not (0 <= index < len(scanned_entries)):
+            return None
+        pos, name = scanned_entries[index]
+        logger.info(
+            f"{self.LOG_LABEL}: 名单未命中，按本地卡库安全兜底选择「{name}」@ {pos}"
+            f"（原因={choice.get('reason')}，分值={choice.get('score')}）"
+        )
+        return pos, name
 
     def _confirm_title_missing(self, context: Context) -> Optional[bool]:
         """确认标题未出现时的处理；None 表示按原规则补点一次确认按钮。"""
@@ -1335,6 +1489,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
 
     def _delete_matching_card(self, context: Context, targets: list[str], allow_basic: bool = False, from_consult: bool = False) -> bool:
         """按名单顺序选择删除目标，重新核对选中卡名后才允许确认。"""
+        common.check_stop(context)
         if not self.wait_for_delete_page(context):
             logger.warning(f"{self.LOG_LABEL}: 未稳定进入选卡页，不开始扫描卡片")
             return False
@@ -1344,34 +1499,33 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             self._recover_delete(context, from_consult)
             return False
         best = None
+        scanned_entries: list[tuple[tuple[int, int], str]] = []
         for index in slots:
+            common.check_stop(context)
             pos = self.CARD_GRID[index]
-            context.tasker.controller.post_click(pos[0], pos[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+            common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
+            common.check_stop(context)
             image, name = self._wait_stable_card_name(context)
             logger.info(f"{self.LOG_LABEL}: 第{index + 1}张 卡名=[{name}]")
+            if name:
+                scanned_entries.append((pos, name))
             rank = next((i for i, target in enumerate(targets) if self._matches_target(name, target)), None)
-            if rank is None and allow_basic and name and self._fallback_card(name):
-                rank = len(targets)
             if rank is not None and (best is None or rank < best[0]):
                 best = (rank, pos, name)
             if best is not None and best[0] == 0:
                 break
         if best is None and allow_basic:
-            pos = self.CARD_GRID[slots[0]]
-            context.tasker.controller.post_click(pos[0], pos[1]).wait()
-            time.sleep(self.CLICK_DELAY)
-            _, name = self._wait_stable_card_name(context)
-            if name:
-                best = (len(targets) + 1, pos, name)
-                logger.info(f"{self.LOG_LABEL}: 名单与基本卡均未命中，回退选择第一张")
+            picked = self._select_fallback_candidate(context, scanned_entries)
+            if picked is not None:
+                best = (len(targets), picked[0], picked[1])
         if best is None:
             logger.warning(f"{self.LOG_LABEL}: 未找到符合规则的卡或第一张卡名无法确认，取消操作")
             self._recover_delete(context, from_consult)
             return False
         _, pos, target = best
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(self.CLICK_DELAY)
+        common.check_stop(context)
+        common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
+        common.check_stop(context)
         image, name = self._wait_stable_card_name(context)
         if not self._matches_target(name, target):
             logger.warning(f"{self.LOG_LABEL}: 重新选中后卡名不符=[{name}]，取消操作")
@@ -1447,6 +1601,25 @@ class ProduceHIF__ProduceHIFCardCopyAuto(ProduceHIF__ProduceHIFCardDeleteAuto):
     def _fallback_card(name: str) -> bool:
         return "基本" not in name
 
+    def _select_fallback_candidate(
+        self, context: Context, scanned_entries: list[tuple[tuple[int, int], str]],
+    ) -> Optional[tuple[tuple[int, int], str]]:
+        """复制卡未命中优先获取名单时，按高优出牌卡 > 高稀有度非基本卡 > 非基本卡 > 首张兜底。"""
+        if not scanned_entries:
+            return None
+        profession, priority_names, _ = _load_card_fallback_context(context)
+        choice = card_fallback.choose_copy_candidate(
+            [name for _, name in scanned_entries],
+            profession=profession,
+            priority_card_names=priority_names,
+        )
+        index = choice.get("index")
+        if index is None or not (0 <= index < len(scanned_entries)):
+            return None
+        pos, name = scanned_entries[index]
+        logger.info(f"{self.LOG_LABEL}: 名单未命中，按本地卡库兜底复制「{name}」@ {pos}（原因={choice.get('reason')}）")
+        return pos, name
+
     def _selectable_slots(self, image) -> list[int]:
         """跳过卡面明显变暗的不可复制卡，不再点开读名；截图不可用时保留全部候选。"""
         shape = getattr(image, "shape", ())
@@ -1517,9 +1690,11 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
     _card_received_until = 0.0
 
     def _click(self, context: Context, pos, delay=None):
-        """单击指定坐标并等待。"""
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(delay if delay is not None else self.CLICK_DELAY)
+        """单击指定坐标并执行可中断等待。"""
+        common.check_stop(context)
+        delay_s = delay if delay is not None else self.CLICK_DELAY
+        common.click_running(context, pos[0], pos[1], delay=delay_s)
+        common.check_stop(context)
 
     def _is_card_screen(self, context: Context, image) -> bool:
         """通过「受け取るスキルカード」提示，区分技能卡页和饮料页。"""
@@ -1600,7 +1775,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         deadline = time.monotonic() + 6.0
         previous, stable = None, 0
         while time.monotonic() < deadline:
-            if getattr(context.tasker, "stopping", False):
+            if common._hif_stopping(context):
                 return False
             image = common._hif_nonbattle_screencap(context)
             current = None
@@ -1612,22 +1787,47 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             previous = current
             if stable >= 3:
                 return True
-            time.sleep(0.25)
+            if not common.wait_running(context, 0.25):
+                return False
         logger.warning("HIF技能卡领取: 重抽后候选页仍未稳定，限时等待结束，继续扫描")
         return False
 
     def _scan_wanted_card(self, context: Context, swap, specs: list) -> bool:
+        scanned: list[tuple[tuple[int, int], str]] = []
+        self._last_scanned_candidates = scanned
         for index, pos in enumerate(self._candidate_slots(context)):
-            if getattr(context.tasker, "stopping", False):
+            if common._hif_stopping(context):
                 return False
             self._click(context, pos)
             name_text = self._wait_supply_card_name(context)
+            scanned.append((pos, name_text or ""))
             hit = next((spec.get("name") for spec in specs if swap.remembered_card_name_hit(name_text, spec.get("name"))), None)
             if hit:
                 logger.info(f"HIF技能卡领取: 第{index + 1}张 卡名=[{name_text}] → 命中优先获取卡「{hit}」")
                 return True
             logger.info(f"HIF技能卡领取: 第{index + 1}张 卡名=[{name_text or '未读到'}] → 非优先获取卡")
         return False
+
+    def _choose_fallback_slot(self, context: Context) -> tuple[int, int]:
+        """未命中优先获取名单时，按游戏おすすめ > 出牌高优卡 > 目录元数据 > 首张兜底。"""
+        slots = self._candidate_slots(context)
+        scanned = getattr(self, "_last_scanned_candidates", None) or []
+        if not scanned or not any(name for _, name in scanned):
+            return slots[0]
+        profession, priority_names, _ = _load_card_fallback_context(context)
+        recommended_idx = _detect_recommended_slot(context, [pos for pos, _ in scanned])
+        choice = card_fallback.choose_acquisition_candidate(
+            [name for _, name in scanned],
+            profession=profession,
+            priority_card_names=priority_names,
+            recommended_index=recommended_idx,
+        )
+        index = choice.get("index")
+        if index is None or not (0 <= index < len(scanned)):
+            return slots[0]
+        pos, name = scanned[index]
+        logger.info(f"HIF技能卡领取: 兜底选择第{index + 1}张「{name}」@ {pos}（原因={choice.get('reason')}）")
+        return pos
 
     @staticmethod
     def _supply_name_from_results(results) -> str:
@@ -1645,7 +1845,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         deadline = time.monotonic() + 3.0
         previous, stable = '', 0
         while time.monotonic() < deadline:
-            if getattr(context.tasker, 'stopping', False):
+            if common._hif_stopping(context):
                 return ''
             image = common._hif_nonbattle_screencap(context)
             reco = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
@@ -1656,7 +1856,8 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             previous = name
             if stable >= 2:
                 return name
-            time.sleep(0.2)
+            if not common.wait_running(context, 0.2):
+                return ''
         logger.warning('HIF技能卡领取: 卡名行未稳定，不用效果文字猜测卡名')
         return ''
 
@@ -1666,13 +1867,19 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         return self.SUPPLY_CARD_SLOTS
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
+        self._last_scanned_candidates = []
         image = common._hif_nonbattle_screencap(context)
+        common.check_stop(context)
         task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
         if self._is_card_screen(context, image):
-            if not self._select_wanted_card(context):
-                fallback_pos = self._candidate_slots(context)[0]
-                logger.info(f"HIF技能卡领取: 未命中优先获取卡，回退第1张 @ {fallback_pos}")
+            selected = self._select_wanted_card(context)
+            common.check_stop(context)
+            if not selected:
+                fallback_pos = self._choose_fallback_slot(context)
+                logger.info(f"HIF技能卡领取: 未命中优先获取卡，兜底选择 @ {fallback_pos}")
                 self._click(context, fallback_pos)
+            common.check_stop(context)
             logger.info(f"HIF技能卡领取: 点击受け取る @ {self.RECEIVE_POS}")
             self._click(context, self.RECEIVE_POS)
             self.__class__._card_received_task_id = task_id
@@ -1688,10 +1895,10 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             return True
         # 动画无需静止；每次左上角点击后重新确认页面，领取页出现就立即交回外层。
         for clicks in range(self.ADVANCE_CLICKS_MAX + 1):
-            if getattr(context.tasker, "stopping", False):
+            if common._hif_stopping(context):
                 return True
             image = common._hif_nonbattle_screencap(context)
-            if getattr(context.tasker, "stopping", False):
+            if common._hif_stopping(context):
                 return True
             if (self._is_card_screen(context, image)
                     or ProduceHIF__ProduceHIFDrinkAuto()._is_receive_drink_screen(context, image)):
@@ -1703,6 +1910,6 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
                 break
             logger.info(f"HIF支给过场: 点击左上角跳过动画 {clicks + 1}/{self.ADVANCE_CLICKS_MAX}")
             context.run_action("ProduceHIF__Click_1")
-            time.sleep(self.ADVANCE_INTERVAL)
+            common.wait_running(context, self.ADVANCE_INTERVAL, step=self.ADVANCE_INTERVAL)
         logger.warning("HIF支给过场: 多次点击后仍未进入饮料或技能卡领取页")
         return False

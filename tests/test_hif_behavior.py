@@ -1017,9 +1017,13 @@ class WantedCardSwapTest(unittest.TestCase):
             with hif_patch('CARDS_PRIORITY_CONFIG_PATH', str(path)):
                 action._load_config("全力")
         self.assertEqual(action.priority_index["全身全霊+"], zenshin["priority"])
-        self.assertEqual(zenshin["template"], "hif/cards/zenshin_zenrei_hand.png")
+        self.assertIn("全身全霊", action._hif_name_index)
+        card_images = json.loads(
+            (ROOT / "extensions/hif/catalog/hif_priority_card_images.json").read_text(encoding="utf-8")
+        )
+        icon_id = card_images["全身全霊+"]
         self.assertTrue(
-            (ROOT / "extensions/hif/resource/base/image/hif/cards/zenshin_zenrei_hand.png").exists()
+            (COMMON.hif_resource_root() / f"image/hif/hif_card_icons/{icon_id}.webp").exists()
         )
 
     def test_hif_card_templates_follow_current_profession(self):
@@ -1097,7 +1101,7 @@ class WantedCardSwapTest(unittest.TestCase):
             "hif/produce/hif_strong_pointer.png",
         )
         self.assertTrue(
-            (ROOT / "extensions/hif/resource/base/image/hif/produce/hif_strong_pointer.png").exists()
+            (COMMON.hif_resource_root() / "image/hif/produce/hif_strong_pointer.png").exists()
         )
 
     def test_conserve_pointer_uses_current_state_icon(self):
@@ -1110,7 +1114,7 @@ class WantedCardSwapTest(unittest.TestCase):
             return SimpleNamespace(hit=override["template"] == "hif/produce/hif_conserve_pointer.png")
         self.assertEqual(cards._read_active_pointer_state(SimpleNamespace(run_recognition=recognize), object()), "温存")
         self.assertEqual(templates[-1], "hif/produce/hif_conserve_pointer.png")
-        self.assertTrue((ROOT / "extensions/hif/resource/base/image/hif/produce/hif_conserve_pointer.png").exists())
+        self.assertTrue((COMMON.hif_resource_root() / "image/hif/produce/hif_conserve_pointer.png").exists())
 
     def test_wind_card_is_allowed_on_strong_pointer_only_in_last_turn(self):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -1378,7 +1382,7 @@ class WantedCardSwapTest(unittest.TestCase):
         self.assertTrue(support_card.run(context, None))
 
         pipeline = json.loads(
-            (ROOT / "extensions/hif/resource/base/pipeline/HIF.json").read_text(encoding="utf-8")
+            (COMMON.hif_resource_root() / "pipeline/HIF.json").read_text(encoding="utf-8")
         )
         self.assertEqual(
             pipeline["ProduceHIF__ProduceHIFDrinkFlag"]["recognition"]["param"]["expected"],
@@ -1486,7 +1490,7 @@ class WantedCardSwapTest(unittest.TestCase):
 
     def test_main_screen_completion_does_not_click_before_loop(self):
         pipeline = json.loads(
-            (ROOT / "extensions/hif/resource/base/pipeline/HIF.json").read_text(encoding="utf-8")
+            (COMMON.hif_resource_root() / "pipeline/HIF.json").read_text(encoding="utf-8")
         )
         self.assertEqual(pipeline["ProduceHIF__ProduceHIFMainScreenFlag"]["action"]["type"], "DoNothing")
         self.assertEqual(pipeline["ProduceHIF__ProduceHIFMainScreenFlag"]["next"],
@@ -2162,7 +2166,7 @@ class WantedCardSwapTest(unittest.TestCase):
     def test_hif_second_battle_delayed_entry_fallback(self):
         self.assertEqual(PRODUCE.ProduceHIF__ProduceCardsAuto.BATTLE_EARLY_TURNS, {11: 2, 10: 2})
         pipeline = json.loads(
-            (ROOT / "extensions/hif/resource/base/pipeline/HIF.json").read_text(encoding="utf-8")
+            (COMMON.hif_resource_root() / "pipeline/HIF.json").read_text(encoding="utf-8")
         )
         self.assertEqual(
             pipeline["ProduceHIF__ProduceHIFCardsFlag"]["recognition"]["param"]["custom_recognition"],
@@ -2999,9 +3003,15 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         context,_,_=self.controller_context()
         context.run_recognition=lambda name,*_a:SimpleNamespace(hit=name=="ProduceHIF__ProduceRecognitionHealthFlag")
         action._handle_move_cards=lambda *_a:False
-        with patch.object(COMMON.time,"monotonic",side_effect=[0,0,1,2,16]), \
-                patch.object(COMMON.time,"sleep",return_value=None):
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        with patch.object(COMMON.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(COMMON.time, "sleep", side_effect=advance):
             self.assertFalse(action._wait_until_playable(context))
+        self.assertGreaterEqual(clock[0], action.TIME_OUT)
         context.tasker.stopping=True
         context.tasker.controller.post_screencap=lambda:self.fail("停止后不能先截图")
         self.assertFalse(action._wait_until_playable(context))

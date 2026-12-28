@@ -15,10 +15,15 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from hif_app import ROOT, digest_tree, extract_package, https_context, read, write
+from hif_app import ROOT, extract_package, https_context, read, write
 
+LAYOUT_VERSION = 2
 MANIFEST = 'hif-package-manifest.json'
-PRIVATE = {'config', 'resource', 'appsettings.json', 'plugins', 'logs', 'debug', 'backup', 'temp', 'tests'}
+PRIVATE_DIRS = {'config', 'data', 'plugins', 'logs', 'debug', 'backup', 'temp', 'tests'}
+PRIVATE_FILES = {'appsettings.json', 'resource/mfa_layout.json'}
+PRIVATE = PRIVATE_DIRS | PRIVATE_FILES
+VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+REQUIRED_VC_DLL = 'MSVCP140_ATOMIC_WAIT.dll'
 
 
 def safe_relative(name):
@@ -42,7 +47,9 @@ def safe_target(root, name):
 
 
 def managed_file(name):
-    return safe_relative(name)[0].lower() not in PRIVATE and name != MANIFEST
+    parts = safe_relative(name)
+    lowered = '/'.join(parts).lower()
+    return parts[0].lower() not in PRIVATE_DIRS and lowered not in PRIVATE_FILES and name != MANIFEST
 
 
 def package_manifest(root, release_version):
@@ -90,7 +97,29 @@ def verify_manifest(root, expected_version=None, verify_files=True):
     return manifest
 
 
+def check_vc_runtime(candidate=None):
+    """MaaFramework 5.16.1 的 webgpu_dawn_maa.dll 静态依赖 VC++ 2015–2022 (x64, v14.28+) 运行库。"""
+    if os.name != 'nt':
+        return
+    system_root = os.environ.get('SystemRoot') or os.environ.get('WINDIR')
+    candidates = [Path(system_root) / 'System32' / REQUIRED_VC_DLL] if system_root else []
+    if candidate is not None:
+        candidates.append(Path(candidate) / 'runtimes/win-x64/native' / REQUIRED_VC_DLL)
+    if any(path.is_file() for path in candidates):
+        return
+    try:
+        import ctypes
+        ctypes.WinDLL(REQUIRED_VC_DLL)
+        return
+    except OSError as error:
+        raise ValueError(
+            f'系统缺少 VC++ 2015–2022 (x64, v14.28+) 运行库组件 {REQUIRED_VC_DLL}，'
+            f'请先下载并安装 {VC_REDIST_URL}（vc_redist.x64.exe），当前程序未退出。'
+        ) from error
+
+
 def runtime_prerequisites(candidate):
+    check_vc_runtime(candidate)
     options = read(candidate / 'MFAAvalonia.runtimeconfig.json')['runtimeOptions']
     frameworks = options.get('frameworks', [options['framework']] if 'framework' in options else [])
     dotnet = shutil.which('dotnet') or str(Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'dotnet/dotnet.exe')
@@ -182,7 +211,9 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         # A confirmed AutoBuild identity was matched against the release before downloading.
         if expected_version and target_version != (release['version'] if release and release.get('commit') else expected_version):
             raise ValueError('安装包与确认的版本不一致，请重新检查后确认。')
-        if incoming.get('repository') != REPOSITORY or any(info.get(k) != incoming.get(k) for k in ('version', 'upstream_commit', *COMPONENTS)):
+        if incoming.get('layout_version') != LAYOUT_VERSION or info.get('layout_version') != LAYOUT_VERSION:
+            raise ValueError(f'安装包布局版本不兼容（仅支持单层布局 layout_version={LAYOUT_VERSION}），请下载对应完整包。')
+        if incoming.get('repository') != REPOSITORY or any(info.get(k) != incoming.get(k) for k in ('version', 'layout_version', *COMPONENTS)):
             raise ValueError('安装包来源或构建信息不一致。')
         # AutoBuild keeps its base version; the source commit identifies each build, downloaded or local.
         autobuild = info.get('build_channel') == AUTOBUILD_TAG
@@ -202,17 +233,16 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         manifest = verify_manifest(candidate, target_version)
         if expected_manifest is not None and manifest != expected_manifest:
             raise ValueError('ZIP 文件清单与本次构建不一致。')
-        required = {'MaaGakumasu.exe', 'MFAAvalonia.runtimeconfig.json', 'python/python.exe', 'tools/validate.py',
-                    'tools/hif_update_runner.ps1', 'tools/export_settings.ps1', 'tools/import_settings.ps1',
-                    'extensions/hif/tasks/produce_hif.json'}
+        required = {'MaaGakumasu.exe', 'MFAAvalonia.runtimeconfig.json', 'python/python.exe',
+                    'interface.json', 'tasks/produce_hif.json',
+                    'tools/validate.py', 'tools/hif_update_runner.ps1', 'tools/export_settings.ps1', 'tools/import_settings.ps1'}
         if not required.issubset(manifest['files']):
             raise ValueError('安装包缺少必需程序文件。')
         actual = {p.relative_to(candidate).as_posix() for p in candidate.rglob('*') if p.is_file()}
         if actual != set(manifest['files']) | set(manifest['defaults']) | {MANIFEST}:
             raise ValueError('安装包存在清单外文件。')
-        provenance = read(candidate / 'upstream-provenance.json')
-        if provenance.get('commit') != incoming['upstream_commit'] or provenance.get('files') != digest_tree(candidate / 'upstream'):
-            raise ValueError('包内上游脚本清单不一致。')
+        if (candidate / 'upstream').exists() or (candidate / 'upstream-provenance.json').exists():
+            raise ValueError('安装包包含已废弃的 upstream 双层目录，与单层布局不兼容。')
         report('validating')
         runtime_prerequisites(candidate)
         validated = subprocess.run([str(candidate / 'python/python.exe'), str(candidate / 'tools/validate.py'),

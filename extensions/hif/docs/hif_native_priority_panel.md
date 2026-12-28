@@ -36,13 +36,13 @@
 
 面板与 HIF Agent 都读取程序数据目录下的 `config/hif/cards_priority.json`：`priority_profiles` 是各职业的显式优先级，`recognition_profiles` 是各职业继续识别的卡名，`unknown_priority_profiles` 是各职业兜底优先级（保留原字段名以兼容已有配置），`conditional_priority_profiles` 按职业保存条件规则。从卡表移出只改显式优先级及该卡的条件规则；保存时把卡表和出牌编排中的卡加入识别名单。编辑期间若文件被其他窗口改动，保存会拒绝覆盖。空职业卡表表示没有独立卡片优先级，可从「集中」复制后配置。
 
-优先获取卡名单保存在 `config/hif/cards_priority.json` 的 `preferred_acquisition_profiles` 中，按职业分别供授业换卡和技能卡领取读取。卡库目录 `extensions/hif/catalog/hif_target_card_catalog.json` 包含固定 Gakumas Tools 修订 `782be6fbd277bfa26357496c17f2acb8f3a1e4a5` 中 `csv/skill_cards.csv` 的 460 张强化卡，以及 28 张无强化版 LR 卡，共 488 张。共享卡图目录 `extensions/hif/resource/base/image/hif/hif_card_icons/` 共 489 张，与优先级目录一一对应（含无强化版负面卡「眠気」ID 23）。统一图源固定为 `gk-img` 修订 `3774fc13c07fc54b71fb68ee342610cbce1117e6`。同 ID 优先取无后缀的 `<id>.webp`；缺失时保留 `<id>_8.webp`，本地统一保存为 `<id>.webp`。当前 489 张中，391 张来自无后缀文件，98 张在该提交中没有同 ID 无后缀缩略图而继续使用 `_8`。这些卡的 `_1`～`_13` 是人物变体，详情图也不能直接替代缩略图；完整名单见 [缺少无后缀图的 98 张卡](hif_icons_without_plain_source.md)。`extensions/hif/catalog/hif_card_icon_sources.json` 逐 ID 固定源文件名与 SHA-256；`tests/test_hif_card_catalogs.py` 按该清单检查重复 ID、缺项和文件内容不匹配。优先获取卡、优先级和技能卡定制面板按 ID 共用图片；图像仅用于前台展示，HIF 优先获取卡运行识别仍基于卡名 OCR。
+优先获取卡名单保存在 `config/hif/cards_priority.json` 的 `preferred_acquisition_profiles` 中，按职业分别供授业换卡和技能卡领取读取。卡库目录 `extensions/hif/catalog/hif_target_card_catalog.json` 包含固定 Gakumas Tools 修订 `782be6fbd277bfa26357496c17f2acb8f3a1e4a5` 中 `csv/skill_cards.csv` 的 460 张强化卡，以及 28 张无强化版 LR 卡，共 488 张。共享卡图目录 `assets/resource/base/image/hif/hif_card_icons/` 共 489 张，与优先级目录一一对应（含无强化版负面卡「眠気」ID 23）。统一图源固定为 `gk-img` 修订 `3774fc13c07fc54b71fb68ee342610cbce1117e6`。同 ID 优先取无后缀的 `<id>.webp`；缺失时保留 `<id>_8.webp`，本地统一保存为 `<id>.webp`。当前 489 张中，391 张来自无后缀文件，98 张在该提交中没有同 ID 无后缀缩略图而继续使用 `_8`。这些卡的 `_1`～`_13` 是人物变体，详情图也不能直接替代缩略图；完整名单见 [缺少无后缀图的 98 张卡](hif_icons_without_plain_source.md)。`extensions/hif/catalog/hif_card_icon_sources.json` 逐 ID 固定源文件名与 SHA-256；`tests/test_hif_card_catalogs.py` 按该清单检查重复 ID、缺项和文件内容不匹配。优先获取卡、优先级和技能卡定制面板按 ID 共用图片；图像仅用于前台展示，HIF 优先获取卡运行识别仍基于卡名 OCR。
 
 任务开关「第二次授业：优先换出首次换入卡」对应 HIF 节点 `ProduceHIFSecondSwapPreferFirstAcquiredCardOut`；「第二次授业：相谈删除本次换入卡」对应 `ProduceHIFSecondSwapConsultDeleteAcquiredCard`。「获取与定制」标签的「优先获取」开关读写 `preferred_acquisition_profiles`。旧任务选项键、旧节点键和旧名单字段已清理；本机旧开关状态未迁移，新开关从默认关闭开始。
 
 「授业换出卡」标签先显示任务所选职业，在「卡库」选「授业换出卡」后点卡加入（可选 T 卡「眠気」），支持移出及前移、后移；卡片顺序（卡图左侧的顺位）决定换出优先级。名单按职业保存在同一配置文件的 `swap_out_priority_profiles`，每项为完整卡名；缺少该键或名单为空时沿用原规则，不迁移已有优先获取卡名单。第一次授业换出按面板顺序找卡，再找“基本”卡；开启任一授业换卡开关后的第二次换出，先找第一次换进的记录卡 `a`，再找面板名单，最后找“基本”卡。程序逐格点卡并等待卡名稳定，按严格卡名标准化匹配；多张名单卡同时出现时以面板顺序为准，不以卡格位置为准。点击「チェンジ」后仍需确认交换页关闭才推进换卡次数。实机效果由用户验证。
 
-出牌优先级目录 `extensions/hif/catalog/hif_priority_card_catalog.json` 包含上述 488 张卡及「眠気」，共 489 个卡名键；旧配置中的「夏夜に咲く想+」已统一为正式卡名「夏夜に咲く思い出+」，各职业原有优先级保留。HIF 战斗手牌识别现仅使用卡名 OCR 与详情补认，不再读取目录中的 `template` 图片模板。新增卡时只需在目录中登记卡名键、去掉末尾 `+` 的完整 OCR 词并将 `template` 留空（保留字段以兼容配置格式），随后补齐 `extensions/hif/catalog/hif_priority_card_images.json` 中同名卡的图片 ID，并运行 `tests/test_hif_card_catalogs.py` 校验统一目录，无需再制作 `extensions/hif/resource/base/image/hif/cards/` 手牌识别模板。在卡库点卡加入后可继续点选，再点一次移出；改动只在页面顶部点「保存」后写入。展示图不作为游戏识别模板。
+出牌优先级目录 `extensions/hif/catalog/hif_priority_card_catalog.json` 包含上述 488 张卡及「眠気」，共 489 个卡名键；旧配置中的「夏夜に咲く想+」已统一为正式卡名「夏夜に咲く思い出+」，各职业原有优先级保留。HIF 战斗手牌识别现仅使用卡名 OCR 与详情补认，不再读取目录中的 `template` 图片模板。新增卡时只需在目录中登记卡名键、去掉末尾 `+` 的完整 OCR 词并将 `template` 留空（保留字段以兼容配置格式），随后补齐 `extensions/hif/catalog/hif_priority_card_images.json` 中同名卡的图片 ID，并运行 `tests/test_hif_card_catalogs.py` 校验统一目录，无需再制作手牌图片识别模板。在卡库点卡加入后可继续点选，再点一次移出；改动只在页面顶部点「保存」后写入。展示图不作为游戏识别模板。
 
 授业优先换出卡的每张卡条目有「优先换出未定制版本」和「允许换出定制版本」两个开关，按职业、卡名独立保存。两个开关均默认开启：同名卡先选未定制版，找不到时允许选定制版；关闭优先开关后，同名版本按卡格顺序选择；关闭允许开关后，该卡定制版在记录卡匹配、名单、基本卡和兜底换出中都会跳过。卡牌名单顺位仍优先于版本顺位。
 
@@ -60,7 +60,7 @@
 
 当前运行包的前台源码基线为 MFAAvalonia `v2.16.4`。任务设置入口与「HIF 策略」页在开发仓库的 `frontend/` 中直接维护。执行 `python tools/hif_build.py build` 会编译该源码并生成独立运行包；修改后的源码与 HIF 扩展一起审查、提交。构建及前台升级流程见仓库根目录的 `docs/hif/使用与构建.md`，不再维护或应用前台补丁。
 
-入口只在 HIF 的 `Produce` 任务上出现；任务选项分别位于 `extensions/hif/tasks/produce_hif.json`。逐卡定制任务选项已从主界面移除，改用「HIF 策略」页的「获取与定制」标签。前台加载、复制、保存、冲突和失败日志使用 MFAAvalonia 的 `LoggerHelper`，写入 `logs/log-YYYYMMDD.log`，操作标识为 `HifPriorityEditor`。HIF Agent 的出牌读取由 `extensions/hif/agent/hif/action/` 下的战斗模块（`battle_decision.py` 等）完成，`produce.py` 只负责导入注册。
+入口只在 HIF 的 `Produce` 任务上出现；任务选项分别位于 `assets/tasks/produce_hif.json`。逐卡定制任务选项已从主界面移除，改用「HIF 策略」页的「获取与定制」标签。前台加载、复制、保存、冲突和失败日志使用 MFAAvalonia 的 `LoggerHelper`，写入 `logs/log-YYYYMMDD.log`，操作标识为 `HifPriorityEditor`。HIF Agent 的出牌读取由 `extensions/hif/agent/hif/action/` 下的战斗模块（`battle_decision.py` 等）完成，`produce.py` 只负责导入注册。
 
 ## 出牌编排与额外回合
 

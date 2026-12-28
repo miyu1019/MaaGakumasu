@@ -1,6 +1,4 @@
 """HIF 本战出牌动作：组合识别、用饮、决策三个 mixin 并运行主循环。"""
-import time
-
 from utils import logger
 from maa.context import Context
 from maa.custom_action import CustomAction
@@ -131,12 +129,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self._load_hif_sequences()
         if self._followups is not None:
             logger.info(f"HIF出牌编排: {len(self._sequences)}条，其中组合衔接{len(self._followups.rules)}组")
-        # 开场演出结束后，要求 SKIP 按钮连续稳定出现，才读取初始回合数并开始 SKIP/出牌。
-        # 这样不会把开场动画帧误判为可操作画面。
-        self._wait_until_playable(context, confirmation_count=self.SKIP_STABLE_COUNT)
-        time.sleep(0.4)
 
-        # 重置本场状态（避免跨战斗泄漏）
+        # 重置本场状态（避免跨战斗泄漏，先于开场等待执行，保证停止时计数也已清理）
         self._drink_attempted_triggers = set()
         self._drink_absent_names = set()
         self._sequence_after = None
@@ -161,6 +155,14 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self._hold_source = None
         self._move_drink_source = None
         self._reset_card_hand_stability()
+
+        # 开场演出结束后，要求 SKIP 按钮连续稳定出现，才读取初始回合数并开始 SKIP/出牌。
+        # 开场阶段禁用 HealthFlag 2 帧早退，避免开场动画/卡牌特性遮挡绿心导致漏判本战 1/2。
+        self._wait_until_playable(
+            context, confirmation_count=self.SKIP_STABLE_COUNT, allow_health_exit=False,
+        )
+        if not self._wait_running(context, 0.4):
+            return True
         start_image = common._hif_nonbattle_screencap(context)
         self.hif_battle_number = self._detect_battle_number(context, start_image)
         self.hif_battle_skip = self._load_hif_battle_skip(context, self.hif_battle_number)
@@ -205,7 +207,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
             if self._check_battle_progress(context, image):
                 continue
             if _battle_end_count[0]:
-                time.sleep(0.2)
+                if not self._wait_running(context, 0.2):
+                    return True
                 continue
 
             # HIF 本战SKIP：不识别或打出任何技能卡，只在可操作时点击游戏内 SKIP。
@@ -221,7 +224,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                     self._skip_round(context)
                 else:
                     self._skip_battle_end_animation(context, image)
-                    time.sleep(0.3)
+                    if not self._wait_running(context, 0.3):
+                        return True
                 continue
 
             # 移动/保留技能卡界面：必须在战斗识别前处理，否则会被当成"无手牌/卡死"误判。
@@ -250,7 +254,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 self._hif_unusable_signature = None
                 self._hif_unusable_count = 0
                 self._skip_battle_end_animation(context, image)
-                time.sleep(0.3)
+                if not self._wait_running(context, 0.3):
+                    return True
                 continue
             self._battle_transition_misses = 0
             # 最后一回合连续出牌时，出牌动画中的误点不应占用过场跳过配额。
@@ -264,7 +269,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
             # 上一张卡的后置饮料：仍是同一回合才喝，回合已结束就跳过。
             after = self._process_sequence_after(context, turn)
             if after is None:
-                time.sleep(0.2)
+                if not self._wait_running(context, 0.2):
+                    return True
                 continue
             if after:
                 self._reset_hif_recognition()
@@ -282,15 +288,24 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 if self._hif_no_playable_hand(context, image, results):
                     no_playable_reason = self._hif_skip_reason
                     if self._paired_card is not None:
-                        time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                        if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                            return True
                         continue
                     if self._followups is not None and self._followups.active:
                         if self._decide(context, [])['type'] == 'retry':
-                            time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                            if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                                return True
                             continue
                     self._hif_skip_reason = no_playable_reason
                     self._skip_round(context)
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return True
+                continue
+            if self._is_hand_flashing(image, kept):
+                self._reset_card_hand_stability()
+                self._hif_log_changed("hand_flash", "HIF手牌: 检测到抽牌/强化白光动画帧，等待画面稳定")
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return True
                 continue
             self._hif_unusable_signature = None
             self._hif_unusable_count = 0
@@ -314,13 +329,14 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                     key, score = self._hif_detail_keys[index], 0.0
                     upgraded = self._hif_detail_upgraded.get(index)
                 else:
-                    key, score = self._identify_card(context, image, box, self._hif_label_right(box, results))
+                    key, score = self._identify_card_cached(context, image, index, box, self._hif_label_right(box, results))
                     upgraded = self._hif_last_upgraded
                 identified.append({"box": box, "key": key, "score": score, "conf": conf, "upgraded": upgraded})
 
             stability = self._confirm_card_hand(identified)
             if stability == "wait":
-                time.sleep(self.CARD_HAND_POLL_INTERVAL)
+                if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
+                    return True
                 continue
             paired_visible = self._paired_card is not None and any(card['key'] == self._paired_card['key'] for card in identified)
             if not paired_visible and self._hif_probe_unknowns(
@@ -351,7 +367,8 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 self._move_drink_source = None  # 出牌后的选卡页不再归到之前用的饮料
                 if self.profession in ("全力", "強気"):
                     self._hold_source = decision.get("key") or None
-                time.sleep(1)  # 防止点击过早导致只命中一次
+                if not self._wait_running(context, 1.0):  # 防止点击过早导致只命中一次
+                    return True
                 played = self._play_a_card(context, box)
                 if not played:
                     self._hold_source = before_play
@@ -373,9 +390,11 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
             elif decision["type"] == "retry":
                 # 组合等待或前置用饮后的出牌确认中；不出牌也不空过，短暂等待后重截。
                 self._reset_card_hand_stability()
-                time.sleep(0.2)
+                if not self._wait_running(context, 0.2):
+                    return True
                 continue
-            time.sleep(self.CLICK_DELAY)
+            if not self._wait_running(context, self.CLICK_DELAY):
+                return True
 
         return True
 

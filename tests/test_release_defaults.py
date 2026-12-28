@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hif_app import initialize_defaults
+from hif_app import initialize_defaults, tasks_root
 
 
 class PublicDefaultsTests(unittest.TestCase):
@@ -43,7 +43,7 @@ class PublicDefaultsTests(unittest.TestCase):
             self.assertEqual(personal.read_text(), '{"personal": 123}')
 
     def test_safe_first_run_options(self):
-        options = json.loads((ROOT / 'extensions/hif/tasks/produce_hif.json').read_text(encoding='utf-8'))['option']
+        options = json.loads((tasks_root(ROOT) / 'produce_hif.json').read_text(encoding='utf-8'))['option']
         for key, expected in {'角色职业': '集中', '使用体力药': 'No', '跳过准备阶段': 'No', '培育次数': '1'}.items():
             self.assertEqual(options['HIF.' + key]['default_case'], expected)
 

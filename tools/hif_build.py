@@ -1,28 +1,36 @@
-"""Build the independent Windows x64 release from pinned public inputs."""
-import argparse
-from datetime import datetime
-import hashlib
-import io
-import json
+"""Build the single-layer Windows x64 HIF release from pinned public inputs."""
 import os
-from pathlib import Path
-import re
-import shutil
-import subprocess
 import sys
-import tarfile
+import json
 import time
-import urllib.request
+import shutil
+import hashlib
 import zipfile
+import argparse
+import subprocess
+import urllib.request
+from pathlib import Path
+from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hif_app import check_source_commit, digest_tree, extract_package, initialize_defaults, install_composition, python_executable, read, write
+from hif_app import extract_package, initialize_defaults, python_executable, read, sync_interface_version, write  # noqa: E402
 
 LOCK = read(ROOT / 'hif-release.json')
 BUILD = ROOT / 'build'
 PLATFORM = 'win-x64'
 FRONTEND = ROOT / 'frontend'
+
+RUNTIME_TOOLS = (
+    'agent_entry.py', 'hif_app.py', 'hif_update.py', 'validate.py', 'run_hif_smoke.py', 'verify_updates.py',
+    'clear_logs.ps1', 'export_settings.ps1', 'import_settings.ps1', 'hif_update_runner.ps1',
+)
+ROOT_FILES = (
+    'README.md', 'LICENSE', 'logo.ico', 'logo.png', 'hif-release.json', 'requirements-hif.txt',
+    'clear_logs_清除日志.bat', 'export_settings_导出设置.bat', 'import_settings_导入设置.bat',
+    'recover_update_恢复更新.bat',
+)
+FORBIDDEN_EXTENSION_ENTRIES = ('resource', 'tasks', 'lang', 'resource-variants.json')
 
 
 def run(command, cwd=ROOT):
@@ -109,16 +117,6 @@ def frontend_build():
     return output
 
 
-def ensure_upstream_commit(root, commit):
-    if not re.fullmatch(r'[0-9a-f]{40}', commit):
-        raise ValueError('upstream_commit must be an immutable full commit SHA.')
-    available = subprocess.run(['git', '-C', str(root), 'cat-file', '-e', commit + '^{commit}'],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if available.returncode:
-        run(['git', '-C', str(root), 'fetch', '--no-tags',
-             'https://github.com/SuperWaterGod/MaaGakumasu.git', commit])
-
-
 def local_build_identity():
     """本地同步使用本次检出的提交作为更新基准，单独标记尚未提交的工作区改动。"""
     git = ['git', '--no-optional-locks', '-C', str(ROOT)]
@@ -131,25 +129,49 @@ def local_build_identity():
             'built_at': datetime.now().astimezone().isoformat(sep=' ', timespec='seconds')}
 
 
+def assert_single_layer_source(root=ROOT):
+    root = Path(root)
+    for name in FORBIDDEN_EXTENSION_ENTRIES:
+        if (root / 'extensions/hif' / name).exists():
+            raise ValueError('单层布局下不允许残留旧双层路径：extensions/hif/' + name)
+    if (root / 'assets/data').exists():
+        raise ValueError('单层布局下不允许保留 assets/data')
+    if (root / 'assets/resource/zh_CN').exists():
+        raise ValueError('单层布局下不允许保留 assets/resource/zh_CN')
+    if (root / 'assets/resource/base/model/detect/choose.onnx').exists():
+        raise ValueError('单层布局下不允许保留未使用的 choose.onnx')
+    if not (root / 'assets/tasks/produce_hif.json').is_file():
+        raise ValueError('缺少单层任务文件：assets/tasks/produce_hif.json')
+
+
+def replace_native_dlls(native, bin_dir):
+    """Clear stale native DLLs before copying pinned engine DLLs, preserving native/plugins/."""
+    native = Path(native)
+    native.mkdir(parents=True, exist_ok=True)
+    for stale in native.glob('*.dll'):
+        stale.unlink()
+    (native / 'plugins').mkdir(exist_ok=True)
+    for path in Path(bin_dir).glob('*.dll'):
+        shutil.copy2(path, native / path.name)
+
+
 def stage(output, frontend, identity=None):
     destination = Path(output).resolve()
     if destination.exists():
         raise ValueError('Refusing to overwrite an existing runtime directory: ' + str(destination))
+    assert_single_layer_source(ROOT)
     output = BUILD / ('stage-' + str(time.time_ns()))
     output.mkdir(parents=True)
     shutil.copytree(frontend, output, dirs_exist_ok=True, ignore=shutil.ignore_patterns('*.pdb', '*.log'))
     os.replace(output / 'MFAAvalonia.exe', output / 'MaaGakumasu.exe')
-    # The binding package ships older natives. Replace them with the pinned engine.
+    # Replace NuGet-bundled native DLLs with the pinned MaaFramework engine; clear stale DLLs first
+    # (e.g. extra DLLs from a newer NuGet binding) while always keeping the plugins/ directory intact.
     framework = BUILD / ('framework-' + LOCK['framework_version'])
     if not framework.exists():
         framework.mkdir()
         extract_package(download('framework'), framework)
     bin_dir = next(p.parent for p in framework.rglob('MaaFramework.dll'))
-    native = output / 'runtimes' / PLATFORM / 'native'
-    native.mkdir(parents=True, exist_ok=True)
-    (native / 'plugins').mkdir(exist_ok=True)
-    for path in bin_dir.glob('*.dll'):
-        shutil.copy2(path, native / path.name)
+    replace_native_dlls(output / 'runtimes' / PLATFORM / 'native', bin_dir)
     agent_binary = next(p for p in framework.rglob('MaaAgentBinary') if p.is_dir())
     shutil.copytree(agent_binary, output / 'libs/MaaAgentBinary', dirs_exist_ok=True)
     (output / 'licenses').mkdir(exist_ok=True)
@@ -160,6 +182,7 @@ def stage(output, frontend, identity=None):
         replacement = bin_dir / path.name
         if replacement.exists():
             shutil.copy2(replacement, path)
+
     python = output / 'python'
     python.mkdir()
     extract_package(download('python'), python)
@@ -169,50 +192,30 @@ def stage(output, frontend, identity=None):
          '--implementation', 'cp', '--abi', 'cp' + ''.join(LOCK['python_version'].split('.')[:2]),
          '--target', python / 'Lib/site-packages', '-r', ROOT / 'requirements-hif.txt'])
 
-    upstream = output / 'upstream'
-    upstream.mkdir()
-    ensure_upstream_commit(ROOT, LOCK['upstream_commit'])
-    check_source_commit(ROOT, LOCK['upstream_commit'])
-    # Export the original source; README of this fork is intentionally different.
-    archive = subprocess.check_output(['git', '-C', str(ROOT), 'archive', LOCK['upstream_commit']])
-    with tarfile.open(fileobj=io.BytesIO(archive)) as original:
-        for member in original:
-            if not member.isfile():
-                continue
-            if member.name.startswith('assets/'):
-                name = member.name[7:]
-            elif member.name.startswith('agent/') or member.name in ('requirements.txt', 'README.md', 'LICENSE', 'AGENTS.md'):
-                name = member.name
-            else:
-                continue
-            target = upstream / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(original.extractfile(member).read())
-    write(output / 'upstream-provenance.json', {'version': read(upstream / 'interface.json')['version'],
-          'commit': LOCK['upstream_commit'], 'files': digest_tree(upstream)})
-    shutil.copytree(ROOT / 'extensions', output / 'extensions', ignore=shutil.ignore_patterns('__pycache__'))
-    for name in ('agent_entry.py', 'hif_app.py', 'hif_update.py', 'validate.py', 'run_hif_smoke.py', 'verify_updates.py', 'clear_logs.ps1',
-                 'export_settings.ps1', 'import_settings.ps1', 'hif_update_runner.ps1'):
-        (output / 'tools').mkdir(exist_ok=True)
+    # Single-layer copy: assets/* directly at runtime root, agent/ at agent/, extensions/hif/ without removed layers.
+    shutil.copytree(ROOT / 'assets', output, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copytree(ROOT / 'agent', output / 'agent', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copytree(ROOT / 'extensions', output / 'extensions', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    (output / 'tools').mkdir(exist_ok=True)
+    for name in RUNTIME_TOOLS:
         shutil.copy2(ROOT / 'tools' / name, output / 'tools' / name)
-    for name in ('README.md', 'LICENSE', 'logo.ico', 'logo.png', 'hif-release.json', 'requirements-hif.txt', 'clear_logs_清除日志.bat',
-                 'export_settings_导出设置.bat', 'import_settings_导入设置.bat', 'recover_update_恢复更新.bat'):
+    for name in ROOT_FILES:
         shutil.copy2(ROOT / name, output / name)
-    # Frontend publish may contain its own readme/docs, but never local user config.
     shutil.copytree(ROOT / 'docs', output / 'docs', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('node_modules', '.temp', '__pycache__'))
+    (output / 'data').mkdir(exist_ok=True)
     (output / 'debug').mkdir(exist_ok=True)
     (output / 'temp').mkdir(exist_ok=True)
-    # Only a fresh runtime receives the public UI/instance template. Updates keep config/ intact.
+    # Only a fresh runtime receives the public UI/instance/layout templates. Updates keep config/ and mfa_layout.json intact.
     for directory in ('config', 'resource'):
         shutil.copytree(ROOT / 'extensions/hif/first-run' / directory, output / directory, dirs_exist_ok=True)
     initialize_defaults(output)
     info = {key: LOCK[key] for key in
-            ('version', 'upstream_commit', 'frontend_commit', 'frontend_version', 'framework_version', 'python_version')}
+            ('version', 'layout_version', 'frontend_commit', 'frontend_version', 'framework_version', 'python_version')}
     info.update(platform=PLATFORM, frontend_source_sha256=frontend_fingerprint())
     info.update(identity or {})
     write(output / 'hif-build-info.json', info)
-    install_composition(output)
+    sync_interface_version(output)
     destination.parent.mkdir(parents=True, exist_ok=True)
     os.replace(output, destination)
     return destination
@@ -225,17 +228,19 @@ def package(output, archive_path=None):
     path = Path(archive_path).resolve() if archive_path else ROOT / 'dist' / ('MaaGakumasu-HIF-' + PLATFORM + '-' + LOCK['version'] + '.zip')
     path.parent.mkdir(parents=True, exist_ok=True)
     included_names = set(manifest['files']) | set(manifest['defaults']) | {'hif-package-manifest.json'}
+
     def included(item):
         relative = item.relative_to(output)
         if relative.as_posix() not in included_names:
             return False
-        return (relative.parts[0] not in ('debug', 'logs', 'temp', 'backup', 'tests')
+        return (relative.parts[0] not in ('data', 'debug', 'logs', 'temp', 'backup', 'tests', 'upstream')
                 and '__pycache__' not in relative.parts and item.suffix.lower() not in ('.pdb', '.log', '.pyc', '.bak')
                 and relative.as_posix() != 'config/maa_option.json')
 
     with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        # Native plugin discovery requires an existing directory, even when unused.
+        # Native plugin discovery requires an existing plugins/ directory, and data/ is reserved for user runtime data.
         archive.writestr('MaaGakumasu-HIF/runtimes/win-x64/native/plugins/', '')
+        archive.writestr('MaaGakumasu-HIF/data/', '')
         for item in sorted(output.rglob('*')):
             if item.is_file() and included(item):
                 archive.write(item, 'MaaGakumasu-HIF/' + item.relative_to(output).as_posix())

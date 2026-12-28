@@ -264,5 +264,240 @@
                 ]
             }
         }
+    },
+    "ProduceCheckDrinkButton": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    10,
+                    1150,
+                    350,
+                    100
+                ],
+                "template": [
+                    "produce/drink_1.png",
+                    "produce/drink_2.png",
+                    "produce/drink_3.png"
+                ],
+                "green_mask": true,
+                "threshold": 0.8
+            }
+        },
+        "action": {
+            "type": "DoNothing",
+            "param": {}
+        }
+    },
+    "ProduceUseDrink": {
+        "recognition": {
+            "type": "DirectHit",
+            "param": {}
+        },
+        "action": {
+            "type": "Click",
+            "param": {
+                "target": [
+                    42,
+                    1185,
+                    40,
+                    35
+                ]
+            }
+        },
+        "post_wait_freezes": {
+            "time": 100,
+            "target": [
+                400,
+                1130,
+                200,
+                60
+            ],
+            "timeout": 3000
+        },
+        "timeout": 3000,
+        "next": [
+            "ProduceUseDrinkConfirm"
+        ]
+    },
+    "ProduceUseDrinkConfirm": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    0,
+                    1000,
+                    720,
+                    280
+                ],
+                "template": "produce/use_drink.png"
+            }
+        },
+        "action": {
+            "type": "Click",
+            "param": {}
+        }
+    },
+    "ProduceRecognitionCards": {
+        "recognition": {
+            "type": "NeuralNetworkDetect",
+            "param": {
+                "expected": [
+                    0,
+                    1,
+                    2
+                ],
+                "model": "cards.onnx",
+                "labels": [
+                    "cards",
+                    "suggestions",
+                    "useless"
+                ]
+            }
+        },
+        "action": {
+            "type": "DoNothing",
+            "param": {}
+        }
+    },
+    "ProduceRecognitionHealthFlag": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    512,
+                    125,
+                    168,
+                    130
+                ],
+                "template": "produce/health.png",
+                "green_mask": true,
+                "threshold": 0.7
+            }
+        },
+        "action": {
+            "type": "DoNothing",
+            "param": {}
+        }
+    },
+    "ProduceRecognitionSkipRound": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    590,
+                    720,
+                    130,
+                    120
+                ],
+                "template": [
+                    "produce/skip_round.png",
+                    "produce/skip_round_1.png",
+                    "produce/skip_round_2.png"
+                ]
+            }
+        },
+        "action": {
+            "type": "Click",
+            "param": {}
+        },
+        "post_delay": 500
+    },
+    "ProduceRecognitionNoCards": {
+        "recognition": {
+            "type": "OCR",
+            "param": {
+                "roi": [
+                    159,
+                    947,
+                    393,
+                    97
+                ],
+                "expected": "手札.{0,10}カード[がは]?\\s*[0０]\\s*枚"
+            }
+        },
+        "action": {
+            "type": "DoNothing",
+            "param": {}
+        }
+    },
+    "ProduceRecognitionChooseMoveCards": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    0,
+                    90,
+                    720,
+                    400
+                ],
+                "template": [
+                    "produce/choose_move_cards.png"
+                ]
+            }
+        },
+        "action": {
+            "type": "DoNothing",
+            "param": {}
+        }
+    },
+    "ProduceMoveCards": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    0,
+                    1100,
+                    720,
+                    180
+                ],
+                "template": [
+                    "produce/move_1.png",
+                    "produce/move_2.png"
+                ]
+            }
+        },
+        "action": {
+            "type": "Click",
+            "param": {}
+        },
+        "timeout": 5000
+    },
+    "ProduceButton": {
+        "recognition": {
+            "type": "TemplateMatch",
+            "param": {
+                "roi": [
+                    0,
+                    780,
+                    720,
+                    500
+                ],
+                "template": [
+                    "next.png",
+                    "produce/round_close_button.png",
+                    "produce/retry.png",
+                    "produce/yes.png",
+                    "produce/start.png",
+                    "produce/close.png",
+                    "produce/shop_exit.png",
+                    "cancel.png"
+                ],
+                "order_by": "Score"
+            }
+        },
+        "pre_delay": 0,
+        "action": {
+            "type": "Click",
+            "param": {
+                "target_offset": [
+                    0,
+                    0,
+                    0,
+                    -10
+                ]
+            }
+        },
+        "post_delay": 0
     }
 }

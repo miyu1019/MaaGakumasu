@@ -40,7 +40,8 @@
       },
       {
         "id": 19,
-        "disabled": true
+        "first_battle_enabled": false,
+        "second_battle_enabled": false
       }
     ],
     "好印象": [],

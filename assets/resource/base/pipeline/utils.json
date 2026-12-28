@@ -119,5 +119,24 @@
         ]
       }
     }
+  },
+  "Click_1": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {}
+    },
+    "pre_delay": 0,
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          20,
+          20,
+          5,
+          5
+        ]
+      }
+    },
+    "post_delay": 0
   }
 }

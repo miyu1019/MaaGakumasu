@@ -33,6 +33,63 @@ HIF_PRIORITY_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_priority_card_
 HIF_DRINK_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_drink_catalog.json")
 HIF_DRINK_PROFILES_PATH = os.path.join(BASE_DIR, "config", "hif", "hif_drink_profiles.json")
 HIF_CARD_RENAMES_PATH = os.path.join(EXT_DIR, "catalog", "hif_card_renames.json")
+PRODUCE_FRAME_SIZE = (720, 1280)
+
+
+def hif_resource_root() -> Path:
+    """解析 HIF 运行时资源目录：运行包优先 resource/base，源码仓用 assets/resource/base（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    root = Path(BASE_DIR)
+    ext = Path(EXT_DIR)
+    runtime = root / "resource" / "base"
+    if runtime.is_dir():
+        return runtime
+    for candidate in (
+        root / "assets" / "resource" / "base",
+        ext / "resource" / "base",
+        ext.parent.parent / "assets" / "resource" / "base",
+    ):
+        if (candidate / "image" / "hif").is_dir():
+            return candidate
+    return root / "assets" / "resource" / "base"
+
+
+def hif_tasks_root() -> Path:
+    """解析任务目录：运行包优先 tasks，源码仓用 assets/tasks（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    root = Path(BASE_DIR)
+    ext = Path(EXT_DIR)
+    runtime = root / "tasks"
+    if runtime.is_dir():
+        return runtime
+    for candidate in (
+        root / "assets" / "tasks",
+        ext / "tasks",
+        ext.parent.parent / "assets" / "tasks",
+    ):
+        if (candidate / "produce_hif.json").is_file():
+            return candidate
+    return root / "assets" / "tasks"
+
+
+def hif_lang_root() -> Path:
+    """解析语言目录：运行包优先 lang，源码仓用 assets/lang（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    root = Path(BASE_DIR)
+    ext = Path(EXT_DIR)
+    runtime = root / "lang"
+    if runtime.is_dir():
+        return runtime
+    for candidate in (
+        root / "assets" / "lang",
+        ext / "lang",
+        ext.parent.parent / "assets" / "lang",
+    ):
+        if (candidate / "zh-CN.json").is_file():
+            return candidate
+    return root / "assets" / "lang"
+
+
+def hif_catalog_root() -> Path:
+    """解析 HIF 静态目录路径（extensions/hif/catalog）。"""
+    return Path(EXT_DIR) / "catalog"
 
 
 def _hif_card_renames() -> dict:
@@ -100,6 +157,10 @@ class _HifDateChanged(BaseException):
     """Unwind even broad Exception handlers before navigating away from an action."""
 
 
+class HifTaskStopped(BaseException):
+    """用户停止任务时无副作用展开当前动作，不触发故障截图，不覆写待确认提交状态。"""
+
+
 def _hif_date_interrupt(cls):
     original = cls.run
 
@@ -111,6 +172,9 @@ def _hif_date_interrupt(cls):
         except _HifDateChanged:
             _hif_recovery.date_requested = True
             logger.warning('HIF日期变更: 已退出旧动作，交由日期恢复分支处理')
+            return False
+        except HifTaskStopped:
+            logger.info(f'{cls.__name__}: 收到任务停止请求，保留现场退出')
             return False
 
     cls.run = run
@@ -130,6 +194,161 @@ def _hif_date_screen(context, image, *, title=True):
 
 def _hif_stopping(context) -> bool:
     return bool(getattr(getattr(context, 'tasker', None), 'stopping', False))
+
+
+def check_stop(context) -> None:
+    """收到停止请求时立即抛出 HifTaskStopped，防止被底层布尔分支误判为业务未命中。"""
+    if _hif_stopping(context):
+        raise HifTaskStopped()
+
+
+def wait_running(context, seconds: float, step: float = 0.1) -> bool:
+    """分片等待 seconds 秒；收到停止请求时立即返回 False，不抛异常。"""
+    if _hif_stopping(context):
+        return False
+    total = float(seconds)
+    if total <= 0:
+        return True
+    chunk = max(0.01, float(step))
+    start_clock = time.monotonic()
+    target_clock = start_clock + total
+    elapsed_logical = 0.0
+    clock_moved = False
+    while True:
+        if _hif_stopping(context):
+            return False
+        before = time.monotonic()
+        if elapsed_logical > 0:
+            remaining = (target_clock - before) if clock_moved else (total - elapsed_logical)
+            if remaining <= 1e-9:
+                break
+        else:
+            remaining = total
+        slice_duration = min(remaining, chunk)
+        time.sleep(slice_duration)
+        after = time.monotonic()
+        actual = after - before
+        if actual >= slice_duration * 0.5:
+            clock_moved = True
+        # 实机与虚拟时钟按真实推进递减；测试把 sleep mock 为空操作时按分片推进，绝不空转。
+        elapsed_logical += max(slice_duration, actual) if actual >= 0 else slice_duration
+        if clock_moved and after >= target_clock - 1e-9:
+            break
+        if not clock_moved and elapsed_logical + 1e-9 >= total:
+            break
+    return not _hif_stopping(context)
+
+
+def normalized_image(image):
+    """将 9:16 竖屏截图归一化到 720×1280；已是 720×1280 零拷贝直通，非 9:16 返回 None。"""
+    shape = getattr(image, 'shape', None)
+    if not isinstance(shape, tuple) or len(shape) != 3 or shape[0] <= 0 or shape[1] <= 0 or shape[2] != 3:
+        return None
+    height, width = int(shape[0]), int(shape[1])
+    target_width, target_height = PRODUCE_FRAME_SIZE
+    if width == target_width and height == target_height:
+        return image
+    if abs(width / height - target_width / target_height) > 0.005:
+        return None
+    if cv2 is None or not hasattr(cv2, 'resize'):
+        return None
+    try:
+        return cv2.resize(image, PRODUCE_FRAME_SIZE)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def scale_point(x: int, y: int, source_size):
+    """将 720×1280 基准坐标换算到实际截图尺寸 (width, height)；基准尺寸或 None 原样返回。"""
+    if source_size is None:
+        return int(x), int(y)
+    try:
+        sw, sh = int(source_size[0]), int(source_size[1])
+    except (TypeError, ValueError, IndexError):
+        return int(x), int(y)
+    target_w, target_h = PRODUCE_FRAME_SIZE
+    if sw <= 0 or sh <= 0 or (sw == target_w and sh == target_h):
+        return int(x), int(y)
+    sx = max(0, min(sw - 1, round(x * sw / target_w)))
+    sy = max(0, min(sh - 1, round(y * sh / target_h)))
+    return int(sx), int(sy)
+
+
+def click_running(context, x: int, y: int, *, delay: float = 0.0, source_size=None) -> bool:
+    """点击前核对 stopping，按 source_size 换算坐标后点击并执行可中断等待。"""
+    if _hif_stopping(context):
+        return False
+    tx, ty = scale_point(x, y, source_size)
+    job = context.tasker.controller.post_click(tx, ty).wait()
+    if getattr(job, 'succeeded', True) is False:
+        return False
+    if delay > 0:
+        return wait_running(context, delay)
+    return not _hif_stopping(context)
+
+
+def double_click_running(
+    context, x: int, y: int, *, interval: float = 0.4, delay: float = 0.0, source_size=None,
+) -> bool:
+    """两次点击之间和之后均响应停止请求。"""
+    return (
+        click_running(context, x, y, delay=interval, source_size=source_size)
+        and click_running(context, x, y, delay=delay, source_size=source_size)
+    )
+
+
+def swipe_running(
+    context, x1: int, y1: int, x2: int, y2: int, duration: int = 650, *, delay: float = 0.0, source_size=None,
+) -> bool:
+    """滑动前检查 stopping，按 source_size 换算起止点后执行滑动与可中断等待。"""
+    if _hif_stopping(context):
+        return False
+    sx1, sy1 = scale_point(x1, y1, source_size)
+    sx2, sy2 = scale_point(x2, y2, source_size)
+    job = context.tasker.controller.post_swipe(sx1, sy1, sx2, sy2, duration).wait()
+    if getattr(job, 'succeeded', True) is False:
+        return False
+    if delay > 0:
+        return wait_running(context, delay)
+    return not _hif_stopping(context)
+
+
+_POLL_SENTINEL = object()
+
+
+def poll_stable(
+    context, reader, *, required: int = 2, timeout: float = 3.0, interval: float = 0.2, key=None, accept=None,
+):
+    """通用多帧稳态轮询：连续 required 帧产出相同有效 key 时返回值，停止或超时返回 None。"""
+    if _hif_stopping(context):
+        return None
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    stable = 0
+    previous_key = _POLL_SENTINEL
+    needed = max(1, int(required))
+    while not _hif_stopping(context):
+        value = reader()
+        if _hif_stopping(context):
+            return None
+        valid = accept(value) if accept is not None else (value is not None)
+        if valid:
+            current_key = key(value) if key is not None else value
+            if stable and current_key == previous_key:
+                stable += 1
+            else:
+                stable = 1
+                previous_key = current_key
+            if stable >= needed:
+                return value
+        else:
+            stable = 0
+            previous_key = _POLL_SENTINEL
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if not wait_running(context, min(interval, remaining), step=min(0.1, interval)):
+            return None
+    return None
 
 
 def _hif_failure(context, node, stage, reason) -> bool:
@@ -186,7 +405,8 @@ def _hif_timeout(context, node, stage, reason, still_there=None, timeout=HIF_GRA
             _hif_recovery.entry_recovered = False
             logger.warning(f'HIF超时宽限: 已稳定确认 {scene}，交回入口继续（本步骤第{_hif_recovery.grace}/{HIF_GRACE_MAX}次）')
             return True
-        time.sleep(0.5)
+        if not wait_running(context, 0.5):
+            return False
     if _hif_stopping(context):
         return False
     return _hif_failure(context, node, stage, f'{reason}；宽限{timeout:.0f}秒仍未确认可识别页面')
@@ -199,7 +419,7 @@ def _hif_defer(context, argv, reason) -> bool:
     if not recovery.defer():
         return _hif_timeout(context, getattr(argv, 'node_name', '?'), '点击前重识别', reason + '，30秒预算耗尽')
     logger.info(f'HIF重新识别: {reason}；不点击，交回入口')
-    time.sleep(0.5)
+    wait_running(context, 0.5)
     return True
 
 
@@ -224,7 +444,8 @@ def _hif_observe_result(context, predicate, timeout=10.0) -> bool:
         stable = stable + 1 if confirmed else 0
         if stable >= 3:
             return True
-        time.sleep(0.25)
+        if not wait_running(context, 0.25, step=0.25):
+            return False
     return False
 
 
@@ -235,7 +456,7 @@ _HIF_SAFE_SCENES = (
     'ProduceHIFDrinkFullFlag', 'ProduceHIFDrinkFullKeepFlag', 'ProduceHIFConsultShopFlag',
     'ProduceHIFCardCustomFlag', 'ProduceHIFCardDeleteFlag', 'ProduceHIFCardCopyFlag',
     'ProduceHIFReChallengeFlag', 'ProduceHIFFinalRatingFlag', 'ProduceHIFPhotoMemoryFlag', 'ProduceHIFGenerateFlag',
-    'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceHIFMainScreenFlag',
+    'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue', 'ProduceHIFMainScreenFlag',
 )
 
 
@@ -243,9 +464,9 @@ def _hif_safe_scene(context, image, exclude=(), deadline=None):
     for suffix in _HIF_SAFE_SCENES:
         if _hif_stopping(context) or deadline is not None and _hif_recovery.now() >= deadline:
             return None
-        if suffix in exclude:
+        name = suffix if suffix.startswith('ProduceHIF__') else 'ProduceHIF__' + suffix
+        if suffix in exclude or name in exclude:
             continue
-        name = 'ProduceHIF__' + suffix
         data = context.get_node_data(name)
         if not data or not data.get('enabled', True):
             continue
@@ -258,7 +479,10 @@ def _hif_safe_scene(context, image, exclude=(), deadline=None):
 def _hif_network_dialog_possible(image) -> bool:
     """先检查橙色弹窗标题带，普通截图不额外跑网络错误 OCR。"""
     try:
-        band = image[945:1000, 40:660]
+        frame = normalized_image(image)
+        if frame is None:
+            frame = image
+        band = frame[945:1000, 40:660]
         orange = (band[:, :, 2] > 200) & (band[:, :, 1] > 100) & (band[:, :, 0] < 180)
         return orange.size > 0 and int(orange.sum()) / orange.size > 0.6
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
@@ -268,7 +492,10 @@ def _hif_network_dialog_possible(image) -> bool:
 def _hif_title_possible(image) -> bool:
     """Cheap prefilter for the title's white data-link button before running OCR."""
     try:
-        button = image[105:135, 40:155]
+        frame = normalized_image(image)
+        if frame is None:
+            frame = image
+        button = frame[105:135, 40:155]
         white = (button[:, :, 0] > 220) & (button[:, :, 1] > 220) & (button[:, :, 2] > 220)
         return white.size > 0 and int(white.sum()) / white.size > 0.65
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
@@ -300,7 +527,7 @@ def _hif_retry_network(context: Context, image) -> bool:
         if _hif_stopping(context):
             return False
         context.tasker.controller.post_click(box[0] + box[2] // 2, box[1] + box[3] // 2).wait()
-        time.sleep(3)
+        wait_running(context, 3.0)
     finally:
         _hif_recovery.paused += time.monotonic() - started
     return True
@@ -329,17 +556,24 @@ def _hif_drink_name_key(name: str) -> str:
 
 def _hif_list_still(first, second, view) -> bool:
     """列表区连续两帧几乎不变，视为滚动已停（避开惯性与回弹）。"""
+    first_norm = normalized_image(first)
+    second_norm = normalized_image(second)
+    if first_norm is None or second_norm is None:
+        first_norm, second_norm = first, second
     x0, y0, x1, y1 = view
-    a, b = first[y0:y1, x0:x1].astype(np.int16), second[y0:y1, x0:x1].astype(np.int16)
+    a, b = first_norm[y0:y1, x0:x1].astype(np.int16), second_norm[y0:y1, x0:x1].astype(np.int16)
     return float(np.abs(a - b).mean()) <= 2.5
 
 
 def _hif_empty_card_cell(image, pos, std: float = 8, half: int = 40) -> bool:
     """卡格中心只有纯色背景时为空位（实机灰度标准差≤3，灰色眠気≈20）；截图不可用时不判空。"""
-    if cv2 is None or getattr(image, "shape", ()) != (1280, 720, 3):
+    if cv2 is None or not hasattr(cv2, "cvtColor"):
+        return False
+    frame = normalized_image(image)
+    if frame is None:
         return False
     x, y = pos
-    patch = cv2.cvtColor(image[y - half:y + half, x - half:x + half], cv2.COLOR_BGR2GRAY)
+    patch = cv2.cvtColor(frame[y - half:y + half, x - half:x + half], cv2.COLOR_BGR2GRAY)
     return float(patch.std()) < std
 
 
@@ -349,11 +583,15 @@ def _hif_list_scroll_shift(before, after, direction: int, view, band: int = 120,
     卡底费用、M 标和边框各卡相似，模板带可能对上相邻一行；实际位移超出模板可测范围时，
     错一行的位置反而成为唯一峰值。故每个候选位移都要求整个重叠区对齐，重叠区不足一个模板带时不确认。
     """
-    if cv2 is None or before is None or after is None:
+    if cv2 is None or not hasattr(cv2, "GaussianBlur") or before is None or after is None:
+        return None
+    before_norm = normalized_image(before)
+    after_norm = normalized_image(after)
+    if before_norm is None or after_norm is None:
         return None
     x0, y0, x1, y1 = view
-    first = cv2.GaussianBlur(cv2.cvtColor(before[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (5, 5), 0)
-    second = cv2.GaussianBlur(cv2.cvtColor(after[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    first = cv2.GaussianBlur(cv2.cvtColor(before_norm[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    second = cv2.GaussianBlur(cv2.cvtColor(after_norm[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (5, 5), 0)
     start = len(first) - band - 10 if direction > 0 else 10
     template = first[start:start + band]
     if float(template.std()) < 8:

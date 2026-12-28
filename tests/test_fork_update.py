@@ -25,7 +25,7 @@ class ForkUpdateTests(unittest.TestCase):
         self.root = Path(self.directory.name) / 'installed'
         self.root.mkdir()
         self.lock = {'version': 'v261008.1', 'repository': updater.REPOSITORY,
-                     'upstream_commit': 'original', **{key: 'fixed' for key in updater.COMPONENTS}}
+                     'layout_version': updater.LAYOUT_VERSION, **{key: 'fixed' for key in updater.COMPONENTS}}
         write(self.root / 'hif-release.json', self.lock)
         write(self.root / 'hif-build-info.json', self.lock)
         self.before = digest_tree(self.root)

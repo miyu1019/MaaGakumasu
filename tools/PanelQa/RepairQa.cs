@@ -216,6 +216,20 @@ static class RepairQa
         processor.StopHifForScreenshotTimeout();
         Check((int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 1, "Timeout did not stop HIF");
         Set(processor, "_activeHifTasker", null);
-        Console.WriteLine("Rotation: portrait/landscape/portrait buffers, expired image clearing and bounded stop passed.");
+        Set(processor, "_hifScreenshotFailureTicks", 0L);
+        Set(processor, "_hifScreenshotRecoveryFailed", 0);
+
+        Check(HifLayout.IsIndependent, "Single-layer HIF layout was not detected");
+        Check(HifLayout.ImageRoot.EndsWith(Path.Combine("resource", "base", "image"), StringComparison.OrdinalIgnoreCase)
+            && !HifLayout.ImageRoot.Contains(Path.Combine("extensions", "hif", "resource"), StringComparison.OrdinalIgnoreCase),
+            "HifLayout.ImageRoot still points to legacy extensions/hif/resource: " + HifLayout.ImageRoot);
+        Check(typeof(HifLayout).GetMethod("ResourcePaths", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null,
+            "Legacy HifLayout.ResourcePaths was not removed");
+        var hifRun = (Task<MaaJobStatus>)Invoke(processor, "TryRunTasksAsync", tasker, "ProduceHIF", "{}", CancellationToken.None);
+        Pump(hifRun);
+        Check(!processor.IsHifRunning && (long)F(processor, "_hifScreenshotFailureTicks").GetValue(processor)! == 0
+            && (int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 0,
+            "Main-tasker HIF watchdog did not clean up after task completion");
+        Console.WriteLine("Rotation: portrait/landscape/portrait buffers, expired image clearing, bounded stop and main-tasker watchdog cleanup passed.");
     }
 }

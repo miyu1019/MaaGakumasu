@@ -964,9 +964,23 @@ public class MaaProcessor
         return task.Result;
     }
 
+    private static bool IsAgentContextAlive(AgentContext context)
+    {
+        if (context.Client == null || context.Process == null)
+            return false;
+        try
+        {
+            return !context.Process.HasExited;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
     private bool HasReusableMainTasker()
     {
-        if (IsIndependentHifRunning)
+        if (IsHifRunning)
             return true;
         var tasker = MaaTasker;
         if (tasker == null)
@@ -983,6 +997,10 @@ public class MaaProcessor
 
             if (tasker.IsRunning || tasker.IsStopping)
                 return true;
+
+            if (AgentHelper.HasAgentConfigs(Interface?.Agent)
+                && (!_agentStarted || _agentContexts.Count == 0 || !_agentContexts.All(IsAgentContextAlive)))
+                return false;
 
             return controller.IsConnected;
         }
@@ -1238,7 +1256,7 @@ public class MaaProcessor
     private long _hifLastScreenshotTicks;
     private long _hifScreenshotFailureTicks;
     public const int HifScreenshotRecoverySeconds = 120;
-    public bool IsIndependentHifRunning => Volatile.Read(ref _activeHifTasker) != null;
+    public bool IsHifRunning => Volatile.Read(ref _activeHifTasker) != null;
     public bool IsHifScreenshotRecoveryExpired
     {
         get
@@ -1251,7 +1269,18 @@ public class MaaProcessor
     private void HandleHifControllerCallback(object? sender, MaaCallbackEventArgs args)
     {
         if (args.Message is not ("Controller.Action.Succeeded" or "Controller.Action.Failed")
-            || JObject.Parse(args.Details)["action"]?.ToString() != "screencap")
+            || string.IsNullOrWhiteSpace(args.Details))
+            return;
+        string? action;
+        try
+        {
+            action = JObject.Parse(args.Details)["action"]?.ToString();
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        if (action != "screencap")
             return;
         if (args.Message == "Controller.Action.Succeeded")
         {
@@ -1323,7 +1352,7 @@ public class MaaProcessor
 
     private bool ShouldScreencapForLiveView()
     {
-        return !IsIndependentHifRunning && MaaTasker?.IsRunning != true && !_isClosed;
+        return !IsHifRunning && MaaTasker?.IsRunning != true && !_isClosed;
     }
 
     public Bitmap? GetBitmapImage(bool test = true)
@@ -1968,27 +1997,25 @@ public class MaaProcessor
                 LoggerHelper.Error($"清理临时目录失败：reason={e.Message}", e);
             }
 
-            // 获取代理配置并启动 Agent（支持多 Agent）
+            // 获取代理配置并启动单一共享 Agent（支持多 Agent）
             var agentConfigs = Interface?.Agent;
-            if (!HifLayout.IsIndependent && AgentHelper.HasAgentConfigs(agentConfigs) && !_agentStarted)
+            if (AgentHelper.HasAgentConfigs(agentConfigs) && !_agentStarted)
             {
                 try
                 {
-                    AgentHelper.KillAllAgents(_agentContexts);
-                    _agentContexts = await AgentHelper.StartAgentsAsync(tasker, agentConfigs!, InstanceConfiguration, this, token);
-                    if (_agentContexts.Count == 0 && agentConfigs!.Any(a => a.ChildExec != null))
+                    if (!await StartMainAgentsAsync(tasker, token))
                     {
                         // A configured Agent that produces no context is a failure even without an exception.
+                        tasker.Dispose();
                         ShouldRetry = false;
                         TelemetryService.RecordTaskFailure(InstanceId, "agent_start_failed", "agent", "no_agent_context");
                         return (null, InvalidResource, ShouldRetry);
                     }
-                    _agentStarted = true;
                 }
                 catch (OperationCanceledException)
                 {
                     LoggerHelper.Info("用户已取消 Agent 初始化。");
-                    AgentHelper.KillAllAgents(_agentContexts);
+                    tasker.Dispose();
                     throw;
                 }
                 catch (Exception ex)
@@ -2001,7 +2028,7 @@ public class MaaProcessor
                         ToastHelper.Error(LangKeys.AgentStartFailed.ToLocalization());
                     else
                         ToastHelper.Error(LangKeys.AgentStartFailed.ToLocalization(), ex.Message);
-                    AgentHelper.KillAllAgents(_agentContexts);
+                    tasker.Dispose();
                     ShouldRetry = false;
                     TelemetryService.RecordTaskFailure(InstanceId, "agent_start_failed", "agent", ex);
                     return (null, InvalidResource, ShouldRetry);
@@ -3770,8 +3797,6 @@ public class MaaProcessor
         }
         finally
         {
-            if (HifLayout.IsIndependent)
-                StopTaskAgent();
             if (!onlyStart)
             {
                 TelemetryService.FinishRun(InstanceId, Status);
@@ -4508,15 +4533,8 @@ public class MaaProcessor
     async private Task<MaaJobStatus> TryRunTasksAsync(MaaTasker? maa, string? task, string? param, CancellationToken token)
     {
         if (maa == null || task == null) return MaaJobStatus.Invalid;
-        if (HifLayout.IsIndependent)
-        {
-            if (task == "ProduceHIF")
-            {
-                StopTaskAgent();
-                return await RunIndependentHifTaskAsync(task, param, token);
-            }
-            await EnsureTaskAgentAsync(maa, token);
-        }
+        if (task == "ProduceHIF")
+            return await RunHifTaskWithWatchdogAsync(maa, task, param, token);
 
         var job = maa.AppendTask(task, param ?? "{}");
         TelemetryService.SetActiveTaskId(InstanceId, job.Id);
@@ -4524,95 +4542,85 @@ public class MaaProcessor
             name: "队列任务", catchException: true, shouldLog: false);
     }
 
-    private async Task EnsureTaskAgentAsync(MaaTasker tasker, CancellationToken token)
+    private async Task<bool> StartMainAgentsAsync(MaaTasker tasker, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var configs = Interface?.Agent;
-        if (!AgentHelper.HasAgentConfigs(configs)) return;
-        if (_agentStarted && _agentContexts.Count > 0
-            && _agentContexts.All(context => context.Client != null && context.Process != null)) return;
+        var agentConfigs = Interface?.Agent;
+        if (!AgentHelper.HasAgentConfigs(agentConfigs))
+            return true;
+        if (_agentStarted && _agentContexts.Count > 0 && _agentContexts.All(IsAgentContextAlive))
+            return true;
+        _agentStarted = false;
+        AgentHelper.KillAllAgents(_agentContexts);
         try
         {
-            StopTaskAgent();
-            _agentContexts = await AgentHelper.StartAgentsAsync(tasker, configs!, InstanceConfiguration, this, token);
-            if (_agentContexts.Count == 0)
-                throw new InvalidOperationException("主 Agent 未成功启动");
+            _agentContexts = await AgentHelper.StartAgentsAsync(tasker, agentConfigs!, InstanceConfiguration, this, token);
+            if (_agentContexts.Count == 0 && agentConfigs!.Any(a => a.ChildExec != null))
+                return false;
             _agentStarted = true;
+            return true;
         }
         catch
         {
-            StopTaskAgent();
+            _agentStarted = false;
+            AgentHelper.KillAllAgents(_agentContexts);
             throw;
         }
     }
 
-    private void StopTaskAgent()
+    private async Task<MaaJobStatus> RunHifTaskWithWatchdogAsync(MaaTasker tasker, string entry, string? param, CancellationToken token)
     {
-        if (_agentContexts.Count > 0)
-            AgentHelper.KillAllAgents(_agentContexts);
-        _agentStarted = false;
-    }
-
-    private async Task<MaaJobStatus> RunIndependentHifTaskAsync(string entry, string? param, CancellationToken token)
-    {
-        // Separate OCR/detection models and node caches; upstream updates cannot alter HIF resources.
-        var paths = HifLayout.ResourcePaths(ViewModel?.CurrentResource);
-        using var resource = new MaaResource(paths);
-        Instances.PerformanceUserControlModel.ChangeGpuOption(resource, Instances.PerformanceUserControlModel.GpuOption);
-        // Keep the existing device connection and its screenshot/input settings.
-        // Only resources and Tasker are isolated; do not open a second MuMu SDK session.
-        var controller = MaaTasker?.Controller ?? throw new InvalidOperationException("HIF 执行前尚未连接控制器");
-        using var tasker = new MaaTasker
-        {
-            Controller = controller, Resource = resource,
-            Toolkit = Toolkit, Global = Global, DisposeOptions = (DisposeOptions)0
-        };
-        tasker.Callback += HandleCallBack;
-        var agents = new List<AgentContext>();
-        using var cancellation = token.Register(() => tasker.Stop());
-        Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
-        Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
-        Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
-        Volatile.Write(ref _activeHifTasker, tasker);
-        controller.Callback += HandleHifControllerCallback;
+        var controller = tasker.Controller ?? throw new InvalidOperationException("HIF 执行前尚未连接控制器");
         // This also bounds recovery when the live view is collapsed or disabled.
         using var screenshotWatchdog = new System.Threading.Timer(_ =>
         {
             if (IsHifScreenshotRecoveryExpired)
                 StopHifForScreenshotTimeout();
         }, null, Timeout.Infinite, Timeout.Infinite);
+        var callbackAttached = false;
+        var watchdogDrainedOnce = false;
+        void DrainWatchdog()
+        {
+            // Clear active tasker before draining timer so a late tick cannot stop the shared main tasker.
+            Volatile.Write(ref _activeHifTasker, null);
+            if (watchdogDrainedOnce) return;
+            watchdogDrainedOnce = true;
+            using var watchdogDrained = new ManualResetEvent(false);
+            if (screenshotWatchdog.Dispose(watchdogDrained)) watchdogDrained.WaitOne();
+        }
+        Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
+        Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
+        Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
         try
         {
-            if (AgentHelper.HasAgentConfigs(Interface?.Agent))
-            {
-                var configs = Interface!.Agent!.Select(c => new MaaInterface.MaaInterfaceAgent
-                {
-                    ChildExec = c.ChildExec, ChildArgs = [.. c.ChildArgs ?? [], "--hif-only"],
-                    Identifier = c.Identifier, Timeout = c.Timeout
-                }).ToList();
-                agents = await AgentHelper.StartAgentsAsync(tasker, configs, InstanceConfiguration, this, token);
-            }
+            Volatile.Write(ref _activeHifTasker, tasker);
+            controller.Callback += HandleHifControllerCallback;
+            callbackAttached = true;
             var job = tasker.AppendTask(entry, param ?? "{}");
             Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
             screenshotWatchdog.Change(1000, 1000);
             TelemetryService.SetActiveTaskId(InstanceId, job.Id);
             var result = await TaskManager.RunTaskAsync(() => job.Wait(), token, ex => throw ex,
-                name: "HIF独立任务", catchException: true, shouldLog: false);
+                name: "HIF任务", catchException: true, shouldLog: false);
+            // Drain before evaluating timeout so return status and finally cleanup observe the exact same state.
+            DrainWatchdog();
             return Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0 ? MaaJobStatus.Failed : result;
         }
         finally
         {
-            cancellation.Dispose();
-            using var watchdogDrained = new ManualResetEvent(false);
-            if (screenshotWatchdog.Dispose(watchdogDrained)) watchdogDrained.WaitOne();
-            // Waiting for the original job is insufficient after PostStop clears its status.
-            // The stop marker runs after the worker's current recognition/action has returned.
-            await TaskManager.RunTaskAsync(() => tasker.Stop().Wait(), CancellationToken.None,
-                name: "等待HIF原生任务停止", catchException: false, shouldLog: false, noMessage: true);
-            controller.Callback -= HandleHifControllerCallback;
-            Volatile.Write(ref _activeHifTasker, null);
-            tasker.Callback -= HandleCallBack;
-            AgentHelper.KillAllAgents(agents);
+            DrainWatchdog();
+            var timedOut = Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0;
+            if (callbackAttached)
+                controller.Callback -= HandleHifControllerCallback;
+            Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
+            Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
+            if (timedOut)
+            {
+                // Waiting for the original job is insufficient after PostStop clears its status.
+                // The stop marker runs after the worker's current recognition/action has returned.
+                await TaskManager.RunTaskAsync(() => tasker.Stop().Wait(), CancellationToken.None,
+                    name: "等待HIF原生任务停止", catchException: false, shouldLog: false, noMessage: true);
+            }
         }
     }
 
