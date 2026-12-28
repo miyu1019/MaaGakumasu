@@ -18,7 +18,7 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 
 ## 单层架构与固定版本
 
-- **单层架构（`layout_version: 2`）**：`assets/` 与 `agent/` 为唯一运行时真源，构建直接落盘运行包根下；`tools/agent_entry.py` 单进程注册日常、`idol_road` 与 HIF 回调。
+- **单层架构（`layout_version: 2`）**：`assets/` 与 `agent/` 为唯一运行时真源，构建直接落盘运行包根下；`tools/agent_entry.py` 单进程注册日常、`idol_road` 与 HIF 回调，并用 `Tasker.set_log_dir("")` 关闭 Agent 冗余原生日志（Python 走 `debug/custom/*.log`）。
 - `frontend/` 为定制 MFAAvalonia `v2.17.0` 同仓编译（基线见 `hif-release.json`）；升级须单独评估、三方合并并独立提交。
 - 固定版本：MaaFramework / maafw `5.16.1`、Python `3.12.9`（`requirements-hif.txt`）、.NET SDK `10`；运行需 .NET Desktop Runtime `10` 与 VC++ 2015–2022 x64（`v14.28+`，`MSVCP140_ATOMIC_WAIT.dll`）。
 
@@ -35,8 +35,8 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 - 用户私有区：`config/`、`resource/mfa_layout.json`、`appsettings.json`、`data/`（`data/hif/run_history.jsonl` 与完结截图；跨更新/同步保留，不随 `export_settings.ps1` 导出）。
 - `frontend/MFAAvalonia/`：
   - `Views/Pages/Hif/`：「HIF 策略」页（共用 `HifStrategyPanel`）与「HIF 战绩」页（挂机实时看）。支持**运行中修改保存**：点「开始任务」`T=0` 锁快照经 `ProduceHIF__StrategySnapshotFlag` 透传 Agent，后端按 `task_id` 冻结整次运行配置，新保存策略下次启动生效。
-  - `Helper/Hif*.cs`：布局、v2 读写校验、战绩、编排、分享与更新；新增面板字段须同步 Agent 与导入校验。
-  - 约定：单任务选项说明用标题旁 `?` 悬停（`TooltipBlock`）；`InstanceConfiguration.cs` 加载旧实例自动迁移 `HIF培育` → `HIF本战`。
+  - `Helper/Hif*.cs`：布局、v2 读写校验、战绩、编排、分享、更新及 `HifProduceCountControl`（经 `ProduceHIF__ProduceRoundProgress` 以 `DispatcherPriority.Send` 实时 `-1`）；新增面板字段须同步 Agent 与导入校验。
+  - 约定：单任务选项说明用标题旁 `?` 悬停（`TooltipBlock`）；`InstanceConfiguration.cs` 加载旧实例自动迁移 `HIF培育` → `HIF本战` 及旧培育次数无损迁移。
 - `tools/`：`hif_build.py`（覆写 SDK 前清旧 `native/*.dll` 保 `native/plugins/`）、`hif_verify.py`/`hif_audit.py`/`validate.py`/`PanelQa/`、`agent_entry.py`、`sync_runtime.ps1`、更新器（`hif_update.py` + `hif_update_runner.ps1`，VC++ 预检、清扫空目录/`.dist-info`、保 `native/plugins/` 与 `data/`）、目录同步与备份脚本。
 - `docs/hif/`：使用与构建、`发布说明.md`（正式 Release 正文）。
 

@@ -260,7 +260,7 @@ static class RepairQa
             "HifLayout.ImageRoot still points to legacy extensions/hif/resource: " + HifLayout.ImageRoot);
         Check(typeof(HifLayout).GetMethod("ResourcePaths", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null,
             "Legacy HifLayout.ResourcePaths was not removed");
-        var hifRun = (Task<MaaJobStatus>)Invoke(processor, "TryRunTasksAsync", tasker, "ProduceHIF", "{}", CancellationToken.None)!;
+        var hifRun = (Task<MaaJobStatus>)Invoke(processor, "TryRunTasksAsync", tasker, "ProduceHIF", "{}", CancellationToken.None, null)!;
         Pump(hifRun);
         Check(!processor.IsHifRunning && (long)F(processor, "_hifScreenshotFailureTicks").GetValue(processor)! == 0
             && (int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 0,

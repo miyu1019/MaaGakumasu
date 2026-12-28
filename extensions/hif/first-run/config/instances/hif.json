@@ -22,7 +22,9 @@
       "option": [
         {
           "name": "HIF.培育次数",
-          "index": 0
+          "data": {
+            "produce_times": "1"
+          }
         },
         {
           "name": "HIF.使用体力药",

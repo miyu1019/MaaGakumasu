@@ -447,6 +447,31 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         with hif_patch("cv2", real_cv2), patch.object(real_dv, "_load_catalog_drinks", return_value=bad_catalog):
             self.assertIsNone(action._read_juice_label(ctx, crop))
 
+    def test_empty_drink_bar_skips_ring_rarity_detection_and_still_records_absent(self):
+        bar = _make_bar_image({})
+        action, context, _ = _build_battle_drink_harness([], (27, 111, 197, 282), bar)
+        action._drink_vision = NS(load_drink_templates=lambda *_a: {"ok": True}, classify_battle_slot_drink=lambda *_a, **_k: {})
+        identity_calls = []
+        orig_rec = context.run_recognition
+
+        def wrapped_rec(node, image, pipeline_override=None):
+            if node == "ProduceHIF__ProduceIdentityMatch":
+                identity_calls.append(pipeline_override)
+            return orig_rec(node, image, pipeline_override)
+
+        context.run_recognition = wrapped_rec
+        action._detect_battle_ring_rarities = lambda *_a, **_k: self.fail("0 瓶时不应检测圆环稀有度")
+
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+            self.assertFalse(
+                action._consume_battle_drinks(context, ["初星黒酢"], "empty_bar", max_uses=1, remember_absent=True)
+            )
+        self.assertEqual(identity_calls, [])
+        self.assertEqual(action._drink_absent_names, {"初星黒酢"})
+
+    def test_drink_detail_close_timeout_relaxed_for_long_draw_animations(self):
+        self.assertEqual(PRODUCE.ProduceHIF__ProduceCardsAuto.DRINK_DETAIL_CLOSE_TIMEOUT, 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

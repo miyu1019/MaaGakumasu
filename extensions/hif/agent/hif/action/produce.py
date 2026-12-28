@@ -98,6 +98,7 @@ from .entry_recovery import (  # noqa: F401
     ProduceHIF__ProduceHIFRecoveryExpiredAction,
     get_active_run,
     get_recall_swap_state,
+    get_round_progress_state,
     reset_history_session,
     record_run_event,
 )

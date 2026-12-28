@@ -36,7 +36,7 @@ RUN_TEST_FILES = (
 PANEL_QA_MODES = (
     'build-version', 'first-run', 'panels', 'sequences', 'priority-share', 'custom-counts', 'drink-limits',
     'panel-help', 'strategy-page', 'running-strategy-edit', 'legacy-v1-archive', 'hud-failsafe', 'history-view',
-    'dashboard-maximize', 'task-description', 'task-list-layout',
+    'dashboard-maximize', 'task-description', 'task-list-layout', 'produce-count',
     'instance-layout', 'live-view-off', 'keep-alive-page',
 )
 PANEL_QA_AGENT_MODES = ('agent-cleanup', 'agent-demand', 'repair', 'full-update-policy', 'swap-out-options')
@@ -165,6 +165,7 @@ def main():
         'native_history_view': True,
         'panel_qa_modes_count': len(PANEL_QA_MODES) + len(PANEL_QA_AGENT_MODES),
         'native_task_description_settings': True,
+        'native_produce_count_control': True,
         'native_task_list_small_window_layout': True,
         'native_instance_layouts_and_global_panel_switches': True,
         'native_agent_cleanup': True,

@@ -1067,8 +1067,6 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         self.assertIn("ProduceHIF__ProduceBackHome", hif["ProduceHIF__ProduceHIFFailedEnd"]["next"])
         self.assertNotIn("ProduceHIF__ProduceHIFFinalDefeatHome", hif["ProduceHIF__ProduceHIFFailedEnd"]["next"])
 
-        # ProduceEntryHIF 末位在 ProduceHIFMainScreenFlag 前挂入 ProduceHIFMainScreenRecord，
-        # 同时保持 ProduceHIFMainScreenFlag 为 DoNothing（不破坏既有行为单测）
         entry_next = hif["ProduceHIF__ProduceEntryHIF"]["next"]
         self.assertIn("ProduceHIF__ProduceHIFMainScreenRecord", entry_next)
         self.assertLess(
@@ -1079,17 +1077,25 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
             hif["ProduceHIF__ProduceHIFMainScreenRecord"]["action"]["param"]["custom_action"],
             "ProduceHIF__ProduceHIFRecordHistoryAuto",
         )
-        self.assertEqual(hif["ProduceHIF__ProduceHIFMainScreenFlag"]["action"]["type"], "DoNothing")
+        self.assertEqual(
+            hif["ProduceHIF__ProduceHIFMainScreenFlag"]["action"]["param"]["custom_action"],
+            "ProduceHIF__ProduceHIFRecordHistoryAuto",
+        )
+        self.assertEqual(hif["ProduceHIF__ProduceHIFMainScreenFlag"]["on_error"], ["ProduceHIF__DateRequested"])
         self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatHome"]["next"], ["ProduceHIF__ProduceHIFFinalDefeatStop"])
         self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatStop"]["action"]["type"], "StopTask")
 
-        # P0 #3/#9 与 P1 全部流水线加固契约
         self.assertEqual(
             hif["ProduceHIF__ProduceHIFFinalRatingFlag"]["action"]["param"]["custom_action"],
             "ProduceHIF__ProduceHIFRecordHistoryAuto",
         )
+        self.assertEqual(
+            hif["ProduceHIF__ProduceHIFDefeatFinalRatingFlag"]["action"]["param"]["custom_action"],
+            "ProduceHIF__ProduceHIFRecordHistoryAuto",
+        )
         for freeze_node in (
             "ProduceHIF__ProduceHIFFinalRatingFlag",
+            "ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
             "ProduceHIF__ProduceHIFFinishedFlag",
             "ProduceHIF__ProduceHIFDefeatFinishedFlag",
         ):

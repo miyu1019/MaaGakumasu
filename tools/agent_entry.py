@@ -4,25 +4,45 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-os.chdir(ROOT)
-sys.path.insert(0, str(ROOT / 'tools'))
-sys.path.insert(0, str(ROOT))
-from hif_app import initialize_defaults  # noqa: E402
 
-initialize_defaults(ROOT)
-sys.path.insert(0, str(ROOT / 'agent'))
-sys.path.insert(0, str(ROOT / 'extensions/hif/agent'))
-import custom  # noqa: E402, F401
-import hif  # noqa: E402, F401
-from maa.toolkit import Toolkit  # noqa: E402
-from maa.agent.agent_server import AgentServer  # noqa: E402
-from utils import logger  # noqa: E402
 
-if __name__ == '__main__':
-    Toolkit.init_option(str(ROOT))
-    AgentServer.start_up(sys.argv[-1])
+def disable_agent_native_log(*, tasker=None) -> None:
+    if tasker is None:
+        # Must import agent_server before Tasker so MaaGlobalSetOption targets MaaAgentServer.
+        import maa.agent.agent_server  # noqa: F401
+        from maa.tasker import Tasker
+
+        tasker = Tasker
+    if not tasker.set_log_dir(''):
+        raise RuntimeError('Failed to disable AgentServer native log dir')
+
+
+def main(argv=None) -> None:
+    args = sys.argv if argv is None else list(argv)
+    os.chdir(ROOT)
+    for path in (str(ROOT / 'tools'), str(ROOT)):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    from hif_app import initialize_defaults
+
+    initialize_defaults(ROOT)
+    for path in (str(ROOT / 'agent'), str(ROOT / 'extensions/hif/agent')):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    from maa.agent.agent_server import AgentServer
+
+    disable_agent_native_log()
+    import custom  # noqa: F401
+    import hif  # noqa: F401
+    from utils import logger
+
+    AgentServer.start_up(args[-1])
     logger.info('HIF 统一 Agent 已启动')
     try:
         AgentServer.join()
     finally:
         AgentServer.shut_down()
+
+
+if __name__ == '__main__':
+    main()

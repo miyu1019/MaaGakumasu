@@ -246,6 +246,34 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
             return;
         }
 
+        if (source?.InterfaceItem?.Entry == HifProduceCountLogic.TaskEntry)
+        {
+            if (string.Equals(option.Name, HifProduceCountLogic.LegacyManualOptionName, StringComparison.Ordinal))
+                return;
+
+            if (string.Equals(option.Name, HifProduceCountLogic.OptionName, StringComparison.Ordinal))
+            {
+                interfaceOption.InitializeIcon();
+                var labelPanel = CreateLabelPanel(interfaceOption.DisplayName, option.Name, interfaceOption.Description, interfaceOption.Document);
+                var icon = CreateIcon(interfaceOption);
+                icon.Margin = new Thickness(0, 0, 6, 0);
+                labelPanel.Children.Insert(0, icon);
+                var countControl = HifProduceCountControl.Create(
+                    source,
+                    option,
+                    interfaceOption,
+                    labelPanel,
+                    viewModel,
+                    saveConfigurationAction,
+                    () => CanEditOptions);
+                var countSurface = CreateOptionSurface(countControl);
+                countSurface.Margin = new Thickness(0, 4);
+                countSurface.Tag = HifProduceCountControl.Tag;
+                panel.Children.Add(countSurface);
+                return;
+            }
+        }
+
         Control control;
 
         if (interfaceOption.IsHotkey)
@@ -531,6 +559,9 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
 
     // Keep the editor and its bindings alive across width changes. Grid bounds
     // already exclude margins; reserve space for the editor including reset.
+    internal static void ApplyResponsiveBehavior(Grid grid, Control label, Control input) =>
+        AddResponsiveBehavior(grid, label, input);
+
     private static void AddResponsiveBehavior(Grid grid, Control label, Control input)
     {
         var lastColumn = grid.ColumnDefinitions.Count - 1;

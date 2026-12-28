@@ -37,7 +37,7 @@ class BattleDrinkMixin:
     DRINK_DETAIL_BUTTON_ROI = [80, 1120, 550, 140]
     DRINK_DETAIL_BUTTON_EXPECTED = "使う|キャンセル|キヤンセル"
     DRINK_DETAIL_OPEN_TIMEOUT = 4.0
-    DRINK_DETAIL_CLOSE_TIMEOUT = 3.0
+    DRINK_DETAIL_CLOSE_TIMEOUT = 4.0
     DRINK_DETAIL_POLL_INTERVAL = 0.2
     # OCR 首次读到按钮时，弹窗仍可能处在动画帧；连续命中后才允许点击。
     DRINK_DETAIL_STABLE_COUNT = 2
@@ -989,10 +989,10 @@ class BattleDrinkMixin:
                 # 瓶数不明时既不能选瓶也无法核对用后少一瓶，本轮不用饮料。
                 logger.warning(f"{label}: 饮料栏复读后仍有不确定槽位，本轮不用饮料")
                 return used
-            bar_image = self._drink_prescreen_image(context)
+            bar_image = self._drink_prescreen_image(context) if boxes else None
             slot_rarities = (
                 self._detect_battle_ring_rarities(context, bar_image)
-                if self._drink_vision_usable() and bar_image is not None
+                if boxes and self._drink_vision_usable() and bar_image is not None
                 else {}
             )
             before_count = len(boxes)

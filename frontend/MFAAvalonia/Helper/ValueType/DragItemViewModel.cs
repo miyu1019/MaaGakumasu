@@ -73,7 +73,7 @@ public partial class DragItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsRunFailed))]
     [NotifyPropertyChangedFor(nameof(IsRunStopped))]
     [NotifyPropertyChangedFor(nameof(IsRunSkipped))]
-    [NotifyPropertyChangedFor(nameof(IsRunElapsedVisible), nameof(ShowRunProgress), nameof(ShowRunFailure))]
+    [NotifyPropertyChangedFor(nameof(IsRunElapsedVisible), nameof(ShowRunProgress), nameof(ShowRunProgressBar), nameof(ShowRunFailure))]
     [JsonIgnore]
     private TaskRunState _runState;
 
@@ -82,13 +82,23 @@ public partial class DragItemViewModel : ObservableObject
     [JsonIgnore]
     private TimeSpan _runElapsed;
 
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(IterationLabel)), JsonIgnore] private int _completedRunCount;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(IterationLabel), nameof(ShowRunProgress)), JsonIgnore] private int _totalRunCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(RemainingRunCount), nameof(IterationLabel)), JsonIgnore] private int _completedRunCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(RemainingRunCount), nameof(IterationLabel), nameof(ShowRunProgress), nameof(ShowRunProgressBar)), JsonIgnore] private int _totalRunCount;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IterationLabel), nameof(ShowRunProgress), nameof(ShowRunProgressBar)), JsonIgnore] private bool _isHifCountTracking;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(RemainingRunCount), nameof(IterationLabel), nameof(ShowRunProgressBar)), JsonIgnore] private bool _isInfiniteRun;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ShowRunFailure)), JsonIgnore] private string? _runErrorMessage;
 
-    [JsonIgnore] public bool ShowRunProgress => IsRunRunning && TotalRunCount > 1;
-    [JsonIgnore] public string IterationLabel => $"{CompletedRunCount}/{TotalRunCount}";
+    [JsonIgnore] public int RemainingRunCount => HifProduceCountLogic.ComputeRemainingRunCount(IsInfiniteRun, CompletedRunCount, TotalRunCount);
+    [JsonIgnore] public bool ShowRunProgress => IsRunRunning && (TotalRunCount > 1 || IsHifCountTracking);
+    [JsonIgnore] public bool ShowRunProgressBar => ShowRunProgress && !IsInfiniteRun;
+    [JsonIgnore] public string IterationLabel => HifProduceCountLogic.FormatIterationLabel(IsHifCountTracking, IsInfiniteRun, CompletedRunCount, TotalRunCount);
     [JsonIgnore] public bool ShowRunFailure => IsRunFailed && !string.IsNullOrWhiteSpace(RunErrorMessage);
+
+    internal void NotifyHifProduceCountChanged()
+    {
+        OnPropertyChanged(nameof(RemainingRunCount));
+        OnPropertyChanged(nameof(IterationLabel));
+    }
 
     [JsonIgnore] public DateTimeOffset? RunStartedAt { get; set; }
     [JsonIgnore] public DateTimeOffset? RunCompletedAt { get; set; }
@@ -386,6 +396,8 @@ public partial class DragItemViewModel : ObservableObject
         RunElapsed = source.RunElapsed;
         CompletedRunCount = source.CompletedRunCount;
         TotalRunCount = source.TotalRunCount;
+        IsHifCountTracking = source.IsHifCountTracking;
+        IsInfiniteRun = source.IsInfiniteRun;
         RunErrorMessage = source.RunErrorMessage;
         RunStartedAt = source.RunStartedAt;
         RunCompletedAt = source.RunCompletedAt;

@@ -193,13 +193,18 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
 
     public bool Idle => !IsRunning;
 
+    private Dictionary<DragItemViewModel, HifProduceCountRunTracker>? _hifCountTrackers;
+    private long _finalizedTaskRunId;
+
     public long BeginTaskRun(IReadOnlyCollection<DragItemViewModel> tasks, bool retainCompletedStates = false,
         IReadOnlyCollection<DragItemViewModel>? retainedCompletedTasks = null)
     {
         return DispatcherHelper.RunOnMainThread(() =>
         {
             var runId = Interlocked.Increment(ref _taskRunId);
+            _finalizedTaskRunId = 0;
             _taskRunElapsedTimer.Stop();
+            (_hifCountTrackers ??= new Dictionary<DragItemViewModel, HifProduceCountRunTracker>()).Clear();
 
             foreach (var item in TaskItemViewModels)
             {
@@ -218,6 +223,8 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
                 item.RunStartedAt = null;
                 item.CompletedRunCount = 0;
                 item.TotalRunCount = 0;
+                item.IsHifCountTracking = false;
+                item.IsInfiniteRun = false;
                 item.RunErrorMessage = null;
             }
 
@@ -225,9 +232,23 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
             {
                 item.RunId = runId;
                 item.RunState = TaskRunState.Queued;
-                item.TotalRunCount = item.InterfaceItem?.Repeatable == true
-                    ? item.InterfaceItem.RepeatCount ?? 1
-                    : 1;
+                if (HifProduceCountControl.IsHifTask(item))
+                {
+                    var (isInfinite, targetCount, _) = HifProduceCountControl.ParseCountSpec(item);
+                    item.IsHifCountTracking = true;
+                    item.IsInfiniteRun = isInfinite;
+                    item.TotalRunCount = isInfinite ? 0 : targetCount;
+                    item.CompletedRunCount = 0;
+                    _hifCountTrackers[item] = new HifProduceCountRunTracker(isInfinite, targetCount);
+                }
+                else
+                {
+                    item.IsHifCountTracking = false;
+                    item.IsInfiniteRun = false;
+                    item.TotalRunCount = item.InterfaceItem?.Repeatable == true
+                        ? item.InterfaceItem.RepeatCount ?? 1
+                        : 1;
+                }
             }
 
             PublishPlatformRunProgress(runId, LangKeys.Running.ToLocalization());
@@ -253,9 +274,84 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
     {
         UpdateTaskRunState(item, runId, task =>
         {
+            if (task.IsHifCountTracking)
+                return;
+
             task.CompletedRunCount++;
             PublishPlatformRunProgress(runId, LangKeys.Running.ToLocalization());
         });
+    }
+
+    public bool MarkHifRunCompleted(HifRoundProgressPayload progress, long runId = 0, DragItemViewModel? item = null)
+    {
+        return DispatcherHelper.RunOnMainThread(() =>
+        {
+            var currentRunId = Volatile.Read(ref _taskRunId);
+            if (runId > 0 && runId != currentRunId)
+                return false;
+
+            var target = ResolveTrackedHifTask(item, runId > 0 ? runId : currentRunId);
+            if (target == null || !target.IsHifCountTracking)
+                return false;
+
+            _hifCountTrackers ??= new Dictionary<DragItemViewModel, HifProduceCountRunTracker>();
+            if (!_hifCountTrackers.TryGetValue(target, out var tracker))
+            {
+                tracker = new HifProduceCountRunTracker(target.IsInfiniteRun, target.TotalRunCount);
+                _hifCountTrackers[target] = tracker;
+            }
+
+            if (!tracker.TryRecordCompletion(progress))
+                return false;
+
+            target.IsInfiniteRun = tracker.IsInfinite;
+            target.TotalRunCount = tracker.IsInfinite ? 0 : tracker.InitialTargetCount;
+            target.CompletedRunCount = tracker.CompletedCount;
+
+            if (!target.IsInfiniteRun && target.TotalRunCount > 0)
+                Processor?.UpdateHifTaskbarProgress(target.CompletedRunCount, target.TotalRunCount);
+
+            PublishPlatformRunProgress(target.RunId, LangKeys.Running.ToLocalization());
+            return true;
+        });
+    }
+
+    public bool MarkHifRunCompleted(
+        string? runIdToken,
+        int completed,
+        int total,
+        int remaining,
+        bool infinite,
+        string? outcome = null,
+        long taskRunId = 0,
+        DragItemViewModel? item = null) =>
+        MarkHifRunCompleted(
+            new HifRoundProgressPayload(
+                RunId: runIdToken?.Trim() ?? string.Empty,
+                Completed: Math.Max(0, completed),
+                Total: Math.Max(0, total),
+                Remaining: infinite ? -1 : Math.Max(0, remaining),
+                Infinite: infinite,
+                Outcome: outcome?.Trim() ?? string.Empty),
+            taskRunId,
+            item);
+
+    private DragItemViewModel? ResolveTrackedHifTask(DragItemViewModel? explicitItem, long expectedRunId)
+    {
+        if (explicitItem != null
+            && explicitItem.IsHifCountTracking
+            && (expectedRunId <= 0 || explicitItem.RunId == expectedRunId))
+        {
+            return explicitItem;
+        }
+
+        return TaskItemViewModels?.FirstOrDefault(task =>
+                   task.IsHifCountTracking
+                   && task.RunState == TaskRunState.Running
+                   && (expectedRunId <= 0 || task.RunId == expectedRunId))
+               ?? TaskItemViewModels?.FirstOrDefault(task =>
+                   task.IsHifCountTracking
+                   && (expectedRunId <= 0 || task.RunId == expectedRunId));
     }
 
     public void MarkTaskSucceeded(DragItemViewModel? item, long runId)
@@ -277,17 +373,50 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
     {
         DispatcherHelper.RunOnMainThread(() =>
         {
+            if (runId <= 0 || runId != Volatile.Read(ref _taskRunId) || _finalizedTaskRunId == runId)
+                return;
+            _finalizedTaskRunId = runId;
+
             foreach (var item in TaskItemViewModels.Where(item => item.RunId == runId))
             {
                 if (item.RunState == TaskRunState.Queued)
+                {
+                    FinalizeHifCountTracking(item);
                     item.RunState = TaskRunState.Skipped;
+                }
                 else if (item.RunState == TaskRunState.Running)
+                {
                     CompleteTaskRunCore(item, TaskRunState.Stopped, null);
+                }
+                else if (item.IsHifCountTracking)
+                {
+                    FinalizeHifCountTracking(item);
+                }
             }
 
+            _hifCountTrackers?.Clear();
             StopTaskRunElapsedTimerIfIdle();
             PlatformRunProgress.Stop?.Invoke(Processor.InstanceId);
         });
+    }
+
+    private void FinalizeHifCountTracking(DragItemViewModel item)
+    {
+        HifProduceCountRunTracker? tracker = null;
+        if (_hifCountTrackers != null && _hifCountTrackers.Remove(item, out var existing))
+            tracker = existing;
+
+        if (tracker != null)
+        {
+            var decision = tracker.TryFinalize();
+            if (!decision.AlreadyFinalized && decision.ShouldWriteBack)
+                HifProduceCountControl.WriteCountValue(item, decision.WriteBackCount);
+        }
+
+        if (item.IsHifCountTracking)
+            item.IsHifCountTracking = false;
+        if (item.IsInfiniteRun)
+            item.IsInfiniteRun = false;
     }
 
     public TaskRunSummary BuildTaskRunSummary(long runId, bool isSuccess, TimeSpan? elapsed)
@@ -358,8 +487,9 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
         });
     }
 
-    private static void CompleteTaskRunCore(DragItemViewModel item, TaskRunState state, string? errorMessage)
+    private void CompleteTaskRunCore(DragItemViewModel item, TaskRunState state, string? errorMessage)
     {
+        FinalizeHifCountTracking(item);
         if (item.RunStartedAt is { } startedAt)
             item.RunElapsed = DateTimeOffset.UtcNow - startedAt;
 

@@ -42,6 +42,8 @@ _RECALL_MODE_NODE = 'ProduceHIF__ProduceHIFRecallSwapModeFlag'
 _RECALL_MODE_BY_MAX_HIT = {0: 'skip', 1: 'first', 2: 'always'}
 _DEFEAT_POLICY_NODE = 'ProduceHIF__ProduceHIFFinalDefeatPolicyFlag'
 _DEFEAT_POLICY_BY_MAX_HIT = {1: 'stop', 2: 'retry', 3: 'continue'}
+_LOOP_NODE = 'ProduceHIF__ProduceLoop'
+_ROUND_PROGRESS_NODE = 'ProduceHIF__ProduceRoundProgress'
 
 # 完结/评价页零点击 OCR 区域（严格位于底部「完了する」「プロデュース履歴」按钮上方，绝不点击任何按钮）。
 _SETTLEMENT_OCR_ROI = [0, 120, 720, 860]
@@ -61,6 +63,7 @@ _RETRY_COUNT_EXPECT = r'(?:あと)?\d+回'
 _active_run: Optional[run_history.RunRecordBuilder] = None
 _active_run_entered_gameplay: bool = False
 _recall_swap_state = run_history.RecallSwapState()
+_round_progress_state = run_history.RoundProgressTracker()
 _HISTORY_ROOT_OVERRIDE: Optional[Path] = None
 
 
@@ -76,13 +79,18 @@ def get_recall_swap_state() -> run_history.RecallSwapState:
     return _recall_swap_state
 
 
-def reset_history_session(*, reset_recall: bool = True) -> None:
-    """重置进程内当前局战绩构建器（供单测隔离与跨局复位使用）。"""
+def get_round_progress_state() -> run_history.RoundProgressTracker:
+    return _round_progress_state
+
+
+def reset_history_session(*, reset_recall: bool = True, reset_progress: bool = True) -> None:
     global _active_run, _active_run_entered_gameplay
     _active_run = None
     _active_run_entered_gameplay = False
     if reset_recall:
         _recall_swap_state.reset()
+    if reset_progress:
+        _round_progress_state.reset()
 
 
 def record_run_event(kind: str, detail: Any = '', **extra: Any) -> None:
@@ -102,8 +110,10 @@ def _read_node_max_hit(context, node_name: str) -> Optional[int]:
         return None
     try:
         data = getter(node_name)
-        if isinstance(data, dict) and data.get('max_hit') is not None:
-            return int(data['max_hit'])
+        if isinstance(data, dict):
+            raw = data.get('max_hit')
+            if raw is not None and not isinstance(raw, bool):
+                return int(raw)
     except Exception:  # pylint: disable=broad-except
         return None
     return None
@@ -331,6 +341,42 @@ def _click_argv_box(context, argv, *, delay: float = 0.5) -> bool:
     return common.click_running(context, cx, cy, delay=delay)
 
 
+def _emit_round_progress(context, argv, written: dict[str, Any]) -> Optional[dict[str, Any]]:
+    outcome = written.get('outcome')
+    if outcome not in run_history.COMPLETION_PROGRESS_OUTCOMES:
+        return None
+    task_id = _extract_task_id(argv)
+    if task_id is None and _active_run is not None:
+        task_id = _active_run.task_id
+    max_hit = _read_node_max_hit(context, _LOOP_NODE)
+    event = _round_progress_state.record_completion(
+        task_id=task_id,
+        run_id=str(written.get('run_id') or ''),
+        outcome=outcome,
+        max_hit=max_hit,
+    )
+    if event is None:
+        return None
+    logger.info(event['log_text'])
+    runner = getattr(context, 'run_task', None)
+    if callable(runner):
+        try:
+            runner(
+                _ROUND_PROGRESS_NODE,
+                {
+                    _ROUND_PROGRESS_NODE: {
+                        'focus': {
+                            'Node.Action.Succeeded': event['focus_text'],
+                            'hif_round_progress': event['payload'],
+                        }
+                    }
+                },
+            )
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f'HIF培育次数: 上报进度失败: {error!r}')
+    return event['payload']
+
+
 def _flush_active_run(
     context,
     argv,
@@ -351,7 +397,7 @@ def _flush_active_run(
         metrics = _capture_settlement_metrics(context, image) if (need_score or need_rank) else {}
         screenshot_rel = (
             run_history.save_finish_screenshot(image, run.run_id, root=target_root)
-            if save_screenshot
+            if save_screenshot and run.finish_screenshot is None
             else None
         )
         run.set_final_evaluation(
@@ -378,15 +424,20 @@ def _flush_active_run(
             f"outcome={written['outcome']} rank={written['rank']} final_score={written['final_score']} "
             f"duration={written['duration_sec']}s"
         )
+        _emit_round_progress(context, argv, written)
     return written
 
 
 def _flush_stopped_run_if_active(context, argv) -> Optional[dict[str, Any]]:
-    """仅当本局已真正进入培育流程且尚未落盘时，在手动停止时安全写入 outcome='stopped'。"""
+    global _active_run_entered_gameplay
     if _active_run is None or _active_run.finalized or not _active_run_entered_gameplay:
         return None
     task_id = _extract_task_id(argv)
     if task_id is None or _active_run.task_id != task_id:
+        return None
+    if _active_run.checkpoint_saved:  # 已预采最终评价，保留原结局且不计完成进度
+        _active_run.finalized = True
+        _active_run_entered_gameplay = False
         return None
     return _flush_active_run(context, argv, default_outcome='stopped', image=None, save_screenshot=False)
 
@@ -419,6 +470,7 @@ class ProduceHIF__ProduceLoopResetAuto(CustomAction):
         # 防御性兜底：若同任务的上一局绕过完结/主页记录节点直接经 ProduceHIFMainScreenFlag 回到 ProduceLoop，
         # 先落盘上一局战绩并在本战2败退非继续策略下拦截新开局。
         task_id = _extract_task_id(argv)
+        _round_progress_state.ensure_task(task_id)
         if (
             task_id is not None
             and _active_run is not None
@@ -582,6 +634,10 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
     """最终评价页零点击预采与完结/败退结算页原子落盘（严禁点击 プロデュース履歴）。"""
 
     _PRECAPTURE_RATING_NODE = 'ProduceHIF__ProduceHIFFinalRatingFlag'
+    _PRECAPTURE_RATING_NODES = frozenset({
+        'ProduceHIF__ProduceHIFFinalRatingFlag',
+        'ProduceHIF__ProduceHIFDefeatFinalRatingFlag',
+    })
     _HOME_FALLBACK_NODES = frozenset({
         'ProduceHIF__ProduceBackHome',
         'ProduceHIF__ProduceHIFFinalDefeatHome',
@@ -600,8 +656,8 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
             common.check_stop(context)
         node_name = getattr(argv, 'node_name', '') or ''
 
-        # 最终评价页（最終プロデュース評価）：点 TAP 之前零点击预采培育评价分与评级，不落盘，随后点 TAP 推进。
-        if node_name == self._PRECAPTURE_RATING_NODE:
+        # 预采成功即落盘并截最终评价图，保持 finalized=False 不扣次
+        if node_name in self._PRECAPTURE_RATING_NODES:
             run = _ensure_active_run(context, argv, force_new=False)
             if not run.finalized:
                 try:
@@ -611,15 +667,29 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                         common.check_stop(context)
                     metrics = _capture_final_evaluation_metrics(context, image)
                     if metrics.get('final_score') is not None or metrics.get('rank') is not None:
+                        target_root = _history_root()
+                        screenshot_rel = run_history.save_finish_screenshot(
+                            image, run.run_id, root=target_root
+                        )
                         run.set_final_evaluation(
                             final_score=metrics.get('final_score'),
                             rank=metrics.get('rank'),
+                            finish_screenshot=screenshot_rel,
                         )
+                        precapture_outcome = (
+                            run.outcome
+                            if run.outcome in ('exam1_fail', 'exam2_fail')
+                            else ('exam2_fail' if 'Defeat' in node_name else 'win')
+                        )
+                        try:
+                            run.save_checkpoint(outcome=precapture_outcome, root=target_root)
+                        except Exception as error:  # pylint: disable=broad-except
+                            logger.warning(f'HIF最终评价预采落盘失败: {error!r}')
                         logger.info(
-                            f"HIF最终评价预采成功: rank={run.rank} final_score={run.final_score}"
+                            f"HIF最终评价预采: rank={run.rank} final_score={run.final_score}"
                         )
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF最终评价预采异常（继续正常点TAP推进）: {error!r}')
+                    logger.warning(f'HIF最终评价预采异常: {error!r}')
             common.check_stop(context)
             _click_argv_box(context, argv, delay=0.3)
             common.check_stop(context)

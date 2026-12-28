@@ -828,8 +828,9 @@
                                                        IsVisible="{Binding HasUnavailableReason}" TextWrapping="Wrap" />
                                                 <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding ShowRunProgress}">
                                                     <ProgressBar Minimum="0" Maximum="{Binding TotalRunCount}" Value="{Binding CompletedRunCount, Mode=OneWay}"
-                                                                 Height="5" MinHeight="0" CornerRadius="2.5" VerticalAlignment="Center" />
-                                                    <TextBlock Classes="TaskDetail" Grid.Column="1" Margin="8,0,0,0"
+                                                                 IsVisible="{Binding ShowRunProgressBar}"
+                                                                 Height="5" MinHeight="0" CornerRadius="2.5" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                    <TextBlock Classes="TaskDetail" Grid.Column="1"
                                                                Text="{Binding IterationLabel}" />
                                                 </Grid>
                                                 <TextBlock Classes="TaskDetail issue" Text="{Binding RunErrorMessage}" ToolTip.Tip="{Binding RunErrorMessage}" TextWrapping="Wrap" MaxLines="2"

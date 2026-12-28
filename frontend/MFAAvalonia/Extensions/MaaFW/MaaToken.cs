@@ -15,6 +15,27 @@ public class MaaToken
         Tokens.Add(CloneTokenDictionary(token));
     }
 
+    public bool RemoveNodeProperty(string nodeName, string propertyName)
+    {
+        var removed = false;
+        for (var i = Tokens.Count - 1; i >= 0; i--)
+        {
+            var layer = Tokens[i];
+            if (!layer.TryGetValue(nodeName, out var nodeToken) || nodeToken is not JObject nodeObj)
+                continue;
+
+            if (!nodeObj.Remove(propertyName))
+                continue;
+
+            removed = true;
+            if (nodeObj.Count == 0)
+                layer.Remove(nodeName);
+            if (layer.Count == 0)
+                Tokens.RemoveAt(i);
+        }
+        return removed;
+    }
+
     public static MaaToken FromDictionary(Dictionary<string, JToken> token)
     {
         MaaToken result = new MaaToken();

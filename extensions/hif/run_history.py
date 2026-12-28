@@ -34,6 +34,8 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_EVENTS_PER_RUN = 128
 
 VALID_OUTCOMES = ("win", "exam1_fail", "exam2_fail", "stopped", "error")
+COMPLETION_PROGRESS_OUTCOMES = frozenset({"win", "exam1_fail", "exam2_fail"})
+INFINITE_MAX_HIT_THRESHOLD = 0x7FFFFFFF  # maafw 省略 max_hit 时返回 UINT32_MAX
 PROFESSIONS = ("好调", "集中", "好印象", "元気", "全力", "強気")
 VALID_RANKS = (
     "S5", "S4+", "S4", "SSS+", "SSS", "SS+", "SS",
@@ -647,6 +649,75 @@ def load_run_history(
     return records
 
 
+def _merge_upserted_record(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(incoming)
+    if not merged.get("started_at") and existing.get("started_at"):
+        merged["started_at"] = existing["started_at"]
+    for key in ("rank", "final_score", "finish_screenshot", "exam1_score", "exam2_score"):
+        if merged.get(key) is None and existing.get(key) is not None:
+            merged[key] = existing[key]
+    merged["exam1_retries"] = max(
+        _coerce_nonneg_int(existing.get("exam1_retries"), 0),
+        _coerce_nonneg_int(merged.get("exam1_retries"), 0),
+    )
+    merged["exam2_retries"] = max(
+        _coerce_nonneg_int(existing.get("exam2_retries"), 0),
+        _coerce_nonneg_int(merged.get("exam2_retries"), 0),
+    )
+    if not merged.get("events") and existing.get("events"):
+        merged["events"] = list(existing["events"])
+    return normalize_record(merged)
+
+
+def _write_pruned_records(
+    all_records: list[dict[str, Any]],
+    *,
+    path: Path,
+    target_id: str,
+    fallback_record: dict[str, Any],
+    evicted_screenshots: list[Optional[str]],
+    cap_records: int,
+    cap_bytes: int,
+) -> dict[str, Any]:
+    normalized = fallback_record
+
+    while len(all_records) > cap_records:
+        dropped = all_records.pop(0)
+        evicted_screenshots.append(dropped.get("finish_screenshot"))
+
+    encoded_lines = [_serialize_line(item) for item in all_records]
+    total_bytes = sum(len(line) for line in encoded_lines)
+    while total_bytes > cap_bytes and len(all_records) > 1:
+        dropped = all_records.pop(0)
+        dropped_line = encoded_lines.pop(0)
+        total_bytes -= len(dropped_line)
+        evicted_screenshots.append(dropped.get("finish_screenshot"))
+
+    if total_bytes > cap_bytes and len(all_records) == 1:
+        sole = dict(all_records[0])
+        events = list(sole.get("events") or [])
+        while total_bytes > cap_bytes and events:
+            events.pop(0)
+            sole["events"] = events
+            encoded_lines[0] = _serialize_line(sole)
+            total_bytes = len(encoded_lines[0])
+        all_records[0] = sole
+        if sole.get("run_id") == target_id:
+            normalized = sole
+
+    _atomic_write_bytes(path, b"".join(encoded_lines))
+
+    if evicted_screenshots:
+        retained = {
+            str(item["finish_screenshot"])
+            for item in all_records
+            if item.get("finish_screenshot")
+        }
+        _cleanup_evicted_screenshots(path.parent, evicted_screenshots, retained)
+
+    return normalized
+
+
 def append_run_record(
     record: dict[str, Any],
     *,
@@ -664,45 +735,62 @@ def append_run_record(
     with _HISTORY_LOCK:
         existing, _ = load_run_history_with_stats(history_path=path)
         all_records = [*existing, normalized]
+        return _write_pruned_records(
+            all_records,
+            path=path,
+            target_id=normalized["run_id"],
+            fallback_record=normalized,
+            evicted_screenshots=[],
+            cap_records=cap_records,
+            cap_bytes=cap_bytes,
+        )
+
+
+def upsert_run_record(
+    record: dict[str, Any],
+    *,
+    history_path: Optional[os.PathLike[str] | str] = None,
+    root: Optional[os.PathLike[str] | str] = None,
+    max_records: int = MAX_RECORDS,
+    max_bytes: int = MAX_FILE_BYTES,
+) -> dict[str, Any]:
+    """按 run_id 原地更新或追加战绩并执行 FIFO 裁剪。"""
+    normalized = normalize_record(record)
+    path = resolve_history_path(root=root, history_path=history_path)
+    cap_records = max(1, int(max_records))
+    cap_bytes = max(256, int(max_bytes))
+
+    with _HISTORY_LOCK:
+        existing, _ = load_run_history_with_stats(history_path=path)
+        target_id = normalized["run_id"]
+        matched_indices = [idx for idx, item in enumerate(existing) if item.get("run_id") == target_id]
         evicted_screenshots: list[Optional[str]] = []
 
-        # 1. 条数 FIFO 裁剪
-        while len(all_records) > cap_records:
-            dropped = all_records.pop(0)
-            evicted_screenshots.append(dropped.get("finish_screenshot"))
+        if matched_indices:
+            last_idx = matched_indices[-1]
+            merged = _merge_upserted_record(existing[last_idx], normalized)
+            for idx in matched_indices:
+                old_shot = existing[idx].get("finish_screenshot")
+                if old_shot and old_shot != merged.get("finish_screenshot"):
+                    evicted_screenshots.append(old_shot)
+            all_records = [
+                merged if idx == last_idx else item
+                for idx, item in enumerate(existing)
+                if idx == last_idx or idx not in matched_indices
+            ]
+            normalized = merged
+        else:
+            all_records = [*existing, normalized]
 
-        # 2. 字节数 FIFO 裁剪
-        encoded_lines = [_serialize_line(item) for item in all_records]
-        total_bytes = sum(len(line) for line in encoded_lines)
-        while total_bytes > cap_bytes and len(all_records) > 1:
-            dropped = all_records.pop(0)
-            dropped_line = encoded_lines.pop(0)
-            total_bytes -= len(dropped_line)
-            evicted_screenshots.append(dropped.get("finish_screenshot"))
-
-        # 3. 极端兜底：单条最新记录本身超限时按最旧事件逐步压缩
-        if total_bytes > cap_bytes and len(all_records) == 1:
-            sole = dict(all_records[0])
-            events = list(sole.get("events") or [])
-            while total_bytes > cap_bytes and events:
-                events.pop(0)
-                sole["events"] = events
-                encoded_lines[0] = _serialize_line(sole)
-                total_bytes = len(encoded_lines[0])
-            all_records[0] = sole
-            normalized = sole
-
-        _atomic_write_bytes(path, b"".join(encoded_lines))
-
-        if evicted_screenshots:
-            retained = {
-                str(item["finish_screenshot"])
-                for item in all_records
-                if item.get("finish_screenshot")
-            }
-            _cleanup_evicted_screenshots(path.parent, evicted_screenshots, retained)
-
-    return normalized
+        return _write_pruned_records(
+            all_records,
+            path=path,
+            target_id=target_id,
+            fallback_record=normalized,
+            evicted_screenshots=evicted_screenshots,
+            cap_records=cap_records,
+            cap_bytes=cap_bytes,
+        )
 
 
 class RunRecordBuilder:
@@ -733,6 +821,7 @@ class RunRecordBuilder:
         self.exam2_retries: int = 0
         self.events: list[dict[str, Any]] = []
         self.finish_screenshot: Optional[str] = None
+        self.checkpoint_saved: bool = False
         self.finalized: bool = False
 
     def set_profession(self, profession: Optional[str]) -> "RunRecordBuilder":
@@ -834,6 +923,30 @@ class RunRecordBuilder:
             }
         )
 
+    def save_checkpoint(
+        self,
+        *,
+        outcome: Optional[str] = None,
+        finished_at: Optional[str] = None,
+        duration_sec: Optional[float] = None,
+        history_path: Optional[os.PathLike[str] | str] = None,
+        root: Optional[os.PathLike[str] | str] = None,
+        max_records: int = MAX_RECORDS,
+        max_bytes: int = MAX_FILE_BYTES,
+    ) -> Optional[dict[str, Any]]:
+        if self.finalized:
+            return None
+        record = self.build(outcome=outcome, finished_at=finished_at, duration_sec=duration_sec)
+        written = upsert_run_record(
+            record,
+            history_path=history_path,
+            root=root,
+            max_records=max_records,
+            max_bytes=max_bytes,
+        )
+        self.checkpoint_saved = True
+        return written
+
     def flush(
         self,
         *,
@@ -845,11 +958,10 @@ class RunRecordBuilder:
         max_records: int = MAX_RECORDS,
         max_bytes: int = MAX_FILE_BYTES,
     ) -> Optional[dict[str, Any]]:
-        """幂等落盘当前局战绩；已落盘的构建器再次调用直接返回 None，避免重复写入。"""
         if self.finalized:
             return None
         record = self.build(outcome=outcome, finished_at=finished_at, duration_sec=duration_sec)
-        written = append_run_record(
+        written = upsert_run_record(
             record,
             history_path=history_path,
             root=root,
@@ -858,6 +970,96 @@ class RunRecordBuilder:
         )
         self.finalized = True
         return written
+
+
+class RoundProgressTracker:
+    """按 task_id 隔离、run_id 幂等的单局完成计数。"""
+
+    def __init__(self) -> None:
+        self._active_task_key: Any = None
+        self._completed: int = 0
+        self._reported_run_ids: set[str] = set()
+
+    @staticmethod
+    def _normalize_task_key(task_id: Any) -> Any:
+        return "__default__" if task_id is None else task_id
+
+    @staticmethod
+    def is_infinite_max_hit(max_hit: Optional[int]) -> bool:
+        if max_hit is None or isinstance(max_hit, bool):
+            return True
+        return int(max_hit) <= 0 or int(max_hit) >= INFINITE_MAX_HIT_THRESHOLD
+
+    def ensure_task(self, task_id: Any) -> bool:
+        key = self._normalize_task_key(task_id)
+        if self._active_task_key != key:
+            self._active_task_key = key
+            self._completed = 0
+            self._reported_run_ids.clear()
+            return True
+        return False
+
+    def reset(self) -> None:
+        self._active_task_key = None
+        self._completed = 0
+        self._reported_run_ids.clear()
+
+    @property
+    def completed(self) -> int:
+        return self._completed
+
+    @property
+    def active_task_key(self) -> Any:
+        return self._active_task_key
+
+    @property
+    def reported_run_ids(self) -> frozenset[str]:
+        return frozenset(self._reported_run_ids)
+
+    def record_completion(
+        self,
+        *,
+        task_id: Any,
+        run_id: str,
+        outcome: Optional[str],
+        max_hit: Optional[int],
+    ) -> Optional[dict[str, Any]]:
+        if outcome not in COMPLETION_PROGRESS_OUTCOMES:
+            return None
+        clean_run_id = str(run_id or "").strip()
+        if not clean_run_id:
+            return None
+        self.ensure_task(task_id)
+        if clean_run_id in self._reported_run_ids:
+            return None
+        self._reported_run_ids.add(clean_run_id)
+        self._completed += 1
+        completed = self._completed
+        is_infinite = self.is_infinite_max_hit(max_hit)
+        if is_infinite:
+            total = 0
+            remaining = -1
+            log_text = f"HIF培育次数: 已完成第 {completed} 局（无限循环）"
+            focus_text = f"[color:LimeGreen]HIF本战进度：已完成第 {completed} 局（无限循环）[/color]"
+        else:
+            total = int(max_hit)  # type: ignore[arg-type]
+            remaining = max(0, total - completed)
+            log_text = f"HIF培育次数: 已完成第 {completed}/{total} 局，剩余 {remaining} 局"
+            focus_text = (
+                f"[color:LimeGreen]HIF本战进度：已完成第 {completed}/{total} 局，剩余 {remaining} 局[/color]"
+            )
+        return {
+            "log_text": log_text,
+            "focus_text": focus_text,
+            "payload": {
+                "run_id": clean_run_id,
+                "completed": completed,
+                "total": total,
+                "remaining": remaining,
+                "infinite": is_infinite,
+                "outcome": outcome,
+            },
+        }
 
 
 class RecallSwapState:

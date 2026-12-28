@@ -1539,8 +1539,13 @@ class WantedCardSwapTest(unittest.TestCase):
         pipeline = json.loads(
             (COMMON.hif_resource_root() / "pipeline/HIF.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(pipeline["ProduceHIF__ProduceHIFMainScreenFlag"]["action"]["type"], "DoNothing")
-        self.assertEqual(pipeline["ProduceHIF__ProduceHIFMainScreenFlag"]["next"],
+        main_flag = pipeline["ProduceHIF__ProduceHIFMainScreenFlag"]
+        self.assertEqual(main_flag["action"]["type"], "Custom")
+        self.assertEqual(
+            main_flag["action"]["param"]["custom_action"],
+            "ProduceHIF__ProduceHIFRecordHistoryAuto",
+        )
+        self.assertEqual(main_flag["next"],
                          ["ProduceHIF__ProduceLoop", "ProduceHIF__TaskFinished"])
         self.assertEqual(pipeline["ProduceHIF__TaskFinished"]["action"]["type"], "StopTask")
         self.assertFalse(pipeline["ProduceHIF__TaskFinished"].get("next"))
@@ -2444,7 +2449,7 @@ class WantedCardSwapTest(unittest.TestCase):
                     return "交換済み"
                 action._read_ocr = read
                 self.assertIsNone(action._select_priority_shop_drink(context, slots, ["初星湯"]))
-                self.assertEqual(rois, [[x - 65, y + 20, 130, 55] for x, y in slots])
+                self.assertEqual(rois, [[x - 57, y - 15, 114, 62] for x, y in slots])
 
     def test_shop_rechecks_redeemed_marker_after_failed_click_and_after_refresh(self):
         action = PRODUCE.ProduceHIF__ProduceHIFConsultAuto()

@@ -261,6 +261,14 @@
                                     <TextBlock Text="{Binding UnavailableReason}" FontSize="11"
                                                Foreground="{DynamicResource SukiDangerColor}"
                                                IsVisible="{Binding HasUnavailableReason}" TextWrapping="Wrap" />
+                                    <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding ShowRunProgress}" Margin="0,2,0,0">
+                                        <ProgressBar Minimum="0" Maximum="{Binding TotalRunCount}" Value="{Binding CompletedRunCount, Mode=OneWay}"
+                                                     IsVisible="{Binding ShowRunProgressBar}"
+                                                     Height="4" MinHeight="0" CornerRadius="2" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                        <TextBlock Grid.Column="1" FontSize="11"
+                                                   Foreground="{DynamicResource SukiLowText}"
+                                                   Text="{Binding IterationLabel}" />
+                                    </Grid>
                                     <TextBlock Text="{Binding RunElapsedText}" FontSize="11"
                                                Foreground="{DynamicResource SukiLowText}"
                                                IsVisible="{Binding IsRunElapsedVisible}" />

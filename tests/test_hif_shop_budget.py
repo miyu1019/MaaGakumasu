@@ -637,5 +637,54 @@ class HealReserveBudgetTest(unittest.TestCase):
                 self.assertEqual(clicks, [])
 
 
+class ShopSlotRedeemedRoiTest(unittest.TestCase):
+    def test_redeemed_roi_matches_upstream_box_offset_for_interval_and_consult_slots(self):
+        action = Consult()
+        image = SimpleNamespace(shape=(1280, 720, 3))
+
+        cases = [
+            (action.CUSTOM_END_DRINK_SLOTS[0], [380, 742, 114, 62], 826),
+            (action.CUSTOM_END_DRINK_SLOTS[1], [540, 742, 114, 62], 826),
+            (action.DRINK_SLOTS[0], [71, 715, 114, 62], 799),
+            (action.DRINK_SLOTS[1], [225, 715, 114, 62], 799),
+            (action.DRINK_SLOTS[2], [380, 715, 114, 62], 799),
+            (action.DRINK_SLOTS[3], [535, 715, 114, 62], 799),
+            ((437, 731), [380, 716, 114, 62], 800),
+        ]
+        for pos, expected_roi, price_top_y in cases:
+            with self.subTest(pos=pos):
+                slot_x = pos[0] - action.SLOT_BOX_HALF
+                slot_y = pos[1] - action.SLOT_BOX_HALF
+                self.assertEqual(expected_roi, [slot_x + 6, slot_y + 48, 114, 62])
+                self.assertLess(expected_roi[1] + expected_roi[3], price_top_y)
+
+                captured = []
+
+                def run_rec(_node, _img, pipeline_override=None):
+                    cfg = pipeline_override["ProduceHIF__ProduceRecognitionScore"]
+                    captured.append(cfg)
+                    return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text="交換済")])
+
+                ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False), run_recognition=run_rec)
+                self.assertTrue(action._shop_slot_redeemed(ctx, image, pos))
+                self.assertEqual(captured[-1]["roi"], expected_roi)
+                self.assertEqual(captured[-1]["expected"], action.REDEEMED_EXPECTED)
+
+    def test_redeemed_returns_false_for_empty_ocr_or_small_image(self):
+        action = Consult()
+        full_image = SimpleNamespace(shape=(1280, 720, 3))
+        small_image = SimpleNamespace(shape=(400, 300, 3))
+        ctx_miss = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            run_recognition=lambda *_a, **_kw: SimpleNamespace(hit=False, filtered_results=[]),
+        )
+        ctx_fail = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            run_recognition=Mock(side_effect=AssertionError("尺寸不足时不应调用 OCR")),
+        )
+        self.assertFalse(action._shop_slot_redeemed(ctx_miss, full_image, action.CUSTOM_END_DRINK_SLOTS[0]))
+        self.assertFalse(action._shop_slot_redeemed(ctx_fail, small_image, action.CUSTOM_END_DRINK_SLOTS[0]))
+
+
 if __name__ == "__main__":
     unittest.main()

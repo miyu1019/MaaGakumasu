@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Controls.Notifications;
 using Avalonia.Media;
+using Avalonia.Threading;
 using MaaFramework.Binding;
 using MaaFramework.Binding.Buffers;
 using MaaFramework.Binding.Notification;
@@ -2308,6 +2309,19 @@ public class MaaProcessor
         HandleCallBackCore(sender, args);
     }
 
+    internal static void PostHifRoundProgress(
+        TaskQueueViewModel? viewModel,
+        HifRoundProgressPayload progress,
+        long activeRunId,
+        DragItemViewModel? activeHifItem)
+    {
+        // 与 RunOnMainThread(Send) 同级 FIFO，防止末局进度回调被任务收尾插队误写回剩余 1 局。
+        DispatcherHelper.PostOnMainThread(() =>
+        {
+            viewModel?.MarkHifRunCompleted(progress, activeRunId, activeHifItem);
+        }, DispatcherPriority.Send);
+    }
+
     private void HandleCallBackCore(object? sender, MaaCallbackEventArgs args)
     {
         JObject jObject;
@@ -2325,6 +2339,14 @@ public class MaaProcessor
             return;
 
         var callbackName = jObject["name"]?.ToString() ?? string.Empty;
+        if (string.Equals(callbackName, HifProduceCountLogic.RoundProgressNodeName, StringComparison.Ordinal)
+            && string.Equals(args.Message, MaaMsg.Node.Action.Succeeded, StringComparison.Ordinal)
+            && HifProduceCountLogic.TryParseRoundProgress(jObject, out var hifRoundProgress))
+        {
+            var activeRunId = Interlocked.Read(ref _currentRunId);
+            var activeHifItem = Volatile.Read(ref _activeHifTaskItem);
+            PostHifRoundProgress(ViewModel, hifRoundProgress, activeRunId, activeHifItem);
+        }
         var shouldTraceNodeEvent = ShouldTraceNodeEvent(jObject, args.Message);
         if (CancellationTokenSource?.IsCancellationRequested != true
             && (shouldTraceNodeEvent || args.Message.Equals("Node.PipelineNode.Starting", StringComparison.Ordinal)))
@@ -3830,14 +3852,20 @@ public class MaaProcessor
         if (!_taskRunGate.TryEnd(runId))
             return;
 
+        var taskRunId = Interlocked.Exchange(ref _currentRunId, 0L);
         DispatcherHelper.PostOnMainThread(() =>
         {
             if (ViewModel != null)
+            {
+                if (taskRunId > 0)
+                    ViewModel.FinalizeTaskRun(taskRunId);
                 ViewModel.IsRunning = IsTaskRunActive || TaskQueue.Count > 0;
+            }
         });
     }
 
     private long _currentRunId;
+    private DragItemViewModel? _activeHifTaskItem;
 
     private async Task RunTaskChainAsync(long runId, List<DragItemViewModel> tasks, bool onlyStart, bool checkUpdate,
         IReadOnlyCollection<DragItemViewModel> completed)
@@ -4012,13 +4040,13 @@ public class MaaProcessor
         }
 
         var runId = 0L;
-        _currentRunId = 0L;
+        Interlocked.Exchange(ref _currentRunId, 0L);
         if (!onlyStart)
         {
             tasks ??= new List<DragItemViewModel>();
             _tempTasks = tasks;
             runId = ViewModel?.BeginTaskRun(tasks, retainCompletedStates, retainedCompletedTasks) ?? 0;
-            _currentRunId = runId;
+            Interlocked.Exchange(ref _currentRunId, runId);
             LoggerHelper.Info($"准备执行任务队列：任务数量={tasks.Count}");
         }
         using var hifRunSnapshot = !onlyStart
@@ -4213,6 +4241,13 @@ public class MaaProcessor
                 taskModels.Merge(hifRunSnapshot.BuildPipelineOverride());
             if (HifRunSnapshot.BuildDebugPipelineOverride(ConfigurationManager.Maa.GetValue(ConfigurationKeys.SaveDraw, false)) is { } debugOverride)
                 taskModels.Merge(debugOverride);
+            var countOverrides = new Dictionary<string, JToken>();
+            if (HifProduceCountControl.TryApplyCountOverride(task, countOverrides))
+            {
+                taskModels.RemoveNodeProperty(HifProduceCountLogic.ProduceLoopNodeName, HifProduceCountLogic.ProduceLoopMaxHitProperty);
+                if (countOverrides.Count > 0)
+                    taskModels.Merge(countOverrides);
+            }
         }
 
         var taskParams = SerializeTaskParams(taskModels);
@@ -4610,7 +4645,7 @@ public class MaaProcessor
                     token.ThrowIfCancellationRequested();
                     // if (task.Tasks != null)
                     //     NodeDictionary = task.Tasks;
-                    return await TryRunTasksAsync(MaaTasker, task.Entry, task.Param, token);
+                    return await TryRunTasksAsync(MaaTasker, task.Entry, task.Param, token, task.SourceItem);
                 }, task.Count ?? 1, task.SourceItem, task.RunId
             ));
         }
@@ -4618,11 +4653,12 @@ public class MaaProcessor
 
     private long _lastCancelledTaskId;
 
-    async private Task<MaaJobStatus> TryRunTasksAsync(MaaTasker? maa, string? task, string? param, CancellationToken token)
+    async private Task<MaaJobStatus> TryRunTasksAsync(MaaTasker? maa, string? task, string? param, CancellationToken token,
+        DragItemViewModel? sourceItem = null)
     {
         if (maa == null || task == null) return MaaJobStatus.Invalid;
         if (task == "ProduceHIF")
-            return await RunHifTaskWithWatchdogAsync(maa, task, param, token);
+            return await RunHifTaskWithWatchdogAsync(maa, task, param, token, sourceItem);
 
         // Bootstrap the first boundary before posting a potentially instant
         // real task. Later boundaries are already protected by the previous hold.
@@ -4724,7 +4760,8 @@ public class MaaProcessor
 
     #endregion
 
-    private async Task<MaaJobStatus> RunHifTaskWithWatchdogAsync(MaaTasker tasker, string entry, string? param, CancellationToken token)
+    private async Task<MaaJobStatus> RunHifTaskWithWatchdogAsync(MaaTasker tasker, string entry, string? param, CancellationToken token,
+        DragItemViewModel? sourceItem = null)
     {
         var controller = tasker.Controller ?? throw new InvalidOperationException("HIF 执行前尚未连接控制器");
         // This also bounds recovery when the live view is collapsed or disabled.
@@ -4747,6 +4784,7 @@ public class MaaProcessor
         Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
         Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
         Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
+        Volatile.Write(ref _activeHifTaskItem, sourceItem);
         try
         {
             Volatile.Write(ref _activeHifTasker, tasker);
@@ -4771,6 +4809,7 @@ public class MaaProcessor
         }
         finally
         {
+            Volatile.Write(ref _activeHifTaskItem, null);
             DrainWatchdog();
             var timedOut = Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0;
             if (callbackAttached)
@@ -4836,6 +4875,13 @@ public class MaaProcessor
             Action = action,
             OwnerViewModel = ViewModel
         };
+    }
+
+    internal void UpdateHifTaskbarProgress(int completed, int total)
+    {
+        if (total <= 0 || !IsTaskRunActive)
+            return;
+        SetTaskbarProgress(Math.Clamp(completed, 0, total), total);
     }
 
     private static void SetTaskbarProgress(int completed, int total)

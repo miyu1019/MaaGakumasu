@@ -84,7 +84,6 @@ class PublicDefaultsTests(unittest.TestCase):
             '角色职业': '集中',
             '使用体力药': 'No',
             '跳过准备阶段': 'No',
-            '培育次数': '1',
             '选拔回忆': '不更换',
             '本战2败退处理': '停止任务',
             'SKIP本战1': 'No',
@@ -92,6 +91,20 @@ class PublicDefaultsTests(unittest.TestCase):
             '本战1再挑战': 'No',
         }.items():
             self.assertEqual(options['HIF.' + key]['default_case'], expected)
+
+        count_opt = options['HIF.培育次数']
+        self.assertEqual(count_opt['type'], 'input')
+        self.assertEqual(count_opt['label'], '$培育次数')
+        self.assertEqual(count_opt['description'], '$培育次数说明')
+        self.assertEqual(count_opt['pipeline_override'], {})
+        self.assertEqual(len(count_opt['inputs']), 1)
+        count_input = count_opt['inputs'][0]
+        self.assertEqual(count_input['name'], 'produce_times')
+        self.assertEqual(count_input['default'], '1')
+        self.assertEqual(count_input['pipeline_type'], 'string')
+        self.assertEqual(count_input['verify'], r'^(?:[1-9]\d{0,2}|∞)$')
+        self.assertNotIn('HIF.手动输入培育次数', options)
+        self.assertNotIn('HIF.手动输入培育次数', task_options)
 
         # 职业强绑定选项、重复策略面板占位项及已合并至全局「启用保存截图 (用于调试)」的 HIF Debug 均不再暴露于任务栏
         for migrated in (
@@ -143,8 +156,10 @@ class PublicDefaultsTests(unittest.TestCase):
             'ProduceHIF__ProduceHIFDebug',
             'ProduceHIF__ProduceHIFRecallSwapModeFlag',
             'ProduceHIF__ProduceHIFFinalDefeatPolicyFlag',
+            'ProduceHIF__ProduceRoundProgress',
         ):
             self.assertIn(kept, hif_pipe)
+        self.assertNotIn('max_hit', hif_pipe['ProduceHIF__ProduceLoop'])
         debug_node = hif_pipe['ProduceHIF__ProduceHIFDebug']
         self.assertIs(debug_node['enabled'], False)
         self.assertEqual(debug_node['recognition']['type'], 'DirectHit')
@@ -171,6 +186,13 @@ class PublicDefaultsTests(unittest.TestCase):
         self.assertNotIn('開啟 Debug 可儲存', zh_hant['HIF本战说明'])
         self.assertNotIn('所持上限页按优先级保留', zh_cn)
         self.assertNotIn('所持上限页按优先级保留说明', zh_cn)
+        for removed_lang_key in ('手动输入次数', '手动输入培育次数', '手动输入培育次数输入框说明'):
+            self.assertNotIn(removed_lang_key, zh_cn)
+            self.assertNotIn(removed_lang_key, zh_hant)
+        for text in (zh_cn['培育次数说明'], zh_hant['培育次数说明']):
+            self.assertIn('1～999', text)
+            self.assertIn('∞', text)
+            self.assertIn('-1', text)
 
     def test_public_instance_contains_only_hif_and_no_connection(self):
         root = ROOT / 'extensions/hif/first-run'
@@ -189,6 +211,9 @@ class PublicDefaultsTests(unittest.TestCase):
         self.assertEqual(task_def['doc'], '$HIF本战说明')
         instance_options = [opt['name'] for opt in instance['TaskItems'][0]['option']]
         self.assertEqual(instance_options, task_def['option'])
+        count_instance_opt = next(opt for opt in instance['TaskItems'][0]['option'] if opt['name'] == 'HIF.培育次数')
+        self.assertEqual(count_instance_opt, {'name': 'HIF.培育次数', 'data': {'produce_times': '1'}})
+        self.assertNotIn('index', count_instance_opt)
         self.assertNotIn('HIF.HIF Debug', instance_options)
         self.assertEqual(len(instance_options), 12)
         self.assertEqual(instance['TaskItems'][0]['pipeline_override'], task_def['pipeline_override'])

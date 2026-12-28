@@ -22,9 +22,9 @@ var app = AppBuilder.Configure<Application>().UsePlatformDetect().SetupWithoutSt
 Application.Current!.Styles.Add(new FluentTheme());
 Application.Current.Styles.Add(new SukiUI.SukiTheme());
 var services = new ServiceCollection();
-if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view") || modes.Contains("task-description"))
+if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view") || modes.Contains("task-description") || modes.Contains("produce-count"))
     services.AddSingleton<MFAAvalonia.ViewModels.Windows.RootViewModel>();
-if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("task-description"))
+if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("task-description") || modes.Contains("produce-count"))
     services.AddSingleton<MFAAvalonia.ViewModels.Other.InstanceTabBarViewModel>();
 services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
 services.AddSingleton<SukiUI.Dialogs.ISukiDialogManager, SukiUI.Dialogs.SukiDialogManager>();
@@ -77,7 +77,7 @@ void CheckHifTask()
         "HIF.老师活动", "HIF.第1次授业属性", "HIF.第2次授业属性",
         "HIF.HIF优先获取卡配置", "HIF.HIF授业优先换出卡配置", "HIF.HIF饮料配置", "HIF.HIF自定义卡配置",
         "HIF.HIF中场休息回血", "HIF.HIF技能卡定制", "HIF.所持上限页按优先级保留",
-        "HIF.HIF Debug"
+        "HIF.HIF Debug", "HIF.手动输入培育次数"
     };
     foreach (var removed in removedOptions)
     {
@@ -112,6 +112,7 @@ foreach (var mode in modes)
         case "keep-alive-page": KeepAlivePageQa.Run(); break;
         case "task-description": TaskDescriptionQa.Run(root); break;
         case "task-list-layout": TaskListLayoutQa.Run(root); break;
+        case "produce-count": ReadInterface(); ProduceCountQa.Run(root); break;
         case "instance-layout": ReadInterface(); InstanceLayoutQa.Run(root); break;
         case "full-update-policy": EnsureNative(); FullUpdateQa.Run(); break;
         case "repair": EnsureNative(); RepairQa.Run(root); break;

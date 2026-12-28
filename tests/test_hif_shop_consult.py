@@ -303,7 +303,7 @@ class ShopConsultEnhancementsTest(unittest.TestCase):
 
                 ctx = NS(tasker=NS(stopping=False), run_recognition=run_rec)
                 self.assertTrue(action._shop_slot_redeemed(ctx, image, action.CUSTOM_END_DRINK_SLOTS[0]))
-                self.assertEqual(captured[-1]["roi"], [372, 777, 130, 55])
+                self.assertEqual(captured[-1]["roi"], [380, 742, 114, 62])
 
     def test_shelf_ready_supports_upper_strip_interval_lower_strip_and_balance_stability(self):
         action = PRODUCE.ProduceHIF__ProduceHIFConsultAuto()

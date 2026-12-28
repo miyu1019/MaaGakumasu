@@ -286,95 +286,19 @@
     },
     "HIF.培育次数": {
       "label": "$培育次数",
-      "type": "select",
-      "default_case": "1",
-      "description": "$培育次数说明",
-      "cases": [
-        {
-          "name": "1",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 1
-            }
-          },
-          "label": "1"
-        },
-        {
-          "name": "2",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 2
-            }
-          },
-          "label": "2"
-        },
-        {
-          "name": "3",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 3
-            }
-          },
-          "label": "3"
-        },
-        {
-          "name": "4",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 4
-            }
-          },
-          "label": "4"
-        },
-        {
-          "name": "5",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 5
-            }
-          },
-          "label": "5"
-        },
-        {
-          "name": "6",
-          "pipeline_override": {
-            "ProduceHIF__ProduceLoop": {
-              "max_hit": 6
-            }
-          },
-          "label": "6"
-        },
-        {
-          "name": "∞",
-          "label": "∞"
-        },
-        {
-          "name": "手动输入次数",
-          "label": "$手动输入次数",
-          "option": [
-            "HIF.手动输入培育次数"
-          ]
-        }
-      ]
-    },
-    "HIF.手动输入培育次数": {
       "type": "input",
+      "description": "$培育次数说明",
       "inputs": [
         {
           "name": "produce_times",
-          "label": "$手动输入培育次数",
+          "label": "$培育次数",
           "default": "1",
-          "pipeline_type": "int",
-          "verify": "^[1-9]\\d*$",
-          "pattern_msg": "$手动输入培育次数输入框说明"
+          "pipeline_type": "string",
+          "verify": "^(?:[1-9]\\d{0,2}|∞)$",
+          "pattern_msg": "$培育次数说明"
         }
       ],
-      "pipeline_override": {
-        "ProduceHIF__ProduceLoop": {
-          "max_hit": "{produce_times}"
-        }
-      },
-      "label": "$手动输入培育次数"
+      "pipeline_override": {}
     },
     "HIF.选拔回忆": {
       "type": "select",

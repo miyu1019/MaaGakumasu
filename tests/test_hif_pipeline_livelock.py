@@ -122,7 +122,15 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         self.assertIn("分数", rechallenge_desc)
         self.assertIn("重开分数线", rechallenge_desc)
 
-        self.assertEqual(options["HIF.手动输入培育次数"]["label"], "$手动输入培育次数")
+        self.assertNotIn("HIF.手动输入培育次数", options)
+        count_opt = options["HIF.培育次数"]
+        self.assertEqual(count_opt["type"], "input")
+        self.assertEqual(count_opt["label"], "$培育次数")
+        self.assertEqual(count_opt["description"], "$培育次数说明")
+        self.assertEqual(count_opt["pipeline_override"], {})
+        self.assertEqual(len(count_opt["inputs"]), 1)
+        self.assertEqual(count_opt["inputs"][0]["name"], "produce_times")
+        self.assertEqual(count_opt["inputs"][0]["pipeline_type"], "string")
 
     def test_dead_nodes_and_legacy_orphan_assets_removed(self):
         shopping = _read_content_json("resource/base/pipeline/Shopping.json")

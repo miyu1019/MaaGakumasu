@@ -327,6 +327,8 @@ public sealed class InstanceConfiguration
             if (!string.Equals(task.Entry, HifTaskEntry, StringComparison.Ordinal))
                 continue;
             hasProduceHifTask = true;
+            if (MigrateLegacyHifProduceCount(task))
+                changed = true;
             if (!string.Equals(task.Name, LegacyHifTaskName, StringComparison.Ordinal))
                 continue;
 
@@ -391,6 +393,31 @@ public sealed class InstanceConfiguration
     private static bool IsLegacyHifHistoryKey(string key) =>
         string.Equals(key, LegacyHifHistoryKey, StringComparison.Ordinal)
         || string.Equals(key, LegacyHifOldHistoryKey, StringComparison.Ordinal);
+
+    internal static bool MigrateLegacyHifProduceCount(MaaInterface.MaaInterfaceTask task)
+    {
+        if (!string.Equals(task.Entry, HifTaskEntry, StringComparison.Ordinal))
+            return false;
+
+        return HifProduceCountLogic.MigrateLegacyCountOptions(
+            task.Option,
+            getName: option => option.Name,
+            getIndex: option => option.Index,
+            getHasInvalidIndex: option => option.HasInvalidIndex,
+            getSelectedCase: option => option.SelectedCase,
+            getData: option => option.Data,
+            setData: (option, data) => option.Data = data,
+            clearLegacySelection: option =>
+            {
+                option.Index = null;
+                option.SelectedCase = null;
+                option.SelectionError = null;
+            },
+            getSubOptions: option => option.SubOptions,
+            setSubOptions: (option, subs) => option.SubOptions = subs == null
+                ? null
+                : subs as List<MaaInterface.MaaInterfaceSelectOption> ?? new List<MaaInterface.MaaInterfaceSelectOption>(subs));
+    }
 
     /// <summary>Commit the complete queue state, retaining every unrelated configuration key.</summary>
     public bool TryCommitTaskState(TaskQueueState state, out string? error)

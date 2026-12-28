@@ -574,8 +574,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         shape = getattr(image, "shape", ())
         if len(shape) != 3 or shape[0] < 1000 or shape[1] < 700:
             return False
-        # 720×1280 实机截图：白勾下的「交換済み/購入済/SOLD OUT/売り切れ」，不包含下方价格。
-        roi = [pos[0] - 65, pos[1] + 20, 130, 55]
+        # 格框 [x+6, y+48, 114, 62]（相对中心 [-57, -15]），覆盖交換済且避开下方价格
+        roi = [pos[0] - 57, pos[1] - 15, 114, 62]
         return bool(self._read_ocr(context, image, roi, self.REDEEMED_EXPECTED))
 
     def _select_priority_shop_drink(
