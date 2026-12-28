@@ -189,12 +189,22 @@ public partial class TaskQueueView : UserControl
     {
         if (sender is ListBox { SelectedItem: DragItemViewModel itemViewModel })
         {
+            // 仅在切换到新选中项时静默清旧项，避免 ItemsSource 整表替换清空 SelectedItem 时误清复用的资源/控制器设置项
+            foreach (var removed in e.RemovedItems.OfType<DragItemViewModel>())
+            {
+                if (!ReferenceEquals(removed, itemViewModel))
+                    removed.RestoreEnableSetting(false);
+            }
+
             if (!itemViewModel.IsTaskSupported)
             {
                 itemViewModel.EnableSetting = false;
                 RequestSelectionRefresh();
                 return;
             }
+
+            if (itemViewModel.EnableSetting && IsOptionPanelRendered(itemViewModel))
+                return;
 
             itemViewModel.EnableSetting = true;
         }
@@ -665,9 +675,7 @@ public partial class TaskQueueView : UserControl
             return;
         }
         // 资源设置项使用特殊的缓存键
-        var cacheKey = dragItem.IsResourceOptionItem
-            ? $"ResourceOption_{dragItem.ResourceItem?.Name}_{dragItem.ResourceItem?.GetHashCode()}"
-            : $"{dragItem.Name}_{dragItem.InterfaceItem?.Entry}_{dragItem.InterfaceItem?.GetHashCode()}";
+        var cacheKey = GetOptionCacheKey(dragItem);
 
         if (!value)
         {
@@ -2376,9 +2384,7 @@ public partial class TaskQueueView : UserControl
 
         IntroductionsCache.Clear();
 
-        var cacheKey = dragItem.IsResourceOptionItem
-            ? $"ResourceOption_{dragItem.ResourceItem?.Name}_{dragItem.ResourceItem?.GetHashCode()}"
-            : $"{dragItem.Name}_{dragItem.InterfaceItem?.Entry}_{dragItem.InterfaceItem?.GetHashCode()}";
+        var cacheKey = GetOptionCacheKey(dragItem);
 
         var introduction = dragItem.IsResourceOptionItem
             ? ConvertCustomMarkup(dragItem.ResourceItem?.Description ?? string.Empty)
@@ -2411,7 +2417,7 @@ public partial class TaskQueueView : UserControl
                 _subscribedTaskItems.CollectionChanged += OnTaskItemsCollectionChanged;
             ClearOptionPanelCaches();
             RequestSelectionRefresh();
-            Dispatcher.UIThread.Post(ReopenActiveTaskPanel, DispatcherPriority.Background);
+            RequestActiveTaskPanelReopen();
         }
         if (e.PropertyName == nameof(TaskQueueViewModel.EnableLiveView))
         {
@@ -2427,7 +2433,7 @@ public partial class TaskQueueView : UserControl
             // 控制器类型变化时，清空选项面板缓存，确保重新生成时应用新的过滤条件
             ClearOptionPanelCaches();
             RequestSelectionRefresh();
-            Dispatcher.UIThread.Post(ReopenActiveTaskPanel, DispatcherPriority.Background);
+            RequestActiveTaskPanelReopen();
         }
 
         if (e.PropertyName == nameof(TaskQueueViewModel.CurrentResource))
@@ -2435,9 +2441,30 @@ public partial class TaskQueueView : UserControl
             // 资源变化时，清空选项面板缓存，确保重新生成时应用新的过滤条件
             ClearOptionPanelCaches();
             RequestSelectionRefresh();
-            Dispatcher.UIThread.Post(ReopenActiveTaskPanel, DispatcherPriority.Background);
+            RequestActiveTaskPanelReopen();
         }
     }
+
+    private bool _reopenPanelPending;
+
+    private void RequestActiveTaskPanelReopen()
+    {
+        if (_reopenPanelPending) return;
+        _reopenPanelPending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _reopenPanelPending = false;
+            ReopenActiveTaskPanel(skipIfRendered: true);
+        }, DispatcherPriority.Background);
+    }
+
+    private static string GetOptionCacheKey(DragItemViewModel dragItem) =>
+        dragItem.IsResourceOptionItem
+            ? $"ResourceOption_{dragItem.ResourceItem?.Name}_{dragItem.ResourceItem?.GetHashCode()}"
+            : $"{dragItem.Name}_{dragItem.InterfaceItem?.Entry}_{dragItem.InterfaceItem?.GetHashCode()}";
+
+    private bool IsOptionPanelRendered(DragItemViewModel item) =>
+        CommonPanelCache.TryGetValue(GetOptionCacheKey(item), out var panel) && panel.IsVisible;
 
     /// <summary>
     /// 清空选项面板缓存，强制下次显示时重新生成（用于控制器/资源切换后刷新 option 列表和 introduction）
@@ -2452,7 +2479,7 @@ public partial class TaskQueueView : UserControl
         Introduction.Markdown = "";
     }
 
-    private void ReopenActiveTaskPanel()
+    private void ReopenActiveTaskPanel(bool skipIfRendered = false)
     {
         if (!IsLoaded || !_pageActive)
         {
@@ -2480,6 +2507,11 @@ public partial class TaskQueueView : UserControl
         if (!currentItem.EnableSetting)
         {
             currentItem.EnableSetting = true;
+            return;
+        }
+
+        if (skipIfRendered && TaskListBox?.SelectedItem != null && IsOptionPanelRendered(currentItem))
+        {
             return;
         }
 

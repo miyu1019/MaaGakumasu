@@ -187,6 +187,9 @@ public partial class DragItemViewModel : ObservableObject
         }
     }
 
+    // 供后台重载队列或列表切换静默同步字段，不触发 UI 面板回调
+    internal void RestoreEnableSetting(bool value) => _enableSetting = value;
+
     private MaaInterface.MaaInterfaceTask? _interfaceItem;
 
     public MaaInterface.MaaInterfaceTask? InterfaceItem

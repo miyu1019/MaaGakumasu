@@ -106,7 +106,8 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 InitializeResources();
                 firstTask = false;
             }
-            var previousRows = (oldDrags ?? taskQueueViewModel.TaskItemViewModels)
+            var previousItems = (oldDrags ?? taskQueueViewModel.TaskItemViewModels)?.ToList() ?? [];
+            var previousRows = previousItems
                 .Where(item => !item.IsResourceOptionItem)
                 .GroupBy(item => (item.InterfaceItem?.Name,
                     item.InterfaceItem?.Entry != null && AddTaskDialogViewModel.SpecialActionNames.Contains(item.InterfaceItem.Entry)))
@@ -116,7 +117,11 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 var item = new DragItemViewModel(task) { OwnerViewModel = taskQueueViewModel };
                 var isSpecial = task.Entry != null && AddTaskDialogViewModel.SpecialActionNames.Contains(task.Entry);
                 if (previousRows.TryGetValue((task.Name, isSpecial), out var previous) && previous.Count > 0)
-                    item.CopyRuntimeStateFrom(previous.Dequeue());
+                {
+                    var previousItem = previous.Dequeue();
+                    item.CopyRuntimeStateFrom(previousItem);
+                    item.RestoreEnableSetting(previousItem.EnableSetting);
+                }
                 item.IsDefinitionAvailable = isSpecial || !result.MissingNames.Contains(task.Name ?? string.Empty);
                 item.UnavailableReasonKey = item.IsDefinitionAvailable ? null : result.CircuitBroken
                     ? LangKeys.TaskCleanupPaused
@@ -124,7 +129,7 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 if (isSpecial) task.Description = AddTaskDialogViewModel.GetSpecialTaskDescription(task.Entry!);
                 return item;
             }).ToList();
-            UpdateViewModels(drags, prepared?.Templates ?? tasks.Select(t => t.Clone()).ToList());
+            UpdateViewModels(drags, prepared?.Templates ?? tasks.Select(t => t.Clone()).ToList(), previousItems);
             if (result.CircuitBroken)
                 ToastHelper.Warn(LangKeys.TaskConfigurationTitle.ToLocalization(), LangKeys.TaskCleanupPaused.ToLocalization());
             foreach (var group in result.RemovedNames.GroupBy(name => name))
@@ -470,7 +475,8 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         return OptionValues.Normalize(@interface.Option, option);
     }
 
-    private void UpdateViewModels(IList<DragItemViewModel> drags, List<MaaInterface.MaaInterfaceTask> tasks)
+    private void UpdateViewModels(IList<DragItemViewModel> drags, List<MaaInterface.MaaInterfaceTask> tasks,
+        IList<DragItemViewModel>? previousItems = null)
     {
         // 克隆任务对象，避免多实例共享同一个 MaaInterfaceTask 对象
         var newItems = tasks.Select(t => new DragItemViewModel(t) { OwnerViewModel = taskQueueViewModel }).ToList();
@@ -483,15 +489,16 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         // 检查当前资源是否有全局选项配置
         var currentResourceName = taskQueueViewModel.CurrentResource;
         var currentResource = taskQueueViewModel.CurrentResources
-            .FirstOrDefault(r => r.Name == currentResourceName);
+            ?.FirstOrDefault(r => r.Name == currentResourceName);
 
         // 创建最终的任务列表（setting 与 global_option 已迁移至设置页，任务列表仅保留 resource.option、controller.option 与普通任务）
         var finalItems = new List<DragItemViewModel>();
+        var existingOptionItems = previousItems ?? drags;
 
         // 如果当前资源有 option 配置，置顶添加资源设置项
         if (currentResource?.Option is {Count: > 0})
         {
-            var resourceOptionItem = CreateResourceOptionItem(currentResource, drags);
+            var resourceOptionItem = CreateResourceOptionItem(currentResource, existingOptionItems);
             if (resourceOptionItem != null)
             {
                 finalItems.Add(resourceOptionItem);
@@ -502,7 +509,7 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         var currentControllerObj = GetCurrentControllerObject();
         if (currentControllerObj?.Option is { Count: > 0 } && currentControllerObj.SelectOptions is { Count: > 0 })
         {
-            var controllerOptionItem = CreateControllerOptionItem(currentControllerObj, drags);
+            var controllerOptionItem = CreateControllerOptionItem(currentControllerObj, existingOptionItems);
             if (controllerOptionItem != null)
                 finalItems.Add(controllerOptionItem);
         }
