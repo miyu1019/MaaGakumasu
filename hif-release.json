@@ -4,7 +4,7 @@
   "upstream_commit": "3fde881ee8a87335067a76cd0ffe563ac74aa30c",
   "frontend_commit": "edfb87ac7a049a50b7921658cc206265c8b9e4e5",
   "frontend_version": "2.16.4",
-  "framework_version": "5.14.2",
+  "framework_version": "5.16.1",
   "python_version": "3.12.9",
   "downloads": {
     "frontend": {
@@ -12,8 +12,8 @@
       "sha256": "d486155fd4d949394198fe3ec996d6c3a9a0d23dfad092aefbd6ff5615d867a0"
     },
     "framework": {
-      "url": "https://github.com/MaaXYZ/MaaFramework/releases/download/v5.14.2/MAA-win-x86_64-v5.14.2.zip",
-      "sha256": "e279163bcdcab7c87ebe5a9dd157c47e169c78742dbdcc30d095de55ab0eaa9c"
+      "url": "https://github.com/MaaXYZ/MaaFramework/releases/download/v5.16.1/MAA-win-x86_64-v5.16.1.zip",
+      "sha256": "19588e6fda8d977496eb143cce157ce0c21890bee62aef8fdf1696930fe1286e"
     },
     "python": {
       "url": "https://www.python.org/ftp/python/3.12.9/python-3.12.9-embed-amd64.zip",

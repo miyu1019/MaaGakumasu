@@ -35,6 +35,11 @@ class Events(ContextEventSink):
     def on_raw_notification(self, _context, message, details):
         if message == 'Node.PipelineNode.Succeeded':
             self.nodes[details['node_details']['name']] += 1
+        elif message == 'Node.Action.Succeeded':
+            # MaaFramework >= 5.15 (#1565) exits PipelineTask::run_next after StopTask without emitting PipelineNode.Succeeded.
+            action = details.get('action_details') or {}
+            if action.get('action') == 'StopTask':
+                self.nodes[action['name']] += 1
 
 
 def main():

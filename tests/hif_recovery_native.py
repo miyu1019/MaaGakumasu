@@ -45,8 +45,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--library', type=Path, required=True)
     args = parser.parse_args()
+    expected_version = json.loads((ROOT / 'hif-release.json').read_text(encoding='utf-8-sig'))['framework_version']
     Library.open(args.library)
-    assert Library.version() == 'v5.14.2', Library.version()
+    assert Library.version() == f'v{expected_version}', Library.version()
     # Register production callbacks on the resource, not an external Agent server.
     with patch.object(AgentServer, 'custom_action', side_effect=lambda _name: lambda cls: cls), \
             patch.object(AgentServer, 'custom_recognition', side_effect=lambda _name: lambda cls: cls):
@@ -141,7 +142,8 @@ def main():
         assert events.nodes['FixtureReady'] == 0
         assert not state.entry_recovered and state.deadline is not None
         assert tasker.post_task('FixtureReady', {**parameters, 'FixtureReady': {'recognition': 'DirectHit'}}).wait().succeeded
-    print('MaaFramework 5.14.2 recovery PASS: real on_error, new task reset, repeated timeout, pending transaction, expiry, next task')
+    print(f'MaaFramework {expected_version} recovery PASS: real on_error, new task reset, '
+          'repeated timeout, pending transaction, expiry, next task')
 
 
 if __name__ == '__main__':

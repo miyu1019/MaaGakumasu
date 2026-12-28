@@ -77,8 +77,10 @@ class Evidence(ContextEventSink):
         self.last = None
 
     def on_raw_notification(self, _context, message, details):
-        if message == 'Node.PipelineNode.Succeeded':
-            name = details.get('name')
+        action = details.get('action_details') or {}
+        if message == 'Node.PipelineNode.Succeeded' or (
+                message == 'Node.Action.Succeeded' and action.get('action') == 'StopTask'):
+            name = details.get('name') or action.get('name')
             self.file.write(json.dumps({'time': time.time(), 'name': name, 'details': details}, ensure_ascii=False) + '\n')
             self.file.flush()
             if name != self.last:
