@@ -13,8 +13,7 @@ from contextvars import ContextVar
 
 import numpy as np
 
-# opencv 为可选依赖。未安装时不让 agent 启动整体崩溃；
-# 饮料识别降级，授业定制标记未确认时按非定制卡处理。
+# cv2 可选，缺失时相关视觉辅助降级。
 try:
     import cv2
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
@@ -54,7 +53,7 @@ _CURRENT_TASK_ID: ContextVar[Optional[int]] = ContextVar("hif_current_task_id", 
 
 
 def hif_resource_root() -> Path:
-    """解析 HIF 运行时资源目录：运行包优先 resource/base，源码仓用 assets/resource/base（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    """解析 HIF 运行时资源目录：运行包优先 resource/base，源码仓用 assets/resource/base。"""
     root = Path(BASE_DIR)
     ext = Path(EXT_DIR)
     runtime = root / "resource" / "base"
@@ -71,7 +70,7 @@ def hif_resource_root() -> Path:
 
 
 def hif_tasks_root() -> Path:
-    """解析任务目录：运行包优先 tasks，源码仓用 assets/tasks（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    """解析任务目录：运行包优先 tasks，源码仓用 assets/tasks。"""
     root = Path(BASE_DIR)
     ext = Path(EXT_DIR)
     runtime = root / "tasks"
@@ -88,7 +87,7 @@ def hif_tasks_root() -> Path:
 
 
 def hif_lang_root() -> Path:
-    """解析语言目录：运行包优先 lang，源码仓用 assets/lang（兼容未合并旧布局及 BASE_DIR 桩）。"""
+    """解析语言目录：运行包优先 lang，源码仓用 assets/lang。"""
     root = Path(BASE_DIR)
     ext = Path(EXT_DIR)
     runtime = root / "lang"
@@ -743,11 +742,7 @@ def _hif_failure(context, node, stage, reason) -> bool:
 
 
 def _hif_timeout(context, node, stage, reason, still_there=None, timeout=HIF_GRACE_SECONDS) -> bool:
-    """等待超时的统一处理：只读观察到已知 HIF 场景则交回入口继续（True），否则安全停止（False）。
-
-    有待确认的提交时，必须提供 still_there(image)：原页面仍在说明无法判断提交是否生效，继续等待；
-    原页面离开且出现其他已知场景，视为提交已生效并清除待确认标记。无法判断原页面时不交回入口，避免重放提交。
-    """
+    """超时只读宽限观察：确认其他已知 HIF 场景交回入口（True），有 pending 时须提供 still_there 防重放。"""
     if _hif_stopping(context):
         return False
     if _hif_recovery.pending and still_there is None:
@@ -953,11 +948,7 @@ def _hif_empty_card_cell(image, pos, std: float = 8, half: int = 40) -> bool:
 
 
 def _hif_list_scroll_shift(before, after, direction: int, view, band: int = 120, overlap_score: float = 0.85):
-    """按滑动前后列表区图像测内容实际位移（上移为正）；匹配不唯一时返回 None，不按滑动距离猜。
-
-    卡底费用、M 标和边框各卡相似，模板带可能对上相邻一行；实际位移超出模板可测范围时，
-    错一行的位置反而成为唯一峰值。故每个候选位移都要求整个重叠区对齐，重叠区不足一个模板带时不确认。
-    """
+    """测算滑动前后列表内容实际位移（上移为正）；须整段重叠区对齐且峰值唯一，否则返回 None。"""
     if cv2 is None or not hasattr(cv2, "GaussianBlur") or before is None or after is None:
         return None
     before_norm = normalized_image(before)

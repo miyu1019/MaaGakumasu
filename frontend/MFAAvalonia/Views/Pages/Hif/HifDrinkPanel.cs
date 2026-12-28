@@ -16,11 +16,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>
-/// 「饮料」页签（Schema v2）：
-/// 编辑 config/hif/strategy_v2.json 中的 drinks 分区（preferred_drink_ids、keep_drink_ids、shop_buy_drink_ids、
-/// disabled_drink_ids、first_battle_policy、default_timing 及支持 HUD 条件的 battle_rules，全整数 drink_id 主键）。
-/// </summary>
 public sealed class HifDrinkPanel : HifStrategyPanel
 {
     private static readonly Dictionary<int, Bitmap?> DrinkIconCache = new();
@@ -42,7 +37,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
     private string _profession;
     private bool _loaded;
 
-    /// <summary>出牌编排对该职业各饮料（整数 drink_id）的引用次数；由页面提供。</summary>
     public Func<string, IReadOnlyDictionary<int, int>>? SequenceDrinkUses { get; set; }
 
     public HifDrinkPanel(string? initialProfession = null, HifStrategyV2Store? sharedStore = null)
@@ -56,8 +50,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             _store = sharedStore ?? HifStrategyV2Store.Load();
             _loaded = true;
             RenderRows();
-            _status.Text = $"{_profession}：饮料策略已加载（目录 {_store.Catalog.DrinksById.Count} 瓶）";
-            LoggerHelper.UserAction("打开 HIF 饮料面板", $"任务职业={_taskProfession}, 显示职业={_profession}", operation: "HifDrinkEditor");
+            _status.Text = $"{_profession}：饮料配置已加载";
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
@@ -179,15 +172,15 @@ public sealed class HifDrinkPanel : HifStrategyPanel
     public override void OnStoreSaved(string? message = null)
     {
         base.OnStoreSaved(message);
-        _status.Text = message ?? $"{_profession}：饮料配置已保存至 strategy_v2.json，下次培育生效。";
+        _status.Text = message ?? $"{_profession}：饮料配置已保存，下次培育生效。";
     }
 
     public override string HelpText =>
-        "Schema v2 饮料分区\n所有饮料名单与本战用饮规则均以整数 drink_id 保存在 config/hif/strategy_v2.json 的 drinks 分区。\n\n" +
-        "一战总上限与默认时机\n限制本战一所有饮料合计使用瓶数（0～4 或不限）；默认时机作用于未配置饮料及未单独设规则的饮料。\n\n" +
-        "保留（keep_drink_ids）与购买（shop_buy_drink_ids）\n「保留」表示饮料满槽替换时优先保留；「购买」表示开启相谈/定制后买饮时参与优先购买。\n\n" +
-        "HUD 条件触发（hud_condition）\n选择「HUD 条件触发」后可直接在卡片下方内联配置 HUD 条件（支持体力、剩余回合、绝对倍率、属性色环与左侧 Buff 正向检出），条件全部满足时自动使用该饮料。\n\n" +
-        "禁用（disabled_drink_ids）\n在「其他饮料」中可一键标记完全不自动使用的饮料；打开「单独设置」会自动移出禁用列表并加入优先领取清单。";
+        "领取顺位\n单独设置的饮料按从上到下顺序优先领取，可独立配置本战用饮规则。\n\n" +
+        "一战上限与默认时机\n限制本战一合计使用瓶数；默认时机作用于未配置或设为「跟随默认」的饮料。\n\n" +
+        "保留与购买\n「保留」在饮料栏满时优先留下；「购买」在相谈或定制后优先买入。\n\n" +
+        "HUD 条件触发\n选为「HUD 条件触发」后可内联配置条件，全部满足时自动饮用。\n\n" +
+        "禁用与单独设置\n「禁用」会跳过自动饮用；打开「单独设置」会自动取消禁用并加入领取顺位。";
 
     private static Bitmap? DrinkBitmap(int id)
     {
@@ -216,7 +209,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         if (_loaded) RenderRows();
     }
 
-    /// <summary>出牌编排用：指定 drink_id 在该职业按当前设置不会被喝时给出提示；会正常喝时返回 null。</summary>
     public string? SequenceHint(string profession, int drinkId)
     {
         if (!_loaded || _store == null || !Catalog.HasDrink(drinkId)) return null;
@@ -243,7 +235,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         var defaultRule = DefaultTiming(profession);
         var defaultMode = (string?)defaultRule["mode"] ?? "remaining_turn";
 
-        // 1. 本战通用设置
         var common = new StackPanel { Spacing = 6, Margin = new Thickness(10, 8) };
         common.Children.Add(new TextBlock { Text = "本战通用设置", FontWeight = FontWeight.SemiBold });
         var commonRules = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -288,12 +279,11 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         defaultTurns.ValueChanged += (_, _) => UpdateDefault();
         defaultRow.Children.Add(defaultSelector);
         defaultRow.Children.Add(defaultTurns);
-        ToolTip.SetTip(defaultRow, "用于未配置饮料及单项「跟随默认」；单项规则优先。");
+        ToolTip.SetTip(defaultRow, "作用于未配置或「跟随默认」的饮料；单项规则优先。");
         commonRules.Children.Add(defaultRow);
         common.Children.Add(commonRules);
         _rows.Children.Add(new Border { Name = "general", Child = common, BorderBrush = HifTheme.LineBrush, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8) });
 
-        // 2. 未配置饮料规则
         var fallback = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 8) };
         fallback.Children.Add(new TextBlock { Text = "未配置饮料", FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 4) });
         var (unconfiguredUse, unconfiguredEnabled) = LabeledSwitch("一战使用", (bool?)policy["enabled"] ?? true);
@@ -313,14 +303,13 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         fallback.Children.Add(unconfLimitRow);
         _rows.Children.Add(new Border { Name = "unconfigured", Child = fallback, BorderBrush = HifTheme.LineBrush, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8) });
 
-        // 3. 单独设置的饮料（preferred_drink_ids）
         var preferredIds = ReadIntIds(PreferredIds(profession));
-        _rows.Children.Add(SectionHeader($"单独设置的饮料 · 领取优先级（{preferredIds.Count}）",
-            "从上到下依次领取；可独立设置保留、商店购买、一/二战使用开关及 HUD 条件触发规则。"));
+        _rows.Children.Add(SectionHeader($"单独设置的饮料 · 领取顺位（{preferredIds.Count}）",
+            "从上到下优先领取；可设保留、购买、一/二战开关与触发时机。"));
         if (preferredIds.Count == 0)
             _rows.Children.Add(new TextBlock
             {
-                Text = "还没有单独设置的饮料。在下方打开某种饮料的「单独设置」即可加入。",
+                Text = "暂无单独设置的饮料，可在下方开启「单独设置」。",
                 Opacity = HifTheme.SecondaryOpacity,
                 Margin = new Thickness(4, 0, 0, 4)
             });
@@ -332,7 +321,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             _rows.Children.Add(BuildConfiguredDrinkCard(profession, meta, index, preferredIds.Count));
         }
 
-        // 4. 其他饮料
         RenderOtherDrinks(preferredIds);
     }
 
@@ -345,13 +333,12 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
         var cardBody = new StackPanel { Spacing = 8, Margin = new Thickness(10, 8) };
 
-        // 行 1：头像、名称、保留/购买/上下移/单独设置
         var topRow = new Grid { ColumnDefinitions = new ColumnDefinitions("52,*,Auto"), ColumnSpacing = 8 };
         if (DrinkImage(id, 44) is { } icon) topRow.Children.Add(icon);
 
         var title = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         title.Children.Add(new TextBlock { Text = $"#{index + 1}  {meta.Name}", FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
-        title.Children.Add(new TextBlock { Text = $"{meta.Rarity} · {PlanName(meta.Plan)} · drink_id={id}", FontSize = 12, Opacity = HifTheme.SecondaryOpacity });
+        title.Children.Add(new TextBlock { Text = $"{meta.Rarity} · {PlanName(meta.Plan)}", FontSize = 12, Opacity = HifTheme.SecondaryOpacity });
         var reserve = new TextBlock { FontSize = 12, Opacity = HifTheme.SecondaryOpacity };
         title.Children.Add(reserve);
         if (SequenceUses(profession, id) is { } seqText) title.Children.Add(seqText);
@@ -361,7 +348,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         var topControls = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var (keepRow, keepSwitch) = LabeledSwitch("保留", ContainsIntId(keepArr, id));
         keepRow.Margin = new Thickness(0, 0, 10, 2);
-        ToolTip.SetTip(keepRow, "饮料栏满时按优先级保留（keep_drink_ids）");
+        ToolTip.SetTip(keepRow, "饮料栏满时优先保留");
         keepSwitch.IsCheckedChanged += (_, _) =>
         {
             SetIntId(keepArr, id, keepSwitch.IsChecked == true);
@@ -371,7 +358,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
         var (buyRow, buySwitch) = LabeledSwitch("购买", ContainsIntId(buyArr, id));
         buyRow.Margin = new Thickness(0, 0, 10, 2);
-        ToolTip.SetTip(buyRow, "相谈或定制结束后优先购买此饮料（shop_buy_drink_ids）");
+        ToolTip.SetTip(buyRow, "相谈或定制后优先购买");
         buySwitch.IsCheckedChanged += (_, _) =>
         {
             SetIntId(buyArr, id, buySwitch.IsChecked == true);
@@ -389,7 +376,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
         var (ownRow, ownSwitch) = LabeledSwitch("单独设置", true);
         ownRow.Margin = new Thickness(0, 0, 0, 2);
-        ToolTip.SetTip(ownRow, "关闭后移回「其他饮料」，并移除单项规则。");
+        ToolTip.SetTip(ownRow, "关闭后移回「其他饮料」并清除单项规则");
         ownSwitch.IsCheckedChanged += (_, _) =>
         {
             if (ownSwitch.IsChecked == true) return;
@@ -408,7 +395,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         topRow.Children.Add(topControls);
         cardBody.Children.Add(topRow);
 
-        // 行 2：一战/二战开关、一战单种上限、触发时机
         var firstOn = rule == null || ((bool?)rule["first_battle_enabled"] ?? true);
         var secondOn = rule == null || ((bool?)rule["second_battle_enabled"] ?? true);
         buySwitch.IsEnabled = firstOn || secondOn;
@@ -472,7 +458,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                 var panel = new StackPanel { Spacing = 6, Margin = new Thickness(58, 2, 0, 0) };
                 panel.Children.Add(new TextBlock
                 {
-                    Text = "本战 HUD 触发条件（全部满足时使用此饮料）",
+                    Text = "HUD 触发条件（全部满足时饮用）",
                     FontSize = 12,
                     FontWeight = FontWeight.Medium,
                     Opacity = HifTheme.SecondaryOpacity
@@ -481,7 +467,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                     conds,
                     () => _profession,
                     MarkChanged,
-                    "请至少添加 1 条 HUD 条件，否则不会触发 HUD 条件用饮。"));
+                    "请至少添加 1 条条件，否则不会触发。"));
                 condHost.Content = panel;
                 condHost.IsVisible = true;
             }
@@ -617,8 +603,8 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             .ThenBy(d => d.Id)
             .ToList();
 
-        _rows.Children.Add(SectionHeader($"其他饮料 · 按未配置饮料规则（{others.Count}）",
-            "未单独设置的饮料按顶部默认规则处理；可勾选「禁用」彻底跳过自动饮用，或开启「单独设置」精细配置。"));
+        _rows.Children.Add(SectionHeader($"其他饮料（{others.Count}）",
+            "按顶部默认规则处理；可「禁用」或开启「单独设置」。"));
 
         var grid = new HifTileGrid { Name = "others", MinTileWidth = 320 };
         foreach (var drink in others)
@@ -642,7 +628,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             var switches = new WrapPanel { Orientation = Orientation.Horizontal };
             var (disRow, disSwitch) = LabeledSwitch("禁用", ContainsIntId(disabledArr, id));
             disRow.Margin = new Thickness(0, 0, 14, 0);
-            ToolTip.SetTip(disRow, "加入 disabled_drink_ids，本战不自动使用该饮料");
+            ToolTip.SetTip(disRow, "本战不自动使用该饮料");
             disSwitch.IsCheckedChanged += (_, _) =>
             {
                 SetIntId(disabledArr, id, disSwitch.IsChecked == true);
@@ -657,7 +643,6 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                 SetIntId(disabledArr, id, false);
                 PreferredIds().Add(id);
                 MarkChanged();
-                LoggerHelper.UserAction("HIF 饮料单独设置", $"职业={_profession}, 饮料={drink.Name}, ID={id}", operation: "HifDrinkEditor");
                 Dispatcher.UIThread.Post(RenderRows);
             };
             switches.Children.Add(ownRow);
@@ -720,7 +705,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             changed?.Invoke();
             MarkChanged();
         };
-        ToolTip.SetTip(selector, "一战使用上限；最多 0 瓶表示一战不喝。二战不受此限额限制。");
+        ToolTip.SetTip(selector, "本战一使用上限（0 瓶 = 一战不喝，不影响二战）。");
         return selector;
     }
 
@@ -750,8 +735,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         {
             _store.Save();
             _save.IsEnabled = false;
-            _status.Text = $"{_profession}：饮料配置已保存至 strategy_v2.json，下次培育生效。";
-            LoggerHelper.UserAction("保存 HIF 饮料配置", $"职业={_profession}", operation: "HifDrinkEditor");
+            _status.Text = $"{_profession}：饮料配置已保存，下次培育生效。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {

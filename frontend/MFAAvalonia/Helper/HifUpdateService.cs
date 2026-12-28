@@ -287,7 +287,6 @@ public static class HifUpdateService
     internal static bool ShouldCheckAutomatically(bool check, bool install, DateTime now, DateTime last)
         => (check || install) && now - last >= TimeSpan.FromHours(6);
 
-    /// <summary>重新安装渠道里不低于当前版本的最新完整包；安装器只替换缺失或内容不同的文件，用于修复程序文件。</summary>
     public static void RequestReinstall()
     {
         if (_cancellation != null || IsCommitting || IsVerifyingStartup) return;
@@ -388,7 +387,6 @@ public static class HifUpdateService
             StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
-        // 版本更新设置里的 GitHub Token 只用于 api.github.com，提高匿名接口的限流额度。
         var gitHubToken = SimpleEncryptionHelper.Decrypt(ConfigurationManager.Current.GetValue(ConfigurationKeys.GitHubToken, string.Empty)).Trim();
         if (gitHubToken.Length > 0) info.Environment["HIF_GITHUB_TOKEN"] = gitHubToken;
         ApplyConfiguredHttpProxy(info);
@@ -434,7 +432,6 @@ public static class HifUpdateService
             var data = JObject.Parse(File.ReadAllText(Path.Combine(directory, "progress.json")));
             var label = data.Value<string>("state") switch
             {
-                // 增量下载只取与已安装文件不同的部分，体积常不足 1 MB，保留一位小数。
                 "downloading" when data.Value<string>("mode") == "incremental" => "正在下载变化的文件 "
                     + Megabytes(data.Value<long>("downloaded")) + " / " + Megabytes(data.Value<long>("total")) + " MB",
                 "downloading" => "正在下载完整包 " + (data.Value<long>("downloaded") / 1048576) + " MB"

@@ -4,18 +4,18 @@ import sys
 try:
     from loguru import logger as _logger
 
+    _VALID_LOG_LEVELS = frozenset({"TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"})
 
-    def setup_logger(log_dir="debug/custom", console_level="INFO"):
-        """设置 loguru logger
+    def _resolve_file_log_level(file_level=None) -> str:
+        raw = file_level if file_level is not None else os.environ.get("HIF_LOG_LEVEL", "INFO")
+        level = str(raw or "").strip().upper()
+        return level if level in _VALID_LOG_LEVELS else "INFO"
 
-        Args:
-            log_dir: 日志文件目录
-            console_level: 控制台输出等级 (DEBUG, INFO, WARNING, ERROR)
-        """
+    def setup_logger(log_dir="debug/custom", console_level="INFO", file_level=None):
+        """配置 loguru 控制台与文件日志（文件默认 INFO，可用 HIF_LOG_LEVEL 切换为 DEBUG）。"""
         os.makedirs(log_dir, exist_ok=True)
         _logger.remove()
 
-        # 定义日志级别的简短格式
         def format_level(record):
             level_map = {
                 "INFO": "info",
@@ -40,15 +40,15 @@ try:
         )
         _logger.add(
             f"{log_dir}/{{time:YYYY-MM-DD}}.log",
-            rotation="00:00",  # midnight
+            rotation="00:00",
             retention="2 weeks",
             compression="zip",
-            level="DEBUG",
+            level=_resolve_file_log_level(file_level),
             format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} | {message}",
             encoding="utf-8",
             enqueue=True,
-            backtrace=True,  # 包含完整的异常回溯信息
-            diagnose=True,  # 包含变量值信息
+            backtrace=True,
+            diagnose=False,
         )
         return _logger
 
@@ -65,8 +65,6 @@ except ImportError:
 
 
     class ShortLevelFormatter(logging.Formatter):
-        """自定义 Formatter，使用简短的日志级别名称"""
-
         level_map = {
             "INFO": "info",
             "ERROR": "err",
@@ -85,5 +83,6 @@ except ImportError:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(ShortLevelFormatter("%(level_short)s:%(message)s"))
     logging.root.addHandler(handler)
-    logging.root.setLevel(logging.INFO)
+    _fallback_level = os.environ.get("HIF_LOG_LEVEL", "INFO").strip().upper()
+    logging.root.setLevel(getattr(logging, _fallback_level, logging.INFO))
     logger = logging

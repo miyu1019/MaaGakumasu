@@ -1,11 +1,4 @@
-"""HIF 原生轻量战绩采集与 JSONL 持久化引擎（纯 Python，严格零 maa 导入）。
-
-数据契约（供前台 HifHistoryView.cs 与诊断脚本消费）：
-- 默认路径：<ROOT>/data/hif/run_history.jsonl（受更新器 PRIVATE_DIRS 保护，不随设置备份导出）；
-- 完结截图：<ROOT>/data/hif/screenshots/<safe_run_id>.png（相对路径记为 screenshots/<name>.png）；
-- 容量硬上限：最多 1000 条记录且文件大小 <= 2 MiB，超限时按最旧 FIFO 原子滚动裁剪并清理已淘汰记录的截图；
-- 读取容错：自动跳过空行、损坏 JSON 或非对象行，不崩溃不中断任务。
-"""
+"""HIF 轻量战绩采集与 JSONL 持久化引擎（纯 Python，严格零 maa 导入；上限 1000 条 / 2 MiB）。"""
 from __future__ import annotations
 
 import csv
@@ -200,12 +193,7 @@ def _extract_ocr_item_fields(item: Any) -> tuple[str, Optional[list[float]], flo
 
 
 def combine_rank(tokens: Iterable[Any], *, min_confidence: float = 0.8) -> Optional[str]:
-    """合并独立评级区域内被 OCR 拆分的字形（如 ['SS', '+'] -> 'SS+'、['S4', '+'] -> 'S4+'、['S', '5'] -> 'S5'）。
-
-    支持两种输入：
-    - 字符串序列（无框模式）：按顺序剥离空白并拼接纯评级字形串；
-    - 带 box/score 的 OCR 结果序列：按 x 升序校验相邻字形间距与纵向对齐（对齐上游 settlement.py:262-274）。
-    """
+    """合并评级区被 OCR 拆分的字形（支持无框序列或按 x/y 对齐校验的带框 OCR 结果）。"""
     raw_items = list(tokens or ())
     if not raw_items:
         return None
@@ -349,11 +337,7 @@ def parse_final_evaluation_ocr(
     *,
     min_confidence: float = 0.8,
 ) -> dict[str, Any]:
-    """解析「最終プロデュース評価」专用分区 OCR（评分框 + 评级框）并按官方阈值表交叉校验。
-
-    对齐上游 settlement.py:356-361：若评分尚未读到，评级可能仍在翻牌动画中途，
-    不提前固化中途评级（返回 None 交由后续完了页补全）。
-    """
+    """解析「最終プロデュース評価」评分/评级框并按阈值表校验；未读到评分时不固化中途评级。"""
     final_score = _parse_final_eval_score_items(score_items, min_confidence=min_confidence)
     if final_score is None:
         return {"final_score": None, "rank": None, "ocr_rank": None}
@@ -390,14 +374,7 @@ def parse_final_evaluation_ocr(
 
 
 def parse_settlement_ocr(texts: Iterable[str]) -> dict[str, Any]:
-    """从完结/评价页零点击 OCR 文本列表提取 final_score 与 rank。
-
-    - 先合并相邻拆字评级（如 ["SS", "+"] -> "SS+"、["S4", "+"] -> "S4+"）；
-    - 评级优先匹配整段即属于 VALID_RANKS 的独立徽章，并按 VALID_RANKS 优先级取最高评级，
-      防止 1 字符噪点或子项低评压过更高评级；无独立词时回退子串匹配；
-    - 评价分上限锁定 MAX_EVALUATION_SCORE（99,999），杜绝 10 万+ 考试分/粉丝票污染；
-    - 结合 rank_for_score(final_score) 在缺失评级或显著残字偏差（>=2 档）时进行交叉校验修正。
-    """
+    """从完结/评价页 OCR 文本提取 final_score（上限 99,999）与 rank，并按阈值表交叉修正。"""
     cleaned_tokens = [str(item).strip() for item in (texts or ()) if item is not None and str(item).strip()]
     merged_tokens = _merge_adjacent_rank_tokens(cleaned_tokens)
 
@@ -461,14 +438,13 @@ def _normalize_screenshot_relpath(value: Any) -> Optional[str]:
     cleaned = value.strip().replace("\\", "/")
     if not cleaned:
         return None
-    # 拒绝绝对路径或越界相对路径
     if cleaned.startswith("/") or ":" in cleaned or ".." in Path(cleaned).parts:
         return None
     return cleaned
 
 
 def normalize_record(raw: dict[str, Any]) -> dict[str, Any]:
-    """按 #121 契约规范化单条战绩记录，确保字段完整且类型稳定。"""
+    """规范化单条战绩记录，确保字段完整且类型稳定。"""
     if not isinstance(raw, dict):
         raise ValueError("战绩记录必须是 JSON 对象")
     now_iso = utc_iso_now()
@@ -1180,7 +1156,6 @@ def summarize_history(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
             "final_score_max": p_max,
         }
 
-    # 按评价等级从高到低排好序，方便 UI 和诊断阅读
     rank_order = {rank: idx for idx, rank in enumerate(VALID_RANKS)}
     ordered_ranks = dict(sorted(rank_distribution.items(), key=lambda pair: rank_order.get(pair[0], len(VALID_RANKS))))
 

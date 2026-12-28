@@ -22,13 +22,8 @@ from .common import HifConfigError
 
 
 class BattleDecisionMixin:
-    """HIF 出牌决策：按职业加载策略，计算优先级、条件规则、使用限制与出牌编排的组合衔接。
+    """HIF 出牌决策：按职业计算优先级、条件规则、使用限制与组合衔接（零 maa 依赖）。"""
 
-    只依赖传入的手牌描述与本对象状态，不调用 maa；需要截图或点击的步骤（编排用饮）
-    通过 self 上其他 mixin 的方法完成。
-    """
-
-    # 阈值常量
     PROFESSION_NODE = "ProduceHIF__ProduceHIFProfessionFlag"
     PROFESSION_BY_MAX_HIT = {
         1: "好调", 2: "集中", 3: "好印象", 4: "元気", 5: "全力", 6: "強気",
@@ -108,7 +103,7 @@ class BattleDecisionMixin:
         legacy_path: str,
         default_legacy_name: str,
     ) -> Optional[dict]:
-        """懒接 common.load_profession_view（w3-schema-v2）；未启用或旧单测改写 v1 路径时返回 None。"""
+        """懒接 common.load_profession_view；未启用或单测重定向旧路径时返回 None。"""
         loader = getattr(common, "load_profession_view", None)
         if not callable(loader):
             return None
@@ -316,7 +311,6 @@ class BattleDecisionMixin:
             raw_prof = (v2_view.get("battle") or {}).get("followup_rules") or {}
         else:
             if 'followup_profiles' in config:
-                # 旧版后续卡组合不迁移，需要在出牌编排中重新设置。
                 common._hif_note_incompatible('后续卡')
             profiles = config.get('play_sequence_profiles', {})
             if not isinstance(profiles, dict):
@@ -427,14 +421,12 @@ class BattleDecisionMixin:
 
         if not isinstance(cfg, dict):
             raise HifConfigError('HIF基础出牌策略不是对象')
-        # 组合等待只由 Followups 管理。
         self.fallback = cfg.get("fallback", "suggestion")
 
         profiles = cfg.get("priority_profiles", {}) or {}
         if not isinstance(profiles, dict):
             raise HifConfigError('HIF基础出牌优先级结构无效')
         if "priority" in cfg:
-            # 不分职业的旧版卡表不再读取。
             common._hif_note_incompatible("出牌优先级")
         priority = profiles.get(profession)
         using_default = priority is None
@@ -609,7 +601,9 @@ class BattleDecisionMixin:
         cache[slot] = [signature, 0]
         # loguru 记录调用方位置，而不是本工具函数。
         target = logger.opt(depth=1) if type(logger).__module__.startswith("loguru") else logger
-        getattr(target, level)(message)
+        log_fn = getattr(target, level, None)
+        if callable(log_fn):
+            log_fn(message)
 
     def _hif_log_reset(self, *slots: str) -> None:
         """清除去重记录；不传参数时全部清除。"""
@@ -759,15 +753,21 @@ class BattleDecisionMixin:
         best = self._prefer_unconfigured_card(best, candidates, remaining_turns)
         base, effective, reason = self._full_power_priority(best, remaining_turns)
         _, use_status = self._use_condition_status(best["key"])
-        priority_source = f", 优先级来源={self._hif_priority_source(best['key'])}"
+        details = [f"生效优先级={effective}", f"基础优先级={base}"]
+        if reason != "未设置":
+            details.append(f"条件={reason}")
+        if use_status != "未设置":
+            details.append(f"限制={use_status}")
+        details.extend([
+            f"优先级来源={self._hif_priority_source(best['key'])}",
+            f"当前状态={self._active_pointer_state or '未识别'}",
+            f"剩余回合={remaining_turns if remaining_turns is not None else '未读出'}",
+            f"全力值={self._full_power_value if self._full_power_value is not None else '未读出'}",
+        ])
         self._hif_log_changed(
             "decide",
             f"HIF出牌决策: 全力候选手牌={[(self._card_label(card['key']), actual) for card, _, actual, _ in scored]}"
-            f" → 按优先级拟出牌={self._card_label(best['key'])}"
-            f"(生效优先级={effective}, 基础优先级={base}, 条件优先级={reason}, "
-            f"使用限制={use_status}{priority_source}, 当前状态={self._active_pointer_state or '未识别'}, "
-            f"剩余回合={remaining_turns if remaining_turns is not None else '未读出'}, "
-            f"全力值={self._full_power_value if self._full_power_value is not None else '未读出'})"
+            f" → 按优先级拟出牌={self._card_label(best['key'])}({', '.join(details)})"
         )
         return {"type": "play", "box": best["box"], "combo": None, "key": best["key"]}
 
@@ -843,18 +843,7 @@ class BattleDecisionMixin:
         return decision
 
     def _decide_legacy(self, context: Context, identified: list) -> dict:
-        """
-        按职业优先级决定本回合要打哪张牌；组合等待由 _decide_followup 负责。
-
-        identified: [{"box", "key", "score", "conf"}]，仅含 YOLO 判定为可出牌(cards) 的手牌。
-                    key 为 None 表示暂未识别。
-
-        Returns:
-            决策字典：
-                {"type": "play", "box": [...], "combo": None, "key": ...}
-                {"type": "fallback"}
-                {"type": "skip"}
-        """
+        """按职业优先级决定本回合出牌、兜底或空过。"""
         if self.profession == "全力":
             return self._decide_full_power(identified)
 
@@ -865,8 +854,6 @@ class BattleDecisionMixin:
             logger.info("HIF出牌决策: 手牌均未满足使用限制，本回合不使用受限卡")
             return {"type": "skip"}
 
-        # 已配置卡按逐卡优先级，未配置或暂未识别的卡按职业兜底优先级参与排序。
-        # 优先级升序；同级优先身份已确认的卡，再按检测置信度排序。
         candidates = identified
 
         def _pr(c) -> int:
@@ -877,19 +864,22 @@ class BattleDecisionMixin:
             best = self._prefer_unconfigured_card(best, candidates, self._last_turn_count)
             pr = _pr(best)
             _, use_status = self._use_condition_status(best["key"])
-            priority_source = f", 优先级来源={self._hif_priority_source(best['key'])}"
             _, _, reason = self._full_power_priority(best, self._last_turn_count)
             pointer = f", 当前状态={self._active_pointer_state or '未识别'}" if self.profession == "強気" else ""
+            details = [f"优先级={pr}"]
+            if reason != "未设置":
+                details.append(f"条件={reason}")
+            if use_status != "未设置":
+                details.append(f"限制={use_status}")
+            details.append(f"优先级来源={self._hif_priority_source(best['key'])}")
             self._hif_log_changed(
                 "decide",
                 f"HIF出牌决策: 候选手牌={[(self._card_label(c['key']), _pr(c)) for c in candidates]}"
-                f" → 按优先级拟出牌={self._card_label(best['key'])}"
-                f"(优先级={pr}, 条件优先级={reason}, 使用限制={use_status}{priority_source}{pointer})",
+                f" → 按优先级拟出牌={self._card_label(best['key'])}({', '.join(details)}{pointer})",
                 signature=(self._last_turn_count, [c["key"] for c in candidates], best["key"], pointer),
             )
             return {"type": "play", "box": best["box"], "combo": None, "key": best["key"]}
 
-        # 无牌可打 → 交给兜底（系统建议 / 最高分）
         logger.info("HIF出牌决策: 无可打牌，走兜底")
         return {"type": "fallback"}
 
@@ -970,21 +960,7 @@ class BattleDecisionMixin:
 
     @staticmethod
     def _get_card_info(results: list, *, y_min: int = 840, y_max: int = 1000):
-        """
-        从手牌 Y 轴有效范围内的识别结果中获取卡牌信息，忽略越界误检。
-
-        Args:
-            results (list): 识别结果列表
-            y_min (int): 手牌区域最小 Y 坐标
-            y_max (int): 手牌区域最大 Y 坐标
-
-        Returns:
-            suggestions (int): 建议牌数量
-            useless (int): 无用牌数量
-            cards (int): 可用牌数量
-            suggestions_box (list): 最高分建议牌区域，格式为[x, y, w, h]
-            best_box (list): 最高分可用牌区域，格式为[x, y, w, h]
-        """
+        """统计手牌有效 Y 范围内各类框数量并返回最高分建议/可用牌框。"""
         label_counts = Counter()
         suggestions_box = [0, 0, 1, 1]
         best_box = [0, 0, 1, 1]

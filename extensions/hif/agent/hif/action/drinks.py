@@ -21,7 +21,7 @@ from .common import HifDrinkFlowError, _hif_date_interrupt
 def _hif_drink_priority_names(
     context: Context, purchase_only: bool = False, disabled_only: bool = False, include_disabled: bool = False,
 ) -> list[str]:
-    """按前台职业读取饮料名单；优先消费 Schema v2 整数 drink_id，未启用时兼容 v1；购买保护可包含不使用项。"""
+    """按当前职业读取饮料名单；优先消费 Schema v2 整数 drink_id，未启用时兼容 v1；购买保护可包含不使用项。"""
     profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
     view = common._safe_profession_view(
         profession,
@@ -406,15 +406,7 @@ class _InventoryHandedBack(BaseException):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFDrinkAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
-    """
-    HIF「受け取るPドリンク」领取入口。
-
-    「受け取るPドリンクを選んでください」界面：
-    - 读完三个候选名称，按当前职业饮料面板顺序领取；无命中时选第一瓶。
-    满4瓶且候选有面板目标时，逐瓶识别手持饮料，舍弃未勾选购买中优先级最低的饮料，
-    确认4→3瓶后复选原目标再领取。没有目标或全部手持受购买保护时拒领。
-    勾选式所持上限页仍由独立动作处理。
-    """
+    """HIF「受け取るPドリンク」领取：读完三瓶按名单择优；满4瓶有目标时舍弃最低优先非购买保护饮料后复选领取，否则拒领。"""
 
     CLICK_DELAY = 1.0
     BAR_SLOT_X = [62, 146, 230, 314]  # 饮料栏4槽中心 x（y=BAR_SLOT_Y）
@@ -444,13 +436,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
 
     @staticmethod
     def _bar_full(image) -> bool:
-        """是否已满4瓶：逐个槽位看内碟是否显示彩色饮料瓶。
-
-        此前用「非木地板色占比」判断——但饮料获取弹窗是模态遮罩，会把背后的地板
-        压暗、或换成对话框背景，硬编码的地板色(BGR≈[39,72,116])随之失效，导致
-        只有3瓶时也被误判成满栏，进而触发不该发生的丢弃流程。改为逐槽检测：
-        空槽显示灰色杯子占位（饱和度≈0），满槽显示彩色饮料瓶（饱和度高）。
-        """
+        """逐槽检测内碟彩色饱和度判断是否已满4瓶（避开弹窗模态遮罩压暗背景）。"""
         return ProduceHIF__ProduceHIFDrinkAuto._bar_filled_count(image) >= 4
 
     @staticmethod
@@ -491,11 +477,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         image, cx: int, cy: int,
         radius: int = 20, sat_thresh: int = 80, frac_thresh: float = 0.10,
     ) -> bool:
-        """槽 (cx,cy) 内碟是否显示彩色饮料瓶：饱和像素占比 > frac_thresh。
-
-        空槽=灰色杯子占位(弱饱和)，满槽=彩色饮料罐(强饱和)。采样半径取 ring 内侧，
-        避开外圈彩虹光环以免把空槽误判成满。
-        """
+        """槽 (cx, cy) 内碟饱和像素占比 > frac_thresh 时判为有饮料（空槽为灰杯占位，采样避开外圈光环）。"""
         h, w = image.shape[:2]
         cnt = strong = 0
         for dy in range(-radius, radius + 1, 2):
@@ -513,7 +495,6 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         return cnt > 0 and (strong / cnt) > frac_thresh
 
     def _click(self, context: Context, pos, delay=None):
-        """单击指定坐标并执行可中断等待。"""
         common.check_stop(context)
         delay_s = delay if delay is not None else self.CLICK_DELAY
         common.click_running(context, pos[0], pos[1], delay=delay_s)
@@ -559,10 +540,10 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
             name = self._read_supply_drink_ocr(context, image, self.SUPPLY_DRINK_NAME_ROI)
-            logger.info(f"HIF饮料领取页: 第{index + 1}瓶 名称=[{name}]")
+            logger.debug(f"HIF饮料领取页: 第{index + 1}瓶 名称=[{name}]")
             key = common._hif_drink_name_key(name)
             if key in disabled:
-                logger.info(f"HIF饮料领取页: 第{index + 1}瓶「{name}」已勾选不使用，跳过")
+                logger.debug(f"HIF饮料领取页: 第{index + 1}瓶「{name}」已勾选不使用，跳过")
                 continue
             if not key and disabled:
                 logger.warning(f"HIF饮料领取页: 第{index + 1}瓶名称不明，不能排除不使用，跳过")
@@ -682,7 +663,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             confirmed = self._read_supply_drink_ocr(context, image, self.SUPPLY_DRINK_NAME_ROI)
             if common._hif_drink_name_key(confirmed) != common._hif_drink_name_key(incoming):
                 self._stop_inventory_flow(context, 'HIF满栏换饮料: 舍弃后复选的新饮料名称未确认，停止领取')
-            logger.info(f'HIF满栏换饮料: 已重新选中并确认待领取「{incoming}」')
+            logger.debug(f'HIF满栏换饮料: 已重新选中并确认待领取「{incoming}」')
 
         if not target_selected:
             self._click(context, self._supply_fallback_pos)
@@ -701,7 +682,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         if box is not None:
             x = box[0] + box[2] // 2
             y = box[1] + box[3] // 2
-            logger.info(f"HIF饮料领取页: 点击受け取る @ ({x}, {y})")
+            logger.debug(f"HIF饮料领取页: 点击受け取る @ ({x}, {y})")
             self._click(context, (x, y))
         else:
             logger.info(f"HIF饮料领取页: 未识别到受け取る，回退 @ {self.RECEIVE_POS}")
@@ -762,7 +743,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             stable = stable + 1 if ready and name == previous_name and self._inventory_boxes_stable(actions, previous_actions) else (1 if ready else 0)
             previous_name, previous_actions = name, actions
             if stable >= 3:
-                logger.info(f'HIF满栏换饮料: 详情名称及按钮位置已稳定「{name}」')
+                logger.debug(f'HIF满栏换饮料: 详情名称及按钮位置已稳定「{name}」')
                 return {'name': name, 'discard': actions['discard']}
             if not common.wait_running(context, 0.2):
                 return None
@@ -780,7 +761,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             closed = self._inventory_returned(context, image, results)
             stable = stable + 1 if closed else 0
             if stable >= 3:
-                logger.info('HIF满栏换饮料: 详情已关闭，领取页连续稳定，允许检查下一瓶')
+                logger.debug('HIF满栏换饮料: 详情已关闭，领取页连续稳定，允许检查下一瓶')
                 return True
             actions = self._inventory_actions(results)
             current = {'cancel': actions['cancel']} if 'cancel' in actions else {}
@@ -796,7 +777,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
                     return False
                 identity = name
                 box = current['cancel']
-                logger.info(f'HIF满栏换饮料: 点击キャンセル，尝试{attempts + 1}/3 @ {box}')
+                logger.debug(f'HIF满栏换饮料: 点击キャンセル，尝试{attempts + 1}/3 @ {box}')
                 self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
                 attempts, last_click, button_stable = attempts + 1, time.monotonic(), 0
                 # 按钮稳定识别与点击后的关闭确认分别计时。
@@ -858,7 +839,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
                      and self._inventory_returned(context, image, results))
             stable = stable + 1 if ready else 0
             if stable >= 3:
-                logger.info('HIF满栏换饮料: 已确认4→3瓶，返回领取页')
+                logger.debug('HIF满栏换饮料: 已确认4→3瓶，返回领取页')
                 _hif_recovery.pending = None
                 return True
             questions = [r for r in results if re.search(r'捨て.*(?:ますか|[?？])', r.text or '')
@@ -872,7 +853,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             if button_stable >= 3 and time.monotonic() - last_click >= 1:
                 if attempts < 2:
                     box = buttons['はい']
-                    logger.info(f'HIF满栏换饮料: 同名废弃确认及按钮位置已稳定，点击はい，尝试{attempts + 1}/2')
+                    logger.debug(f'HIF满栏换饮料: 同名废弃确认及按钮位置已稳定，点击はい，尝试{attempts + 1}/2')
                     self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
                     attempts, last_click, button_stable = attempts + 1, time.monotonic(), 0
                 else:

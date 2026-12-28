@@ -3,8 +3,7 @@ import os
 import json
 import time
 
-# opencv 为可选依赖。未安装时不让 agent 启动整体崩溃；
-# 饮料识别降级，授业定制标记未确认时按非定制卡处理。
+# cv2 可选，缺失时饮料视觉预筛降级为详情 OCR。
 try:
     import cv2
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
@@ -25,25 +24,21 @@ from .common import HifDrinkFlowError
 class BattleDrinkMixin:
     """HIF 本战用饮：面板时机、出牌编排的前置/后置/等待用饮与饮料详情弹窗。"""
 
-    # 开始饮料扫描前等待技能特效/回合切换动画收尾，再截图并点击饮料栏。
+    # 开始饮料扫描前等技能特效/回合切换收尾再操作饮料栏。
     DRINK_ACTION_PRE_DELAY = 3.0
     BATTLE_DRINK_DETAIL_ROI = [20, 560, 680, 430]
     BATTLE_DRINK_NAME_DY = (50, 110)
-    BROWN_USE_POS = (502, 1169)              # 弹窗「✓使う」按钮中心(182305实测)
-    BROWN_CANCEL_POS = (206, 1188)           # 弹窗「✕キャンセル」按钮中心(182305实测)
-    # 指定饮料逐瓶检查时，点击瓶子后不能只依赖固定延时。部分设备上详情弹窗
-    # 展开超过 1.2 秒；若尚未展开便点取消，下一次“点下一瓶”会落在第一瓶的详情上。
-    # 用详情窗口底部必有的「使う/キャンセル」作为状态门槛。
+    BROWN_USE_POS = (502, 1169)              # 详情弹窗「✓使う」兼容坐标
+    BROWN_CANCEL_POS = (206, 1188)           # 详情弹窗「✕キャンセル」兼容坐标
+    # 以详情底部「使う/キャンセル」作为展开门槛，避免固定延时下误点未展开的弹窗。
     DRINK_DETAIL_BUTTON_ROI = [80, 1120, 550, 140]
     DRINK_DETAIL_BUTTON_EXPECTED = "使う|キャンセル|キヤンセル"
     DRINK_DETAIL_OPEN_TIMEOUT = 4.0
     DRINK_DETAIL_CLOSE_TIMEOUT = 4.0
     DRINK_DETAIL_POLL_INTERVAL = 0.2
-    # OCR 首次读到按钮时，弹窗仍可能处在动画帧；连续命中后才允许点击。
     DRINK_DETAIL_STABLE_COUNT = 2
     DRINK_DETAIL_SETTLE_DELAY = 0.5
-    # 详情有时在可操作页稳定后才开始展开；同一瓶只重试一次，并在整轮没有
-    # 成功打开详情时重新识别饮料栏后从第一瓶扫描一次，避免把该瓶直接漏掉。
+    # 详情延迟展开时单瓶重试一次，整轮未打开则重扫饮料栏一次。
     DRINK_DETAIL_OPEN_ATTEMPTS = 2
     DRINK_DETAIL_RESCAN_ATTEMPTS = 1
     DRINK_DETAIL_ACTION_ATTEMPTS = 2
@@ -52,16 +47,15 @@ class BattleDrinkMixin:
     DRINK_LIST_INITIAL_STABLE_COUNT = 3
     DRINK_LIST_POSITION_QUANTUM = 8
     BROWN_DRINK_THRESHOLD = 0.8
-    # 饮料栏固定四槽（识别框左边缘）。瓶子模板实际匹配稀有度圆环，浅色圆环（如ジンジャーエール）
-    # 逐帧在 0.76~0.89 间跳动，单帧计数会漏瓶；按物理槽汇总多帧，空杯轮廓模板作为空槽反证。
+    # 饮料栏固定四槽（左缘）：浅色圆环单帧分值易跳动，按物理槽汇总多帧并以空杯模板作反证。
     DRINK_SLOT_XS = (27, 111, 197, 282)
     DRINK_SLOT_BOX_Y = 1165
     DRINK_SLOT_SIZE = 70
     DRINK_SLOT_TOLERANCE = 8
-    DRINK_EMPTY_CUP_DX = 19                 # 空杯模板 drink_empty_slot.png 相对槽框左边缘的偏移
-    DRINK_SLOT_WEAK_SCORE = 0.6             # 圆环分低于此值又无命中视为空槽；0.6~0.8 且无空杯为不确定
-    DRINK_SLOT_WEAK_BODY_MIN_SCORE = 0.80   # weak 槽瓶身直查升格为 drink 的最低相似度（对齐 gkmsuinet 0.80）
-    DRINK_SLOT_WEAK_BODY_MIN_MARGIN = 0.05  # weak 槽瓶身直查升格为 drink 的最低分差（对齐 gkmsuinet 0.05）
+    DRINK_EMPTY_CUP_DX = 19                 # 空杯模板 drink_empty_slot.png 相对槽框左缘偏移
+    DRINK_SLOT_WEAK_SCORE = 0.6             # 圆环分低于此值视为空槽；0.6~0.8 且无空杯为不确定
+    DRINK_SLOT_WEAK_BODY_MIN_SCORE = 0.80   # weak 槽瓶身直查升格为 drink 的最低相似度
+    DRINK_SLOT_WEAK_BODY_MIN_MARGIN = 0.05  # weak 槽瓶身直查升格为 drink 的最低分差
     DRINK_RING_RARITY_TEMPLATES = (
         ("R", "produce/drink_1.png"),
         ("SR", "produce/drink_2.png"),
@@ -369,10 +363,7 @@ class BattleDrinkMixin:
                                 'deadline': _hif_recovery.now() + self.TIME_OUT}
 
     def _process_sequence_after(self, context, turn) -> Optional[bool]:
-        """回到可操作页时处理后置饮料：仍是出牌那一回合才喝，回合已结束就跳过。
-
-        返回 None 表示还在等剩余回合读出；True 表示用过饮料，需要重新识别手牌。
-        """
+        """回到可操作页时处理后置饮料：同回合才喝，返回 None 等待读回合、True 表示已用饮。"""
         pending = self._sequence_after
         if pending is None:
             return False
@@ -740,7 +731,7 @@ class BattleDrinkMixin:
                     by_id,
                     getattr(self, "_card_id_to_key", None),
                 )
-                logger.info(
+                logger.debug(
                     f"HIF本战饮料(v2): 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
                     f"不使用={len(self._drink_disabled_names)}，HUD条件规则={len(self._drink_hud_rules)}，"
                     f"未指定饮料时机={self._describe_drink_timing(self._drink_default_timing['mode'], self._drink_default_timing.get('turn'))}"
@@ -792,10 +783,8 @@ class BattleDrinkMixin:
                     continue
                 timing = entry.get("use_timing")
                 if 'before_card_targets' in entry:
-                    # 旧版关联卡牌不迁移；出牌前用饮改在出牌编排中设置。
                     common._hif_note_incompatible("饮料")
                 if timing is not None:
-                    # 「只在出牌编排中使用」(combo_only) 与「HUD条件用饮」(hud_condition) 对所有饮料开放。
                     if self._valid_battle_drink_timing(timing, allow_combo_only=True, allow_hud_condition=True):
                         if timing["mode"] == "hud_condition":
                             self._drink_specific_timings[name] = {"mode": "hud_condition"}
@@ -819,7 +808,7 @@ class BattleDrinkMixin:
                             drink_id_to_name=by_id,
                             fallback_index=len(self._drink_hud_rules) + idx,
                         )
-            logger.info(
+            logger.debug(
                 f"HIF本战饮料: 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
                 f"不使用={len(self._drink_disabled_names)}，未指定饮料时机="
                 f"{self._describe_drink_timing(self._drink_default_timing['mode'], self._drink_default_timing.get('turn'))}"
@@ -956,11 +945,7 @@ class BattleDrinkMixin:
         self, context: Context, wanted_names: list[str], label: str,
         max_uses: int = 4, verify_post_use: bool = True, remember_absent: bool = False,
     ) -> bool:
-        """从左到右直接用饮；同批次补位后跳过已确认不使用的前缀。
-
-        remember_absent（出牌编排用饮）：整栏都读出名称仍没有某种目标饮料时，记入本场缺少名单，
-        之后编排不再为它扫描饮料栏。普通时机每批次重新确认，不使用这份名单。
-        """
+        """从左到右逐瓶用饮（同批补位跳过已确认前缀）；remember_absent 为 True 时整栏确认缺饮后记入本场缺少名单。"""
         absent = self._drink_absent_names if remember_absent else set()
         wanted = {name for name in wanted_names
                   if name not in self._drink_disabled_names and name not in absent
@@ -1000,7 +985,7 @@ class BattleDrinkMixin:
             if self._drink_list_signature(boxes[:len(skipped_boxes)]) != self._drink_list_signature(skipped_boxes):
                 skipped_boxes = []
             if skipped_boxes:
-                logger.info(f"{label}: 前{len(skipped_boxes)}瓶已确认本批次不使用且位置未变，跳过重复读名")
+                logger.debug(f"{label}: 前{len(skipped_boxes)}瓶已确认本批次不使用且位置未变，跳过重复读名")
             open_failed = False
             uncertain = False
             for index in range(len(skipped_boxes), len(boxes)):
@@ -1018,7 +1003,7 @@ class BattleDrinkMixin:
                 if prescreen and prescreen.get("can_skip"):
                     any_visual_skipped = True
                     skipped_name = prescreen.get("matched_name") or "非目标"
-                    logger.info(
+                    logger.debug(
                         f"{label}: 第{index + 1}瓶 视觉预筛=[{skipped_name}]"
                         f"(score={float(prescreen.get('score') or 0.0):.2f}, "
                         f"margin={float(prescreen.get('margin') or 0.0):.2f}, "
@@ -1120,7 +1105,7 @@ class BattleDrinkMixin:
                 if handled_move:
                     stable = 0
                 else:
-                    logger.info("HIF本战饮料: 进入选卡页，暂停用饮批次并处理选卡")
+                    logger.debug("HIF本战饮料: 进入选卡页，暂停用饮批次并处理选卡")
                     if not self._handle_move_cards(context, image):
                         return False
                     handled_move = True
@@ -1132,7 +1117,7 @@ class BattleDrinkMixin:
                 stable = stable + 1 if playable and playable.hit and not self._is_drink_detail_open(context, image) else 0
                 if stable >= self.DRINK_DETAIL_STABLE_COUNT:
                     if handled_move:
-                        logger.info("HIF本战饮料: 已返回战斗页，继续当前用饮批次")
+                        logger.debug("HIF本战饮料: 已返回战斗页，继续当前用饮批次")
                     return True
             if not self._wait_running(
                 context, self.DRINK_LIST_STABLE_POLL_INTERVAL, step=self.DRINK_LIST_STABLE_POLL_INTERVAL,
@@ -1171,8 +1156,11 @@ class BattleDrinkMixin:
         if not due:
             return False
         self._drink_attempted_triggers.add(trigger)
-        logger.info(f"HIF本战饮料: 时机={self._describe_drink_timing(*trigger)}，准备按配置扫描{len(due)}种饮料")
-        return self._consume_battle_drinks(context, due, "HIF本战饮料")
+        self._pending_drink_timing_note = f"时机={self._describe_drink_timing(*trigger)}，目标{len(due)}种，"
+        try:
+            return self._consume_battle_drinks(context, due, "HIF本战饮料")
+        finally:
+            self._pending_drink_timing_note = ""
 
     def _is_hud_first_turn(self, turn: int) -> bool:
         """精确判定是否处于本场第 1 回合（区分本战1=9/本战2=12，且尚未确认出牌）。"""
@@ -1185,13 +1173,7 @@ class BattleDrinkMixin:
         return turn in self.BATTLE_START_TURNS
 
     def _process_hud_drink_rules(self, context: Context, snapshot: Optional[hud_vision.BattleHudSnapshot]) -> bool:
-        """在手牌稳定并取得完整 BattleHudSnapshot 后执行 HUD 条件用饮，按 (turn, rule_id) 同回合去重。
-
-        红线：
-        - 绝不在手牌稳定前调用；
-        - 按 (turn, rule_id) 去重，避免同回合重复触发或无限循环；
-        - 仍通过 _consume_battle_drinks 执行，严格保留 _drink_absent_names 安全红线。
-        """
+        """手牌稳定后按 (turn, rule_id) 去重执行 HUD 条件用饮，经 _consume_battle_drinks 保留缺饮安全红线。"""
         rules = getattr(self, "_drink_hud_rules", None) or []
         if not rules or self._drinks_unavailable or snapshot is None:
             return False
@@ -1348,7 +1330,9 @@ class BattleDrinkMixin:
                 stable += 1
                 if stable >= stable_need:
                     if expected_count is None:
-                        logger.info(f"HIF本战饮料: 饮料栏已稳定，共{len(boxes)}瓶，从第一瓶开始检查")
+                        note = self.__dict__.pop("_pending_drink_timing_note", "")
+                        msg = f"HIF本战饮料: {note}饮料栏已稳定，共{len(boxes)}瓶，从第一瓶开始检查"
+                        (logger.info if boxes else logger.debug)(msg)
                     return True
             else:
                 previous = signature
@@ -1372,7 +1356,7 @@ class BattleDrinkMixin:
                 context, should_be_open=True, timeout=self.DRINK_DETAIL_OPEN_TIMEOUT
             ):
                 if attempt > 1:
-                    logger.info(f"{label}: 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次重试后详情已稳定打开")
+                    logger.debug(f"{label}: 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次重试后详情已稳定打开")
                 return True
             logger.warning(
                 f"{label}: 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次详情未在 "

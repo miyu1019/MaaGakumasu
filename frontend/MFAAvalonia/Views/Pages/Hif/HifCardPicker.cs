@@ -14,16 +14,10 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>
-/// 卡牌选择网格：按卡名、稀有度、类型、来源、计划（均可多选）与「只看当前职业计划」开关筛选，只生成可见行。
-/// 「卡库」和「出牌编排」共用；点卡后的处理、卡片状态由使用方提供。
-/// </summary>
 public sealed class HifCardPicker : UserControl
 {
-    /// <summary>卡片显示状态：选中描边、不可点（变灰）、右上角标记和悬停说明。</summary>
     public sealed record TileState(bool Selected, bool Disabled, string Badge, string Tooltip);
 
-    // 各筛选第 0 项为「全部」，其余可多选；全部取消时回到「全部」。
     private static readonly string[] Rarities = ["全部", "L", "SSR", "SR", "R", "N"];
     private static readonly string[] Types = ["全部", "A 卡", "M 卡", "T 卡"];
     private static readonly string[] Sources = ["全部", "偶像卡", "支援卡", "其他"];
@@ -51,20 +45,16 @@ public sealed class HifCardPicker : UserControl
     private int _allowedCount;
     private int _columns = 6;
 
-    /// <summary>参与筛选的卡（例如只列可定制的卡）。</summary>
     public Func<HifLibraryCard, bool> Allowed { get; set; } = _ => true;
 
-    /// <summary>排在最前的卡（例如同计划另一职业已在用）。</summary>
     public Func<HifLibraryCard, bool> Preferred { get; set; } = _ => false;
 
     public Func<HifLibraryCard, TileState> Describe { get; set; } = card => new TileState(false, false, "", card.Name);
 
-    /// <summary>点卡；返回 false 表示未能修改，计数行改为显示 <see cref="Failure"/>。</summary>
     public Func<HifLibraryCard, bool>? Clicked { get; set; }
 
     public Func<string> Failure { get; set; } = () => "";
 
-    /// <summary>计数行文字；参数为显示张数、可选张数。</summary>
     public Func<int, int, string> CountText { get; set; } = (visible, allowed) => $"显示 {visible} / {allowed} 张";
 
     public IReadOnlyList<HifLibraryCard> Visible => _visible;
@@ -87,7 +77,7 @@ public sealed class HifCardPicker : UserControl
         root.Children.Add(filters);
         Grid.SetRow(_count, 1);
         root.Children.Add(_count);
-        // 只生成可见的行，几百张卡图也不会一次全部加载；回收容器时会以 null 调用模板。
+        // 虚拟化回收容器时会以 null 调用模板。
         _rows.ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel());
         _rows.ItemTemplate = new FuncDataTemplate<List<HifLibraryCard>>((row, _) => row == null ? new Panel() : BuildRow(row));
         _scroll.Content = _rows;
@@ -112,7 +102,6 @@ public sealed class HifCardPicker : UserControl
         };
     }
 
-    /// <summary>点「全部」清空该项筛选；点其他项加入或移出，全部移出后回到「全部」。</summary>
     private void Toggle(HifSegmented segmented, int index)
     {
         var chosen = _chosen[segmented];
@@ -121,7 +110,6 @@ public sealed class HifCardPicker : UserControl
         segmented.SelectMany(chosen.Count == 0 ? [0] : chosen);
     }
 
-    /// <summary>某项筛选是否放行：未选（全部）时都放行，否则满足任一选中项即可。</summary>
     private bool Passes(HifSegmented segmented, Func<int, bool> matches)
     {
         var chosen = _chosen[segmented];
@@ -148,13 +136,11 @@ public sealed class HifCardPicker : UserControl
         "sense" => "感性", "logic" => "理性", "anomaly" => "非凡", "free" => "不限", _ => "—"
     };
 
-    /// <summary>卡牌的稀有度、计划、类型与来源说明，用于悬停提示。</summary>
     public static string CardDetail(HifLibraryCard card) =>
         $"{card.Name}\n{(card.Rarity == "" ? "旧条目" : card.Rarity)} · {PlanName(card.Plan)} · " +
         (card.Type switch { "active" => "A 卡", "mental" => "M 卡", "trouble" => "T 卡", _ => "—" }) + " · " +
         (card.Source switch { "pIdol" => "偶像卡", "support" => "支援卡", "default" => "初始卡", "produce" => "培育卡", _ => "—" });
 
-    /// <summary>按筛选条件重新列出卡牌：优先的卡排在最前，其次按稀有度从高到低、A 卡在前。</summary>
     public void Refresh()
     {
         var plan = PlanOf(_profession());
@@ -172,7 +158,6 @@ public sealed class HifCardPicker : UserControl
                 2 => card.Source == "support",
                 _ => card.Source is "default" or "produce" or ""
             }))
-            // 旧卡条目没有计划，按「不限」处理。
             .Where(card => Passes(_plan, i => (card.Plan == "" ? "free" : card.Plan) == PlanKeys[i]))
             .Where(card => _planOnly.IsChecked != true || card.Plan is "" or "free" || card.Plan == plan)
             .OrderBy(card => Preferred(card) ? 0 : 1)
@@ -184,7 +169,6 @@ public sealed class HifCardPicker : UserControl
         Layout();
     }
 
-    /// <summary>名单变化后刷新已显示的卡片状态，不重排、不回到顶部。</summary>
     public void RefreshTiles()
     {
         foreach (var tile in _tiles.ToArray()) Fill(tile, (HifLibraryCard)tile.Tag!);
@@ -246,7 +230,6 @@ public sealed class HifCardPicker : UserControl
             image.Children.Add(new TextBlock { Text = "无图", HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Opacity = HifTheme.SecondaryOpacity });
         if (state.Badge != "")
         {
-            // 多个标记用空格分开，各自一个小块，避免连成一个词。
             var badges = new StackPanel
             {
                 Orientation = Orientation.Horizontal, Spacing = 2, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top
@@ -273,7 +256,6 @@ public sealed class HifCardPicker : UserControl
         ToolTip.SetTip(tile, state.Tooltip);
     }
 
-    /// <summary>卡图按 ID 缓存，卡库与出牌编排共用。</summary>
     public static Bitmap? Icon(int id)
     {
         if (Icons.TryGetValue(id, out var cached)) return cached;

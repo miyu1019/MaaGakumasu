@@ -88,12 +88,7 @@ _HTTPS_CONTEXT = None
 
 
 def https_context():
-    """HTTPS 校验上下文：Windows 上只信任系统「受信任的根证书颁发机构」。
-
-    默认上下文还会加载「中级证书颁发机构」。其中若缓存了交叉签名的根（如由 AAA Certificate Services
-    签发的 USERTrust ECC），内置 Python 3.12 的 OpenSSL 3.0 会沿它找到不在库中的上级而报
-    CERTIFICATE_VERIFY_FAILED（unable to get issuer certificate）。中间证书由服务器随握手发送，不需要该库。
-    """
+    """HTTPS 上下文：Windows 仅加载系统 ROOT 证书库，避免中级库交叉签名根引发 OpenSSL 3.0 校验失败。"""
     global _HTTPS_CONTEXT
     if _HTTPS_CONTEXT is None:
         context = None

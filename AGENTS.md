@@ -72,3 +72,4 @@ python tools/hif_build.py package             # 生成 dist/MaaGakumasu-HIF-win-
 - 用户可见文案用中文，游戏名留日文；6 职业为 好调、集中、好印象、元気、全力、強気（全力/強気含 全力/強気/温存 指针状态）；新增模板/卡图须注明固定提交与分辨率。
 - 排查优先看运行包 `debug/maafw.log`、`debug/custom/*.log`、`logs/log-*.log`、模拟器/分辨率、游戏版本与 `hif-build-info.json`；`HIF跳过回合: 策略等待` 常见于默认集中衔接 `国民的アイドル+ → 脚光+`（`wait_turns=3`，缺 `初星黒酢` 不自动解除，最多连空 3 回合），先查 `strategy_v2.json`「出牌编排」。
 - 联网查外部信息优先官方来源并注明。
+- 代码注释与日志保持精简克制（仅留非直观 ROI/并发/Fail-Safe 不变量注释与关键日志，不写显而易见的旁白与高频刷屏）。

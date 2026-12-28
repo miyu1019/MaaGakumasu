@@ -6,11 +6,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>
-/// 出牌编排配置（Schema v2，整数 card_id / drink_id 主键）：
-/// 以起始卡 card_id 为单位，维护 target_card_ids、steps、drinks 与 HUD conditions。
-/// 规则与 Agent 端 extensions/hif/strategy_v2.py::_validate_play_sequences 100% 一致。
-/// </summary>
 public static class HifPlaySequenceConfig
 {
     public const string ConfigKey = "play_sequences";
@@ -18,7 +13,6 @@ public static class HifPlaySequenceConfig
     public static readonly string[] Policies = ["normal", "reserve_first", "combo_only"];
     public static readonly string[] PolicyLabels = ["可单独出", "首次组合前保留", "只用于衔接"];
 
-    /// <summary>新建单条 v2 编排对象（整数 card_id 主键）。</summary>
     public static JObject NewRule(int sourceCardId, HifStrategyCatalog catalog)
     {
         var rule = new JObject
@@ -81,7 +75,6 @@ public static class HifPlaySequenceConfig
         return [];
     }
 
-    /// <summary>同步补齐 drinks 槽位、清理已移除后续卡的饮料，并按顺序重建 steps 与摘要名称。</summary>
     public static JObject Normalize(JObject rule, HifStrategyCatalog? catalog = null)
     {
         var source = SourceCardId(rule);
@@ -116,7 +109,6 @@ public static class HifPlaySequenceConfig
         drinks["targets"] = perTarget;
         rule["drinks"] = drinks;
 
-        // 重建 steps 以与 source_card_id / target_card_ids / drinks 严格一致
         var steps = new JArray();
         foreach (var d in IntIds(drinks["before"]))
             steps.Add(new JObject { ["kind"] = "drink", ["drink_id"] = d });
@@ -173,7 +165,6 @@ public static class HifPlaySequenceConfig
     public static JObject? FindBySource(JArray sequences, int sourceCardId) =>
         sequences.OfType<JObject>().FirstOrDefault(seq => SourceCardId(seq) == sourceCardId);
 
-    /// <summary>加入 candidateCardId 后是否形成循环：candidate 已能直接或间接衔接回 startCardId。</summary>
     public static bool WouldCycle(JArray sequences, int startCardId, int candidateCardId)
     {
         if (candidateCardId == startCardId) return true;

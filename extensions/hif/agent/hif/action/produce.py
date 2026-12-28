@@ -1,7 +1,4 @@
-"""HIF 自定义动作汇总：导入各模块完成注册，并保持原有的导出名称。
-
-各模块自行导入所依赖的模块，此处的导入顺序不影响注册结果。
-"""
+"""HIF 自定义动作汇总导出（各模块导入时完成注册）。"""
 from .deck import (  # noqa: F401
     ProduceHIF__ProduceHIFCardSwapAuto,
     ProduceHIF__ProduceHIFExchangeAuto,

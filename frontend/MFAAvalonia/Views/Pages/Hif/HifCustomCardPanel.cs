@@ -14,11 +14,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>
-/// 「获取与定制」（Schema v2）：
-/// 统一读写 config/hif/strategy_v2.json 的 acquisition.preferred_card_ids 与 acquisition.customizations（全整数 card_id 主键），
-/// 支持「优先获取」「换出时保护定制版 (protect_from_swap_out)」及逐项定制累计目标次数。
-/// </summary>
 public sealed class HifCustomCardPanel : HifStrategyPanel
 {
     private readonly HifStrategyV2Store? _store;
@@ -41,9 +36,6 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             _loaded = true;
             Render();
             _status.Text = StatusSummary();
-            LoggerHelper.UserAction("打开 HIF 获取与定制面板",
-                $"任务职业={_taskProfession}, 显示职业={_profession}, 可定制目录={_store.Catalog.CustomOptionsByCardId.Count}, 数据版本={_store.Catalog.CustomizationRevision}",
-                operation: "HifCustomCardEditor");
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
@@ -109,7 +101,6 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         Content = root;
     }
 
-    /// <summary>卡牌面板引用（由页面注入，保持兼容；实际共享同一 HifStrategyV2Store）。</summary>
     public HifPriorityPanel? Cards { get; set; }
 
     public void Refresh()
@@ -131,12 +122,10 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
     }
 
     public override string HelpText =>
-        "职业与统一存储（Schema v2）\n每个职业的优先获取名单与技能卡定制均以整数 card_id 保存在 config/hif/strategy_v2.json 的 acquisition 分区。\n\n" +
-        "添加卡牌\n在「卡库」标签选择「获取与定制」后点卡加入，再点一次移出。新加入的可定制卡「优先获取」默认关闭；没有定制项目的卡加入后直接开启优先获取。\n\n" +
-        "优先获取\n开启后，授业换入和支给领卡时优先选择这张卡。只想定制、不想主动获取的卡保持关闭。\n\n" +
-        "换出时保护定制版（protect_from_swap_out）\n默认开启：该卡已定制的版本在授业换出时自动跳过保护，避免误换掉辛苦定制的卡。\n\n" +
-        "累计目标次数\n技能卡定制各项目的目标，包含卡牌已有的定制次数。0 表示不执行该项；达到目标后停止该项定制，不能超过目录上限。\n\n" +
-        "移出\n点卡片右上角的 × 同时移出当前职业的优先获取名单和定制名单，不影响其他职业。";
+        "添加与移出\n在「卡库」选择「获取与定制」后点卡加入；点卡片右上角 × 同时移出当前职业的获取与定制名单。\n\n" +
+        "优先获取\n开启后，授业换入与支给领卡优先选这张卡；只想定制时保持关闭。\n\n" +
+        "换出时保护定制版\n默认开启，授业换出时自动跳过已定制版本，避免误换。\n\n" +
+        "累计目标次数\n包含卡牌已有定制次数；0 表示不定制，达到目标后停止。";
 
     protected override Button SaveButton => _save;
 
@@ -153,13 +142,10 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         }
     }
 
-    /// <summary>卡库用：这张卡是否有定制项目。</summary>
     public bool Customizable(int id) => _loaded && _store != null && Catalog.IsCustomizable(id);
 
-    /// <summary>卡库用：这张卡是否在当前职业（或指定职业）的定制名单中。</summary>
     public bool InList(int id, string? profession = null) => _loaded && _store != null && FindCustomEntry(id, profession) != null;
 
-    /// <summary>加入或移出当前职业的定制名单。</summary>
     public void SetInList(int id, bool include)
     {
         if (!_loaded || _store == null || !Catalog.IsCustomizable(id) || InList(id) == include) return;
@@ -167,8 +153,6 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         else FindCustomEntry(id)?.Remove();
         MarkChanged();
         Render();
-        LoggerHelper.UserAction(include ? "卡库加入 HIF 技能卡定制" : "卡库移出 HIF 技能卡定制",
-            $"职业={_profession}, 卡牌={Catalog.CardName(id)}, ID={id}", operation: "HifCustomCardEditor");
     }
 
     private string StatusSummary(bool saved = false)
@@ -208,7 +192,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         {
             _rows.Children.Add(new TextBlock
             {
-                Text = "此职业还没有优先获取或定制的卡牌。",
+                Text = "此职业暂无优先获取或定制卡牌。",
                 Margin = new Thickness(8, 16, 8, 8),
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap
             });
@@ -233,7 +217,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         var body = new StackPanel { Spacing = 6 };
         var header = new DockPanel();
         var remove = new Button { Content = "×", Classes = { "Basic" }, Padding = new Thickness(8, 2), MinHeight = 0, VerticalAlignment = VerticalAlignment.Top };
-        ToolTip.SetTip(remove, "移出当前职业的优先获取名单和定制名单");
+        ToolTip.SetTip(remove, "同时移出优先获取与定制名单");
         remove.Click += (_, _) =>
         {
             var changed = false;
@@ -241,7 +225,6 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             if (ContainsIntId(PreferredIds(), id)) { SetIntId(PreferredIds(), id, false); changed = true; }
             if (changed) MarkChanged();
             Render();
-            LoggerHelper.UserAction("从 HIF 获取与定制移出卡牌", $"职业={_profession}, 卡牌={name}, ID={id}", operation: "HifCustomCardEditor");
         };
         DockPanel.SetDock(remove, Dock.Right);
         header.Children.Add(remove);
@@ -267,11 +250,10 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         header.Children.Add(title);
         body.Children.Add(header);
 
-        // 优先获取开关
         var acqToggle = new ToggleSwitch { IsChecked = acquired, Tag = "优先获取", IsEnabled = hasOptions, VerticalAlignment = VerticalAlignment.Center };
         ToolTip.SetTip(acqToggle, hasOptions
-            ? "开启后，授业换入和支给领卡时优先选择这张卡"
-            : "这张卡没有定制项目，只用于优先获取；不需要时点 × 移出");
+            ? "授业换入与支给领卡时优先选择"
+            : "无定制项，仅用于优先获取");
         acqToggle.IsCheckedChanged += (_, _) =>
         {
             var include = acqToggle.IsChecked == true;
@@ -295,7 +277,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             var existingEntry = FindCustomEntry(id);
             var protectChecked = existingEntry != null && (bool?)existingEntry["protect_from_swap_out"] != false;
             var protectToggle = new ToggleSwitch { IsChecked = protectChecked, Tag = "保护定制版", VerticalAlignment = VerticalAlignment.Center };
-            ToolTip.SetTip(protectToggle, "开启后，该卡的已定制版本在授业换出时自动保护跳过（protect_from_swap_out）；仅对已加入定制名单的卡牌生效。");
+            ToolTip.SetTip(protectToggle, "授业换出时跳过已定制版本（仅定制名单生效）。");
             protectToggle.IsCheckedChanged += (_, _) =>
             {
                 var entry = EnsureCustomEntry(id);
@@ -310,7 +292,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
 
             body.Children.Add(new Border { Height = 1, Background = HifTheme.LineBrush, Margin = new Thickness(0, 2) });
             var caption = new TextBlock { Text = "定制 · 累计目标次数", FontSize = 12, Opacity = HifTheme.SecondaryOpacity };
-            ToolTip.SetTip(caption, "含卡牌已有的定制次数；0 为不执行");
+            ToolTip.SetTip(caption, "含已有定制次数；0 为不定制");
             body.Children.Add(caption);
 
             var existingTargets = existingEntry != null
@@ -388,7 +370,6 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             _store.Save();
             _save.IsEnabled = false;
             _status.Text = StatusSummary(saved: true);
-            LoggerHelper.UserAction("保存 HIF 获取与定制配置", $"职业={_profession}", operation: "HifCustomCardEditor");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {

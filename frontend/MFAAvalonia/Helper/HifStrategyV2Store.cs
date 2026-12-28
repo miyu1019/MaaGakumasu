@@ -34,7 +34,6 @@ public sealed record HifLegacyArchiveMarker(
     string ArchiveRelDir,
     string StrategyPath);
 
-/// <summary>489 张卡与 28 瓶饮料的只读双向映射表（与 extensions/hif/strategy_v2.py StrategyCatalog 镜像一致，不依赖 hif_card_renames.json）。</summary>
 public sealed class HifStrategyCatalog
 {
     public IReadOnlyDictionary<int, HifCardMeta> CardsById { get; }
@@ -137,7 +136,6 @@ public sealed class HifStrategyCatalog
     public string CardName(int cardId) => CardsById.TryGetValue(cardId, out var meta) ? meta.Name : $"#{cardId}";
     public string DrinkName(int drinkId) => DrinksById.TryGetValue(drinkId, out var meta) ? meta.Name : $"#{drinkId}";
 
-    /// <summary>镜像 strategy_v2.py::StrategyCatalog.resolve_custom_options：校验并解析定制项目标次数。</summary>
     public (Dictionary<int, int> Targets, List<string> Errors) ResolveCustomOptions(int cardId, JToken? rawOptions)
     {
         var errors = new List<string>();
@@ -242,10 +240,6 @@ public sealed class HifStrategyCatalog
     }
 }
 
-/// <summary>
-/// HIF Schema v2 统一策略存储、旧 v1 自动归档与全量镜像校验器。
-/// 100% 对齐 extensions/hif/strategy_v2.py 与 extensions/hif/hud_vision.py，全部主键为整数 card_id / drink_id。
-/// </summary>
 public sealed class HifStrategyV2Store
 {
     public const int SchemaVersion = 2;
@@ -344,7 +338,6 @@ public sealed class HifStrategyV2Store
         return new HifStrategyV2Store(catalog, doc, hash, marker);
     }
 
-    /// <summary>确保 config/hif/strategy_v2.json 存在；发现旧 v1 策略文件时原样归档至 backup/legacy_v1_&lt;ts&gt;/ 并写入归档标记（保留已有 strategy_v2.json）。</summary>
     public static HifLegacyArchiveMarker? EnsureStrategyV2(DateTime? now = null)
     {
         var strategyPath = StrategyPath;
@@ -484,7 +477,6 @@ public sealed class HifStrategyV2Store
         DirtyChanged?.Invoke();
     }
 
-    /// <summary>校验并原子写入 strategy_v2.json；检测外部并发修改，失败时抛出 InvalidOperationException / IOException。</summary>
     public void Save()
     {
         var path = StrategyPath;
@@ -683,8 +675,6 @@ public sealed class HifStrategyV2Store
         };
     }
 
-    // ==================== 镜像校验器（与 strategy_v2.py + hud_vision.py 逐条一致） ====================
-
     public static bool IsInt(JToken? token, out int value)
     {
         if (token?.Type == JTokenType.Integer)
@@ -711,7 +701,6 @@ public sealed class HifStrategyV2Store
         return false;
     }
 
-    /// <summary>镜像 strategy_v2.py::validate_hud_condition 与 hud_vision.py::validate_hud_condition（含左侧 Buff Fail-Safe 铁律）。</summary>
     public static List<string> ValidateHudCondition(JToken? token, string path = "condition")
     {
         var errors = new List<string>();
@@ -911,7 +900,6 @@ public sealed class HifStrategyV2Store
         return errors;
     }
 
-    /// <summary>镜像 strategy_v2.py::_validate_play_sequences（全量反静默丢规则 + 无循环校验）。</summary>
     public static List<string> ValidatePlaySequences(JToken? token, HifStrategyCatalog catalog, string path = "play_sequences")
     {
         var errors = new List<string>();
@@ -1110,7 +1098,6 @@ public sealed class HifStrategyV2Store
             }
         }
 
-        // 跨编排无循环校验
         var visited = new HashSet<int>();
         var visiting = new HashSet<int>();
         bool HasCycle(int node)

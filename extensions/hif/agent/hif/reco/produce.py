@@ -48,9 +48,7 @@ class ProduceHIF__ProduceExtraTurns(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceShowStart")
 class ProduceHIF__ProduceShowStart(CustomRecognition):
-    """
-    检测通过屏幕是否旋转判断演出开始
-    """
+    """通过屏幕旋转或竖屏演出画面判断演出开始。"""
 
     def analyze(
         self,
@@ -72,9 +70,7 @@ class ProduceHIF__ProduceShowStart(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceShowEnd")
 class ProduceHIF__ProduceShowEnd(CustomRecognition):
-    """
-    检测通过屏幕是否旋转判断演出结束（只读识别，不执行 Click_1 副作用；跳过点击由显式节点负责）。
-    """
+    """只读判断演出结束（横屏转回竖屏且非竖屏演出）；不执行点击副作用。"""
 
     def analyze(
         self,
@@ -264,13 +260,7 @@ class ProduceHIF__ProduceHIFCardCustomFlagAuto(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFRestConfirmFlagAuto")
 class ProduceHIF__ProduceHIFRestConfirmFlagAuto(CustomRecognition):
-    """休み確認确认按钮识别：仅在自己刚点过休む后的短窗口内触发。
-
-    原 RestConfirmFlag 是无状态模板匹配(hif_rest_confirm.png 底部带),通信错误弹窗的
-    「リトライ」按钮与之同型且位置几乎重叠,会误触发(日志 01:57:20 实证)。现由
-    ProduceHIF__ProduceHIFRestAuto 点击休む时设置 _confirm_until 时间窗,本识别仅在窗口内且模板
-    命中才返回;其它界面(含通信错误弹窗)一律不触发。
-    """
+    """休み確認按钮识别：仅在刚点击休む后的 _confirm_until 窗口内触发，防通信错误弹窗误匹配。"""
 
     TPL = "hif/produce/hif_rest_confirm.png"
     ROI = [0, 1080, 720, 125]
@@ -290,7 +280,7 @@ class ProduceHIF__ProduceHIFRestConfirmFlagAuto(CustomRecognition):
             logger.warning(f"HIF休み確認: 模板匹配异常 {e!r}")
             return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "识别异常"})
         if reco and reco.hit:
-            logger.info("HIF休み確認: 窗口内命中确认按钮 → 确认休み")
+            logger.debug("HIF休み確認: 窗口内命中确认按钮 → 确认休み")
             return CustomRecognition.AnalyzeResult(box=[0, 0, 1, 1], detail={"detail": "休み確認弹窗"})
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "模板未命中"})
 
@@ -465,12 +455,7 @@ class ProduceHIF__ProduceHIFOptionFlagAuto(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFTrainFlagAuto")
 class ProduceHIF__ProduceHIFTrainFlagAuto(CustomRecognition):
-    """HIF训练flag：OCR「公開」命中 或 训练日(计数=5/2)强制训练。
-
-    正常训练日靠底部「公開」OCR 触发。但训练日(第2天=计数5、第5天=计数2)的「公開」按钮
-    偶发识别不到(布局/转场差异),导致落到休息。这里在 OCR 未命中时读左上「N日」计数,
-    若计数=5/2(第2/5天)仍强制触发训练,不依赖「公開」OCR(用户天数 = 7 - 计数)。
-    """
+    """HIF 训练 flag：底部「公開」OCR 命中，或训练日（计数 5/2）三列按钮就绪时强制触发。"""
 
     TRAIN_ROI = [0, 1000, 720, 150]     # 底部公開按钮OCR区(与 ProduceHIF__ProduceHIFTrainFlag 原OCR一致)
     TRAIN_EXPECT = "公開"
@@ -555,18 +540,14 @@ class ProduceHIF__ProduceHIFTrainFlagAuto(CustomRecognition):
             logger.warning(f"HIF训练flag: OCR公開异常 {e!r}")
         # ② 兜底: 「公開」漏检时, 训练日(计数=5/2, 第2/5天)强制触发训练
         if day in self.FORCE_TRAIN_DAYS and ProduceHIF__ProduceHIFTrainAuto._training_buttons_ready(context, argv.image):
-            logger.info(f"HIF训练flag: 计数={day}（训练日）强制训练")
+            logger.debug(f"HIF训练flag: 计数={day}（训练日）强制训练")
             return CustomRecognition.AnalyzeResult(box=self.STABLE_BOX, detail={"detail": "训练日强制训练"})
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "非训练屏"})
 
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFPhotoMemoryFlagAuto")
 class ProduceHIF__ProduceHIFPhotoMemoryFlagAuto(CustomRecognition):
-    """回忆照片选择(メモリーにするフォト)：只在【竖屏且「次へ」按钮出现】时才触发。
-
-    演出(横屏)结束→屏幕旋转回竖屏的回忆选择界面才有点次へ；横屏/旋转期不触发，
-    避免演出过程或横竖屏切换时误判。
-    """
+    """回忆照片选择：仅在竖屏且「次へ」连续命中稳定帧时触发，避开横屏演出与切屏期。"""
 
     STABLE_N = 2                   # 连续命中N帧才点次へ(抗转场特效瞬帧)
     _stable = 0
@@ -603,8 +584,7 @@ class ProduceHIF__ProduceHIFPhotoMemoryFlagAuto(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFFinalRatingFlagAuto")
 class ProduceHIF__ProduceHIFFinalRatingFlagAuto(CustomRecognition):
-    """演出结束后的「最終プロデュース評価」界面(SSS评价+TAPで次へ)：
-    模板匹配顶部标题, 连续STABLE_N帧命中才点TAP(抗转场特效)。命中返回屏幕中部让action点TAP推进。"""
+    """最终评价页：标题模板连续命中稳定帧后返回屏幕中部点击区。"""
 
     # 最终评价标题模板(竖屏, 顶部"最終プロデュース評価" 实测 y165-240)
     TPL = "hif/produce/hif_final_rating.png"

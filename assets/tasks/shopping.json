@@ -219,7 +219,7 @@
     },
     "金币兑换列表": {
       "type": "checkbox",
-      "description": "选择要使用金币购买的物品，可多选",
+      "description": "勾选金币购买项",
       "default_case": [
         "推荐物品",
         "支援强化Pt"
@@ -499,7 +499,7 @@
     },
     "AP兑换列表": {
       "type": "checkbox",
-      "description": "选择要使用AP购买的物品，可多选",
+      "description": "勾选AP购买项",
       "default_case": [],
       "cases": [
         {

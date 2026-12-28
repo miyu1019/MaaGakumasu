@@ -11,12 +11,6 @@ using System.Threading;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>
-/// HIF 任务启动瞬间（T=0）的 <c>strategy_v2.json</c> 不可变快照管理器：
-/// 在点击「开始任务」时原子复制一份只读快照至 <c>temp/hif_run_snapshots/</c>，
-/// 并经 <c>ProduceHIF__StrategySnapshotFlag.attach</c> 传给 Agent；
-/// 运行中用户可自由修改并保存 <c>config/hif/strategy_v2.json</c>，当前运行不受影响，下次重新开始任务时生效。
-/// </summary>
 public sealed class HifRunSnapshot : IDisposable
 {
     public const string SnapshotNodeName = "ProduceHIF__StrategySnapshotFlag";
@@ -45,10 +39,6 @@ public sealed class HifRunSnapshot : IDisposable
         _canDeleteOnDispose = canDeleteOnDispose;
     }
 
-    /// <summary>
-    /// 在任务队列启动瞬间（T=0）清扫已退出 PID 的陈旧快照，并原子复制当前 <c>config/hif/strategy_v2.json</c>。
-    /// 失败时记录警告并返回 null（后端将按 task_id 回退冻结，不阻断任务启动）。
-    /// </summary>
     public static HifRunSnapshot? TryCreateForRun(long runId, Func<bool>? canDeleteOnDispose = null)
     {
         try
@@ -81,7 +71,6 @@ public sealed class HifRunSnapshot : IDisposable
         }
     }
 
-    /// <summary>构造注入 <c>ProduceHIF</c> pipeline_override 的节点覆盖项。</summary>
     public Dictionary<string, JToken> BuildPipelineOverride() => new()
     {
         [SnapshotNodeName] = new JObject
@@ -95,10 +84,6 @@ public sealed class HifRunSnapshot : IDisposable
         }
     };
 
-    /// <summary>
-    /// 当启用「保存截图 (用于调试)」（<c>save_draw</c>）时，为 <c>ProduceHIF</c> 构造
-    /// <c>ProduceHIF__ProduceHIFDebug.enabled = true</c> 覆盖项；未启用时返回 <c>null</c>（保持管道默认 <c>enabled: false</c>）。
-    /// </summary>
     public static Dictionary<string, JToken>? BuildDebugPipelineOverride(bool saveDrawEnabled) =>
         saveDrawEnabled
             ? new Dictionary<string, JToken>
@@ -110,10 +95,6 @@ public sealed class HifRunSnapshot : IDisposable
             }
             : null;
 
-    /// <summary>
-    /// 释放当前运行的快照引用；仅当调用方确认原生任务已停稳（<paramref name="canDeleteFile"/> 为 true）时尝试删除文件。
-    /// 若删除失败或暂不宜删除，静默跳过，由后续启动清扫。
-    /// </summary>
     public void Release(bool canDeleteFile)
     {
         if (Interlocked.Exchange(ref _released, 1) != 0) return;
@@ -124,7 +105,6 @@ public sealed class HifRunSnapshot : IDisposable
 
     public void Dispose() => Release(_canDeleteOnDispose?.Invoke() ?? false);
 
-    /// <summary>清扫快照目录中已退出 PID 遗留的陈旧快照与孤立临时文件；绝不删除任何当前活跃快照。</summary>
     public static void CleanupStaleSnapshots()
     {
         var dir = SnapshotDirectory;

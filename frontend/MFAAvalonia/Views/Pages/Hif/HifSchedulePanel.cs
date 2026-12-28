@@ -13,11 +13,10 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>「本战流程」页签：按职业编辑 strategy_v2.json 中 schedule 分区的 3 组职业流派配置（授业与 SP 训练、日程行动/重抽与二次换卡、相谈与中场定制商店）；局级开关由右侧任务设置统一控制。</summary>
 public sealed class HifSchedulePanel : HifStrategyPanel
 {
-    private const string HealReserveTip = "中场回血前检查当前 P 点：低于或等于此值（或无法读取 P 点）时跳过回血；0 表示不限。";
-    private const string DrinkReserveTip = "相谈与定制结束后买饮时，确保购买后剩余 P 点不低于此值（无法读取 P 点或价格时保守跳过）；0 表示不限。";
+    private const string HealReserveTip = "当前 P 点低于或等于此值（或读取失败）时跳过回血；0 表示不限。";
+    private const string DrinkReserveTip = "买饮时确保购买后剩余 P 点不低于此值（读取失败则跳过）；0 表示不限。";
 
     private static readonly string[] Attrs = ["Vo", "Da", "Vi"];
     private static readonly string[] AttrLabels = ["Vo（ボーカル）", "Da（ダンス）", "Vi（ビジュアル）"];
@@ -57,8 +56,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
             _store = sharedStore ?? HifStrategyV2Store.Load();
             _loaded = true;
             Render();
-            _status.Text = $"{_profession}：本战流程配置已加载（strategy_v2.json）";
-            LoggerHelper.UserAction("打开 HIF 本战流程面板", $"显示职业={_profession}", operation: "HifScheduleEditor");
+            _status.Text = $"{_profession}：本战流程配置已加载";
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
@@ -98,11 +96,11 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     }
 
     public override string HelpText =>
-        "按职业独立配置\n本页聚焦 3 张职业流派卡片（授业与 SP 训练、日程行动/重抽与二次换卡、相谈与中场定制商店），全部归属当前所选职业，保存在 config/hif/strategy_v2.json 的 schedule 分区。\n\n" +
-        "授业与 SP 训练\n分别指定第 1 次和第 2 次授业的属性（Vo/Da/Vi）与流派分类，并设置 SP 训练出现时的三维属性优先顺位。\n\n" +
-        "日程行动、重抽与二次换卡\n配置第 3 天（休息/支给）与第 6 天（休息/相谈）行动，同时控制老师事件、授业/支给再抽选及第二次授业换卡或相谈删卡策略。\n\n" +
-        "相谈与中场定制商店\n「启用中场技能卡定制」仅控制中场技能卡定制队列；中场低体力回血、相谈/定制后买饮、饮料满槽按优先级留饮及回血/买饮保留 P 点数下限（0 表示不限）均独立生效。\n\n" +
-        "按局调整的任务设置\n培育次数、道具、选拔回忆、本战 1 再挑战与分数线、本战 2 败退处理均在右侧「HIF本战」任务设置中按局调整，不在此处重复配置。";
+        "按职业生效\n本页设置仅作用于当前所选职业，各职业互不影响。\n\n" +
+        "授业与 SP 训练\n设置两次授业的属性与分类，以及 SP 训练的三维优先顺位。\n\n" +
+        "日程行动与重抽\n配置第 3/6 天行动、老师事件、授业/支给再抽选及二次换卡方式。\n\n" +
+        "相谈与中场定制商店\n定制开关仅控制定制队列；回血、买饮、满槽留饮及 P 点下限（0 表示不限）均独立生效。\n\n" +
+        "其他局级选项\n培育次数、道具、回忆与本战重试/败退等请在「HIF本战」任务设置中调整。";
 
     public override void ReloadFromStore()
     {
@@ -124,8 +122,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         {
             _store.Save();
             _save.IsEnabled = false;
-            _status.Text = $"{_profession}：本战流程已保存至 strategy_v2.json，下次开始培育生效。";
-            LoggerHelper.UserAction("保存 HIF 本战流程配置", $"职业={_profession}", operation: "HifScheduleEditor");
+            _status.Text = $"{_profession}：本战流程已保存，下次开始培育生效。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
@@ -168,7 +165,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private Border BuildLessonCard(JObject schedule)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("授业与 SP 训练", "设置两次授业的属性/流派方向，以及 SP 训练的三维优先顺位。"));
+        body.Children.Add(CardHeader("授业与 SP 训练", "设置两次授业方向及 SP 训练顺位。"));
 
         var lessonWrap = new WrapPanel { Orientation = Orientation.Horizontal };
         lessonWrap.Children.Add(LabeledCombo("授业 1 属性", AttrLabels, Attrs, (string?)schedule["lesson1_attr"] ?? "Vo", v => { schedule["lesson1_attr"] = v; MarkChanged(); }, 155));
@@ -177,7 +174,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         lessonWrap.Children.Add(LabeledCombo("授业 2 分类", LessonCategoryLabels, LessonCategories, (string?)schedule["lesson2_category"] ?? "好调", v => { schedule["lesson2_category"] = v; MarkChanged(); }, 165));
         body.Children.Add(lessonWrap);
 
-        // SP 顺位：3 槽排列，选择任一槽时自动与原持有该属性的槽互换，始终保持合法排列
+        // SP 顺位：3 槽互换保持合法排列
         var sp = (schedule["sp_priority"] as JArray)?.Values<string>().Where(v => v != null && Attrs.Contains(v!)).Select(v => v!).Distinct().ToList() ?? [];
         foreach (var a in Attrs) if (!sp.Contains(a)) sp.Add(a);
         schedule["sp_priority"] = new JArray(sp);
@@ -218,7 +215,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private Border BuildDailyActionCard(JObject schedule)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("日程行动、重抽与二次换卡", "控制第 3/6 天行动、老师事件、卡池再抽选及二次换卡方式。"));
+        body.Children.Add(CardHeader("日程行动、重抽与二次换卡", "设置第 3/6 天行动、再抽选与二次换卡。"));
 
         var day3 = (string?)schedule["day3_action"] ?? "rest";
         var day6 = (string?)schedule["day6_action"] ?? "rest";
@@ -240,8 +237,8 @@ public sealed class HifSchedulePanel : HifStrategyPanel
 
         var toggles = new WrapPanel { Orientation = Orientation.Horizontal };
         toggles.Children.Add(LabeledSwitch("老师事件", (bool?)schedule["teacher_event"] == true, v => { schedule["teacher_event"] = v; MarkChanged(); }, "遇到老师事件时优先参与"));
-        toggles.Children.Add(LabeledSwitch("授业再抽选", (bool?)schedule["lesson_redraw"] == true, v => { schedule["lesson_redraw"] = v; MarkChanged(); }, "授业选卡未命中优先获取卡时尝试再抽选"));
-        toggles.Children.Add(LabeledSwitch("支给再抽选", (bool?)schedule["supply_redraw"] == true, v => { schedule["supply_redraw"] = v; MarkChanged(); }, "支给领卡未命中优先获取卡时尝试再抽选"));
+        toggles.Children.Add(LabeledSwitch("授业再抽选", (bool?)schedule["lesson_redraw"] == true, v => { schedule["lesson_redraw"] = v; MarkChanged(); }, "未命中优先获取卡时再抽选"));
+        toggles.Children.Add(LabeledSwitch("支给再抽选", (bool?)schedule["supply_redraw"] == true, v => { schedule["supply_redraw"] = v; MarkChanged(); }, "未命中优先获取卡时再抽选"));
         body.Children.Add(toggles);
 
         var swapRow = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -254,7 +251,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private Border BuildShopCard(JObject shop)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("相谈与中场定制商店", "「启用中场技能卡定制」仅控制中场定制队列；回血、相谈/定制后买饮、满槽留饮及 P 点数保留下限均独立生效。"));
+        body.Children.Add(CardHeader("相谈与中场定制商店", "定制开关仅控定制队列，其余开关与 P 点下限独立生效。"));
 
         var enabled = (bool?)shop["enabled"] ?? true;
         var topRow = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -262,7 +259,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         {
             shop["enabled"] = v;
             MarkChanged();
-        }, "仅控制中场技能卡定制队列；不影响下方回血、相谈/定制后买饮与满槽留饮。"));
+        }, "仅控制技能卡定制队列，不影响下方其他开关。"));
         body.Children.Add(topRow);
 
         var switches = new WrapPanel { Orientation = Orientation.Horizontal };

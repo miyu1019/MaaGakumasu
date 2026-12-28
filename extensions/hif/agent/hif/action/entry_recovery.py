@@ -190,13 +190,7 @@ def _capture_settlement_metrics(context, image) -> dict[str, Any]:
 
 
 def _capture_final_evaluation_metrics(context, image) -> dict[str, Any]:
-    """在「最終プロデュース評価」页按标题锚定偏移零点击预采培育评价分与评级。
-
-    对齐上游 settlement.py:345-362：
-    - 标题框 [0, 80, 720, 190] 定位 offset = max(-45, min(45, heading_y - 165))；
-    - 评分框 [175, 800 + offset, 370, 115]、评级框 [165, 310 + offset, 390, 420]；
-    - 彻底规避下沿 880 < 960 截断及完了页 10 万+ 考试分/粉丝票污染，绝不点击 プロデュース履歴。
-    """
+    """在「最終プロデュース評価」页按标题 y 偏移零点击预采培育评价分与评级（绝不点击 プロデュース履歴）。"""
     headings = _zero_click_ocr_results(context, image, list(_FINAL_EVAL_HEADING_ROI), _FINAL_EVAL_HEADING_EXPECT)
     valid_headings = [
         item for item in headings
@@ -228,15 +222,7 @@ def _parse_plain_int_score(raw: str) -> Optional[int]:
 
 
 def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = None) -> Optional[int]:
-    """从本战2败退结果页零点击读取「ログ」同排玩家本战2得分。
-
-    对齐上游 settlement.py:528-532, 582-592：
-    - 「ログ」左界放宽至 x >= 550（250 < y < 1080）；
-    - 同行 195 <= x < log_x 按 x 升序拼接，按 '+'/'＋' 拆分；
-    - 2 段（总分 +本战2分，且 total >= exam2）取 values[-1] 为 exam2_score；
-    - 无 '+' 但同排存在 2 个独立分数框且 total >= exam2 时同样取 values[-1]；
-    - 单段纯分数仅在未见 '+' 残缺且不与已记录 exam1_score 疑似合计冲突时合理回退，绝不误把两轮总分写入 exam2_score。
-    """
+    """从本战2败退结果页零点击读取「ログ」同排玩家本战2得分；双段（总分+本战2分）取末段，防误写两轮总分。"""
     results = _zero_click_ocr_results(context, image, _DEFEAT_SCORE_ROI, r'ロ\s*グ|日\s*志|日\s*誌|[+＋0-9０-９]')
     if not results:
         return None
@@ -296,10 +282,7 @@ def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = 
 
 
 def _retry_button_enabled(image, box) -> bool:
-    """校验「再挑戦」按钮非置灰（灰度模板 challenge.png 在置灰时仍可能匹配）。
-
-    可点击按钮底色为高亮白（min(BGR)>=220 占比>=0.45）或高亮橙；置灰按钮底色偏暗（约 150~195）则返回 False。
-    """
+    """校验「再挑戦」按钮非置灰（高亮白或高亮橙底色），防灰度模板误匹配置灰按钮。"""
     if image is None or not box:
         return True
     shape = getattr(image, 'shape', None)

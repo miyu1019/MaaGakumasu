@@ -3871,7 +3871,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
             tick[0] += 0.25
             return tick[0]
         with patch.object(COMMON.time, "sleep", return_value=None), patch.object(COMMON.time, "time", clock), \
-                hif_patch("logger", SimpleNamespace(info=info.append, warning=warnings.append)):
+                hif_patch("logger", SimpleNamespace(debug=lambda _line: None, info=info.append, warning=warnings.append)):
             self.assertIsNone(action._hif_select_card(context, image, 0))
         self.assertEqual(clicks, [])
         self.assertTrue(any("原选中状态已消失（本次未点击）" in line for line in info))

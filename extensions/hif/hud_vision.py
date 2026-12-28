@@ -1,16 +1,4 @@
-"""HIF 本战按需惰性 HUD 视觉解析与条件策略求值模块（纯 Python + numpy / 可选 cv2，严格零 maa 导入）。
-
-职责：
-1. 定义纯标量数据快照 `BattleHudSnapshot` 与指标元数据；
-2. 静态提取策略引用的 `required_metrics`（无 HUD 条件时为空集 -> 0 额外采样开销）；
-3. 严格执行 Fail-Safe 校验与求值（固定仪表 `None` 保守返回 `False`；左侧可滚出 Buff 栏
-   严禁 `== 0` / `!= 0` / `<= 0` / `< 0` / `< 1` / `>= 0`，且当 `not buffs_complete` 时未检出绝不判 0）；
-4. 提供纯算法 HUD 解析：体力（避爱心 ROI）、元气、绝对属性倍率 `%`、审查属性与色环联动、
-   `08ca400` 宽框数字+状态名粘连检测与窄框 `digits_roi_offset` 复核、以及左侧 Buff 栏满格/截断判定。
-
-绿幕 Buff 模板来源固定自上游 `MaaGakumasu` 提交 `fa3d421934fc0aa73b0018c1c5b38f0e8892ed8d`
-（基准分辨率 `720×1280` 竖屏 / MuMu `1280×720 240DPI`，56×56 绿幕 PNG）。
-"""
+"""HIF 本战按需惰性 HUD 视觉解析与 Fail-Safe 条件求值（纯 Python / 可选 cv2，严格零 maa 导入）。"""
 from __future__ import annotations
 
 import re
@@ -19,8 +7,7 @@ import unicodedata
 from typing import Any, Callable, Mapping, Optional
 from dataclasses import field, dataclass
 
-# 纯数据快照、规则校验、条件求值与 OCR 文本解析严格仅依赖 Python 标准库（零 maa、零顶层 numpy/cv2 绑定），
-# 像素级辅助函数按需懒加载 numpy 与 battle_vision，兼容单测对 numpy/cv2 的模块桩替换与 cv2 缺失降级。
+# 核心校验与求值仅用标准库（零 maa）；像素辅助按需懒加载 numpy/battle_vision。
 cv2: Any = None
 
 
@@ -109,10 +96,8 @@ RING_ATTR_TO_CANONICAL: dict[str, str] = {
     "Vi": "visual",
 }
 
-# 720×1280 竖屏（MuMu 1280×720 240DPI）战斗 HUD ROI（对齐 upstream/main@fa3d421 与 gkmsuinet d1fe024）
-# 体力 ROI 避开左侧绿心图标，避免 0 体力时把图标右缘连读成十位数。
+# 720×1280 竖屏 HUD ROI：体力避左侧绿心防 0 体力连读十位；双宽元气框防 3~4 位左溢并支持 3× 放大仲裁。
 STAMINA_ROI: tuple[int, int, int, int] = (580, 206, 62, 44)
-# 对齐 gkmsuinet@f23ef94 (d1fe024)：加宽元气 ROI 以覆盖 3~4 位数向左溢出，并配合双 3× 放大仲裁。
 GENKI_ROIS: tuple[tuple[int, int, int, int], ...] = (
     (606, 170, 109, 43),
     (591, 169, 126, 45),
@@ -130,7 +115,7 @@ BUFF_AMBIGUITY_MARGIN = 0.025
 BUFF_WIDE_PREFIX_MIN_CONFIDENCE = 0.70
 BUFF_NARROW_MIN_CONFIDENCE = 0.90
 
-# 核心 6 职业绿幕 Buff 模板规格（来源提交 fa3d421934fc0aa73b0018c1c5b38f0e8892ed8d，720×1280 / 56×56）
+# 核心 6 职业绿幕 Buff 模板规格（720×1280 基准 / 56×56 绿幕 PNG）
 HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
     {
         "id": "good_condition",
@@ -436,13 +421,7 @@ class BattleHudSnapshot:
 
 
 def validate_hud_condition(cond: Any) -> list[str]:
-    """严格校验单条 HUD 条件规则，返回中文错误列表（空列表表示合法）。
-
-    Fail-Safe 铁律：
-    - 仅允许白名单指标与对应运算符；
-    - 左侧可滚出 Buff 栏（`buff:*`）严禁 `== 0` / `!= 0` / `<= 0` / `< 0` / `< 1` / `>= 0`
-      （以及任何负数阈值），杜绝把“滚出屏幕未看见”当成 0。
-    """
+    """严格校验单条 HUD 条件；Fail-Safe 铁律：buff:* 严禁 ==0/!=0/<=0/<1/>=0 或负数阈值。"""
     if not isinstance(cond, Mapping):
         return ["HUD 条件必须为对象"]
     errors: list[str] = []
@@ -550,13 +529,7 @@ def _compare_enum(actual: str, op: str, target: Any) -> bool:
 
 
 def evaluate_condition(cond: Any, snapshot: Optional[BattleHudSnapshot | Mapping[str, Any]]) -> bool:
-    """对单条 HUD 条件做纯 Python Fail-Safe 求值。
-
-    - 无效条件或空快照一律返回 `False`；
-    - 固定仪表读数为 `None` 时一律保守返回 `False`（含 `!=` / `not_in`）；
-    - 左侧 Buff 未在 `snapshot.buffs` 中且 `not snapshot.buffs_complete` 时，
-      无论运算符为何一律返回 `False`（绝不把滚出未见当成 0）。
-    """
+    """单条 HUD 条件 Fail-Safe 求值：固定仪表 None 或 not buffs_complete 未检出 Buff 一律返 False。"""
     if snapshot is None:
         return False
     if validate_hud_condition(cond):
@@ -578,7 +551,6 @@ def evaluate_condition(cond: Any, snapshot: Optional[BattleHudSnapshot | Mapping
             return False
         return _compare_enum(actual, op, value)
 
-    # buff:*
     buff_key = buff_key_from_metric(metric)
     if buff_key is None:
         return False
@@ -642,11 +614,7 @@ def _collect_metrics(node: Any, out: set[str]) -> None:
 
 
 def extract_required_metrics(rules_or_cfg: Any, *, profession: Optional[str] = None) -> set[str]:
-    """静态提取策略规则/配置中引用的全部合法 HUD 指标名。
-
-    未引用任何 HUD 条件时返回空集 `set()`，用于保证 0 额外采样开销。
-    当传入 `strategy_v2` 根结构且指定 `profession` 时，仅提取该职业所需指标。
-    """
+    """静态提取策略规则/配置引用的全部合法 HUD 指标（空集表示 0 额外采样开销）。"""
     if rules_or_cfg is None:
         return set()
     target = rules_or_cfg
@@ -658,10 +626,6 @@ def extract_required_metrics(rules_or_cfg: Any, *, profession: Optional[str] = N
     _collect_metrics(target, metrics)
     return metrics
 
-
-# ---------------------------------------------------------------------------
-# 纯 Python / numpy / 可选 cv2 HUD 视觉与 OCR 解析原语
-# ---------------------------------------------------------------------------
 
 def compute_offset_roi(
     box: list[int] | tuple[int, ...],
@@ -760,7 +724,7 @@ def resolve_genki_views(
     *,
     enlarged_reader: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
 ) -> dict[str, Any]:
-    """融合双宽框元气读数；分歧时按 gkmsuinet d1fe024 执行双 3× 放大仲裁，双空时放大宽框补读。"""
+    """融合双宽框元气读数；分歧时双 3× 放大仲裁，双空时放大宽框补读。"""
     merged = merge_number_views(views)
     if merged["value"] is not None:
         return merged
@@ -845,11 +809,7 @@ def resolve_attribute_and_ring(
     remaining_turns: Optional[int] = None,
     ocr_attribute: Optional[str] = None,
 ) -> dict[str, Any]:
-    """综合倍率区 OCR、底色分类与 720×1280 回合色环解算当前审查属性与日程。
-
-    底色分类仅用于交叉核验完整色环：当 OCR 未读出属性时，仅当 `exam_turn_ring` 成功解算
-    （`ring is not None`）才采信底色对应的属性，避免无色环核验时误报。
-    """
+    """综合倍率区 OCR、底色与色环解算当前审查属性；无 OCR 时须色环解算成功才采信底色。"""
     bv = _battle_vision()
     ocr_resolved = normalize_attribute(ocr_attribute)
     resolved = ocr_resolved
@@ -875,7 +835,7 @@ def parse_buff_value_tokens(
     min_confidence: float = 0.70,
     allow_bare_digits_for_turns: bool = False,
 ) -> dict[str, Any]:
-    """解析单个 Buff 数值视图，支持 bc24af9 容错（ターン|ターノ|夕ーン|回合）。"""
+    """解析单个 Buff 数值视图（含 ターン/ターノ/夕ーン/回合 OCR 容错）。"""
     normalized = normalize_ocr_tokens(tokens)
     if format_name in ("integer", "percent"):
         return parse_number_tokens(
@@ -920,7 +880,7 @@ def extract_glued_digit_prefix(
     *,
     min_confidence: float = BUFF_WIDE_PREFIX_MIN_CONFIDENCE,
 ) -> Optional[int]:
-    """08ca400 宽框粘连检测：单 token 且置信度达标时提取紧跟状态名前的纯数字前缀（如 '12好印象' -> 12）。"""
+    """宽框粘连检测：单 token 高置信时提取状态名前的数字前缀（如 '12好印象' -> 12）。"""
     normalized = normalize_ocr_tokens(tokens)
     if len(normalized) != 1 or normalized[0]["confidence"] < min_confidence:
         return None
@@ -936,14 +896,7 @@ def resolve_buff_number_views(
     *,
     narrow_min_confidence: float = BUFF_NARROW_MIN_CONFIDENCE,
 ) -> dict[str, Any]:
-    """08ca400 纯算法：融合宽框视图并在粘连/分歧时触发窄框 digits_roi_offset 独立核验。
-
-    规则：
-    1. 任一宽框出现冲突单位（例如 integer 槽出现 '%' 或 'ターン'）立即拒绝；
-    2. 宽框得到唯一有效数值时直接采信，不触发窄框 OCR；
-    3. 当宽框无有效值且各宽框均呈现同一数字+状态名粘连前缀，或宽框出现多值分歧时，
-       调用 `narrow_reader()`；仅当窄框读数命中候选值且置信度 >= 0.90 时采信。
-    """
+    """融合宽框 Buff 数值，遇单位冲突拒收，遇粘连或分歧时调窄框（置信度 >=0.90）核验。"""
     parsed_views = [parse_buff_value_tokens(raw, format_name) for raw in wide_raw_views]
     if not parsed_views:
         return {"value": None, "confidence": None, "reason": "no_views", "narrow_checked": False, "views": []}
@@ -1032,14 +985,7 @@ def resolve_buff_template_groups(
     value_reader: Optional[Callable[[list[int], dict[str, Any]], list[Any]]] = None,
     deduplicate_keys: bool = True,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """对 Buff 模板命中结果按位置聚类，按匹配分降序做 value_family 消歧与歧义边界裁决。
-
-    每条 hit 须含 `box`、`score`、`definition`。
-    - 聚类后按最高匹配分降序遍历（对齐 upstream/main state.py:277），避免上方误匹配抢占 key；
-    - 当 `value_reader` 传入且同簇包含同一 `value_family` 的不同格式模板（如 `concentration` 整数
-      与 `concentration_effect` 百分比）时，通过宽框 OCR 单位互斥筛选候选族；
-    - `deduplicate_keys=False` 供调用方在宽框单位校验通过后再写入 `seen_keys`。
-    """
+    """按位置聚类 Buff 模板命中，高分优先做 value_family 单位消歧与歧义边界裁决。"""
     groups: list[list[dict[str, Any]]] = []
     valid_hits = []
     for hit in hits:
@@ -1131,11 +1077,7 @@ def detect_buff_sidebar_truncated(
     *,
     ignored_boxes: Any = (),
 ) -> bool:
-    """判定左侧 Buff 栏是否满格/可能发生滚动截断（无法证明完整时保守返回 True）。
-
-    `ignored_boxes` 用于排除已识别的固定非 Buff 槽位（例如全力/強気指针图标 `[0, 220, 95, 85]`
-    对槽 0 `(14, 233, 60, 60)` 的占用），不计入 Buff 数量上限与底部溢出判据。
-    """
+    """判定左侧 Buff 栏是否满格/截断（保守返 True）；ignored_boxes 排除指针等非 Buff 占用。"""
     bv = _battle_vision()
     if not bv._is_bgr_image(image) or image.shape[:2] != (
         bv.FRAME_HEIGHT,
@@ -1149,10 +1091,7 @@ def detect_buff_sidebar_truncated(
     if any(int(box[1]) + int(box[3]) >= BUFF_OVERFLOW_BOTTOM_Y for box in boxes):
         return True
     explained_boxes = [*boxes, *ignored]
-    # 遍历全部 8 个左侧 Buff 槽位：
-    # - 底部两槽（slot 6/7）被占说明侧栏满格或已发生滚动截断；
-    # - 前 6 槽（slot 0..5）若视觉被占却未被 matched_boxes / ignored_boxes 覆盖（如淡色/闪白漏检或未注册图标），
-    #   同样保守判为不完整，严禁后续将漏检 Buff 视作 0。
+    # slot 6/7 被占即视满格截断；slot 0..5 被占却未被 matched/ignored 覆盖亦保守判不完整，防漏检 Buff 被当 0。
     for slot in range(BUFF_SLOT_COUNT):
         cy = round(BUFF_SLOT_BASE_Y + slot * BUFF_SLOT_PITCH_Y)
         slot_roi = (14, cy - 30, 60, 60)

@@ -1,8 +1,7 @@
 """Screen rules for HIF shows (Live/ED) whose emulator failed to rotate to landscape."""
 import numpy as np
 
-# 2026-11-01 MuMu 实测：模拟器未转横屏时截图仍为 720x1280，演出画面落在 y=487..793 的横带，
-# 上下为纯黑，仅 y≈300、y≈960 各有一行演出控件。黑区取开控件行，横带取内缩区域。
+# 未转横屏时截图为 720x1280：演出横带在 y=487..793，y≈300/960 有控件行；黑区避开控件行，横带取内缩。
 BLACK_ROWS = ((0, 280), (345, 470), (810, 940), (990, 1280))
 BAND_ROWS = (505, 775)
 BLACK_LEVEL = 24

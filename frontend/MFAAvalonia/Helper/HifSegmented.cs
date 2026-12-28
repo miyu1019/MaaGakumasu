@@ -10,12 +10,10 @@ using System.Linq;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>分段选择：一排胶囊按钮，选中项高亮。点击只发出请求，由调用方决定是否切换（例如先确认未保存修改）。</summary>
 public sealed class HifSegmented : Border
 {
     private readonly List<Button> _items = new();
 
-    /// <summary>用户点击某一项；参数为序号。</summary>
     public event Action<int>? SelectionRequested;
 
     public int SelectedIndex { get; private set; } = -1;
@@ -52,7 +50,6 @@ public sealed class HifSegmented : Border
         Highlight(i => i == index);
     }
 
-    /// <summary>多选筛选用：同时高亮多项，<see cref="SelectedIndex"/> 取第一项。</summary>
     public void SelectMany(IReadOnlyCollection<int> indexes)
     {
         SelectedIndex = indexes.Count == 0 ? -1 : indexes.Min();

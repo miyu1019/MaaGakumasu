@@ -1,10 +1,4 @@
-"""HIF 饮料按流派效果评分兜底引擎（零 maa 依赖，直接消费本地 hif_drink_catalog.json）。
-
-严格分层原则：
-- Tier 0（硬禁红线）：用户配置中禁用的饮料（first_battle_enabled=False 且 second_battle_enabled=False）永不复活；
-- Tier 1（用户显式配置）：用户在「HIF 策略 → 饮料」中设置的顺序与购买开关永远最高优先；
-- Tier 2（免费场景兜底）：仅在未命中用户显式名单时，按当前职业效果 DSL 评分择优（取代盲选第一瓶）。
-"""
+"""HIF 饮料按流派效果评分兜底引擎（严格零 maa 依赖；禁饮永不复活，用户配置最高优先）。"""
 from __future__ import annotations
 
 import json
@@ -19,7 +13,7 @@ _EXT_DIR = Path(__file__).resolve().parent
 def _drink_name_key(name: str) -> str:
     return "".join(unicodedata.normalize("NFKC", name or "").split())
 
-# HIF 6 职业映射到效果域（与上游 4ac2ef8 hif_drinks 及本地目录 plan 对应）。
+# HIF 6 职业 → (效果域, 目录 plan)
 PROFESSION_SCOPES: dict[str, tuple[str, str]] = {
     "好调": ("感性·好调", "sense"),
     "集中": ("感性·集中", "sense"),
@@ -31,7 +25,7 @@ PROFESSION_SCOPES: dict[str, tuple[str, str]] = {
 
 RARITY_RANK: dict[str, int] = {"SSR": 3, "SR": 2, "R": 1}
 
-# 上游 4ac2ef8 hif_drinks 14 条核心效果 DSL 评分表（100% 匹配本地 hif_drink_catalog.json 的 actions）。
+# 饮料核心效果 DSL 评分表（匹配本地 hif_drink_catalog.json 的 actions）
 HIF_DRINK_EFFECT_SCORES: dict[str, dict[str, tuple[int, str]]] = {
     "common": {
         "addRandomUpgradedSSRCardToHand": (95, "生成强化 SSR，补充打分手牌"),

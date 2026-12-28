@@ -15,23 +15,18 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>
-/// 「出牌编排」标签（Schema v2）：
-/// 以整数 source_card_id 为起始卡单位，设置整数 drink_id 前置/后置/等待用饮、后续候选 target_card_ids、等待策略及 HUD 触发条件。
-/// </summary>
 public sealed partial class HifPriorityPanel
 {
     private enum PickKind { NewStart, ChangeStart, Candidate, Drink }
 
-    /// <summary>右侧打开的选择区：选起始卡、更换起始卡、加后续卡，或为某个位置选饮料（全部按整数 ID）。</summary>
     private sealed record SequencePick(PickKind Kind, string? Slot = null, int? TargetCardId = null);
 
     private static readonly Dictionary<int, Bitmap?> DrinkIcons = new();
     private static readonly string[] PolicyHints =
     [
-        "后续卡也按普通优先级单独出牌。",
-        "首次组合完成前，后续卡留给衔接，不单独出牌。",
-        "后续卡只用于衔接，完成组合或等待超时后也不单独出牌。"
+        "按普通优先级单独出牌。",
+        "首次组合完成前不单独出牌。",
+        "只用于衔接，不单独出牌。"
     ];
 
     private readonly ContentControl _sequenceChain = new();
@@ -42,25 +37,20 @@ public sealed partial class HifPriorityPanel
     private SequencePick? _pick;
     private HifCardPicker? _cardPicker;
 
-    /// <summary>饮料在该职业按当前设置不会被喝时的说明（来自饮料面板的编辑数据）；参数为职业、整数 drink_id。</summary>
     public Func<string, int, string?>? DrinkHint { get; set; }
 
-    /// <summary>出牌优先级详情中点「编辑出牌编排」；页面切到「出牌编排」标签。</summary>
     public event Action<int>? SequenceRequested;
 
-    /// <summary>当前选中的编排起始卡 ID。</summary>
     public int? SelectedSequenceCardId => _selectedSequenceId;
 
-    /// <summary>当前选中的编排起始卡名称（目录解析）。</summary>
     public string? SelectedSequence => _selectedSequenceId is { } cid && _store != null ? Catalog.CardName(cid) : null;
 
     private const string SequenceHelp =
-        "出牌编排（Schema v2）\n以起始卡为入口，存储为整数 card_id 与 drink_id。起始卡被选中出牌时先喝前置饮料、打出起始卡、仍在同一回合时再喝后置饮料；没有后续卡的编排只给该卡前后用饮。\n\n" +
-        "HUD 触发条件\n每条编排可内联配置 HUD 条件（例如属性色环、绝对倍率、剩余回合或左侧 Buff 正向检出），条件不满足时按普通出牌处理，不强行触发组合。\n\n" +
-        "后续候选与等待用饮\n起始卡打出后按顺序衔接第一张可用候选，打完即完成组合；候选都不在手牌且准备空过等待前喝等待用饮，用饮后选卡按候选顺位。\n\n" +
-        "禁止循环与空编排\n编辑器自动拦截循环引用，保存时清理没有任何后续卡和用饮的空编排。";
+        "前置与后置用饮\n打出起始卡前喝前置饮，打出后仍在同回合再喝后置饮；不加后续卡时即为单卡用饮。\n\n" +
+        "触发条件\n可配置 HUD 条件，不满足时按普通出牌处理，不强行触发组合。\n\n" +
+        "后续衔接与等待\n起始卡打出后按顺序衔接首个可用候选；候选不在手且准备空过等待前喝等待用饮。\n\n" +
+        "循环拦截与清理\n自动拦截循环引用，保存时自动清理无后续卡且无用饮的空编排。";
 
-    /// <summary>饮料面板用：该职业各饮料（drink_id）被出牌编排引用的次数。</summary>
     public IReadOnlyDictionary<int, int> SequenceDrinkUses(string profession)
     {
         if (!_loaded || _store == null) return new Dictionary<int, int>();
@@ -139,7 +129,7 @@ public sealed partial class HifPriorityPanel
             HorizontalContentAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(2, 0, 2, 6)
         };
-        ToolTip.SetTip(create, "点卡选择起始卡；之后添加后续卡，或只给这张卡设置前置、后置饮料");
+        ToolTip.SetTip(create, "选择起始卡，再添加后续卡或前后置用饮");
         create.Click += (_, _) => OpenPick(new SequencePick(PickKind.NewStart));
         _rows.Children.Add(create);
 
@@ -150,7 +140,7 @@ public sealed partial class HifPriorityPanel
         if (sourceIds.Count == 0)
             _rows.Children.Add(new TextBlock
             {
-                Text = "此职业还没有出牌编排。点「新建组合」选择起始卡。",
+                Text = "暂无出牌编排，点「新建组合」选择起始卡。",
                 Opacity = HifTheme.SecondaryOpacity,
                 Margin = new Thickness(6, 8),
                 TextWrapping = TextWrapping.Wrap
@@ -210,7 +200,7 @@ public sealed partial class HifPriorityPanel
         var profession = _profession;
         if (_pick?.Kind == PickKind.NewStart)
         {
-            _detail.Children.Add(SectionTitle("新建组合", "点卡选择起始卡；已有编排的卡（标「编」）会直接打开它的编排。"));
+            _detail.Children.Add(SectionTitle("新建组合", "选择起始卡（标「编」的卡会直接打开已有编排）。"));
             _detail.Children.Add(PickerBox("选择起始卡", CardPicker()));
             return;
         }
@@ -218,7 +208,7 @@ public sealed partial class HifPriorityPanel
         {
             _detail.Children.Add(new TextBlock
             {
-                Text = "在左侧选择一条出牌编排，或点「新建组合」。",
+                Text = "在左侧选择编排，或点「新建组合」。",
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
             });
@@ -234,8 +224,8 @@ public sealed partial class HifPriorityPanel
         var targets = HifPlaySequenceConfig.Targets(rule);
         title.Children.Add(new TextBlock
         {
-            Text = (targets.Count > 0 ? $"组合 · {targets.Count} 张后续候选" : "单卡用饮 · 没有后续卡") + " · " +
-                   (prioIdx >= 0 ? $"出牌卡表第 {prioIdx + 1} 位" : "不在出牌卡表中，按兜底优先级出牌"),
+            Text = (targets.Count > 0 ? $"组合 · {targets.Count} 张后续" : "单卡用饮") + " · " +
+                   (prioIdx >= 0 ? $"卡表第 {prioIdx + 1} 位" : "按兜底优先级"),
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap
@@ -255,10 +245,9 @@ public sealed partial class HifPriorityPanel
         _sequenceSettings.Content = BuildSequenceSettings(rule);
         _detail.Children.Add(_sequenceSettings);
 
-        // 内联编排 HUD 触发条件编辑器
         var conds = rule["conditions"] as JArray ?? (JArray)(rule["conditions"] = new JArray());
         var condBox = new StackPanel { Spacing = 8 };
-        condBox.Children.Add(SectionTitle("编排触发条件（HUD 条件）", "仅当下列 HUD 条件全部满足时触发此出牌编排；留空则随时生效。"));
+        condBox.Children.Add(SectionTitle("触发条件", "全部满足时触发编排；留空随时生效。"));
         condBox.Children.Add(new HifHudConditionEditor(
             conds,
             () => _profession,
@@ -267,11 +256,11 @@ public sealed partial class HifPriorityPanel
                 MarkChanged("sequences");
                 RenderSequenceList();
             },
-            "未设置 HUD 触发条件（打出起始卡即按编排执行）。"));
+            "无条件（打出起始卡即触发）。"));
         _detail.Children.Add(Section(condBox));
 
         var remove = new Button { Content = "删除编排", Classes = { "Basic" }, HorizontalAlignment = HorizontalAlignment.Left };
-        ToolTip.SetTip(remove, "删除这张起始卡的后续卡、饮料、等待设置与 HUD 条件");
+        ToolTip.SetTip(remove, "删除整条编排配置");
         remove.Click += (_, _) =>
         {
             PlaySequences(profession).Remove(rule);
@@ -279,7 +268,6 @@ public sealed partial class HifPriorityPanel
             _pick = null;
             MarkChanged("sequences");
             RenderCards();
-            LoggerHelper.UserAction("删除 HIF 出牌编排", $"职业={profession}, 起始卡={name}, ID={sourceId}", operation: "HifPriorityEditor");
         };
         _detail.Children.Add(remove);
     }
@@ -317,10 +305,10 @@ public sealed partial class HifPriorityPanel
         var start = Catalog.CardName(startId);
         return _pick switch
         {
-            { Kind: PickKind.ChangeStart } => $"更换「{start}」的起始卡 · 已有编排的卡和会形成循环的卡不能选",
-            { Kind: PickKind.Candidate } => $"为「{start}」选择后续卡 · 点卡按顺序加入，再点一次移出",
-            { Kind: PickKind.Drink, Slot: "waiting" } => $"「{start}」的等待用饮 · 后续卡都不在手牌、准备空过等待前喝；按点选顺序，再点一次移出",
-            { Kind: PickKind.Drink } p => $"「{(p.TargetCardId is { } tid ? Catalog.CardName(tid) : start)}」的{SlotName(p.Slot!)}饮料 · 按点选顺序喝，再点一次移出",
+            { Kind: PickKind.ChangeStart } => $"更换「{start}」起始卡（不可选已有编排或循环卡）",
+            { Kind: PickKind.Candidate } => $"选择「{start}」后续卡（点击增删）",
+            { Kind: PickKind.Drink, Slot: "waiting" } => $"选择「{start}」等待用饮（点击增删）",
+            { Kind: PickKind.Drink } p => $"选择「{(p.TargetCardId is { } tid ? Catalog.CardName(tid) : start)}」{SlotName(p.Slot!)}饮料（点击增删）",
             _ => ""
         };
     }
@@ -347,7 +335,7 @@ public sealed partial class HifPriorityPanel
     {
         var body = new StackPanel { Spacing = 10 };
         body.Children.Add(SectionTitle("出牌顺序",
-            "饮料按从左到右的顺序各喝一瓶；饮料栏里没有、已达上限或该场关闭的饮料跳过，照常出牌。后置饮料只在打出后仍是同一回合时喝。"));
+            "饮料从左到右各喝一瓶（缺饮/达上限自动跳过）；后置饮仅在同回合有效。"));
         body.Children.Add(ChainRow(DrinkSlot(rule, "before", null), CardNode(startId, true), DrinkSlot(rule, "after", null)));
 
         var targets = HifPlaySequenceConfig.Targets(rule);
@@ -355,7 +343,7 @@ public sealed partial class HifPriorityPanel
         {
             body.Children.Add(new TextBlock
             {
-                Text = "后续候选 · 起始卡打出后按顺序衔接第一张可用的，打完这一张组合完成",
+                Text = "后续候选 · 按顺序衔接首个可用项，打完即完成组合",
                 FontSize = 12,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -397,7 +385,7 @@ public sealed partial class HifPriorityPanel
             }
         }
         var add = new Button { Content = "＋ 添加后续卡", Classes = { "Basic" }, HorizontalAlignment = HorizontalAlignment.Left };
-        ToolTip.SetTip(add, "在下方选择区点卡，按顺序加入后续候选");
+        ToolTip.SetTip(add, "点卡按顺序加入后续候选");
         add.Click += (_, _) => OpenPick(new SequencePick(PickKind.Candidate));
         body.Children.Add(add);
         return Section(body);
@@ -608,9 +596,6 @@ public sealed partial class HifPriorityPanel
         var present = ContainsIntId(array, drinkId);
         SetIntId(array, drinkId, !present);
         SequenceChanged(rule, slot == "waiting");
-        LoggerHelper.UserAction(present ? "出牌编排移出饮料" : "出牌编排加入饮料",
-            $"职业={_profession}, 起始卡ID={_selectedSequenceId}, 后续卡ID={targetCardId}, 位置={slot}, 饮料={Catalog.DrinkName(drinkId)}({drinkId})",
-            operation: "HifPriorityEditor");
     }
 
     private Control BuildSequenceSettings(JObject rule)
@@ -618,13 +603,13 @@ public sealed partial class HifPriorityPanel
         if (HifPlaySequenceConfig.Targets(rule).Count == 0)
             return new TextBlock
             {
-                Text = "加入后续卡后可设置等待回合、再次等待、后续卡出牌方式和等待用饮。",
+                Text = "添加后续卡后可配置等待回合、再次等待、后续卡出牌方式与等待用饮。",
                 FontSize = 12,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
             };
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(SectionTitle("组合设置", "起始卡打出后，候选都不在手牌时的等待方式。"));
+        body.Children.Add(SectionTitle("组合设置", "候选不在手牌时的等待与衔接策略。"));
 
         var waitRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
         waitRow.Children.Add(new TextBlock { Text = "等待回合", Width = 84, VerticalAlignment = VerticalAlignment.Center });
@@ -652,7 +637,7 @@ public sealed partial class HifPriorityPanel
         waitRow.Children.Add(wait);
         waitRow.Children.Add(new TextBlock
         {
-            Text = "0 表示不空过等待；同手有候选时仍会衔接",
+            Text = "0 表示不空过等待，同手有候选仍会衔接",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             VerticalAlignment = VerticalAlignment.Center,
@@ -662,7 +647,7 @@ public sealed partial class HifPriorityPanel
 
         var repeat = new CheckBox
         {
-            Content = "再次等待：完成一次组合后，再遇到起始卡继续等待",
+            Content = "完成组合后再次遇到仍等待",
             IsChecked = (bool?)rule["wait_after_success"] == true,
             Name = "wait_after_success"
         };
@@ -700,7 +685,7 @@ public sealed partial class HifPriorityPanel
         body.Children.Add(waitingRow);
         body.Children.Add(new TextBlock
         {
-            Text = "后续卡都不在手牌、准备空过等待前喝，每次衔接一轮；用饮后出现选卡页时按后续候选顺序选卡。",
+            Text = "准备空过等待前喝（每轮一次）；选卡页按候选顺位选。",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap,
@@ -722,9 +707,9 @@ public sealed partial class HifPriorityPanel
                 Clicked = PickCard,
                 Failure = () => _status.Text ?? "",
                 CountText = (visible, allowed) => (_pick?.Kind is PickKind.NewStart or PickKind.ChangeStart
-                    ? "点卡选择起始卡"
-                    : $"点卡按顺序加入后续卡，再点一次移出 · 已有 {HifPlaySequenceConfig.Targets(CurrentSequence() ?? new JObject()).Count} 张") +
-                    $" · 显示 {visible} / {allowed} 张"
+                    ? "选择起始卡"
+                    : $"选择后续卡（已选 {HifPlaySequenceConfig.Targets(CurrentSequence() ?? new JObject()).Count} 张）") +
+                    $" · 显示 {visible}/{allowed} 张"
             };
         }
         _cardPicker.Refresh();
@@ -787,7 +772,6 @@ public sealed partial class HifPriorityPanel
                 {
                     seqs.Add(HifPlaySequenceConfig.NewRule(card.Id, Catalog));
                     MarkChanged("sequences");
-                    LoggerHelper.UserAction("新建 HIF 出牌编排", $"职业={profession}, 起始卡={card.Name}, ID={card.Id}", operation: "HifPriorityEditor");
                 }
                 _selectedSequenceId = card.Id;
                 _pick = new SequencePick(PickKind.Candidate);
@@ -808,7 +792,6 @@ public sealed partial class HifPriorityPanel
                 _pick = null;
                 MarkChanged("sequences");
                 Dispatcher.UIThread.Post(RenderCards);
-                LoggerHelper.UserAction("更换 HIF 出牌编排起始卡", $"职业={profession}, 原ID={oldId}, 新ID={card.Id}", operation: "HifPriorityEditor");
                 return true;
             case PickKind.Candidate:
                 if (_selectedSequenceId is not { } startId || HifPlaySequenceConfig.FindBySource(seqs, startId) is not { } rule) return false;
@@ -830,7 +813,6 @@ public sealed partial class HifPriorityPanel
                 HifPlaySequenceConfig.Normalize(rule, Catalog);
                 MarkChanged("sequences");
                 RefreshSequence();
-                LoggerHelper.UserAction(exists ? "出牌编排移出后续卡" : "出牌编排加入后续卡", $"职业={profession}, 起始ID={startId}, 后续卡={card.Name}({card.Id})", operation: "HifPriorityEditor");
                 return true;
         }
         return false;

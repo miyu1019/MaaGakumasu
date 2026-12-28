@@ -98,10 +98,7 @@ def _load_card_fallback_context(context: Context) -> tuple[str, list[str], list[
     return profession, priority_names, custom_names
 
 
-# 候选卡下方「おすすめ」推荐徽标模板与识别区：
-# 模板 hif/produce/recommend.png 提取自上游提交 fa3d421（assets/resource/base/image/produce/recommend.png），
-# 对应基准分辨率 1280×720（竖屏 720×1280，240DPI，尺寸 115×36）；
-# 换卡三选一与支给三选一中推荐徽标均位于候选卡下方 y=947..1039（对齐上游 ProduceHIFChangeRecommend）。
+# 候选卡下方「おすすめ」推荐徽标模板（720×1280，115×36）与识别区（y=947..1039）。
 RECOMMEND_BADGE_ROI = [60, 947, 600, 92]
 RECOMMEND_BADGE_TEMPLATE = "hif/produce/recommend.png"
 RECOMMEND_BADGE_THRESHOLD = 0.7
@@ -175,18 +172,7 @@ def _detect_recommended_slot(context: Context, slots: list[tuple[int, int]]) -> 
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardSwapAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
-    """
-    HIF换卡：逐张点候选卡，只读详情卡名识别「需要的卡」，命中才点次へ。
-
-    默认换卡界面为3张候选卡；开启前台「老师活动」后改用4张候选卡布局。
-    点卡后顶部预览显示卡名。
-    依次点击每张→等预览更新→按卡名与当前职业 preferred_acquisition_profiles 名单比较。
-    命中→点次へ确认；全部候选都无→开启「授业再抽选」时再抽選并重扫；仍无→选最后一轮第一张再点次へ。
-    当前职业名单为空→直接次へ。名单条目可为字符串或带 name 的字典。
-
-    再抽選次数由两次授业与支给共用，脚本不设上限：「再抽選」按钮消失说明游戏内次数已用完，
-    本轮不再重抽；该标记在每轮第一次授业(计数6)重置。
-    """
+    """HIF 授业换卡：逐张读取候选卡名匹配优先获取名单，未命中按开关「再抽選」（与支给共用次数）或兜底后点次へ。"""
 
     CLICK_DELAY = 0.8
     NEXT_POS = (382, 1095)                                   # 底部「次へ」确认按钮(日常实测 次入 350-413,y1078-1114)
@@ -211,7 +197,6 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
     DETAIL_STABLE_COUNT = 3
     DETAIL_STABLE_TIMEOUT = 3.0
     DETAIL_POLL_INTERVAL = 0.25
-    # 前台换卡开关采用与「相谈购买饮料」相同的 enabled 占位节点传值。
     # a/b 仅在当前 HIF 授业场次内保存；培养入口与每场第一次授业(计数6)都会重置。
     SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE = "ProduceHIF__ProduceHIFSecondSwapPreferFirstAcquiredCardOut"
     SECOND_SWAP_CONSULT_DELETE_NODE = "ProduceHIF__ProduceHIFSecondSwapConsultDeleteAcquiredCard"
@@ -264,9 +249,10 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         return False
 
     @classmethod
-    def note_redraw(cls, label: str) -> None:
+    def note_redraw(cls, label: str, pos: Optional[tuple] = None) -> None:
         cls._redraw_used += 1
-        logger.info(f"HIF{label}再抽選: 本轮已重抽 {cls._redraw_used} 次")
+        suffix = f" @ {pos}" if pos is not None else ""
+        logger.info(f"HIF{label}再抽選: 本轮已重抽 {cls._redraw_used} 次{suffix}")
 
     @classmethod
     def mark_redraw_exhausted(cls, label: str) -> None:
@@ -364,7 +350,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         if not enabled:
             return None
         index = cls._delete_card_exchange_count
-        logger.info(f"HIF换卡记录: 第{index + 1}次授业换卡目标选卡开始")
+        logger.debug(f"HIF换卡记录: 第{index + 1}次授业换卡目标选卡开始")
         return index
 
     @classmethod
@@ -373,7 +359,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         if not enabled:
             return
         cls._delete_card_exchange_count += 1
-        logger.info(f"HIF换卡记录: 第{cls._delete_card_exchange_count}次换出已结束")
+        logger.debug(f"HIF换卡记录: 第{cls._delete_card_exchange_count}次换出已结束")
 
     @classmethod
     def _remember_delete_card_target(cls, swap_index: Optional[int], name_text: str) -> None:
@@ -544,7 +530,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             stable = stable + 1 if ready and unchanged else 0
             previous = current
             if stable >= 3:
-                logger.info("HIF换卡: 候选页按钮和卡面已连续稳定")
+                logger.debug("HIF换卡: 候选页按钮和卡面已连续稳定")
                 return True
             if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
                 return False
@@ -560,7 +546,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             self._wait_candidate_page_ready(context)
             if getattr(getattr(context, "tasker", None), "stopping", False):
                 return ""
-            logger.info(f"HIF换卡: 候选卡名未确认，限时等待后复核同一格 @ {pos}")
+            logger.debug(f"HIF换卡: 候选卡名未确认，限时等待后复核同一格 @ {pos}")
             self._click(context, pos)
             _, name = self._wait_stable_card_name(context)
         return name
@@ -581,9 +567,8 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
                 self.mark_redraw_exhausted("授业")
             return False
         before = self._candidate_region(common._hif_nonbattle_screencap(context))
-        logger.info(f"HIF换卡: 点再抽選 @ 识别框中心 {pos}")
         self._click(context, pos)
-        self.note_redraw("授业")
+        self.note_redraw("授业", pos)
         if not self._wait_candidate_refresh(context, before):
             if context.tasker.stopping:
                 return False
@@ -609,7 +594,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             if reco and reco.hit and reco.filtered_results:
                 box = reco.filtered_results[0].box
                 pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
-                logger.info(f"HIF换卡: OCR点击次へ @ {pos}")
+                logger.debug(f"HIF换卡: OCR点击次へ @ {pos}")
                 self._click(context, pos)
                 return
         except Exception as e:  # pylint: disable=broad-except
@@ -637,7 +622,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
                 self._remember_delete_card_target(swap_index, name_text)
                 self._click_next(context)
                 return True
-            logger.info(f"HIF换卡: 第{i + 1}张 卡名=[{name_text}] → 非需要卡")
+            logger.debug(f"HIF换卡: 第{i + 1}张 卡名=[{name_text}] → 非需要卡")
         return False
 
     def _choose_fallback_slot(self, context: Context) -> tuple[int, int]:
@@ -645,6 +630,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         slots = self._candidate_slots(context)
         scanned = getattr(self, "_last_scanned_candidates", None) or []
         if not scanned or not any(name for _, name in scanned):
+            logger.info(f"HIF换卡: 无需要卡，兜底选择第1张 @ {slots[0]}")
             return slots[0]
         profession, priority_names, _ = _load_card_fallback_context(context)
         recommended_idx = _detect_recommended_slot(context, [pos for pos, _ in scanned])
@@ -656,6 +642,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         )
         index = choice.get("index")
         if index is None or not (0 <= index < len(scanned)):
+            logger.info(f"HIF换卡: 无需要卡，兜底选择第1张 @ {slots[0]}")
             return slots[0]
         pos, name = scanned[index]
         logger.info(f"HIF换卡: 兜底选择第{index + 1}张「{name}」@ {pos}（原因={choice.get('reason')}）")
@@ -709,13 +696,13 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         common.check_stop(context)
         # 再抽選与支给共用游戏内次数：每次重抽后重扫，命中→次へ；按钮消失→次へ兜底
         if not self.redraw_switch_enabled(context, self.LESSON_REDRAW_NODE, "授业"):
-            logger.info("HIF换卡: 授业再抽选已关闭，不重抽")
+            logger.debug("HIF换卡: 授业再抽选已关闭，不重抽")
         elif self._redraw_exhausted:
-            logger.info("HIF换卡: 本轮「再抽選」按钮已消失，不再重抽")
+            logger.debug("HIF换卡: 本轮「再抽選」按钮已消失，不再重抽")
         else:
             for _ in range(self.REDRAW_PAGE_SAFETY_MAX):
                 common.check_stop(context)
-                logger.info("HIF换卡: 候选卡均非需要卡 → 点再抽選重抽再扫")
+                logger.debug("HIF换卡: 候选卡均非需要卡 → 点再抽選重抽再扫")
                 if not self._click_redraw(context):
                     break
                 if self._scan(context, specs, remember_index):
@@ -724,7 +711,6 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
                 logger.warning(f"HIF换卡: 本页已重抽{self.REDRAW_PAGE_SAFETY_MAX}次仍可见再抽選，按保险上限停止")
         common.check_stop(context)
         fallback_pos = self._choose_fallback_slot(context)
-        logger.info(f"HIF换卡: 无需要卡 → 选择最后一轮兜底卡 @ {fallback_pos}")
         self._click(context, fallback_pos)
         common.check_stop(context)
         self._click_next(context)
@@ -734,16 +720,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFExchangeAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
-    """
-    HIF交换（被换卡=替换旧卡）：逐个点网格卡→OCR详情卡名→点チェンジ(替换)。
-
-    交换界面为 4列x3行 卡片网格(被换候选卡, 720x1280基准 列x=139/285/432/580, 行y=697/843/990),
-    点中某卡后中部详情显示其卡名(观察: 卡名带 y~269-301)。换出顺序为
-    第二次记录卡 a、当前职业的优先换出名单、基本卡；首次没有 a。
-    同名卡的版本顺序和定制版许可按职业、逐卡配置。
-    记录卡 a 连续两轮未命中时回退名单和「基本」；所有目标都未命中则替换第一格。
-    卡组超过三行时向下滑动继续扫描；滚动位移由前后截图实测，坐标按位移换算，回点时以详情卡名复核。
-    """
+    """HIF 授业交换：滚动扫描卡组网格，按记录卡 a → 优先换出名单 → 基本卡 → 兜底替换旧卡（遵守逐卡定制保护）。"""
 
     CLICK_DELAY = 0.8
     CARD_GRID = [  # 4列x3行网格卡中心(720x1280基准)
@@ -821,7 +798,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 box = sorted(reco.filtered_results, key=lambda r: r.box[0])[0].box
                 x = box[0] + box[2] // 2
                 y = box[1] + box[3] // 2
-                logger.info(f"HIF交换: 点击「{expected}」 @ ({x}, {y})")
+                logger.debug(f"HIF交换: 点击「{expected}」 @ ({x}, {y})")
                 common.click_running(context, x, y, delay=self.CLICK_DELAY)
                 self._check_stop(context)
                 return True
@@ -1046,7 +1023,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             after = self._settled_list_image(context)
             if after is not None and self._list_still(before, after):
                 self._list_offset = 0
-                logger.info("HIF交换: 已滑回卡组列表顶部，按顶部重新定位")
+                logger.debug("HIF交换: 已滑回卡组列表顶部，按顶部重新定位")
                 return
         self._list_offset = None
         logger.warning("HIF交换: 未能确认回到卡组列表顶部，不再按坐标点卡")
@@ -1073,7 +1050,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             self._list_offset = 0  # 已到顶部，消除累计误差
         else:
             self._list_offset += delta
-        logger.info(f"HIF交换: 卡组列表{'下' if direction > 0 else '上'}滑，实测位移={delta}，当前偏移={self._list_offset}")
+        logger.debug(f"HIF交换: 卡组列表{'下' if direction > 0 else '上'}滑，实测位移={delta}，当前偏移={self._list_offset}")
         return delta
 
     def _visible_rows(self) -> list:
@@ -1129,7 +1106,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             prefer_plain, allow_custom = options.get(swap._canonical_remembered_card_name(name), (True, True))
             customized = self._customized_card(image)
             if customized is None:
-                logger.info(f"HIF交换: 「{name}」定制标记未确认，按非定制卡处理")
+                logger.debug(f"HIF交换: 「{name}」定制标记未确认，按非定制卡处理")
                 return 0
             if customized and not name:
                 logger.info("HIF交换: 已识别为定制版本，但卡名未确认，跳过")
@@ -1138,7 +1115,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 logger.info(f"HIF交换: 「{name}」有定制标记，面板不允许换出定制版本，跳过")
                 return None
             if customized:
-                logger.info(f"HIF交换: 「{name}」有定制标记，面板允许换出定制版本")
+                logger.debug(f"HIF交换: 「{name}」有定制标记，面板允许换出定制版本")
             return int(customized and prefer_plain)
 
         targets = self._replacement_targets(context)
@@ -1176,18 +1153,18 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             """点一格并按卡名归类；基本卡可直接替换时返回 True。"""
             self._check_stop(context)
             if self._empty_cell(self._list_image(context), pos):
-                logger.info(f"HIF交换: {label}为空位，不点开")
+                logger.debug(f"HIF交换: {label}为空位，不点开")
                 return False
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             self._check_stop(context)
             image, name = self._wait_stable_name(context)
             if self._empty_cell(image, pos):
                 # 末行空位点了不换选中卡，详情仍是上一张，不能记成该位置的卡。
-                logger.info(f"HIF交换: {label}为空位，跳过")
+                logger.debug(f"HIF交换: {label}为空位，跳过")
                 return False
             version = version_rank(image, name)
             if version is None:
-                logger.info(f"HIF交换: {label} 卡名=[{name}] → 跳过")
+                logger.debug(f"HIF交换: {label} 卡名=[{name}] → 跳过")
                 return False
             location = (self._list_offset, pos)
             removal_score, removal_reason = card_fallback.rank_removal_candidate(
@@ -1209,28 +1186,26 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             normalized_name = "".join((name or "").split())
             rank = next((rank for rank, target in enumerate(primary_targets)
                          if ProduceHIF__ProduceHIFCardSwapAuto.remembered_card_name_hit(name, target)), None)
-            # 每格只写一行：卡名与归类结果。
             if rank is not None:
                 verdict = f"命中{target_label(rank)}「{primary_targets[rank]}」"
                 if state["best"] is None or (rank, version) < state["best"][:2]:
                     state["best"] = (rank, version, location, primary_targets[rank])
+                    logger.info(f"HIF交换: {label} 卡名=[{name}] → {verdict}")
                 else:
-                    verdict += "，不优于已记录的候选"
-                logger.info(f"HIF交换: {label} 卡名=[{name}] → {verdict}")
+                    logger.debug(f"HIF交换: {label} 卡名=[{name}] → {verdict}，不优于已记录的候选")
                 return False
             if fallback_target and fallback_target in normalized_name:
                 if not primary_targets and version == 0:
                     logger.info(f"HIF交换: {label} 卡名=[{name}] → 命中「{fallback_target}」，点チェンジ替换")
                     state["confirm_image"] = image
                     return True
-                verdict = "命中基本卡，先保留并继续扫描优先换出名单"
                 if state["fallback"] is None or version < state["fallback_version"]:
                     state.update(fallback=location, fallback_version=version)
+                    logger.info(f"HIF交换: {label} 卡名=[{name}] → 命中基本卡，先保留并继续扫描优先换出名单")
                 else:
-                    verdict = "命中基本卡，不优于已保留的基本卡"
-                logger.info(f"HIF交换: {label} 卡名=[{name}] → {verdict}")
+                    logger.debug(f"HIF交换: {label} 卡名=[{name}] → 命中基本卡，不优于已保留的基本卡")
                 return False
-            logger.info(f"HIF交换: {label} 卡名=[{name}] → 非目标卡")
+            logger.debug(f"HIF交换: {label} 卡名=[{name}] → 非目标卡")
             return False
 
         for scan_pass in range(scan_passes):
@@ -1320,13 +1295,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardDeleteAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
-    """
-    HIF 删卡页处理。
-
-    相谈入口直接调用 delete_remembered_card，只删除本轮记录的 b。
-    流水线 run 处理纯删卡事件：当前职业优先换出名单、基本卡、第一张依次兜底。
-    事件处理不读取相谈删卡开关，也不要求返回相谈商店。
-    """
+    """HIF 删卡页：相谈入口删本轮记录卡 b；纯删卡事件按优先换出名单 → 基本卡 → 兜底删除。"""
 
     CLICK_DELAY = 0.8
     CARD_FIRST_POS = (138, 457)
@@ -1364,7 +1333,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         common.check_stop(context)
         x = box[0] + box[2] // 2
         y = box[1] + box[3] // 2
-        logger.info(f"{self.LOG_LABEL}: 点击 @ ({x}, {y})")
+        logger.debug(f"{self.LOG_LABEL}: 点击 @ ({x}, {y})")
         common.click_running(context, x, y, delay=self.CLICK_DELAY)
         common.check_stop(context)
 
@@ -1527,10 +1496,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         )
 
     def _cancel_to_consult(self, context: Context) -> bool:
-        """从确认弹窗或删卡选择页安全返回相谈。
-
-        确认弹窗的「キャンセル」只会退回删卡选卡页；必须再取消一次才会回到相谈。
-        """
+        """从确认弹窗或删卡选择页取消返回相谈（确认弹窗取消后需再取消一次选卡页）。"""
         for _ in range(3):
             common.check_stop(context)
             state = self._wait_for_state(context, ("confirm", "delete", "consult"))
@@ -1615,7 +1581,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
         slots = [index for index, pos in enumerate(self.CARD_GRID) if not common._hif_empty_card_cell(image, pos)]
         skipped = [index + 1 for index in range(len(self.CARD_GRID)) if index not in slots]
         if skipped:
-            logger.info(f"{self.LOG_LABEL}: 跳过空位 第{skipped}张")
+            logger.debug(f"{self.LOG_LABEL}: 跳过空位 第{skipped}张")
         return slots
 
     def delete_remembered_card(self, context: Context, target: str) -> bool:
@@ -1641,7 +1607,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             image, name = self._wait_stable_card_name(context)
-            logger.info(f"{self.LOG_LABEL}: 第{index + 1}张 卡名=[{name}]")
+            logger.debug(f"{self.LOG_LABEL}: 第{index + 1}张 卡名=[{name}]")
             if name:
                 scanned_entries.append((pos, name))
             rank = next((i for i, target in enumerate(targets) if self._matches_target(name, target)), None)
@@ -1681,7 +1647,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
                 return finished
             logger.warning(f"{self.LOG_LABEL}: 确认标题未识别，重新稳定识别右下确认按钮后补点一次")
         else:
-            logger.info(f"{self.LOG_LABEL}: 已识别最终确认弹窗，点击确认")
+            logger.debug(f"{self.LOG_LABEL}: 已识别最终确认弹窗，点击确认")
         if not self._click_required_ocr(
             context, self.DELETE_ROI, self.DELETE_EXPECTED, "最终确认按钮"
         ):
@@ -1707,11 +1673,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardCopyAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFCardCopyAuto(ProduceHIF__ProduceHIFCardDeleteAuto):
-    """
-    HIF 复制卡事件（左上「コピー」）：沿用删卡页的选卡、核对与确认流程。
-
-    当前职业优先获取卡名单按顺序优先；未命中时复制第一张非基本卡，仍无则复制第一张。
-    """
+    """HIF 复制卡事件：沿用删卡页核对流程，按优先获取名单 → 高优出牌/非基本卡兜底复制。"""
 
     # 复制页最多 4 行，第 3、4 行中心按截图 20261101 实测。
     CARD_GRID = [
@@ -1769,7 +1731,7 @@ class ProduceHIF__ProduceHIFCardCopyAuto(ProduceHIF__ProduceHIFCardDeleteAuto):
             else:
                 skipped.append(index + 1)
         if skipped:
-            logger.info(f"{self.LOG_LABEL}: 跳过灰态不可复制卡/空位 第{skipped}张")
+            logger.debug(f"{self.LOG_LABEL}: 跳过灰态不可复制卡/空位 第{skipped}张")
         return slots
 
     def _confirm_title_missing(self, context: Context) -> Optional[bool]:
@@ -1792,17 +1754,7 @@ class ProduceHIF__ProduceHIFCardCopyAuto(ProduceHIF__ProduceHIFCardDeleteAuto):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFSupplyCardAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
-    """
-    HIF 差し入れ过场与「受け取るスキルカード」领取入口。
-
-    过场稳定后借用 ProduceHIF__Click_1 间隔点击两次。仅在中央提示为「受け取るスキルカード」
-    时扫描候选卡：默认3张；开启
-    「老师活动」后扫描4张。逐张点开后读取顶部详情卡名，按当前职业优先获取卡名单选卡，
-    再点受け取る(358,1094)。未命中且开启「支给再抽选」时重抽，直到「再抽選」按钮消失；
-    仍读不到目标时回退第1张，避免卡在领取页。
-
-    「受け取るPドリンク」和「Pドリンク所持上限」由各自专用动作处理，不能在此混用。
-    """
+    """HIF 差し入れ过场与技能卡领取：过场跳过动画，技能卡页按优先获取名单选卡（支持再抽選），饮料页交由专用动作。"""
 
     CLICK_DELAY = 1.0
     # 支给技能卡页（720x1280）：默认3张；老师活动开启后为4张。
@@ -1825,7 +1777,6 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
     _card_received_until = 0.0
 
     def _click(self, context: Context, pos, delay=None):
-        """单击指定坐标并执行可中断等待。"""
         common.check_stop(context)
         delay_s = delay if delay is not None else self.CLICK_DELAY
         common.click_running(context, pos[0], pos[1], delay=delay_s)
@@ -1878,10 +1829,10 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         if self._scan_wanted_card(context, swap, specs):
             return True
         if not swap.redraw_switch_enabled(context, swap.SUPPLY_REDRAW_NODE, "支给"):
-            logger.info("HIF技能卡领取: 支给再抽选已关闭，不重抽")
+            logger.debug("HIF技能卡领取: 支给再抽选已关闭，不重抽")
             return False
         if swap._redraw_exhausted:
-            logger.info("HIF技能卡领取: 本轮「再抽選」按钮已消失，不再重抽")
+            logger.debug("HIF技能卡领取: 本轮「再抽選」按钮已消失，不再重抽")
             return False
         for _ in range(swap.REDRAW_PAGE_SAFETY_MAX):
             if getattr(context.tasker, "stopping", False):
@@ -1892,9 +1843,9 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
                     swap.mark_redraw_exhausted("支给")
                 return False
             before = swap._candidate_region(common._hif_nonbattle_screencap(context))
-            logger.info(f"HIF技能卡领取: 候选卡均非优先获取卡 → 点再抽選 @ {pos}")
+            logger.debug(f"HIF技能卡领取: 候选卡均非优先获取卡 → 点再抽選 @ {pos}")
             self._click(context, pos)
-            swap.note_redraw("支给")
+            swap.note_redraw("支给", pos)
             if not swap._wait_candidate_refresh(context, before):
                 if getattr(context.tasker, "stopping", False):
                     return False
@@ -1940,7 +1891,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             if hit:
                 logger.info(f"HIF技能卡领取: 第{index + 1}张 卡名=[{name_text}] → 命中优先获取卡「{hit}」")
                 return True
-            logger.info(f"HIF技能卡领取: 第{index + 1}张 卡名=[{name_text or '未读到'}] → 非优先获取卡")
+            logger.debug(f"HIF技能卡领取: 第{index + 1}张 卡名=[{name_text or '未读到'}] → 非优先获取卡")
         return False
 
     def _choose_fallback_slot(self, context: Context) -> tuple[int, int]:
@@ -1948,6 +1899,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         slots = self._candidate_slots(context)
         scanned = getattr(self, "_last_scanned_candidates", None) or []
         if not scanned or not any(name for _, name in scanned):
+            logger.info(f"HIF技能卡领取: 未命中优先获取卡，兜底选择第1张 @ {slots[0]}")
             return slots[0]
         profession, priority_names, _ = _load_card_fallback_context(context)
         recommended_idx = _detect_recommended_slot(context, [pos for pos, _ in scanned])
@@ -1959,6 +1911,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         )
         index = choice.get("index")
         if index is None or not (0 <= index < len(scanned)):
+            logger.info(f"HIF技能卡领取: 未命中优先获取卡，兜底选择第1张 @ {slots[0]}")
             return slots[0]
         pos, name = scanned[index]
         logger.info(f"HIF技能卡领取: 兜底选择第{index + 1}张「{name}」@ {pos}（原因={choice.get('reason')}）")
@@ -2012,17 +1965,16 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             common.check_stop(context)
             if not selected:
                 fallback_pos = self._choose_fallback_slot(context)
-                logger.info(f"HIF技能卡领取: 未命中优先获取卡，兜底选择 @ {fallback_pos}")
                 self._click(context, fallback_pos)
             common.check_stop(context)
-            logger.info(f"HIF技能卡领取: 点击受け取る @ {self.RECEIVE_POS}")
+            logger.debug(f"HIF技能卡领取: 点击受け取る @ {self.RECEIVE_POS}")
             self._click(context, self.RECEIVE_POS)
             self.__class__._card_received_task_id = task_id
             self.__class__._card_received_until = time.monotonic() + self.CARD_RECEIVED_GUARD_SECONDS
             return True
         if (task_id is not None and task_id == self.__class__._card_received_task_id
                 and time.monotonic() < self.__class__._card_received_until):
-            logger.info("HIF技能卡领取: 本次任务已领卡，忽略退场动画中的差し入れ页眉")
+            logger.debug("HIF技能卡领取: 本次任务已领卡，忽略退场动画中的差し入れ页眉")
             return True
         if ProduceHIF__ProduceHIFDrinkAuto()._is_receive_drink_screen(context, image):
             return True  # 饮料领取交给优先级更高的 ProduceHIF__ProduceHIFDrinkFlag
@@ -2039,11 +1991,11 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
                     or ProduceHIF__ProduceHIFDrinkAuto()._is_receive_drink_screen(context, image)):
                 return True
             if not self._is_supply_scene(context, image):
-                logger.info("HIF支给过场: 已离开差し入れ场景，停止左上角点击")
+                logger.debug("HIF支给过场: 已离开差し入れ场景，停止左上角点击")
                 return True
             if clicks == self.ADVANCE_CLICKS_MAX:
                 break
-            logger.info(f"HIF支给过场: 点击左上角跳过动画 {clicks + 1}/{self.ADVANCE_CLICKS_MAX}")
+            logger.debug(f"HIF支给过场: 点击左上角跳过动画 {clicks + 1}/{self.ADVANCE_CLICKS_MAX}")
             context.run_action("ProduceHIF__Click_1")
             common.wait_running(context, self.ADVANCE_INTERVAL, step=self.ADVANCE_INTERVAL)
         logger.warning("HIF支给过场: 多次点击后仍未进入饮料或技能卡领取页")

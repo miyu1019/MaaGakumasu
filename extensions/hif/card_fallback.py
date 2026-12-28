@@ -1,14 +1,4 @@
-"""HIF 卡牌零外部库智能兜底引擎（零 maa 依赖，消费本地 target + priority 目录）。
-
-核心约束（与 #85/#88 契约严格一致）：
-1. 合并 hif_target_card_catalog.json（488 卡）与 hif_priority_card_catalog.json（含 眠気 type=trouble），
-   统一按 canonical_card_name（规范化 + rstrip('+＋')）建基础名索引，解决 186/187 pIdol 固有卡带 '+' 导致
-   未强化版漏匹配的问题；
-2. 删卡/换出兜底分级：障碍牌（眠気/trouble）> 基础牌（基本/default，未强化优先）> 非保护普通卡（N>R>SR>SSR>L）
-   > 受保护层（目录未收录/OCR 异常卡、高优核心卡、待定制卡、pIdol 固有卡）——严禁未收录新卡或固有卡高于基础/低稀有度被误删；
-3. 换入/支给兜底：优先游戏「おすすめ」推荐位，其次用户高优出牌卡与本地目录元数据（同计划/强化/高稀有度），最后首格；
-4. 复制卡兜底：优先用户高优出牌卡，其次高稀有度非基本非障碍卡，最后非基本卡或首格。
-"""
+"""HIF 卡牌零外部库智能兜底引擎（严格零 maa 依赖，消费本地 target/priority 目录）。"""
 from __future__ import annotations
 
 import json

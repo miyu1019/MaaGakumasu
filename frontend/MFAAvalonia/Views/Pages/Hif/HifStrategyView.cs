@@ -27,30 +27,24 @@ public enum HifStrategyTab
     Drinks
 }
 
-/// <summary>
-/// 「HIF 策略」页（Schema v2）：
-/// 全部子面板共享同一份 config/hif/strategy_v2.json 内存文档，支持「本战流程」「出牌优先级」「获取与定制」「授业换出卡」「出牌编排」「卡库」「饮料」、
-/// 顶部可关闭旧 v1 归档提示横幅及模块化职业配置分享（v2）。
-/// </summary>
 public sealed class HifStrategyView : UserControl
 {
     private static readonly (HifStrategyTab Tab, string Label, string Description)[] Tabs =
     [
-        (HifStrategyTab.Schedule, "本战流程", "授业属性与 SP 顺位、第 3/6 天行动与重抽、二次换卡及相谈/中场定制商店（含 P 点数保留下限）。"),
-        (HifStrategyTab.Priority, "出牌优先级", "按整数 card_id 排序出牌，内联编辑按职业动态显隐的 HUD 条件规则与使用限制。"),
-        (HifStrategyTab.Customization, "获取与定制", "授业换入和支给领卡的优先获取名单、定制版换出保护及技能卡定制目标次数。"),
-        (HifStrategyTab.SwapOut, "授业换出卡", "授业换卡时的优先换出顺位与定制版换出选项。"),
-        (HifStrategyTab.Sequences, "出牌编排", "以起始卡为单位编排前置/后置/等待用饮、后续候选衔接与 HUD 触发条件。"),
-        (HifStrategyTab.Library, "卡库", "按职业筛选全部卡牌，点卡直接加入或移出所选名单。"),
-        (HifStrategyTab.Drinks, "饮料", "饮料领取优先级、满槽保留、商店购买、禁用与支持 HUD 条件的本战用饮规则。")
+        (HifStrategyTab.Schedule, "本战流程", "授业方向、SP 顺位、日程重抽、二次换卡与商店设置。"),
+        (HifStrategyTab.Priority, "出牌优先级", "设置出牌顺序、条件规则与使用限制。"),
+        (HifStrategyTab.Customization, "获取与定制", "设置优先获取名单、换出保护与定制目标次数。"),
+        (HifStrategyTab.SwapOut, "授业换出卡", "设置授业换出顺位与定制版换出选项。"),
+        (HifStrategyTab.Sequences, "出牌编排", "编排连招衔接、前后/等待用饮与触发条件。"),
+        (HifStrategyTab.Library, "卡库", "筛选全部卡牌，点卡加入或移出名单。"),
+        (HifStrategyTab.Drinks, "饮料", "设置领取顺位、留饮/购买、禁用与本战用饮规则。")
     ];
 
-    /// <summary>主窗口导航到本页；由主界面在加载时注册。</summary>
     public static Action? ShowPage { get; set; }
 
     public static HifStrategyView? Current { get; private set; }
 
-    /// <summary>页面中存在未保存修改。更新安装前据此等待。</summary>
+    /// <summary>更新安装前据此等待未保存修改。</summary>
     public static bool HasUnsavedChanges =>
         Current?._store?.IsDirty == true || Current?.Panels.Any(panel => panel.HasUnsavedChanges) == true;
 
@@ -66,7 +60,6 @@ public sealed class HifStrategyView : UserControl
     private readonly StackPanel _helpSections = new() { Spacing = 10 };
     private readonly ContentControl _host = new();
 
-    // 旧版 v1 配置自动归档提示横幅（检测到 config/hif/.legacy_v1_archived.json 时显示，可一键关闭）
     private readonly Border _legacyBanner = new() { Name = "LegacyV1ArchiveBanner", Padding = new Thickness(14, 10), CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), IsVisible = false };
     private readonly TextBlock _legacyBannerTitle = new() { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _legacyBannerBody = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
@@ -95,31 +88,30 @@ public sealed class HifStrategyView : UserControl
 
         var root = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*"), Margin = new Thickness(20, 16, 20, 16), RowSpacing = 12 };
 
-        // 顶部：页面名称 · 职业 · 职业配置分享 · 说明 · 保存
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto,Auto,Auto,Auto,Auto"), ColumnSpacing = 12 };
         header.Children.Add(new TextBlock { Text = "HIF 策略", FontSize = 22, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         Grid.SetColumn(_professions, 1);
         header.Children.Add(_professions);
 
-        var export = new MenuItem { Header = "导出当前职业策略 (v2)…" };
+        var export = new MenuItem { Header = "导出当前职业策略…" };
         export.Click += async (_, _) => await EnsureCards().ExportProfessionAsync();
-        var import = new MenuItem { Header = "导入职业策略 (v2)…" };
+        var import = new MenuItem { Header = "导入职业策略…" };
         import.Click += async (_, _) => await EnsureCards().ImportProfessionAsync();
         _shareMenu.Flyout = new MenuFlyout { Items = { export, import } };
-        ToolTip.SetTip(_shareMenu, "按模块导出/导入当前职业的 Schema v2 策略包（默认 battle + sequences，可选本战流程/获取定制/饮料）。");
+        ToolTip.SetTip(_shareMenu, "按模块导出/导入当前职业策略（默认含出牌与编排，可选流程/获取/饮料）。");
         Grid.SetColumn(_shareMenu, 3);
         header.Children.Add(_shareMenu);
 
-        ToolTip.SetTip(_helpToggle, "在右侧显示当前标签的使用说明");
+        ToolTip.SetTip(_helpToggle, "显示当前标签的使用说明");
         _helpToggle.IsCheckedChanged += (_, _) => { _helpDrawer.IsVisible = _helpToggle.IsChecked == true; UpdateHelp(); };
         Grid.SetColumn(_helpToggle, 4);
         header.Children.Add(_helpToggle);
         Grid.SetColumn(_unsaved, 5);
         header.Children.Add(_unsaved);
 
-        ToolTip.SetTip(_save, "校验并原子保存所有标签的修改至 config/hif/strategy_v2.json；运行中的任务不受影响，下次重新开始任务时生效。");
+        ToolTip.SetTip(_save, "保存全部标签修改；下次重新开始任务时生效。");
         _save.Click += (_, _) => SaveAll();
-        ToolTip.SetTip(_discard, "丢弃所有未保存的修改，重新读取 strategy_v2.json。");
+        ToolTip.SetTip(_discard, "放弃所有未保存修改。");
         _discard.Click += (_, _) => DiscardAll();
         Grid.SetColumn(_discard, 6);
         header.Children.Add(_discard);
@@ -127,7 +119,6 @@ public sealed class HifStrategyView : UserControl
         header.Children.Add(_save);
         root.Children.Add(header);
 
-        // 顶部通知区：运行中非阻塞提示横幅 + 旧 v1 归档可关闭横幅 + 校验/加载错误横幅
         var running = new Border
         {
             Name = "RunningEditHintBanner",
@@ -135,7 +126,7 @@ public sealed class HifStrategyView : UserControl
             CornerRadius = new CornerRadius(8),
             Child = new TextBlock
             {
-                Text = "当前任务运行中：现在可正常修改、导入并保存策略；正在运行的任务会继续使用开始时已保存的配置，新配置将在下次重新开始任务时生效。",
+                Text = "任务运行中：可正常修改并保存策略，当前局不受影响，新配置下次重新开始任务时生效。",
                 TextWrapping = TextWrapping.Wrap
             }
         };
@@ -196,7 +187,6 @@ public sealed class HifStrategyView : UserControl
         Grid.SetRow(notices, 1);
         root.Children.Add(notices);
 
-        // 页签栏与描述
         var tabs = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 16 };
         tabs.Children.Add(_tabs);
         Grid.SetColumn(_description, 1);
@@ -221,7 +211,7 @@ public sealed class HifStrategyView : UserControl
 
         _profession = SafeProfession(HifLayout.ActiveTaskProfession());
         _professions.Select(Array.IndexOf(HifStrategyPanel.Professions, _profession));
-        _professions.SelectionRequested += index => SetProfession(HifStrategyPanel.Professions[index], true);
+        _professions.SelectionRequested += index => SetProfession(HifStrategyPanel.Professions[index]);
         _tabs.SelectionRequested += index => _ = OpenAsync(null, Tabs[index].Tab);
 
         EnsureStore();
@@ -240,7 +230,7 @@ public sealed class HifStrategyView : UserControl
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
-            _errorBannerText.Text = $"无法加载 strategy_v2.json：{error.Message}";
+            _errorBannerText.Text = $"无法加载策略配置：{error.Message}";
             _errorBanner.IsVisible = true;
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifStrategyPage");
             LoggerHelper.Error("HIF 策略页加载 strategy_v2.json 失败", error);
@@ -256,28 +246,25 @@ public sealed class HifStrategyView : UserControl
             return;
         }
         var filesText = marker.LegacyFiles.Count > 0 ? string.Join("、", marker.LegacyFiles) : "旧版策略文件";
-        var displayPath = !string.IsNullOrWhiteSpace(marker.ArchiveDir) ? marker.ArchiveDir : marker.ArchiveRelDir;
-        _legacyBannerTitle.Text = "已升级至 Schema v2（config/hif/strategy_v2.json），旧版 v1 策略已自动原样归档";
+        _legacyBannerTitle.Text = "已升级至 Schema v2，旧版 v1 策略已自动归档";
         _legacyBannerBody.Text =
             $"归档文件：{filesText}\n" +
-            $"归档路径：{displayPath}（相对路径：{marker.ArchiveRelDir}）\n" +
-            $"当前已从默认模板初始化 Schema v2 配置；如需参考旧配置可前往归档目录查看，重新配置并保存后生效。";
+            $"归档路径：{marker.ArchiveRelDir}\n" +
+            $"旧配置已原样保留，请在新版中重新配置并保存。";
         _legacyBanner.IsVisible = true;
     }
 
-    /// <summary>从任务设置跳转：切到指定职业并显示本页；不指定标签时停在当前标签。</summary>
     public static void Navigate(string? profession, HifStrategyTab? tab = null)
     {
         ShowPage?.Invoke();
         if (Current is { } view) _ = view.OpenAsync(profession, tab ?? view._tab);
     }
 
-    /// <summary>进入本页时：没有未保存修改就重新读取配置，并切到任务当前选择的职业。</summary>
     public void OnPageEntered()
     {
         if (HasUnsavedChanges) return;
         ResetStoreAndPanels();
-        SetProfession(SafeProfession(HifLayout.ActiveTaskProfession()), false);
+        SetProfession(SafeProfession(HifLayout.ActiveTaskProfession()));
         ShowTab(_tab);
     }
 
@@ -295,7 +282,7 @@ public sealed class HifStrategyView : UserControl
 
     private Task OpenAsync(string? profession, HifStrategyTab tab)
     {
-        if (profession != null) SetProfession(SafeProfession(profession), false);
+        if (profession != null) SetProfession(SafeProfession(profession));
         if (tab != _tab || _host.Content == null) ShowTab(tab);
         return Task.CompletedTask;
     }
@@ -306,13 +293,12 @@ public sealed class HifStrategyView : UserControl
         _library!.Open(target);
     }
 
-    private void SetProfession(string profession, bool byUser)
+    private void SetProfession(string profession)
     {
         _profession = profession;
         _professions.Select(Array.IndexOf(HifStrategyPanel.Professions, profession));
         foreach (var panel in Panels.Where(panel => panel.Profession != profession)) panel.Profession = profession;
         _library?.Refresh();
-        if (byUser) LoggerHelper.UserAction("HIF 策略切换职业", $"职业={profession}, 面板={_panel?.Title}", operation: "HifStrategyPage");
     }
 
     private void ShowTab(HifStrategyTab tab)
@@ -422,7 +408,6 @@ public sealed class HifStrategyView : UserControl
         return panel;
     }
 
-    /// <summary>统一校验并原子保存所有分区至 config/hif/strategy_v2.json。</summary>
     private void SaveAll()
     {
         if (_store == null) return;
@@ -433,8 +418,8 @@ public sealed class HifStrategyView : UserControl
             _infoBanner.IsVisible = false;
             var isRunning = !Instances.RootViewModel.Idle;
             var msg = isRunning
-                ? $"已保存全部策略至 config/hif/strategy_v2.json（{_profession}）；当前运行中任务仍使用启动时配置，新配置将在下次重新开始任务时生效。"
-                : $"已保存全部策略至 config/hif/strategy_v2.json（{_profession}）；下次重新开始任务时生效。";
+                ? $"已保存（{_profession}）；当前局不受影响，新配置下次重新开始任务时生效。"
+                : $"已保存（{_profession}）；下次重新开始任务时生效。";
             foreach (var panel in Panels) panel.OnStoreSaved(msg);
             RefreshAllPanels();
             LoggerHelper.UserAction("保存 HIF Schema v2 全部策略", $"职业={_profession}", operation: "HifStrategyPage");
@@ -450,10 +435,8 @@ public sealed class HifStrategyView : UserControl
         UpdateSaveState();
     }
 
-    /// <summary>丢弃全部未保存修改：重新读取 strategy_v2.json 并回到当前标签。</summary>
     public void DiscardAll()
     {
-        LoggerHelper.UserAction("HIF 策略放弃未保存修改", $"职业={_profession}", operation: "HifStrategyPage");
         _infoBanner.IsVisible = false;
         _errorBanner.IsVisible = false;
         ResetStoreAndPanels();

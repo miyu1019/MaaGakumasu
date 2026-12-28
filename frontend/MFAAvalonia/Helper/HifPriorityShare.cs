@@ -5,10 +5,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>
-/// Schema v2 单职业模块化分享包（format: "MaaGakumasu-HIF-strategy-v2", version: 2）。
-/// 与 extensions/hif/strategy_v2.py::export_share_package / validate_share_package / import_share_package 100% 镜像一致。
-/// </summary>
 public static class HifPriorityShare
 {
     public const string Format = "MaaGakumasu-HIF-strategy-v2";
@@ -193,7 +189,6 @@ public static class HifPriorityShare
         return result;
     }
 
-    /// <summary>生成面向用户的模块导入预览摘要（按目录解析整数 card_id / drink_id 为正式日文名）。</summary>
     public static string SummarizeModule(JObject package, string module, HifStrategyCatalog catalog)
     {
         var payload = package["data"] as JObject;

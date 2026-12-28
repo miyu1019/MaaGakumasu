@@ -70,10 +70,6 @@ public sealed record HifRunHistorySummary(
     int TotalRetries,
     double? AvgDurationSec);
 
-/// <summary>
-/// 只读加载、统计与安全导出 <c>&lt;DataRoot&gt;/data/hif/run_history.jsonl</c>，
-/// 与后端 <c>extensions/hif/run_history.py</c> 字段、枚举、统计口径和路径约定严格对齐。
-/// </summary>
 public static class HifRunHistoryStore
 {
     public static readonly string[] Professions = ["好调", "集中", "好印象", "元気", "全力", "強気"];

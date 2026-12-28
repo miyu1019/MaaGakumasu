@@ -27,11 +27,7 @@ from .common import _hif_date_interrupt
 
 
 class ProduceHIF__ProduceChooseEventBase(CustomAction):
-    """
-    HIF 行动页共用读取能力：SP 优先级、截图与 SP 课程徽章识别。
-
-    原培育事件选择逻辑只服务于上游通用培育流程，HIF 不再使用，已移除。
-    """
+    """HIF 行动页共用能力：SP 优先级读取、截图与 SP 课程徽章识别。"""
 
     PREFERENCE_LIST = ["Da", "Vi", "Vo"]
 
@@ -73,11 +69,9 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
     @staticmethod
     def _get_screenshot(context: Context):
-        """获取屏幕截图"""
         return common._hif_nonbattle_screencap(context)
 
     def _get_sp_course(self, context: Context, image, sp_roi: List[int]) -> bool:
-        """获取SP课程选择"""
         reco_detail = context.run_recognition(
             "ProduceHIF__ProduceChooseEventSp",
             image,
@@ -90,18 +84,12 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
 
 class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
-    """
-    HIF剧本主界面行动基类。
-
-    复用 ProduceHIF__ProduceChooseEventBase 的 SP 优先级与截图能力，
-    提供点击、日期计数等行动页通用逻辑。
-    """
+    """HIF 主界面行动基类：提供点击与左上「N日」倒计时识别。"""
 
     ATTRS = ["Vo", "Da", "Vi"]
 
     @staticmethod
     def _click_pos(context: Context, x: int, y: int, delay: float = 0.5):
-        """单击指定坐标并执行可中断等待。"""
         if common._hif_stopping(context):
             return
         common.click_running(context, x, y, delay=delay)
@@ -110,12 +98,8 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
     DAY_DIGIT_ONLY_REC_MIN_SCORE = 0.9
 
     def _read_day_counter(self, context: Context, image) -> Optional[int]:
-        """OCR行动屏左上「N日」计数值（距本战天数），返回 int；识别失败返回 None。
-
-        「H.I.F本戦まで N日」是倒计时，用户天数 = 7 - 计数（第1天=6、第4天=3、第5天=2、第6天=1）。
-        子类需定义 DAY_COUNTER_ROI（左上「N日」文字区）。
-        主匹配 ``\\d+日`` 漏检时（如单字检测框丢失），兜底用 ``only_rec=True`` 紧贴数字区 ``[75, 79, 38, 50]``。
-        """
+        """OCR 左上「N日」倒计时（用户天数 = 7 - 计数），失败返回 None。
+        主匹配 ``\\d+日`` 漏检时用 ``only_rec=True`` 兜底数字区 ``[75, 79, 38, 50]``。"""
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -164,21 +148,13 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFLessonAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF授业：按左上「N日」计数固定选属性(由 HIF 路线决定)，不读属性得分。
-
-    授业屏顶部「H.I.F本戦まで N日」是倒计时（距本战天数），用户天数=7-计数。
-    计数6为第一次授业，计数3为第二次授业；属性由各次配置决定。日期或按钮未确认时不点击。
-    """
+    """HIF 授业：按左上「N日」倒计时（6=第1次，3=第2次）依策略选属性，日期或三列按钮未确认时不点击。"""
 
     # 实测：三个授業卡片中心(由彩色属性徽章定位) Vo/Da/Vi ≈ (202,/377,/533, y~1045)
     LESSON_BUTTONS = [(202, 1045), (377, 1045), (533, 1045)]
     # 授业屏左上「N日」计数文字区(x82-141,y85-125)
     DAY_COUNTER_ROI = [72, 80, 78, 50]
-    # 计数值 → 前台配置的属性选择; 未绑定天数按 IFN 路线默认选。max_hit编码: Vo=1, Da=2, Vi=3
-    # 属性经专用占位节点(ProduceHIF__ProduceHIFLesson1/2AttrFlag, enabled:false 不触发)的 max_hit 传递,
-    # 不能放在授业/训练 flag 上——否则 max_hit 同时被 MAA 当"最多触发几次"限制,
-    # 训练flag.max_hit=1 会在第2天用掉后拦掉第5天训练(日志 max_hit reached 实证)。
+    # 属性经专用占位节点(enabled:false)的 max_hit(Vo=1/Da=2/Vi=3) 传递，避免占用授业/训练 flag 的触发上限。
     MAXHIT_NODE = {"lesson1": "ProduceHIF__ProduceHIFLesson1AttrFlag", "lesson2": "ProduceHIF__ProduceHIFLesson2AttrFlag"}
     MAXHIT_TO_ATTR = {1: "Vo", 2: "Da", 3: "Vi"}
     DEFAULT_LESSON_ATTR = "Vo"   # 未绑定天数的路线兜底属性(授业不读属性)
@@ -262,25 +238,21 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
             return True
         _hif_recovery.bind(argv).progress(('行动日期', day))
         ProduceHIF__ProduceHIFOptionAuto._lesson_index = 2 if day == 3 else 1
-        # 第1次授业=计数6, 第2次授业=计数3, 分别读前台配置的属性
         if day == 6:
-            # 每轮本战准备期都会从计数6重新开始；换卡 a/b 只能在本轮两次授业间共享，
-            # 不能沿用上一轮已完成的计数。重复识别本页时尚未产生 a，重复清空是安全的。
+            # 每轮从计数6重开，清空上一轮换卡 a/b 与再抽選状态。
             ProduceHIF__ProduceHIFCardSwapAuto.reset_delete_card_state()
             ProduceHIF__ProduceHIFCardSwapAuto.reset_redraw_state()
-            logger.info("HIF换卡记录: 新授业场次开始，已清空上一场换卡记录与再抽選状态")
             attr = self._read_lesson_attr(context, self.MAXHIT_NODE["lesson1"]) or self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 第1次授业(计数6)选{attr}")
+            desc = "第1次授业(计数6)，已清空上一场换卡与再抽選状态"
         elif day == 3:
             attr = self._read_lesson_attr(context, self.MAXHIT_NODE["lesson2"]) or self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 第2次授业(计数3)选{attr}")
+            desc = "第2次授业(计数3)"
         else:
-            # 其它授业天未绑定, 按 HIF 路线默认选
             attr = self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 计数={day}(未绑定授业日), 按路线默认选{attr}")
+            desc = f"计数={day}(未绑定授业日，默认)"
         idx = self.ATTRS.index(attr)
         x, y = self.LESSON_BUTTONS[idx]
-        logger.info(f"HIF授业: 点击第{idx + 1}个授業({attr}) @ ({x}, {y})")
+        logger.info(f"HIF授业: {desc} → 点击第{idx + 1}个授業({attr}) @ ({x}, {y})")
         self._arm_recognition_gate(image)
         self._click_pos(context, x, y)
         return True
@@ -289,15 +261,7 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFTrainAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF训练：优先点击SP，否则按前台「SP第一优先级/第二优先级」排序点公开按钮。
-
-    底部三个公開按钮从左到右依次为 Vo/Da/Vi（对应属性显示顺序），
-    按钮可点击面（「公開レッスン」标签带）位于 y≈1080-1110。
-    SP 优先级由前台「SP第一优先级」「SP第二优先级」SELECT 配置(默认 Da>Vo)，
-    顺序=[第一,第二,剩余属性]；SP 徽章(sp.png)位于卡片顶部偏左(实测 Da 徽章中心约(290,950))，
-    依次检查各属性课的徽章区域，首个命中即点。都不含 SP 时按同一优先级选择普通课。
-    """
+    """HIF 训练：按策略 SP 优先级（默认 Da>Vo）依次点首个 SP 徽章，无 SP 时按同一顺序点普通公開レッスン。"""
 
     # 三个公开按钮中心（卡片可点击面），按实测坐标映射到点击坐标
     TRAIN_BUTTONS = {"Vo": (172, 1092), "Da": (362, 1092), "Vi": (548, 1092)}
@@ -382,12 +346,11 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
         if self._read_day_counter(context, image) != day or not self._training_buttons_ready(context, image):
             logger.info('HIF训练: 日期变化或三个训练按钮未齐全，不点击，交回入口重新识别')
             return True
-        # SP 优先级由前台「SP第一优先级/第二优先级」配置，顺序=[第一,第二,剩余属性]
         pref = self._get_preference(context)
         order = [pref["first"], pref["second"]] + [
             a for a in self.ATTRS if a != pref["first"] and a != pref["second"]
         ]
-        logger.info(f"HIF训练: SP优先级顺序={order} (第一={pref['first']}, 第二={pref['second']})")
+        logger.debug(f"HIF训练: SP优先级顺序={order} (第一={pref['first']}, 第二={pref['second']})")
         for attr in order:
             if common._hif_stopping(context):
                 return True
@@ -400,7 +363,7 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
                 return True
         if common._hif_stopping(context):
             return True
-        # SP 不存在时仍沿用前台优先级，选择第一优先属性的普通课。
+        # 无 SP 时沿用同一优先级选第一优先普通课。
         attr = order[0]
         x, y = self.TRAIN_BUTTONS[attr]
         logger.info(f"HIF训练: 无SP，按属性优先级{order}点击{attr}公開レッスン @ ({x}, {y})")
@@ -412,13 +375,7 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFRestAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF第3天/第6天行动：按前台配置选择休息、支给或相谈。
-
-    第3天（计数4）可选「差し入れ」或「休む」；第6天（计数1）可选「相談」或「休む」。
-    本动作由 ProduceHIF__ProduceHIFRestFlag (OCR 休む) 触发，并根据左上计数限定各日的选项，
-    防止第3天误点相谈或第6天误点支给。
-    """
+    """HIF 第3/6天行动：按策略选择支给/相谈或休息（第3天=计数4，第6天=计数1）。"""
 
     # 各天「休む」按钮中心（按左上计数区分；实测：第3天=计数4在 (638,861)，第6天=计数1在 (643,840)）
     REST_POS = {4: (638, 861), 1: (643, 840)}
@@ -523,7 +480,7 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFOptionAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
-    """HIF 授业后的三项选择，按前台配置选择好调、集中或不限对应的选项。"""
+    """HIF 授业后三选项：按策略选择好调、集中或不限。"""
 
     # 720x1280 基线：图片中三个选项从上到下的可点击区域中心。
     OPTION_POSITIONS = {
@@ -595,14 +552,13 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
         category = self._read_category(context)
         pos = self.OPTION_POSITIONS[category]
         label = self.CATEGORY_LABELS[category]
-        logger.info(f"HIF授业选项: 选中{label} @ {pos}")
+        logger.info(f"HIF授业选项: 选择并确认{label} @ {pos}")
         image = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
         self._arm_recognition_gate(image)
         if not common.click_running(context, pos[0], pos[1], delay=self.OPTION_CONFIRM_DELAY):
             common.check_stop(context)
             return False
-        logger.info(f"HIF授业选项: 确认{label} @ {pos}")
         common.click_running(context, pos[0], pos[1], delay=0.5)
         common.check_stop(context)
         return True
@@ -610,12 +566,8 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
 
 # 基类不单独注册：流水线只使用下方两个子类，子类各自注册并包装日期中断。
 class ProduceHIF__ProduceUseItemClickAuto(CustomAction):
-    """使用道具界面(獲得量上昇アイテム)点道具本身。模板匹配命中框中心(抗漂移),未命中回退固定坐标。
-    供 ProduceHIF__ProduceUseNote/ProduceHIF__ProduceUsePt 节点调用(替代 JSON 纯坐标点击,增加点击日志)。
-
-    注意: MAA 无法把 custom_action_param 传给 action(读出来都是默认值),所以按道具拆成
-    两个独立注册的子类,各自只点一个道具,避免重复点击导致"使用"被取消。
-    """
+    """道具页点选指定道具（模板命中框中心，未命中回退固定坐标）。
+    因 MAA 无法传参 custom_action_param，按道具拆为独立子类防重复点击。"""
 
     # 道具卡片本体中心(实测720x1280校准): L票券(575,970)、S球(660,975)
     # 模板按卡片本体裁,命中中心=卡片中心(resource/base/image/produce/hif_item_*.png)
@@ -664,7 +616,7 @@ class ProduceHIF__ProduceUseItemClickAuto(CustomAction):
 @AgentServer.custom_action("ProduceHIF__ProduceUseNoteClickAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceUseNoteClickAuto(ProduceHIF__ProduceUseItemClickAuto):
-    """点 L票券道具(ProduceHIF__ProduceUseNote)。只点节这个,避免重复。"""
+    """点 L票券道具(ProduceHIF__ProduceUseNote)。只点这个,避免重复。"""
     TPL = "hif/produce/hif_item_ticket.png"
     FALLBACK = (575, 970)
     LABEL = "L票券"
@@ -681,11 +633,7 @@ class ProduceHIF__ProduceUsePtClickAuto(ProduceHIF__ProduceUseItemClickAuto):
 
 @AgentServer.custom_action("ProduceHIF__ProduceSkipShowAuto")
 class ProduceHIF__ProduceSkipShowAuto(CustomAction):
-    """跳过演出：右上两次、左上一次，仅在横屏时点击并限制坐标在当前画面内。
-
-    移植自上游 b3da0cb 的 ProduceSkipShowAuto。与上游不同：截图或点击失败时
-    不判节点失败，交还流水线，由演出切屏期间的截图恢复逻辑处理。
-    """
+    """跳过演出：横屏时点右上两次、左上一次（限坐标在画面内），异常直接交还流水线。"""
 
     TARGETS = ((1192, 80), (1192, 80), (20, 20))
     CLICK_INTERVAL = 0.3
@@ -727,12 +675,7 @@ class ProduceHIF__ProduceSkipShowAuto(CustomAction):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFClickRecoBoxAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
-    """点前序识别框中心，并打日志说明是哪个节点点击的。
-
-    供识别返回 box 的节点使用(如回忆照片次へ、回忆生成按钮)：
-    对结算生成节点借鉴上游 ProduceSettlementClick 策略，在 pre_wait_freezes 后重截一帧并重跑
-    本节点识别，仅当按钮仍在当前画面可见时才点击最新识别框，防止等待期间跨页误点。
-    """
+    """点击前序识别框中心；结算生成节点在等待后重截重验，按钮仍在当前画面时才点击以防跨页误点。"""
 
     CLICK_DELAY = 0.3
     SETTLEMENT_REVERIFY_NODES = frozenset({
@@ -763,7 +706,7 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
         else:
             logger.warning(f"{node}: 无前序识别框，无法点击")
             return True
-        logger.info(f"{node}: 点击识别框中心 @ ({cx}, {cy})（box={list(box)}）")
+        logger.debug(f"{node}: 点击识别框中心 @ ({cx}, {cy})（box={list(box)}）")
         common.click_running(context, cx, cy, delay=self.CLICK_DELAY)
         common.check_stop(context)
         return True
@@ -867,7 +810,7 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         return None
 
     def _read_threshold(self, context) -> int:
-        """读 MAA 前台「重开分数线」输入值(存于 ReChallengeFlag.max_hit)，未配置时读 Schema v2 schedule，兜底 700000。"""
+        """读取本战1重开分数线（优先任务节点 max_hit，回退 v2 schedule，兜底 700000）。"""
         try:
             nd = context.get_node_data("ProduceHIF__ProduceHIFReChallengeFlag")
             if nd is not None and nd.get("max_hit"):
@@ -885,8 +828,7 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         common.check_stop(context)
         image = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
-        # 前台「SKIP本战1」优先级高于「本战1再挑战」：即使该 action 因旧配置或
-        # 管线覆盖顺序被调用，也直接推进结果页，绝不点「再挑戦」。
+        # SKIP本战1 优先级高于本战1再挑战：即使该 action 因旧配置或管线覆盖顺序被调用，也直接推进结果页。
         if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 1):
             logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {self.NEXT_POS}")
             common.click_running(context, self.NEXT_POS[0], self.NEXT_POS[1], delay=self.CLICK_DELAY)
@@ -900,7 +842,7 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         threshold = self._read_threshold(context)
         logger.info(f"HIF本战1再挑战: 顶部判定=[{top}] 用户分数={my_score} 阈值={threshold}")
         common.check_stop(context)
-        # 分数 < 前台填的分数线才再挑战；达标/读不到 → 点「次へ」推进(否则ReChallengeFlag在NextFlag之前会死循环)
+        # 分数 < 配置分数线才再挑战；达标/读不到 → 点「次へ」推进(否则 ReChallengeFlag 在 NextFlag 之前会死循环)
         # 达标(读到且≥线)与读不到(None)分开记日志,便于排查分数识别
         if my_score is not None and my_score < threshold:
             pos = self._find_rechallenge(context, image)

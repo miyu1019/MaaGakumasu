@@ -1,16 +1,4 @@
-"""HIF Schema v2 统一策略核心（严格零 maa 导入）。
-
-职责：
-1. 加载 extensions/hif/catalog/ 静态目录，建立 489 张卡整数 card_id 与 28 瓶饮料整数 drink_id 的双向映射，
-   彻底消除运行期对 hif_card_renames.json 的依赖；
-2. 严格校验 config/hif/strategy_v2.json（供后端运行期与 Wave 3 前台 C# HifPriorityShare v2 逐条镜像），
-   强制执行左侧可滚出 Buff 栏 Fail-Safe 铁律（严禁 == 0 / != 0 / <= 0 / < 1 / >= 0）；
-3. 实现旧 v1 配置文件自动归档 ensure_strategy_v2(root)，原样备份至 backup/legacy_v1_<ts>/ 并写入
-   config/hif/.legacy_v1_archived.json 供前台策略页横幅读取；
-4. 实现模块化分享包导入导出（battle+sequences 必选，可选 schedule/acquisition/drinks）；
-5. 提供纯函数投影视图 load_profession_view / project_profession_view 与静态 HUD 指标提取
-   extract_required_hud_metrics，供 battle / deck / drinks / shop / schedule / followups 消费。
-"""
+"""HIF Schema v2 统一策略核心（整数 ID 目录、Fail-Safe 校验、旧 v1 归档、分享包与运行视图；严格零 maa 导入）。"""
 from __future__ import annotations
 
 import os
@@ -57,7 +45,7 @@ REQUIRED_SHARE_MODULES: tuple[str, ...] = ("battle", "sequences")
 OPTIONAL_SHARE_MODULES: tuple[str, ...] = ("schedule", "acquisition", "drinks")
 ALL_SHARE_MODULES: tuple[str, ...] = REQUIRED_SHARE_MODULES + OPTIONAL_SHARE_MODULES
 
-# 固定仪表与可滚出左侧 Buff 栏（与 Wave 3 共享契约 #121 / w3-hud-engine 100% 对齐）
+# 固定仪表与左侧可滚出 Buff 栏指标定义
 FIXED_NUMERIC_METRICS: frozenset[str] = frozenset({
     "remaining_turns",
     "stamina",
@@ -713,7 +701,6 @@ def _validate_play_sequences(sequences: Any, catalog: StrategyCatalog, *, path: 
         if source_cid is not None and target_cids:
             graph.setdefault(source_cid, []).extend(target_cids)
 
-    # 校验跨编排无循环引用
     visited: set[int] = set()
     visiting: set[int] = set()
 
@@ -985,11 +972,7 @@ def validate_strategy_v2(
 
 
 def extract_required_hud_metrics(profession_cfg: Any) -> set[str]:
-    """静态扫描策略引用的 HUD 指标集合（battle.card_rules / battle.play_sequences / drinks.battle_rules）。
-
-    未配置任何 HUD 条件时返回空集 set()，保证零额外 OCR/模板扫描开销。
-    兼容传入：单职业配置字典、投影视图字典、完整 strategy_v2 顶层字典或直接传入规则/条件列表。
-    """
+    """静态扫描策略引用的 HUD 指标集合；无 HUD 条件时返回空集（0 额外采样开销）。"""
     metrics: set[str] = set()
 
     def _collect_conditions(conditions: Any) -> None:
@@ -1122,7 +1105,7 @@ def ensure_strategy_v2(
             raise OSError(f"归档校验失败: {src} -> {dst}")
         archived_files.append(name)
 
-    # 全部复制并校验成功后，仅当 strategy_v2.json 尚不存在时写入默认模板；已有 strategy_v2.json 保持原样不覆写。
+    # 仅在 strategy_v2.json 不存在时写入默认模板，已有 v2 保持原样不覆写。
     if not strategy_exists:
         assert default_bytes is not None
         _atomic_write_bytes(strategy_path, default_bytes)

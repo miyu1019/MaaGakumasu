@@ -1,14 +1,4 @@
-"""HIF 饮料纯视觉识别层（零 maa 导入，优雅降级 cv2 is None）。
-
-覆盖两类场景：
-1. 战斗 4 槽圆环饮料预筛（classify_battle_slot_drink）：
-   - 仅限战斗 4 槽圆环可选稀有度分桶（drink_1=R / drink_2=SR / drink_3=SSR）；
-   - 严格守卫 5 组高相似碰撞对（ほうじ茶↔ほっと緑茶、烏龍茶↔ほうじ茶、ほっと緑茶↔初星湯、
-     ホットコーヒー↔厳選初星ティー、ルイボスティー↔おしゃれハーブティー）与青汁深色罐身；
-   - 只有高置信非目标且全部目标饮料均低分拉开安全分差时，才允许 can_skip=True。
-2. 方形饮料图标匹配（match_square_drink_icon / square_icon_scores）与青汁罐身 OCR 兜底（read_juice_label_crop）：
-   - 供 drink_keep.py 所持上限页复用，共享模板缓存。
-"""
+"""HIF 饮料纯视觉识别层（严格零 maa 导入，cv2 缺失优雅降级；覆盖战斗预筛与方形图标匹配）。"""
 from __future__ import annotations
 
 import json
@@ -40,7 +30,7 @@ HIGH_COLLISION_PAIRS: tuple[frozenset[str], ...] = (
     frozenset({"ルイボスティー", "おしゃれハーブティー"}),
 )
 
-# 战斗 4 槽快筛安全门槛（显著严于上游 0.80/0.05，确保零误跳）。
+# 战斗 4 槽快筛安全门槛（高分 + 大分差，确保零误跳）。
 BATTLE_SKIP_MIN_SCORE = 0.84
 BATTLE_SKIP_MIN_MARGIN = 0.08
 BATTLE_TARGET_SCORE_GAP = 0.12
@@ -224,11 +214,7 @@ def classify_battle_slot_drink(
     templates=None,
     rarity_hint: Optional[str] = None,
 ) -> dict:
-    """对战斗 4 槽圆环内的单个瓶身做安全预筛。
-
-    返回字段（与 #81 契约严格一致）：
-      matched_name, score, margin, can_skip, is_aojiru_candidate, reason
-    """
+    """对战斗 4 槽圆环内单个瓶身做安全预筛，返回 matched_name/score/margin/can_skip 等字段。"""
     base_result = {
         "matched_name": None,
         "score": 0.0,
@@ -361,7 +347,7 @@ def match_square_drink_icon(icon_bgr, catalog=None, image_root=None) -> tuple[Op
 
 
 def read_juice_label_crop(slot_crop_bgr, ocr_fn: Callable, catalog=None) -> Optional[str]:
-    """深色青汁罐身局部 OCR 兜底（源自 4ac2ef8）；ocr_fn 接收 (resized_126_bgr, roi)。"""
+    """深色青汁罐身局部 OCR 兜底；ocr_fn 接收 (resized_126_bgr, roi)。"""
     if not _has_cv2() or slot_crop_bgr is None or ocr_fn is None:
         return None
     shape = getattr(slot_crop_bgr, "shape", None)

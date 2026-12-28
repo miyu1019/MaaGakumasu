@@ -21,12 +21,11 @@ using System.Threading.Tasks;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>编辑 config/hif/strategy_v2.json 中的战斗出牌优先级、HUD 条件规则、授业换出卡与出牌编排（全整数 card_id/drink_id 主键）。</summary>
 public sealed partial class HifPriorityPanel : HifStrategyPanel
 {
     private const double OrderWidth = 26;
 
-    private static readonly FilePickerFileType ShareFileType = new("HIF Schema v2 策略分享包") { Patterns = ["*.json"] };
+    private static readonly FilePickerFileType ShareFileType = new("HIF 策略分享包") { Patterns = ["*.json"] };
     private static readonly (string Policy, string Label)[] UnconfiguredPolicies =
     [
         ("default", "默认（不偏好类型）"),
@@ -54,10 +53,8 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     private bool _loaded;
     private bool _swapOutMode;
 
-    /// <summary>导入 v2 分享包成功后触发，通知页面刷新全部标签面板。</summary>
     public event Action? Imported;
 
-    /// <summary>分享包导入/导出结果回调（success, message），由策略页跨页签展示可见反馈。</summary>
     public event Action<bool, string>? ShareFeedback;
 
     public HifPriorityPanel(string? initialProfession = null, bool initialSwapOutMode = false, HifStrategyV2Store? sharedStore = null)
@@ -72,8 +69,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             _store = sharedStore ?? HifStrategyV2Store.Load();
             _loaded = true;
             RenderCards();
-            _status.Text = $"{_profession}：已加载 strategy_v2.json（目录 {_store.Catalog.CardsById.Count} 张卡 / {_store.Catalog.DrinksById.Count} 瓶饮）";
-            LoggerHelper.UserAction($"打开 {Title}", $"任务职业={_taskProfession}, 显示职业={_profession}", operation: "HifPriorityEditor");
+            _status.Text = $"{_profession}：策略已加载";
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
@@ -127,7 +123,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             for (var i = rules.Count - 1; i >= 0; i--)
                 if (rules[i] is JObject r && (!HifStrategyV2Store.IsInt(r["card_id"], out var cid) || !validSet.Contains(cid)))
                     rules.RemoveAt(i);
-            LoggerHelper.UserAction("复制 HIF 集中卡表", $"目标职业={_profession}, 卡片数={srcIds.Count}", operation: "HifPriorityEditor");
             MarkChanged("battle");
             RenderCards();
         };
@@ -183,7 +178,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     public override void OnStoreSaved(string? message = null)
     {
         base.OnStoreSaved(message);
-        _status.Text = message ?? $"{_profession}：策略已保存至 strategy_v2.json，下次开始培育时生效。";
+        _status.Text = message ?? $"{_profession}：策略已保存，下次开始培育生效。";
     }
 
     private JObject SnapshotForExport(string profession)
@@ -202,7 +197,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         return clone;
     }
 
-    /// <summary>导出当前职业的 Schema v2 模块化分享包（默认勾选 battle + sequences，可选 schedule / acquisition / drinks）。</summary>
     public async Task ExportProfessionAsync()
     {
         if (!_loaded || _store == null) return;
@@ -212,7 +206,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             var exportDoc = SnapshotForExport(profession);
             var dialog = new SukiWindow
             {
-                Title = $"导出职业策略 (v2) - {profession}",
+                Title = $"导出职业策略 - {profession}",
                 Width = 540,
                 Height = 390,
                 MinWidth = 480,
@@ -222,7 +216,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             var body = new StackPanel { Spacing = 12, Margin = new Thickness(18) };
             body.Children.Add(new TextBlock
             {
-                Text = $"选择要导出的 {profession} 模块（Schema v2，全整数 ID，自动同步校验全部 HUD 与 Fail-Safe 规则）：",
+                Text = $"选择要导出的 {profession} 策略模块：",
                 TextWrapping = TextWrapping.Wrap
             });
 
@@ -270,7 +264,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             var exported = HifPriorityShare.Export(SnapshotForExport(profession), profession, confirmed, Catalog);
             var file = await OwnerWindow.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = $"导出 {profession} 的 HIF 职业策略 (v2)",
+                Title = $"导出 {profession} 策略",
                 SuggestedFileName = $"HIF-策略v2-{profession}.json",
                 DefaultExtension = "json",
                 FileTypeChoices = [ShareFileType],
@@ -284,7 +278,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 stream.SetLength(0);
                 await stream.WriteAsync(bytes);
             }
-            var okMsg = $"已导出 {profession} 的 Schema v2 分享包（包含：{string.Join("、", confirmed.Select(HifPriorityShare.ModuleLabel))}）";
+            var okMsg = $"已导出 {profession} 策略（{string.Join("、", confirmed.Select(HifPriorityShare.ModuleLabel))}）";
             _status.Text = okMsg;
             ShareFeedback?.Invoke(true, okMsg);
             LoggerHelper.UserAction("导出 HIF 职业策略 v2", $"职业={profession}, 模块={string.Join(',', confirmed)}", operation: "HifPriorityEditor");
@@ -297,7 +291,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         }
     }
 
-    /// <summary>导入 Schema v2 模块化分享包到当前职业编辑数据（按目录解析卡名/饮名预览，支持勾选可选模块）。</summary>
     public async Task ImportProfessionAsync()
     {
         if (!_loaded || _store == null) return;
@@ -306,7 +299,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         {
             var files = await OwnerWindow.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = $"导入 {profession} 的 HIF 职业策略 (v2)",
+                Title = $"导入 {profession} 策略",
                 AllowMultiple = false,
                 FileTypeFilter = [ShareFileType]
             });
@@ -324,7 +317,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             var pkgModules = ((JArray)validated["modules"]!).Values<string>().OfType<string>().ToList();
             var dialog = new SukiWindow
             {
-                Title = $"导入职业策略 (v2) - {profession}",
+                Title = $"导入职业策略 - {profession}",
                 Width = 580,
                 Height = 430,
                 MinWidth = 500,
@@ -334,7 +327,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             var body = new StackPanel { Spacing = 12, Margin = new Thickness(18) };
             body.Children.Add(new TextBlock
             {
-                Text = $"校验通过！以下模块将替换 {profession} 的编辑中配置（未勾选模块与其他职业保持原样；点击顶部「保存」后写入 strategy_v2.json）：",
+                Text = $"校验通过，以下模块将替换 {profession} 的当前编辑（未勾选模块不变，需点顶部「保存」生效）：",
                 TextWrapping = TextWrapping.Wrap
             });
 
@@ -412,7 +405,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         _pick = null;
         RenderCards();
         Imported?.Invoke();
-        var okMsg = $"已导入 {profession}（{string.Join("、", chosenModules.Select(HifPriorityShare.ModuleLabel))}），请核对后点击顶部「保存」";
+        var okMsg = $"已导入 {profession}（{string.Join("、", chosenModules.Select(HifPriorityShare.ModuleLabel))}），请点顶部「保存」生效";
         _status.Text = okMsg;
         ShareFeedback?.Invoke(true, okMsg);
         LoggerHelper.UserAction("导入 HIF 职业策略 v2", $"职业={profession}, 模块={string.Join(',', chosenModules)}", operation: "HifPriorityEditor");
@@ -426,7 +419,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         Title = _sequenceMode ? "HIF 出牌编排" : _swapOutMode ? "HIF 授业优先换出卡配置" : "HIF 战斗出牌优先级配置";
     }
 
-    /// <summary>切换显示的内容（出牌优先级、授业换出卡或出牌编排）。同属 strategy_v2.json，切换不丢失未保存修改。</summary>
     public void SetMode(bool swapOutMode, bool sequenceMode = false)
     {
         if (_swapOutMode == swapOutMode && _sequenceMode == sequenceMode)
@@ -442,17 +434,13 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     }
 
     public override string HelpText => _sequenceMode ? SequenceHelp : (_swapOutMode
-        ? "换出顺序\n按卡片顺序依次优先，卡图左侧的数字为顺位。空名单沿用基本卡规则。\n\n" +
-          "优先换出未定制版本 / 允许换出定制版本\n同名卡可按卡独立控制是否优先换出未定制版，以及是否允许换出定制版。\n\n"
-        : "基础优先级（整数 card_id 排序）\n列表自上而下依次为第 1 位（基础优先级 0）、第 2 位（1）……，数字越小越优先；拖动左侧 ⋮⋮ 或点右侧 ↑/↓ 调整顺序。\n\n" +
-          "兜底优先级与未配置卡策略\n未加入卡表或暂未识别的卡牌按兜底优先级参与排序，可设置智能策略、类型偏好、按剩余回合切换及优先强化卡。\n\n" +
-          "动态 HUD 条件规则（card_rules）\n单张卡可添加多条规则。每条规则组内所有 HUD 条件同时满足时触发：\n" +
-          "- 仅设 HUD 条件（不覆写也不加减优先级）时作为「使用限制」，同卡多条使用限制满足任一条即放行；\n" +
-          "- 设「覆写优先级」或「优先级增减（正值提权、负值降权）」时动态调整排序；\n" +
-          "- 可限制单场最多使用次数。\n\n" +
-          "左侧 Buff Fail-Safe 铁律\n6 项左侧可滚出 Buff（好調/絶好調/集中/好印象/やる気/熱意）在下拉层面仅提供正向运算符（≥ / > / =）且阈值 ≥ 1，严禁 =0 / ≤0 / <1 / ≥0。\n\n" +
-          "有额外回合时不使用 & 保留\n独立于条件规则。有待兑现 +N 额外回合时保留此卡；全力与強気职业可勾选进入保留页时优先保留的卡。\n\n") +
-        "职业与保存\n各职业独立存储在 config/hif/strategy_v2.json；卡库点卡直接增删，点击顶部「保存」原子写入。";
+        ? "换出顺序\n按卡片顺序优先换出，数字越小越优先；空名单沿用基本卡规则。\n\n" +
+          "定制版选项\n可按卡控制是否优先换出未定制版，及是否允许换出定制版。\n\n"
+        : "基础优先级\n列表自上而下依次优先，数字越小越先打出；拖动 ⋮⋮ 或点 ↑/↓ 排序。\n\n" +
+          "未配置卡策略\n未在卡表中的卡牌按兜底优先级排序，可设智能评估、类型偏好、回合切换与优先强化卡。\n\n" +
+          "条件规则\n单卡可设多条规则，条内条件全满足时生效；不调优先级时为放行限制，也可覆写/增减优先级或限用次数。\n\n" +
+          "额外回合与保留\n可设定有待兑现 +N 额外回合时不出牌；全力/強気可勾选保留页优先保留。\n\n") +
+        "职业与保存\n各职业独立配置；修改后请点击顶部「保存」。";
 
     private void ShowDetail(bool show)
     {
@@ -500,7 +488,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         {
             _rows.Children.Add(new TextBlock
             {
-                Text = "此职业目前没有独立卡表。在「卡库」中添加，或复制集中卡表后调整。",
+                Text = "此职业暂无独立卡表，可在「卡库」添加或复制集中卡表。",
                 Margin = new Thickness(8, 16, 8, 8),
                 TextWrapping = TextWrapping.Wrap
             });
@@ -525,7 +513,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            ToolTip.SetTip(handle, "按住拖到另一张卡上调整出牌顺序");
+            ToolTip.SetTip(handle, "拖动调整出牌顺序");
             var sourceIndex = index;
             handle.PointerPressed += (_, e) =>
             {
@@ -571,7 +559,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(6, 0, 8, 0)
             };
-            ToolTip.SetTip(rankBadge, $"基础优先级 {index}（越小越优先）");
+            ToolTip.SetTip(rankBadge, $"基础优先级 {index}（越小越先出）");
             Grid.SetColumn(rankBadge, 3);
             row.Children.Add(rankBadge);
 
@@ -621,7 +609,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         {
             _detail.Children.Add(new TextBlock
             {
-                Text = "在左侧选择一张卡，查看和编辑它的 HUD 条件规则、使用限制与出牌编排。",
+                Text = "在左侧选择一张卡编辑规则与编排。",
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
             });
@@ -632,14 +620,13 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         var cardName = Catalog.CardName(cardId);
         var profession = _profession;
 
-        // 标题行
         var identity = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(0, 0, 16, 6) };
         if (CardIconControl(cardId, 60) is { } icon) identity.Children.Add(icon);
         var title = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 320 };
         title.Children.Add(new TextBlock { Text = cardName, FontSize = 16, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
         title.Children.Add(new TextBlock
         {
-            Text = $"第 {index + 1} 位 · 基础优先级 {index} · card_id={cardId}",
+            Text = $"第 {index + 1} 位 · 基础优先级 {index}",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap
@@ -667,7 +654,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         header.Children.Add(actions);
         _detail.Children.Add(header);
 
-        // 快捷标记行（有额外回合时不使用 + 全力/強気保留）
         var flagRow = new WrapPanel { Orientation = Orientation.Horizontal };
         var noExtra = new CheckBox
         {
@@ -675,7 +661,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             IsChecked = ContainsIntId(NoExtraIds(), cardId),
             Margin = new Thickness(0, 0, 18, 4)
         };
-        ToolTip.SetTip(noExtra, "左上角仍有待兑现的 +N 时保留此卡，+N 转入倒计时后恢复普通规则。");
+        ToolTip.SetTip(noExtra, "有待兑现 +N 额外回合时暂不出此卡。");
         noExtra.IsCheckedChanged += (_, _) =>
         {
             SetIntId(NoExtraIds(), cardId, noExtra.IsChecked == true);
@@ -692,7 +678,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 IsChecked = ContainsIntId(HoldIds(), cardId),
                 Margin = new Thickness(0, 0, 12, 4)
             };
-            ToolTip.SetTip(hold, "打出卡牌或用饮后进入保留页时优先勾选保留这张卡。");
+            ToolTip.SetTip(hold, "进入保留页时优先勾选保留。");
             hold.IsCheckedChanged += (_, _) =>
             {
                 SetIntId(HoldIds(), cardId, hold.IsChecked == true);
@@ -710,10 +696,8 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             BorderThickness = new Thickness(1)
         });
 
-        // 动态 HUD 条件规则编辑器（card_rules）
         _detail.Children.Add(BuildCardRulesSection(cardId, index));
 
-        // 出牌编排摘要与快捷跳转
         var hasSeq = HifPlaySequenceConfig.FindBySource(PlaySequences(), cardId) != null;
         var seqBtn = new Button
         {
@@ -776,10 +760,10 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         DockPanel.SetDock(addRule, Dock.Right);
         head.Children.Add(addRule);
         var headText = new StackPanel { Spacing = 2 };
-        headText.Children.Add(new TextBlock { Text = $"动态 HUD 条件规则（{cardRules.Count} 条）", FontWeight = FontWeight.SemiBold });
+        headText.Children.Add(new TextBlock { Text = $"条件规则（{cardRules.Count} 条）", FontWeight = FontWeight.SemiBold });
         headText.Children.Add(new TextBlock
         {
-            Text = "同规则内条件全部满足时生效；未设覆写与增减时作为使用限制（多条限制满足任一条即可打出）。",
+            Text = "条内条件全满足生效；不调优先级时作为放行限制（多条任一满足即放行）。",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap
@@ -791,7 +775,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         {
             body.Children.Add(new TextBlock
             {
-                Text = "尚未设置条件规则，将始终按基础优先级自由出牌。",
+                Text = "无规则，按基础优先级出牌。",
                 FontSize = 12,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -826,7 +810,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             ruleHead.Children.Add(summary);
             rulePanel.Children.Add(ruleHead);
 
-            // 规则动作行：优先级覆写 / 增减 / 单场使用上限
             var effectRow = new WrapPanel { Orientation = Orientation.Horizontal };
             var hasOverride = rule["priority_override"] is { Type: JTokenType.Integer or JTokenType.Float };
             var boostVal = HifStrategyV2Store.IsFiniteNumber(rule["priority_boost"], out var bv) ? bv : 0.0;
@@ -877,7 +860,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 Width = 96,
                 Value = (decimal)boostVal
             };
-            ToolTip.SetTip(boostNum, "正值提权（优先级数值减小、更先打出），负值降权（优先级数值增大、延后打出）。");
+            ToolTip.SetTip(boostNum, "正值提前出牌，负值延后出牌。");
             boostNum.ValueChanged += (_, _) =>
             {
                 if (!boostPanel.IsVisible || boostNum.Value is not { } v) return;
@@ -922,7 +905,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 MarkChanged("battle");
             };
 
-            // 单场最多使用次数
             var hasMaxUses = HifStrategyV2Store.IsInt(rule["max_uses_per_battle"], out var maxUsesVal) && maxUsesVal >= 1;
             var maxUsesCheck = new CheckBox
             {
@@ -965,7 +947,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             effectRow.Children.Add(new TextBlock { Text = "次", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 4), Opacity = HifTheme.SecondaryOpacity });
             rulePanel.Children.Add(effectRow);
 
-            // 内联 HUD 条件编辑器
             var conds = rule["conditions"] as JArray ?? (JArray)(rule["conditions"] = new JArray());
             var editor = new HifHudConditionEditor(
                 conds,
@@ -975,7 +956,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                     summary.Text = $"规则 {ruleNum} · {DescribeCardRule(rule)}";
                     MarkChanged("battle");
                 },
-                "暂无 HUD 条件；添加条件后仅当全部条件同时满足时触发此规则。");
+                "无条件；添加后全部满足时触发。");
             rulePanel.Children.Add(editor);
 
             body.Children.Add(new Border
@@ -1042,7 +1023,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             ["prefer_upgraded"] = false
         });
 
-        // 兜底优先级
         var unknownRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(8, 4, 18, 6) };
         unknownRow.Children.Add(new TextBlock { Text = "兜底优先级", VerticalAlignment = VerticalAlignment.Center });
         var unknownNum = new NumericUpDown
@@ -1062,7 +1042,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         unknownRow.Children.Add(unknownNum);
         _settings.Children.Add(unknownRow);
 
-        // 未配置卡策略 + 偏好联动
         var curPolicy = (string?)battle["unconfigured_card_policy"] ?? "default";
         var curPrefMode = (string?)pref["mode"] ?? "none";
         if (curPolicy == "default" && curPrefMode is "mental" or "active" or "remaining_turns")
@@ -1166,7 +1145,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         {
             _rows.Children.Add(new TextBlock
             {
-                Text = "此职业没有优先换出卡；空名单沿用基本卡规则。加入后可用 ← → 调整顺序。",
+                Text = "此职业暂无优先换出卡（空名单沿用基本卡规则）。",
                 Margin = new Thickness(8, 16, 8, 8),
                 TextWrapping = TextWrapping.Wrap
             });
@@ -1320,10 +1299,8 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         arr.Insert(to, item);
         MarkChanged("swap_out");
         RenderCards();
-        LoggerHelper.UserAction("调整 HIF 优先换出顺序", $"职业={_profession}, 从第{from + 1}位到第{to + 1}位", operation: "HifPriorityEditor");
     }
 
-    /// <summary>卡库用：目录内全部 489 张卡牌（整数 ID、稀有度、计划、类型、来源）。</summary>
     public IReadOnlyList<HifLibraryCard> LibraryCards()
     {
         if (!_loaded || _store == null) return [];
@@ -1332,11 +1309,9 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             .ToList();
     }
 
-    /// <summary>某职业的优先获取卡整数 ID 列表（编辑中的数据）。</summary>
     public IEnumerable<int> AcquisitionCardIds(string? profession = null) =>
         !_loaded || _store == null ? Enumerable.Empty<int>() : ReadIntIds(PreferredCardIds(profession));
 
-    /// <summary>兼容辅助：按目录解析优先获取卡名称列表。</summary>
     public IEnumerable<string> AcquisitionNames(string? profession = null) =>
         !_loaded || _store == null ? Enumerable.Empty<string>() : ReadIntIds(PreferredCardIds(profession)).Select(Catalog.CardName);
 
@@ -1361,7 +1336,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         _ => true
     };
 
-    /// <summary>按整数 card_id 加入或移出当前职业的名单。</summary>
     public bool SetInList(HifLibraryTarget list, int cardId, bool include)
     {
         if (!_loaded || _store == null || !Catalog.HasCard(cardId)) return false;
@@ -1398,7 +1372,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         };
         MarkChanged(section);
         RenderCards();
-        LoggerHelper.UserAction(include ? "卡库加入 HIF 名单" : "卡库移出 HIF 名单", $"职业={profession}, 名单={list}, 卡牌={Catalog.CardName(cardId)}, ID={cardId}", operation: "HifPriorityEditor");
         return true;
     }
 
@@ -1423,8 +1396,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             _store.Save();
             _save.IsEnabled = false;
             RenderCards();
-            _status.Text = $"已保存至 strategy_v2.json（{_profession}）；下次开始培育时生效。";
-            LoggerHelper.UserAction("保存 HIF Schema v2 战斗策略", $"职业={_profession}", operation: "HifPriorityEditor");
+            _status.Text = $"{_profession}：策略已保存，下次开始培育生效。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {

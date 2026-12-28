@@ -204,8 +204,7 @@ def icon_name(icon, catalog, image_root):
     # 5 组高相似瓶身必须拉开安全分差，否则回退至白色 i 详情页确认，不误判。
     if drink_vision._in_collision_pair(name, second_name) and (top - second < 0.14 or second >= 0.75):
         return None
-    # 白色 i 角标会压住图标右上角：实测 20261101 初星スーパーソーダ 0.783、第二名 0.40。
-    # 模板之间互相误配最高约 0.76，因此较低分数必须同时大幅领先第二名。
+    # 白色 i 角标压住右上角会拉低最高分，较低分须大幅领先第二名防模板误配。
     if (top >= 0.82 and top - second >= 0.04) or (top >= 0.72 and top - second >= 0.20):
         return name
     return None
@@ -494,7 +493,7 @@ class KeepDrinkFlow:
             gone = gone + 1 if state[0] != 'cap' and not page_rows(image) else 0
             departed = departed or gone >= 3
             if departed and state[0] == 'unknown':
-                # 已离开上限页后的场景过渡（实测 20261031 约 10 秒以上）可能长于单步时限，等满总时限。
+                # 离开上限页后的场景过渡可能长于单步时限，等满总时限。
                 deadline = limit
             if stable >= 3:
                 if state[0] == 'reward' and time.monotonic() - last_tap >= .6:

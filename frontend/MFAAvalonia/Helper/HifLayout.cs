@@ -6,7 +6,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>Single-layer HIF layout owns tasks/resources; updates use this Fork's HIF Releases.</summary>
 public static class HifLayout
 {
     public static bool IsIndependent =>
@@ -28,7 +27,6 @@ public static class HifLayout
     public static string CatalogPath(string name) => Path.Combine(AppPaths.DataRoot, "extensions", "hif", "catalog", name);
     public static string? LegacyOptionName(string? name) => name?.StartsWith("HIF.", StringComparison.Ordinal) == true ? name[4..] : name;
 
-    /// <summary>任务选项「角色职业」当前选中的职业；未选择时取默认项，无法确定时为集中。</summary>
     public static string ProfessionOf(Extensions.MaaFW.MaaInterface.MaaInterfaceTask? task)
     {
         var selected = task?.Option?.FirstOrDefault(item => item.Name == "HIF.角色职业");
@@ -38,7 +36,6 @@ public static class HifLayout
         return index >= 0 && index < cases.Count ? cases[index].Name ?? "集中" : "集中";
     }
 
-    /// <summary>当前实例任务列表中「HIF本战」所选的职业。</summary>
     public static string ActiveTaskProfession()
     {
         try

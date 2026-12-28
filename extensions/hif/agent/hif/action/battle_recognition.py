@@ -7,8 +7,7 @@ import unicodedata
 
 import numpy as np
 
-# opencv 为可选依赖。未安装时不让 agent 启动整体崩溃；
-# 饮料识别降级，授业定制标记未确认时按非定制卡处理。
+# cv2 可选，缺失时相关视觉辅助降级。
 try:
     import cv2
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
@@ -29,92 +28,81 @@ class BattleRecognitionMixin:
 
     CLICK_DELAY = 0.3
     TIME_OUT = 15.0
-    # 出牌后技能特效动画期会遮盖手牌，用于漏框。判定"特效已结束、可稳定识别手牌"的
-    # 标志是"跳过(SKIP)按钮"连续稳定命中 N 次，而非盲等固定时长。
+    # 连续命中 SKIP 按钮 N 次才判定特效结束、可稳定识别手牌。
     SKIP_STABLE_COUNT = 3
-    # 判定"战斗结束（结算界面）"需连续命中的次数：防单帧误匹配（动画闪光/过渡帧
-    # 偶然匹配到类似次へ的橘色元素）导致"还在战斗却误退出"。
+    # 结算「次へ」连续命中次数，防单帧动画误判退出。
     BATTLE_END_STABLE = 2
-    # 最后一回合过场跳过点击上限：间隔约2秒，覆盖实测约35秒的过场；重新出现可操作 HUD 时清零。
+    # 最后一回合过场跳过上限（间隔约 2s，覆盖约 35s 过场；回到可操作 HUD 时清零）。
     BATTLE_TRANSITION_MAX_TAPS = 15
-    # 只截「残りターン」环中心的白色数字，避开彩色刻度和右下角指针干扰 OCR。
-    # 数字本体实测位于 x38-87/y74-107，可完整覆盖一战9回合、二战12回合及加回合后的两位数。
+    # 「残りターン」环中心白色数字 ROI（避开彩色刻度与指针）。
     TURN_COUNT_ROI = [34, 68, 56, 44]
-    TURN_COUNT_WIDE_ROI = [14, 64, 88, 64]  # 贴边回合数宽框兜底（对齐 upstream state.py:480）
+    TURN_COUNT_WIDE_ROI = [14, 64, 88, 64]  # 贴边回合数宽框兜底
     TURN_COUNT_EXPECTED = r"\d{1,2}"
-    # 每次回到主循环最多只经过一个回合；技能或饮料加回合也只会使计数增加1。
-    # 更大的跳变视为 OCR 异常；不限制总回合数，兼容一战9、二战12及额外加回合。
+    # 普通单回合变化上限（含技能/饮料 +1）；更大跳变视作 OCR 异常。
     TURN_COUNT_MAX_STEP = 1
-    EXTRA_TURN_ROI = [98, 119, 62, 39]  # 宽边距 +N 徽标 OCR 框（对齐 gkmsuinet state.py:109）
-    # 每场刚进入可操作状态时的初始回合数，用于区分两场本战；加回合仅会发生在后续回合，
-    # 因此判定结果在本场缓存，不会受饮料或卡牌加回合影响。
+    EXTRA_TURN_ROI = [98, 119, 62, 39]  # 宽边距 +N 徽标 OCR 框
+    # 初始回合数判定本战 1/2（加回合仅发生在后续回合，结果本场缓存）。
     BATTLE_START_TURNS = {9: 1, 12: 2}
-    # 部分机型会在本战2开场演出/可操作状态稳定前进入第2/3回合，此时首次可读值为11/10。
-    # 本战1不使用类似回退，避免将读到8的其它状态误判为本战1。
+    # 本战 2 开场识别延迟时允许 11/10 回退；本战 1 不回退防误判。
     BATTLE_EARLY_TURNS = {11: 2, 10: 2}
-    # 卡牌Y轴位置边界（超出范围视为识别异常，不点击）
     CARD_Y_MIN = 840
     CARD_Y_MAX = 1000
-    # 所有 HIF 职业共用：整手可出牌需连续两帧数量、身份及横向位置一致才允许点击。
+    # 整手可出牌需连续两帧数量、身份及横向位置一致才允许点击。
     CARD_HAND_STABLE_COUNT = 2
     CARD_HAND_X_TOLERANCE = 30
     CARD_HAND_POLL_INTERVAL = 0.2
     HIF_CARD_STATE_TIMEOUT = 3.0
     HIF_CARD_CLICK_ATTEMPTS = 2
     HIF_PREVIEW_X_TOLERANCE = 45
-    # 抬起牌遮挡邻牌时其余卡位几乎不动（实测≤3像素）；手牌数量变化时相邻卡位会偏移约40像素。
+    # 抬起牌遮挡邻牌时其余卡位偏移 ≤3px；换手时邻位偏移约 40px。
     HIF_OCCLUDED_X_TOLERANCE = 15
-    # 选中牌抬起约28像素；邻牌比目标卡位高出此值即视为抬起。
+    # 选中牌抬起约 28px；邻牌高出此值视为抬起。
     HIF_RAISED_Y = 15
-    # 取消选中只点画面最左上角；再点已选中的卡会直接出牌。
+    # 取消选中点最左上角（再点已选中卡会直接打出）。
     HIF_DESELECT_POS = (5, 5)
     PROFESSION_POINTER_TEMPLATES = {
         "全力": "hif/produce/hif_full_power_pointer.png",
         "強気": "hif/produce/hif_strong_pointer.png",
         "温存": "hif/produce/hif_conserve_pointer.png",
     }
-    # 左侧状态区从左到右依次是：唯一的当前状态指针、当前全力值、下回合全力提示。
-    # 此 ROI 只覆盖最左侧指针，不包含右侧的数值和“下回合可进入全力”图标。
+    # 仅覆盖最左侧当前状态指针，不含右侧全力值与下回合提示图标。
     PROFESSION_POINTER_ROI = [0, 220, 95, 85]
     PROFESSION_POINTER_THRESHOLD = 0.8
-    # 当前指针右侧灰色数值框中的全力值；更右侧的紫色图标只表示下回合状态。
-    FULL_POWER_VALUE_ROI = [110, 238, 50, 46]
-    # 移动/保留页（720x1280）。未选卡时上方是浅灰空详情板，卡组从板下开始，可上下滚动
-    # （ほっと緑茶 2026-11-03 实测：首行中心 y≈569，行距 147，卡高≈118，按钮区从 y≈1120 起）。
-    # 板下探测带若不是浅灰空板，则为首行在 y≈457 的旧版式（保留手牌页等），只扫可见三行。
+    FULL_POWER_VALUE_ROI = [110, 238, 50, 46]  # 指针右侧灰色全力值框
+    # 移动/保留页（720x1280）：上方为浅灰空详情板时首行 y≈569、行距 147 且可滚动；否则为首行 y≈457 固定三行版式。
     MOVE_PANEL_PROBE = (60, 440, 660, 476)
     MOVE_COLUMN_X = (139, 286, 433, 580)
     MOVE_ROW0_Y = 569
     MOVE_ROW_PITCH = 147
     MOVE_LIST_VIEW = (75, 500, 645, 1100)   # x0, y0, x1, y1；不含右侧滚动条
-    MOVE_ROW_CLICK_RANGE = (560, 1040)      # 卡中心在此范围内整张卡可见，才点击
+    MOVE_ROW_CLICK_RANGE = (560, 1040)      # 卡中心在此范围内整张卡可见
     MOVE_MAX_ROWS = 40
     MOVE_SWIPE_X = 360
-    MOVE_SWIPE_SPAN = (1000, 860)           # 慢速上滑约一行，惯性也小于可测位移
+    MOVE_SWIPE_SPAN = (1000, 860)           # 慢速上滑约一行，控制惯性在可测位移内
     MOVE_SWIPE_DURATION = 1000
     MOVE_SCROLL_SETTLE_TIMEOUT = 2.0
     MOVE_MAX_SCROLLS = 14
-    # 点中的卡格四角有橙色选中框（2026-11-04 实机截图：选中格 4/4 角，其余 0）；点末行空位时框和详情都停在上一张。
+    # 选中格四角有橙色框（至少 3 角命中）；点末行空位时框与详情停在上一张。
     MOVE_FRAME_CORNER = 66
     MOVE_FRAME_PATCH = 9
     MOVE_FRAME_MIN_CORNERS = 3
     MOVE_GRID = [(139, 457), (286, 457), (433, 457), (580, 457),
                  (139, 604), (286, 604), (433, 604), (580, 604),
                  (139, 741), (286, 741), (433, 741), (580, 741)]
-    # 移动页详情标题位于分隔线上方，避开左侧卡图、右侧消耗和下方效果。
+    # 详情标题位于分隔线上方，避开左侧卡图、右侧消耗和下方效果。
     HIF_MOVE_NAME_ROI = [190, 105, 410, 40]
     MOVE_TARGET_CARD = "脚光"
-    MOVE_OCR_ALL = r"[^\n]+"                 # 宽匹配: 读详情区全部卡名文字(含非目标卡)
+    MOVE_OCR_ALL = r"[^\n]+"
     MOVE_NAME_STABLE_COUNT = 2
     MOVE_NAME_TIMEOUT = 2.5
     HOLD_GREEN_TEA = "ほっと緑茶"
-    HOLD_MULTI_SOURCE = "本領発揮+"          # 可保留两张：点一次看详情，再点一次才选中，可取消
+    HOLD_MULTI_SOURCE = "本領発揮+"          # 可保留两张：首点看详情、次点选中，可取消
     HOLD_CANCEL_POS = (220, 1160)
     MOVE_ENABLED_TIMEOUT = 3.0
     MOVE_ENABLED_STABLE_COUNT = 2
     MOVE_ENABLED_POLL = 0.2
-    MOVE_SUBMIT_ATTEMPTS = 3                 # 点「移動」后仍停在移动页时最多补点到这个次数
-    MOVE_SUBMIT_CONFIRM_TIMEOUT = 2.0        # 每次点击后等待离开移动页的时间
+    MOVE_SUBMIT_ATTEMPTS = 3
+    MOVE_SUBMIT_CONFIRM_TIMEOUT = 2.0
     MOVE_SUBMIT_POLL = 0.25
     OCR_CACHE_MAX = 256
 
@@ -405,7 +393,7 @@ class BattleRecognitionMixin:
         self._hif_empty_count = self._hif_empty_count + 1 if empty and empty.hit else 0
         if self._hif_empty_count >= 2:
             self._hif_skip_reason = "确认无手牌"
-            logger.info("HIF手牌: 连续两次确认无手牌")
+            logger.debug("HIF手牌: 连续两次确认无手牌")
             return True
         playable = context.run_recognition("ProduceHIF__ProduceRecognitionSkipRound", image) if unusable else None
         turn = self._read_turn_count(context, image) if unusable and playable and playable.hit else None
@@ -415,7 +403,7 @@ class BattleRecognitionMixin:
             self._hif_unusable_signature = signature
             if self._hif_unusable_count >= 2:
                 self._hif_skip_reason = "游戏内不可用"
-                logger.info("HIF手牌: 连续两帧确认整手牌游戏内不可用")
+                logger.debug("HIF手牌: 连续两帧确认整手牌游戏内不可用")
                 return True
         else:
             self._hif_unusable_signature = None
@@ -491,7 +479,7 @@ class BattleRecognitionMixin:
         if cv2 is not None and self._hif_same_geometry(boxes):
             self._hif_unselected_count += 1
             if pending and self._hif_unselected_count >= 2 and self._hif_selection_index is not None:
-                logger.info("HIF点击前复核: 连续两帧未选中，清理上次选中记录")
+                logger.debug("HIF点击前复核: 连续两帧未选中，清理上次选中记录")
                 self._hif_selection_index = None
         else:
             self._hif_unselected_count = 0
@@ -556,9 +544,10 @@ class BattleRecognitionMixin:
             if not job.succeeded:
                 logger.warning(f"HIF{phase}点击执行未成功: 第{index + 1}张 @ {point} job_id={job_id}，重新识别")
                 return False
-            # 首次点击不单独记录，结果由选中/出牌确认行汇总；重试时记下坐标便于对照截图。
             if attempt:
                 logger.info(f"HIF{phase}点击: 第{index + 1}张 @ {point}（第{attempt + 1}次），等待画面确认")
+            else:
+                logger.debug(f"HIF{phase}点击: 第{index + 1}张 @ {point}")
             return True
         except Exception as exc:
             logger.warning(f"HIF{phase}点击执行异常: 第{index + 1}张 @ {point} job_id={job_id} error={exc!r}，重新识别")
@@ -596,7 +585,7 @@ class BattleRecognitionMixin:
                 if not self._wait_running(context, 0.4):
                     return None
             else:
-                logger.info(f"HIF选中: 第{index + 1}张已处于选中状态，不再点击")
+                logger.debug(f"HIF选中: 第{index + 1}张已处于选中状态，不再点击")
             deadline = time.time() + self.HIF_CARD_STATE_TIMEOUT
             stable = missed = 0
             while time.time() < deadline and not context.tasker.stopping:
@@ -614,6 +603,8 @@ class BattleRecognitionMixin:
                     self._hif_selection_index = index
                     if attempt:
                         logger.info(f"HIF选中: 第{index + 1}张第{attempt + 1}次点击后已确认选中")
+                    else:
+                        logger.debug(f"HIF选中: 第{index + 1}张已确认选中")
                     return image
                 # 保留满3秒展开时间；末尾两帧明确仍未选中才允许重试。
                 if target_selected:
@@ -723,7 +714,7 @@ class BattleRecognitionMixin:
                 if not self._click_running(context, *self.HIF_DESELECT_POS):
                     return False
                 retry = f" (第{attempt}次)" if attempt > 1 else ""
-                logger.info(f"HIF取消选中: 点左上角 @ {self.HIF_DESELECT_POS}{retry}")
+                logger.debug(f"HIF取消选中: 点左上角 @ {self.HIF_DESELECT_POS}{retry}")
                 if not self._wait_running(context, 0.4):
                     return False
             deadline = time.time() + self.HIF_CARD_STATE_TIMEOUT
@@ -849,9 +840,11 @@ class BattleRecognitionMixin:
                                               if card.get("upgraded") is not None})
             names = [self._card_label(key) for key, _ in hand]
             waited = now - self._pending_card_hand_started_at
-            # 不逐帧记录待稳定手牌；等待明显偏长时说明期间识别在变化（漏框、遮挡等）。
             note = f"（等待{waited:.1f}秒才稳定）" if waited >= 2 else ""
-            self._hif_log_changed("hand", f"HIF手牌: 整手牌识别已稳定 {names}{note}", signature=(self._last_turn_count, names))
+            self._hif_log_changed(
+                "hand", f"HIF手牌: 整手牌识别已稳定 {names}{note}",
+                signature=(self._last_turn_count, names), level="debug",
+            )
             self._reset_card_hand_stability()
             return "stable"
         if now - self._pending_card_hand_started_at >= self.TIME_OUT:
@@ -926,17 +919,9 @@ class BattleRecognitionMixin:
         return key, score
 
     def _identify_card(self, context: Context, image, box: list, label_right: Optional[int] = None):
-        """
-        识别单张手牌；HIF 只读卡名，未识别时交给详情补认。
-
-        HIF 禁用卡面模板兜底，避免匹配到重叠的邻牌。label_right 为右侧邻牌左缘，卡名只读到此处。
-
-        Returns:
-            (key, score): 命中返回其key与0.0；未命中返回 (None, 0.0)。
-        """
+        """只读卡名识别单张手牌（禁用卡面模板兜底防串邻牌）；label_right 为右侧邻牌左缘。"""
         if not self._hif_name_index:
             return None, 0.0
-        # 逐张结果由整手牌稳定日志汇总；卡名未识别的卡由详情补认记录原文。
         name_key = self._identify_by_name(context, image, box, label_right=label_right)
         return (name_key, 0.0) if name_key else (None, 0.0)
 
@@ -1138,11 +1123,7 @@ class BattleRecognitionMixin:
             return []
 
     def _read_hud_stamina(self, context: Context, image) -> tuple[Optional[int], Optional[int]]:
-        """避开左侧爱心 ROI 读取体力；仅在读到明确 cur/max 或已有显式真实上限时返回 stamina_max。
-
-        战斗 HUD 仅显示当前体力整数，禁止把残血开战见到的最高当前体力充作上限，
-        避免 stamina_pct 虚报 100% 误触发条件规则。
-        """
+        """避开左侧爱心 ROI 读取体力；无明确 cur/max 时不以当前体力冒充上限。"""
         hv = self._hud_vision()
         tokens = self._ocr_hud_tokens(context, image, hv.STAMINA_ROI, allow_enlarge=False)
         stamina, obs_max = hv.parse_stamina_tokens(tokens)
@@ -1170,7 +1151,7 @@ class BattleRecognitionMixin:
         return stamina, getattr(self, "_battle_stamina_max", None)
 
     def _read_hud_genki(self, context: Context, image) -> Optional[int]:
-        """双宽框交叉读取元气值；分歧时按 gkmsuinet d1fe024 执行双 3× 放大仲裁，双空时放大宽框补读。"""
+        """双宽框交叉读取元气值；分歧时双 3× 放大仲裁，双空时放大宽框补读。"""
         hv = self._hud_vision()
         views = []
         for roi in hv.GENKI_ROIS:
@@ -1249,7 +1230,7 @@ class BattleRecognitionMixin:
         *,
         ignored_boxes: tuple = (),
     ) -> tuple[dict[str, int], bool]:
-        """按需匹配绿幕 Buff 模板（含 value_family 互斥消歧）、08ca400 窄框复核与栏满截断检测。"""
+        """按需匹配绿幕 Buff 模板（含 value_family 互斥消歧）、窄框复核与栏满截断检测。"""
         if not required_buff_keys or context is None or not callable(getattr(context, "run_recognition", None)):
             return {}, False
         hv = self._hud_vision()
@@ -1481,32 +1462,14 @@ class BattleRecognitionMixin:
         self._wait_until_playable(context)
 
     def _play_a_card(self, context: Context, box: list) -> bool:
-        """
-        选中并确认打出一张手牌；只有观察到画面转换才计为已出牌。
-
-        Args:
-            context: maa的Context类
-            box: 卡牌范围，格式为[x, y, w, h]（x、y为左上角的坐标）
-
-        Returns:
-            bool: 已确认打出返回True；未确认时返回False，由主循环重新识别，不盲连点。
-        """
+        """选中并确认打出一张手牌，仅观察到画面转换时返回 True。"""
         played = self._play_hif_card(context, box)
         if played:
             self._battle_confirmed_plays = getattr(self, '_battle_confirmed_plays', 0) + 1
         return played
 
     def _handle_move_cards(self, context: Context, image=None) -> bool:
-        """处理移动/保留技能卡界面；按来源决定选卡名单，卡组超过一屏时滚动扫描。
-
-        - 出牌编排的起始卡前置/后置饮料与等待用饮：按后续候选顺序选，找不到选首格。
-        - 全力/強気出牌或「ほっと緑茶」：按面板「保留」名单选；名单为空或未找到时选首格。
-          「本領発揮+」可选两张，名单非空但都未找到时点取消。
-        - 其他（其他职业、初星黒酢的普通时机等）：沿用找「脚光」，找不到选首格。
-
-        Returns:
-            bool: 已处理移动界面返回True；无移动界面或无法确认选卡时返回False。
-        """
+        """处理移动/保留技能卡界面：编排按后续候选、全力/強気与绿茶按保留名单、其余找「脚光」。"""
         if image is None:
             image = context.tasker.controller.post_screencap().wait().get()
         reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionChooseMoveCards", image)
@@ -1602,11 +1565,7 @@ class BattleRecognitionMixin:
         return self._submit_move(context, label)
 
     def _submit_move(self, context: Context, label: str) -> bool:
-        """点「移動」并确认已离开移动页；仍停在移动页且按钮可用时补点。
-
-        2026-11-12 日志：初星黒酢选中「脚光+」后点击「移動」被游戏忽略，页面一直停留，等待用饮返回 90 秒后安全停止。
-        只在移动页标题与「移動」按钮同时可见时补点，避免点到战斗页。
-        """
+        """点「移動」并确认离开移动页；仅在移动页与按钮均可见时补点，防误点战斗页。"""
         for attempt in range(1, self.MOVE_SUBMIT_ATTEMPTS + 1):
             if attempt > 1:
                 logger.warning(f"{label}: 点击「移動」后仍停留在移动页，第{attempt}次点击")
@@ -1684,12 +1643,12 @@ class BattleRecognitionMixin:
                 return None
             self._move_tap(context, pos, location)
             title = self._read_move_title_stable(context)
-            # 卡组按行排满，末行空位之后不会再有卡；此时不再下滑，免得背景动画让位移无法确认。
+            # 卡组按行排满，末行空位之后不会再有卡；不再下滑防背景动画干扰位移测算。
             if self._move_low_layout and title and previous and title == previous[-1] and self._move_cell_empty(context, pos):
-                logger.info(f"{label}: 偏移{location[0]} {pos} 为空位，卡组已到底")
+                logger.debug(f"{label}: 偏移{location[0]} {pos} 为空位，卡组已到底")
                 return True
             previous.append(title)
-            logger.info(f"{label}: 偏移{location[0]} {pos} 卡名=[{title or '未读到'}]")
+            logger.debug(f"{label}: 偏移{location[0]} {pos} 卡名=[{title or '未读到'}]")
             return bool(title) and on_card(title, location)
 
         if not self._move_low_layout:
@@ -1764,7 +1723,7 @@ class BattleRecognitionMixin:
             self._move_recover_top(context)
             return None
         self._move_offset = 0 if delta == 0 and direction < 0 else self._move_offset + delta
-        logger.info(f"HIF移动界面: 卡组{'下' if direction > 0 else '上'}滑，实测位移={delta}，当前偏移={self._move_offset}")
+        logger.debug(f"HIF移动界面: 卡组{'下' if direction > 0 else '上'}滑，实测位移={delta}，当前偏移={self._move_offset}")
         return delta
 
     def _move_recover_top(self, context: Context) -> None:
@@ -1849,27 +1808,10 @@ class BattleRecognitionMixin:
 
     @staticmethod
     def _is_battle_end(context: Context, image=None, consecutive: list = None) -> bool:
-        """
-        反向判定：是否已到战斗结束（结算界面）。
-
-        战斗中的信号（数字环随回合数变、体力条随血量变、右上绿心被卡牌特性挡、
-        SKIP 会消失）都不稳定，不宜用"检测到即战斗继续"。改用反向——
-        检测到"结算界面"（橘色「次へ」按钮 / 排名榜）才视为战斗结束。
-        次へ按钮只在结算界面出现（战斗画面实测 0.22~0.26，恒 miss），方向反转最稳定。
-
-        为防单帧误命中（战斗动画闪光/过渡帧偶然匹配到类似橘色元素），
-        要求"次へ模板"连续命中 N 次才判战斗结束；中途 miss 立即清零重计。
-
-        Args:
-            consecutive: 传入一个长度1的 list 用作累计计数（list 可变对象可跨帧保存）。
-
-        Returns:
-            bool: True=战斗已结束（进入结算），False=仍在出牌场景。
-        """
+        """反向判定战斗结束：结算页「次へ」模板在跨帧 consecutive 计数中连续命中达标才返回 True。"""
         if image is None:
             image = context.tasker.controller.post_screencap().wait().get()
 
-        # 结算界面专属：橘色「次へ」按钮（produce/hif_result_next.png，结算图实测 hit=1.0）。
         reco = context.run_recognition(
             "ProduceHIF__ProduceRecognitionBattleEnd",
             image,
@@ -1932,16 +1874,13 @@ class BattleRecognitionMixin:
         self._battle_transition_misses = 0
         self._battle_transition_taps += 1
         self._last_battle_transition_tap = now
-        logger.info(f"HIF最后一回合过场: 战斗HUD已消失，点击跳过 ({self._battle_transition_taps}/{self.BATTLE_TRANSITION_MAX_TAPS})")
+        msg = f"HIF最后一回合过场: 战斗HUD已消失，点击跳过 ({self._battle_transition_taps}/{self.BATTLE_TRANSITION_MAX_TAPS})"
+        (logger.info if self._battle_transition_taps == 1 else logger.debug)(msg)
         self._click_running(context, 360, 640)
 
     @classmethod
     def _looks_like_turn_seven(cls, image) -> bool:
-        """OCR 返回1时，以白色笔画形状复核是否实际为7。
-
-        同款字体中，1的底部横笔最宽，而7的顶部横笔宽、下部仅剩窄斜笔。
-        此判定仅用于1/7纠错，不改变9/12或额外加回合的合法范围。
-        """
+        """OCR 返回 1 时按白色笔画上宽下窄形态复核是否实为 7。"""
         if cv2 is None or image is None:
             return False
         x, y, w, h = cls.TURN_COUNT_ROI
@@ -2038,7 +1977,7 @@ class BattleRecognitionMixin:
             if not (reco and reco.hit and reco.filtered_results):
                 bv = self._battle_vision()
                 if bv._is_bgr_image(image):
-                    # 贴边数字在窄框漏读时，先补扫上游宽框 [14, 64, 88, 64] 再走 3× 放大。
+                    # 贴边数字在窄框漏读时，先补扫宽框再走 3× 放大。
                     try:
                         reco = context.run_recognition(
                             "ProduceHIF__ProduceRecognitionScore", image,
@@ -2128,18 +2067,7 @@ class BattleRecognitionMixin:
         return turn
 
     def _wait_until_playable(self, context: Context, confirmation_count=1, *, allow_health_exit: bool = True):
-        """
-        等待直到处于可出牌状态
-
-        Args:
-            context: maa的Context类
-            confirmation_count：重复核对的次数，用来应对识别对象一闪而过的假True情况（主要存在于喝饮料的时候）
-            allow_health_exit：是否允许连续 2 帧 miss 血条时早退；开场等待应置 False，
-                防止开场动画或卡牌特性遮挡绿心导致在 SKIP 稳定前提前退出。
-
-        Returns:
-            bool: 处于出牌场景时，返回True；不处于出牌场景时，返回False
-        """
+        """等待 SKIP 连续命中 confirmation_count 次；开场须置 allow_health_exit=False 防绿心被遮早退。"""
         count_playable = 0
         count_exit = 0
         battle_end_count = [0]
@@ -2152,21 +2080,16 @@ class BattleRecognitionMixin:
                 return False
             image = context.tasker.controller.post_screencap().wait().get()
 
-            # 通过跳过回合按钮检测是否处于可出牌状态。
-            # 特效动画期 skip 按钮会被特效遮盖/未稳定出现，故"连续"命中 N 次（非累计）
-            # 才认为是真正的可出牌状态，从而滤掉出牌后特效期的动画帧（避免手牌漏框）。
             reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionSkipRound", image)
             if reco_detail and reco_detail.hit:
                 count_playable += 1
                 if count_playable >= confirmation_count:
                     return True
             else:
-                count_playable = 0  # 未连续命中：一 miss 即清零，确保是连续稳定
+                count_playable = 0
 
             if allow_health_exit:
-                # 检测血条是否存在，如连续n次检查不到血条，则认为已退出出牌场景
-                # 如果识别时间太长，2次就够了，主要避免CLEAR效果遮住血条的情况
-                # 如果识别时间太短，导致提前出函数，CLEAR转PERFECT的那一回合出牌计时会差很远。如果出现这种情况，就设置为3次
+                # 连续 2 帧 miss 血条则认为已退出出牌场景（防 CLEAR 特效单帧遮挡）。
                 reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionHealthFlag", image)
                 if not (reco_detail and reco_detail.hit):
                     count_exit += 1
@@ -2180,17 +2103,14 @@ class BattleRecognitionMixin:
             if context.tasker.stopping:
                 return False
 
-            # 解决莫名其妙的误触问题
             reco_detail = context.run_recognition("ProduceHIF__ProduceButton", image)
             if reco_detail and reco_detail.hit:
                 context.run_task("ProduceHIF__ProduceButton")
 
-            # 处理移动卡片界面
             if self._handle_move_cards(context, image):
                 count_playable = 0
                 count_exit = 0
                 battle_end_count[0] = 0
 
-            # 检测任务中止的情况，防止卡死，检测成功时返回False
             if not self._wait_running(context, 1):
                 return False

@@ -15,11 +15,7 @@ def _drink_list(value, known_drinks, label):
 
 
 def validate_sequences(rules, known_cards, known_drinks):
-    """校验并规范化一个职业的出牌编排，结构无效时抛 ValueError。
-
-    以起始卡为键：targets 是按顺序衔接的后续候选，可为空（只给这张卡前后用饮）；
-    drinks 含起始卡的前置、后置饮料、组合等待用饮，以及各候选的前置、后置饮料。
-    """
+    """校验并规范化单职业出牌编排（含后续候选与前后/等待用饮），无效抛 ValueError。"""
     if not isinstance(rules, dict):
         raise ValueError('出牌编排配置不是对象')
     result = {}

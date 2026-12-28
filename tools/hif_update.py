@@ -136,10 +136,7 @@ def runtime_prerequisites(candidate):
 
 def prepare_update(root=ROOT, package=None, expected_version=None, channel='stable', reinstall=False, *,
                    expected_manifest=None, release_notes=None):
-    """Persistent preparation; never stop an Agent or write installed configuration.
-
-    reinstall 重新安装渠道里不低于当前版本的最新包；安装器只替换内容不同的文件，用于修复缺失或被改动的程序文件。
-    """
+    """后台准备更新（不停止 Agent 或写入已安装配置）；reinstall 模式按内容差异重装不低于当前版本的包。"""
     root = Path(root).resolve()
     installed = read(root / 'hif-release.json')['version']
     installed_commit = installed_autobuild_commit(root)
@@ -559,10 +556,7 @@ def version(value):
 
 
 def is_newer(target_version, target_commit, installed, installed_commit=None, reinstall=False):
-    """AutoBuild 不递增版本号，按源码提交区分；装着 AutoBuild 时，同版本号的正式版也可切换安装。
-
-    reinstall 时只要不低于当前版本即可。
-    """
+    """判断目标版本是否更新：AutoBuild 按源码提交区分，同版本正式版可切出 AutoBuild；reinstall 放行同版本。"""
     if version(target_version) < version(installed):
         return False
     if reinstall:
@@ -600,11 +594,7 @@ def _normalize_http_proxy(raw):
 
 
 def configured_proxies(environ=None):
-    """Resolve HTTP/HTTPS proxies from environment variables with precedence over system proxy.
-
-    Returns ``None`` when no HTTP/HTTPS proxy env var is explicitly set so urllib keeps its
-    default (Windows registry) proxy behavior.
-    """
+    """优先解析环境变量 HTTP/HTTPS 代理；未显式配置时返回 None 以沿用系统代理。"""
     env = os.environ if environ is None else environ
 
     def pick(*names):

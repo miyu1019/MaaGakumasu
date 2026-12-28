@@ -36,9 +36,10 @@ class ExchangeCustomizationTest(unittest.TestCase):
                 self.assertEqual(confirm.call_count, int(result))
                 if None in seen_marks:
                     self.assertTrue(any('定制标记未确认，按非定制卡处理' in call.args[0]
-                                        for call in logs.info.call_args_list))
+                                        for call in logs.debug.call_args_list))
                 if True in seen_marks:
-                    self.assertTrue(any('有定制标记' in call.args[0] for call in logs.info.call_args_list))
+                    self.assertTrue(any('有定制标记' in call.args[0]
+                                        for call in (*logs.info.call_args_list, *logs.debug.call_args_list)))
                 return result, clicks[-1]
 
         for prefer, allow, position in ((True, True, (20, 20)), (False, True, (10, 10)),

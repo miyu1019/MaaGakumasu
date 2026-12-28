@@ -12,7 +12,6 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>卡库可以加入的名单。Acquisition 为「获取与定制」：优先获取名单与技能卡定制名单在同一标签中编辑。</summary>
 public enum HifLibraryTarget
 {
     Priority,
@@ -20,18 +19,14 @@ public enum HifLibraryTarget
     SwapOut
 }
 
-/// <summary>卡库中的一张卡。PriorityOnly 表示只在出牌优先级目录中（旧条目或 T 卡），不能加入优先获取卡。</summary>
 public sealed record HifLibraryCard(int Id, string Name, string Rarity, string Plan, string Type, string Source, bool PriorityOnly);
 
-/// <summary>「HIF 策略」页中的一个编辑面板：职业由页面统一切换，保存状态由页面汇总。</summary>
 public abstract class HifStrategyPanel : UserControl
 {
     public static readonly string[] Professions = HifStrategyV2Store.Professions;
 
-    /// <summary>面板名称，用于日志和说明窗口标题。</summary>
     public string Title { get; protected set; } = "";
 
-    /// <summary>未保存状态变化时触发。</summary>
     public event EventHandler? UnsavedChanged;
 
     protected abstract Button SaveButton { get; }
@@ -40,13 +35,10 @@ public abstract class HifStrategyPanel : UserControl
 
     public abstract string Profession { get; set; }
 
-    /// <summary>页面「使用说明」抽屉显示的说明：每段第一行为标题，段落之间空一行。</summary>
     public virtual string HelpText => "";
 
-    /// <summary>Schema v2 已将旧 v1 文件原样归档至 backup/legacy_v1_*，不再逐项忽略字段。</summary>
     public IReadOnlyList<string> Incompatible => Array.Empty<string>();
 
-    /// <summary>请求在「卡库」中为指定名单挑选卡牌。</summary>
     public event Action<HifLibraryTarget>? LibraryRequested;
 
     protected bool RequestLibrary(HifLibraryTarget target)
@@ -56,7 +48,6 @@ public abstract class HifStrategyPanel : UserControl
         return true;
     }
 
-    /// <summary>名单为空时显示的「打开卡库添加」：跳到卡库并选好名单；名单有卡后不再显示。</summary>
     protected Button LibraryButton(HifLibraryTarget target)
     {
         var button = new Button
@@ -72,30 +63,26 @@ public abstract class HifStrategyPanel : UserControl
 
     public bool HasUnsavedChanges => SaveButton.IsEnabled;
 
-    /// <summary>保存未保存的修改；保存失败时返回 false，面板状态栏显示原因。</summary>
     public bool TrySave()
     {
         if (HasUnsavedChanges) SaveCore();
         return !HasUnsavedChanges;
     }
 
-    /// <summary>由页面统一保存或导入刷新后同步本面板的未保存标记与展示。</summary>
     public virtual void OnStoreSaved(string? message = null)
     {
         SaveButton.IsEnabled = false;
     }
 
-    /// <summary>由页面导入配置后重新绑定并刷新本面板。</summary>
     public virtual void ReloadFromStore()
     {
     }
 
-    /// <summary>对话框和文件选择器的所属窗口。</summary>
     protected Window OwnerWindow => TopLevel.GetTopLevel(this) as Window ?? Instances.RootView;
 
     protected HifStrategyPanel()
     {
-        // 子类字段初始化先于本构造函数，保存按钮此时已存在。
+        // 子类字段初始化先于基类构造，SaveButton 此时已存在。
         SaveButton.Classes.Add("Flat");
         SaveButton.PropertyChanged += (_, e) =>
         {
@@ -103,7 +90,6 @@ public abstract class HifStrategyPanel : UserControl
         };
     }
 
-    /// <summary>底部状态栏：只显示状态文字。保存按钮在页面顶部，由页面调用 <see cref="TrySave"/>；面板自己的保存按钮只记录未保存状态。</summary>
     protected static Grid Footer(TextBlock status, Button save)
     {
         var footer = new Grid { Margin = new Thickness(0, 12, 0, 0) };
@@ -115,12 +101,6 @@ public abstract class HifStrategyPanel : UserControl
     }
 }
 
-/// <summary>
-/// 按当前职业动态显隐的 HUD 条件编辑器（零弹窗内联编辑）：
-/// - 固定数值仪表支持完整比较符（&lt;= / &gt;= / == / != / &lt; / &gt;），其中非 stamina_pct 严格整数约束；
-/// - 枚举仪表（当前属性色环 attribute、指针状态 pointer_state）直观选择单值或多选；
-/// - 左侧可滚出 Buff（6 项）在下拉选项层面即限制为 Fail-Safe 正向运算符（&gt;= / &gt; / ==）且阈值 &gt;= 1，彻底杜绝非法零值/负值条件。
-/// </summary>
 public sealed class HifHudConditionEditor : UserControl
 {
     public sealed record MetricSpec(string Key, string Label, string Kind, string Unit = "");
@@ -158,19 +138,19 @@ public sealed class HifHudConditionEditor : UserControl
         (">", ">")
     ];
 
-    /// <summary>左侧 Buff 下拉仅提供 Fail-Safe 正向运算符且阈值 &gt;= 1，杜绝 ==0 / !=0 / &lt;=0 / &lt;1 / &gt;=0。</summary>
+    // 左侧 Buff 仅暴露 Fail-Safe 正向运算符且阈值 >= 1，杜绝 ==0 / !=0 / <=0 / <1 / >=0。
     private static readonly (string Op, string Label)[] BuffFailSafeOps =
     [
-        (">=", "≥（已检出且不少于）"),
-        (">", ">（已检出且大于）"),
-        ("==", "=（已检出且等于）")
+        (">=", "≥（不少于）"),
+        (">", ">（大于）"),
+        ("==", "=（等于）")
     ];
 
     private static readonly (string Op, string Label)[] BuffLegacyExtraOps =
     [
-        ("<=", "≤（已检出且不高于）"),
-        ("<", "<（已检出且低于）"),
-        ("!=", "≠（已检出且不等于）")
+        ("<=", "≤（不高于）"),
+        ("<", "<（低于）"),
+        ("!=", "≠（不等于）")
     ];
 
     private static readonly (string Op, string Label)[] EnumOps =
@@ -202,7 +182,7 @@ public sealed class HifHudConditionEditor : UserControl
     private readonly StackPanel _rows = new() { Spacing = 6 };
     private readonly TextBlock _failSafeNote = new()
     {
-        Text = "Fail-Safe 保护：左侧可滚出 Buff 仅支持正向检出（阈值 ≥ 1），不提供 =0 / ≤0 / <1 / ≥0；未识别或截断时保守视为不满足。",
+        Text = "Fail-Safe 保护：左侧 Buff 仅支持正向检出（≥ 1），未识别时保守视为不满足。",
         FontSize = 11,
         Opacity = HifTheme.SecondaryOpacity,
         TextWrapping = TextWrapping.Wrap,
@@ -213,7 +193,7 @@ public sealed class HifHudConditionEditor : UserControl
         JArray conditions,
         Func<string> professionProvider,
         Action onChanged,
-        string emptyHint = "无 HUD 条件（随时生效）；点击下方按钮可按当前职业添加动态 HUD 条件。")
+        string emptyHint = "无条件（随时生效）。")
     {
         _conditions = conditions;
         _professionProvider = professionProvider;
@@ -250,7 +230,6 @@ public sealed class HifHudConditionEditor : UserControl
 
     public void Refresh() => Render();
 
-    /// <summary>按当前职业返回动态显隐的 HUD 指标列表；若某行已配置其他合法指标则保留显示。</summary>
     public static List<MetricSpec> MetricsForProfession(string profession, string? includeKey = null)
     {
         var keys = new List<string>
@@ -435,7 +414,6 @@ public sealed class HifHudConditionEditor : UserControl
 
             var line = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
-            // 1. 指标下拉（按当前职业动态过滤）
             var metrics = MetricsForProfession(profession, metricKey);
             var metricBox = new ComboBox
             {
@@ -468,7 +446,6 @@ public sealed class HifHudConditionEditor : UserControl
             };
             line.Children.Add(metricBox);
 
-            // 2. 运算符下拉
             var opChoices = spec.Kind switch
             {
                 "enum" => EnumOps.ToList(),
@@ -483,7 +460,7 @@ public sealed class HifHudConditionEditor : UserControl
             {
                 ItemsSource = opChoices.Select(x => x.Label).ToList(),
                 SelectedIndex = opIndex,
-                Width = spec.Kind == "buff" ? 168 : spec.Kind == "enum" ? 104 : 76,
+                Width = spec.Kind == "buff" ? 136 : spec.Kind == "enum" ? 104 : 76,
                 Margin = new Thickness(0, 0, 6, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -508,7 +485,6 @@ public sealed class HifHudConditionEditor : UserControl
             };
             line.Children.Add(opBox);
 
-            // 3. 值编辑控件
             if (spec.Kind == "enum")
             {
                 var choices = EnumChoices(metricKey);
@@ -610,13 +586,12 @@ public sealed class HifHudConditionEditor : UserControl
                     _onChanged();
                 };
                 if (spec.Kind == "buff")
-                    ToolTip.SetTip(num, $"左侧 Buff Fail-Safe 约束：当前运算符最小阈值为 {min}（整数）");
+                    ToolTip.SetTip(num, $"最小阈值 {min}（整数）");
                 line.Children.Add(num);
                 if (!string.IsNullOrEmpty(spec.Unit))
                     line.Children.Add(new TextBlock { Text = spec.Unit, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 4), Opacity = HifTheme.SecondaryOpacity });
             }
 
-            // 4. 删除按钮
             var remove = new Button
             {
                 Content = "×",
@@ -626,7 +601,7 @@ public sealed class HifHudConditionEditor : UserControl
                 Margin = new Thickness(0, 0, 0, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            ToolTip.SetTip(remove, "删除这条 HUD 条件");
+            ToolTip.SetTip(remove, "删除条件");
             remove.Click += (_, _) =>
             {
                 if (rowIndex >= 0 && rowIndex < _conditions.Count)

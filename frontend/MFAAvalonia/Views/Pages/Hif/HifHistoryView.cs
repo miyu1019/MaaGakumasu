@@ -18,10 +18,6 @@ using System.Threading.Tasks;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>
-/// 独立侧栏「HIF 战绩」页：只读加载 <c>data/hif/run_history.jsonl</c>，
-/// 展示 KPI 概览、单局倒序虚拟化列表与详情流水，支持任务运行期间随时查看、刷新与安全导出。
-/// </summary>
 public sealed class HifHistoryView : UserControl
 {
     private static readonly (string? Value, string Label)[] ProfessionFilters =
@@ -50,7 +46,6 @@ public sealed class HifHistoryView : UserControl
     private static readonly FilePickerFileType CsvFileType = new("CSV 表格") { Patterns = ["*.csv"] };
     private static readonly FilePickerFileType JsonFileType = new("JSON 数据") { Patterns = ["*.json"] };
 
-    /// <summary>主窗口导航到本页；由主界面在加载时注册。</summary>
     public static Action? ShowPage { get; set; }
 
     public static HifHistoryView? Current { get; private set; }
@@ -113,7 +108,6 @@ public sealed class HifHistoryView : UserControl
         Refresh();
     }
 
-    /// <summary>切换到本页时自动刷新，确保挂机期间产生的新战绩即时可见。</summary>
     public void OnPageEntered() => Refresh();
 
     public void SetFilters(string? profession = null, string? outcome = null, HifHistoryTimeRange? timeRange = null)
@@ -165,7 +159,6 @@ public sealed class HifHistoryView : UserControl
             RowSpacing = 12
         };
 
-        // 顶部栏：标题 + 操作按钮（全程不因任务运行禁用！）
         var header = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto"),
@@ -181,21 +174,20 @@ public sealed class HifHistoryView : UserControl
         Grid.SetColumn(_statusText, 1);
         header.Children.Add(_statusText);
 
-        ToolTip.SetTip(_exportCsvButton, "将当前筛选结果导出为 UTF-8 BOM CSV（Excel 可直接打开，已防公式注入）");
+        ToolTip.SetTip(_exportCsvButton, "导出当前筛选结果为 CSV（Excel 可直接打开）");
         Grid.SetColumn(_exportCsvButton, 2);
         header.Children.Add(_exportCsvButton);
 
-        ToolTip.SetTip(_exportJsonButton, "将当前筛选结果及统计汇总导出为 JSON 文件");
+        ToolTip.SetTip(_exportJsonButton, "导出当前筛选结果与汇总为 JSON");
         Grid.SetColumn(_exportJsonButton, 3);
         header.Children.Add(_exportJsonButton);
 
-        ToolTip.SetTip(_refreshButton, "立即重新读取 data/hif/run_history.jsonl；任务运行期间也可随时刷新");
+        ToolTip.SetTip(_refreshButton, "重新读取战绩，任务运行中也可随时刷新");
         Grid.SetColumn(_refreshButton, 4);
         header.Children.Add(_refreshButton);
 
         root.Children.Add(header);
 
-        // 筛选条
         _professionBox.ItemsSource = ProfessionFilters.Select(item => item.Label).ToArray();
         _professionBox.SelectedIndex = 0;
         _outcomeBox.ItemsSource = OutcomeFilters.Select(item => item.Label).ToArray();
@@ -227,11 +219,9 @@ public sealed class HifHistoryView : UserControl
         Grid.SetRow(filterBar, 1);
         root.Children.Add(filterBar);
 
-        // KPI 概览卡片区
         Grid.SetRow(_kpiWrap, 2);
         root.Children.Add(_kpiWrap);
 
-        // 主体：左单局虚拟化列表 + 分隔条 + 右详情面板
         _runList.ItemTemplate = new FuncDataTemplate<HifRunRecord>(BuildRunListItem, supportsRecycling: false);
 
         _listEmptyNotice.Child = _listEmptyText;
@@ -280,11 +270,7 @@ public sealed class HifHistoryView : UserControl
 
     private void WireEvents()
     {
-        _refreshButton.Click += (_, _) =>
-        {
-            LoggerHelper.UserAction("刷新 HIF 战绩", operation: "HifHistoryPage");
-            Refresh();
-        };
+        _refreshButton.Click += (_, _) => Refresh();
         _resetFilterButton.Click += (_, _) => ResetFilters();
         _exportCsvButton.Click += async (_, _) => await ExportCsvAsync();
         _exportJsonButton.Click += async (_, _) => await ExportJsonAsync();
@@ -330,15 +316,15 @@ public sealed class HifHistoryView : UserControl
         var statusParts = new List<string>();
         if (_allRecords.Count == 0)
         {
-            statusParts.Add(_fileExists ? "暂无有效战绩记录" : "尚无战绩记录（完成一局 HIF 培育后自动生成）");
+            statusParts.Add(_fileExists ? "暂无有效战绩" : "尚无战绩记录");
         }
         else if (_filteredRecords.Count == _allRecords.Count)
         {
-            statusParts.Add($"共 {_allRecords.Count} 局 · 运行中可随时刷新");
+            statusParts.Add($"共 {_allRecords.Count} 局");
         }
         else
         {
-            statusParts.Add($"筛选显示 {_filteredRecords.Count} / {_allRecords.Count} 局 · 运行中可随时刷新");
+            statusParts.Add($"已筛选 {_filteredRecords.Count} / {_allRecords.Count} 局");
         }
         if (_corruptLineCount > 0)
             statusParts.Add($"已跳过 {_corruptLineCount} 行损坏记录");
@@ -349,8 +335,8 @@ public sealed class HifHistoryView : UserControl
         _listHeaderText.Text = $"单局记录（{_filteredRecords.Count}）";
         _listEmptyNotice.IsVisible = _filteredRecords.Count == 0;
         _listEmptyText.Text = _allRecords.Count == 0
-            ? "还没有 HIF 培育战绩。\n完成任意一局 HIF 本战（优胜、败退或中途停止）后，记录会自动写入 data/hif/run_history.jsonl；可随时点击右上角「刷新」查看。"
-            : "当前筛选条件下没有匹配的战绩记录，请放宽职业、结局或时间范围筛选。";
+            ? "暂无战绩记录，完成一局 HIF 培育后点「刷新」查看。"
+            : "当前筛选下无匹配记录。";
 
         HifRunRecord? targetSelection = null;
         if (!string.IsNullOrEmpty(preferredRunId))
@@ -548,8 +534,8 @@ public sealed class HifHistoryView : UserControl
             _detailPanel.Children.Add(new TextBlock
             {
                 Text = _allRecords.Count == 0
-                    ? "尚无 HIF 培育战绩记录。\n\n完成培育后，系统会自动在结算页零点击记录得分、评级、本战1/2成绩与局内关键事件至 data/hif/run_history.jsonl。"
-                    : "请在左侧列表选择一条战绩记录查看详情。",
+                    ? "完成一局 HIF 培育后，系统会自动记录成绩、评级与关键事件。"
+                    : "请在左侧选择一条记录查看详情。",
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(8, 12)
@@ -557,7 +543,6 @@ public sealed class HifHistoryView : UserControl
             return;
         }
 
-        // 1. 单局摘要头 + 完结截图入口
         var headerRow = new DockPanel();
         var screenshotPath = HifRunHistoryStore.TryResolveScreenshotPath(record.FinishScreenshot, _dataRootOverride, requireFileExists: true);
         if (screenshotPath != null)
@@ -569,8 +554,8 @@ public sealed class HifHistoryView : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 0, 0)
             };
-            ToolTip.SetTip(openShot, $"使用系统默认看图程序打开：{record.FinishScreenshot}");
-            openShot.Click += (_, _) => OpenScreenshotSafely(screenshotPath, record.RunId);
+            ToolTip.SetTip(openShot, "打开本局完结截图");
+            openShot.Click += (_, _) => OpenScreenshotSafely(screenshotPath);
             DockPanel.SetDock(openShot, Dock.Right);
             headerRow.Children.Add(openShot);
         }
@@ -617,14 +602,12 @@ public sealed class HifHistoryView : UserControl
 
         _detailPanel.Children.Add(SectionCard(headerRow));
 
-        // 2. 成绩与重开指标
         var metricsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
         metricsWrap.Children.Add(DetailMetric("最终评价分", HifRunHistoryStore.FormatScore(record.FinalScore), record.Rank != null ? $"评级 {record.Rank}" : "未识别评级"));
         metricsWrap.Children.Add(DetailMetric("本战 1 得分", HifRunHistoryStore.FormatScore(record.Exam1Score), $"再挑战 {record.Exam1Retries} 次"));
         metricsWrap.Children.Add(DetailMetric("本战 2 得分", HifRunHistoryStore.FormatScore(record.Exam2Score), $"再挑战 {record.Exam2Retries} 次"));
         _detailPanel.Children.Add(metricsWrap);
 
-        // 3. 局内紧凑事件流水
         var eventSection = new StackPanel { Spacing = 8 };
         eventSection.Children.Add(new TextBlock
         {
@@ -637,7 +620,7 @@ public sealed class HifHistoryView : UserControl
         {
             eventSection.Children.Add(new TextBlock
             {
-                Text = "本局未记录附加事件（换卡 / 删卡 / 定制 / 购饮 / 用饮 / 再挑战等）。",
+                Text = "本局无附加事件。",
                 FontSize = 12.5,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -703,7 +686,7 @@ public sealed class HifHistoryView : UserControl
         _detailPanel.Children.Add(SectionCard(eventSection));
     }
 
-    private void OpenScreenshotSafely(string validatedFullPath, string runId)
+    private void OpenScreenshotSafely(string validatedFullPath)
     {
         try
         {
@@ -717,7 +700,6 @@ public sealed class HifHistoryView : UserControl
                 FileName = validatedFullPath,
                 UseShellExecute = true
             });
-            LoggerHelper.UserAction("打开 HIF 战绩完结截图", $"run_id={runId}", operation: "HifHistoryPage");
         }
         catch (Exception ex)
         {
@@ -745,7 +727,7 @@ public sealed class HifHistoryView : UserControl
             await using (var stream = await file.OpenWriteAsync())
                 await HifRunHistoryStore.WriteCsvAsync(stream, _filteredRecords);
 
-            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩为 CSV（UTF-8 BOM）";
+            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩为 CSV";
             LoggerHelper.UserAction("导出 HIF 战绩 CSV", $"条数={_filteredRecords.Count}", operation: "HifHistoryPage");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -774,7 +756,7 @@ public sealed class HifHistoryView : UserControl
             await using (var stream = await file.OpenWriteAsync())
                 await HifRunHistoryStore.WriteJsonAsync(stream, _filteredRecords, includeSummary: true);
 
-            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩及汇总为 JSON";
+            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩为 JSON";
             LoggerHelper.UserAction("导出 HIF 战绩 JSON", $"条数={_filteredRecords.Count}", operation: "HifHistoryPage");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)

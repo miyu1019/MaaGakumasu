@@ -168,7 +168,7 @@ public class MaaProcessor
             try
             {
                 FontService.Instance.ClearFontCache();
-                LoggerHelper.Info("[内存优化] 已清理字体缓存");
+                LoggerHelper.Debug("[内存优化] 已清理字体缓存");
             }
             catch (Exception ex)
             {
@@ -4263,7 +4263,10 @@ public class MaaProcessor
         // tasks = tasks.MergeMaaNodes(taskModels);
         var logParams = Interface?.Option?.Values.Any(option => option.Inputs?.Any(input => input.IsPassword) == true) == true
             ? "[REDACTED]" : taskParams;
-        LoggerHelper.Info($"[任务管线合并] 任务#{index} 名称=[{task.Name ?? task.InterfaceItem?.Name ?? "<未命名>"}] 入口=[{task.InterfaceItem?.Entry ?? "<空>"}] 参数={logParams}");
+        var taskName = task.Name ?? task.InterfaceItem?.Name ?? "<未命名>";
+        var taskEntry = task.InterfaceItem?.Entry ?? "<空>";
+        LoggerHelper.Info($"[任务管线合并] 任务#{index} 名称=[{taskName}] 入口=[{taskEntry}]");
+        LoggerHelper.Debug($"[任务管线合并] 任务#{index} 名称=[{taskName}] 入口=[{taskEntry}] 参数={logParams}");
         return new NodeAndParam
         {
             Index = index,

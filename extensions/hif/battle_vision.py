@@ -1,9 +1,4 @@
-"""HIF 本战纯视觉辅助（纯 Python + numpy / 可选 cv2，严格零 maa 导入）。
-
-提供额外回合三态消歧、手牌白光动画检测、标题内区 NCC 字形对比、
-3× 放大数字裁剪预处理、试镜回合色环解算与饮料圆槽裁切等纯函数；
-所有函数在 cv2 缺失或传入无效图像对象时优雅降级、不抛异常。
-"""
+"""HIF 本战纯视觉辅助（纯 Python + numpy / 可选 cv2，严格零 maa 导入）。"""
 from __future__ import annotations
 
 import re
@@ -21,7 +16,7 @@ except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
 
 FRAME_WIDTH = 720
 FRAME_HEIGHT = 1280
-# 对齐 upstream/gkmsuinet@f23ef94 state.py:107-122：宽边距 OCR 框 + 白底蓝字像素判别框
+# 额外回合 +N 徽标：宽边距 OCR 框 + 白底蓝字像素判别框
 EXTRA_TURN_ROI = (98, 119, 62, 39)
 EXTRA_TURN_PIXEL_ROI = (101, 121, 47, 32)
 EXTRA_TURN_ABSENT_BLUE_MAX = 7
@@ -80,13 +75,7 @@ def crop_hash(image, roi) -> Optional[tuple[int, int, str]]:
 
 
 def extra_turn_badge_state(image, roi=EXTRA_TURN_ROI) -> Optional[str]:
-    """双阈值三态判断额外回合 +N 徽标状态（色相差蓝墨判据，对齐 gkmsuinet state.py:107-117）。
-
-    Returns:
-        'absent': 确认无白底且无蓝字，徽标明确不存在（可安全判为 0）；
-        'present': 白底与蓝字像素均达标，可进入 OCR 读数；
-        None: 半遮挡/闪白/过渡帧或无效截图，无法确认（不可误判为 0）。
-    """
+    """双阈值三态判断额外回合 +N 徽标：absent(无) / present(有) / None(未确认)。"""
     sample_roi = EXTRA_TURN_PIXEL_ROI if roi is None or tuple(roi) == EXTRA_TURN_ROI else roi
     crop = _crop_bgr(image, sample_roi)
     if crop is None:
@@ -191,11 +180,7 @@ def title_strip_roi(
 
 
 def title_inner_roi(roi) -> Optional[list[int]]:
-    """裁取标题内区（避开卡框边界与底部光晕），用于 NCC 字形对比。
-
-    title_strip_roi 已紧裁至卡底 32px（对应整卡 y+0.86*h），仅微收上下 2px/3px 以保留 27px
-    完整日文字形（含浊点/上部笔画）；若调用方传入更宽的底 20% 标题条（h > 36），再按 0.3*h 去顶边。
-    """
+    """裁取标题内区供 NCC 对比：32px 紧条微收 2/3px 保字形，宽条（h>36）按 0.3h 去顶边。"""
     if roi is None or len(roi) < 4:
         return None
     x, y, w, h = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
