@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import os
+import copy
 import json
 import time
+import hashlib
+import contextlib
 import unicodedata
+from collections import OrderedDict
+from contextvars import ContextVar
 
 import numpy as np
 
@@ -31,6 +36,7 @@ BASE_DIR = str(Path(__file__).resolve().parents[5])
 EXT_DIR = os.path.join(BASE_DIR, "extensions", "hif")
 CARDS_PRIORITY_CONFIG_PATH = os.path.join(BASE_DIR, "config", "hif", "cards_priority.json")
 STRATEGY_V2_CONFIG_PATH = os.path.join(BASE_DIR, "config", "hif", "strategy_v2.json")
+STRATEGY_SNAPSHOT_NODE = "ProduceHIF__StrategySnapshotFlag"
 HIF_PRIORITY_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_priority_card_catalog.json")
 HIF_DRINK_CATALOG_PATH = os.path.join(EXT_DIR, "catalog", "hif_drink_catalog.json")
 HIF_DRINK_PROFILES_PATH = os.path.join(BASE_DIR, "config", "hif", "hif_drink_profiles.json")
@@ -39,6 +45,12 @@ PRODUCE_FRAME_SIZE = (720, 1280)
 
 _INITIAL_BASE_DIR = BASE_DIR
 _INITIAL_STRATEGY_V2_PATH = STRATEGY_V2_CONFIG_PATH
+
+_TASK_SNAPSHOT_MAX_ENTRIES = 8
+_SNAPSHOT_READ_RETRIES = 3
+_SNAPSHOT_READ_RETRY_DELAY = 0.03
+_TASK_STRATEGY_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
+_CURRENT_TASK_ID: ContextVar[Optional[int]] = ContextVar("hif_current_task_id", default=None)
 
 
 def hif_resource_root() -> Path:
@@ -97,8 +109,221 @@ def hif_catalog_root() -> Path:
     return Path(EXT_DIR) / "catalog"
 
 
+def _norm_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 def _same_path(left: str | Path, right: str | Path) -> bool:
-    return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+    return _norm_path(left) == _norm_path(right)
+
+
+def _is_valid_task_id(task_id) -> bool:
+    return isinstance(task_id, int) and not isinstance(task_id, bool)
+
+
+def _is_legacy_v1_redirect(
+    legacy_path: Optional[str | Path] = None,
+    default_legacy_name: Optional[str] = None,
+) -> bool:
+    if legacy_path is None or default_legacy_name is None:
+        return False
+    if not _same_path(BASE_DIR, _INITIAL_BASE_DIR):
+        return False
+    expected_legacy = Path(BASE_DIR) / "config" / "hif" / default_legacy_name
+    return not _same_path(legacy_path, expected_legacy)
+
+
+def _read_bytes_with_retry(
+    path: Path,
+    *,
+    retries: int = _SNAPSHOT_READ_RETRIES,
+    delay: float = _SNAPSHOT_READ_RETRY_DELAY,
+) -> bytes:
+    last_exc: Optional[OSError] = None
+    for attempt in range(max(1, retries)):
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _parse_and_validate_strategy_v2_bytes(raw_bytes: bytes, *, catalog=None) -> dict:
+    data = json.loads(raw_bytes.decode("utf-8-sig"))
+    cat = load_strategy_catalog() if catalog is None else catalog
+    errors = _strategy_v2.validate_strategy_v2(data, catalog=cat)
+    if errors:
+        raise ValueError(f"strategy_v2.json 校验失败: {'; '.join(errors)}")
+    return data
+
+
+def clear_task_strategy_snapshot(task_id: Optional[int] = None) -> None:
+    """清空任务级策略快照缓存；传入 task_id 仅清该任务，省略时清空全部（供单测隔离使用）。"""
+    if task_id is None:
+        _TASK_STRATEGY_CACHE.clear()
+        return
+    for key in [k for k in _TASK_STRATEGY_CACHE if k[0] == task_id]:
+        _TASK_STRATEGY_CACHE.pop(key, None)
+
+
+def has_task_strategy_snapshot(task_id: Optional[int]) -> bool:
+    """检查当前 BASE_DIR 下指定 task_id 是否已锁定任务级策略快照。"""
+    if not _is_valid_task_id(task_id):
+        return False
+    return (task_id, _norm_path(BASE_DIR)) in _TASK_STRATEGY_CACHE
+
+
+def _store_task_strategy_snapshot(cache_key: tuple[int, str], entry: dict) -> dict:
+    _TASK_STRATEGY_CACHE[cache_key] = entry
+    _TASK_STRATEGY_CACHE.move_to_end(cache_key)
+    while len(_TASK_STRATEGY_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
+        _TASK_STRATEGY_CACHE.popitem(last=False)
+    return entry
+
+
+def _initialize_task_strategy_snapshot(
+    task_id: int,
+    snapshot_meta: Optional[dict] = None,
+) -> Optional[dict]:
+    """首次进入 task_id 时冻结整次运行的 strategy_v2 内存快照；测试显式重定向 STRATEGY_V2_CONFIG_PATH 时绕过。"""
+    if not _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
+        return None
+    cache_key = (task_id, _norm_path(BASE_DIR))
+    cached = _TASK_STRATEGY_CACHE.get(cache_key)
+    if cached is not None:
+        _TASK_STRATEGY_CACHE.move_to_end(cache_key)
+        return cached
+
+    if isinstance(snapshot_meta, dict):
+        raw_path = snapshot_meta.get("snapshot_path")
+        run_id = snapshot_meta.get("run_id")
+        expected_sha = snapshot_meta.get("sha256")
+        if isinstance(raw_path, str) and raw_path.strip():
+            snap_path = Path(raw_path.strip())
+            if snap_path.is_file():
+                try:
+                    raw_bytes = _read_bytes_with_retry(snap_path)
+                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                    if isinstance(expected_sha, str) and expected_sha.strip():
+                        if actual_sha.lower() != expected_sha.strip().lower():
+                            logger.warning(
+                                f"HIF策略快照: 快照 sha256 校验不一致 "
+                                f"(task_id={task_id}, run_id={run_id or '-'}, "
+                                f"expected={expected_sha.strip()[:12]}, actual={actual_sha[:12]})，回退读取主策略文件"
+                            )
+                        else:
+                            data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
+                            entry = _store_task_strategy_snapshot(cache_key, {
+                                "doc": copy.deepcopy(data),
+                                "source": "snapshot",
+                                "run_id": run_id,
+                                "snapshot_path": str(snap_path),
+                                "sha256": actual_sha,
+                            })
+                            logger.info(
+                                f"HIF策略快照: 已锁定任务配置 "
+                                f"(task_id={task_id}, source=snapshot, run_id={run_id or '-'}, sha256={actual_sha[:12]})"
+                            )
+                            return entry
+                    else:
+                        data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
+                        entry = _store_task_strategy_snapshot(cache_key, {
+                            "doc": copy.deepcopy(data),
+                            "source": "snapshot",
+                            "run_id": run_id,
+                            "snapshot_path": str(snap_path),
+                            "sha256": actual_sha,
+                        })
+                        logger.info(
+                            f"HIF策略快照: 已锁定任务配置 "
+                            f"(task_id={task_id}, source=snapshot, run_id={run_id or '-'}, sha256={actual_sha[:12]})"
+                        )
+                        return entry
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        f"HIF策略快照: 快照读取或校验失败 (task_id={task_id}, path={snap_path}): {exc!r}，回退读取主策略文件"
+                    )
+            else:
+                logger.warning(
+                    f"HIF策略快照: 指定快照文件不存在 (task_id={task_id}, path={snap_path})，回退读取主策略文件"
+                )
+
+    candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
+    if not candidate.is_file():
+        return None
+    try:
+        raw_bytes = _read_bytes_with_retry(candidate)
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(f"HIF策略快照: 主策略文件读取或校验失败 (task_id={task_id}): {exc!r}")
+        return None
+    entry = _store_task_strategy_snapshot(cache_key, {
+        "doc": copy.deepcopy(data),
+        "source": "strategy_v2",
+        "run_id": None,
+        "snapshot_path": str(candidate),
+        "sha256": actual_sha,
+    })
+    logger.info(
+        f"HIF策略快照: 已锁定任务配置 (task_id={task_id}, source=strategy_v2, sha256={actual_sha[:12]})"
+    )
+    return entry
+
+
+@contextlib.contextmanager
+def task_strategy_scope(task_id: Optional[int], snapshot_meta: Optional[dict] = None):
+    """绑定当前动作调用的 task_id 快照作用域；task_id=None 时明确绕过任务级缓存。"""
+    if not _is_valid_task_id(task_id):
+        token = _CURRENT_TASK_ID.set(None)
+        try:
+            yield None
+        finally:
+            _CURRENT_TASK_ID.reset(token)
+        return
+    entry = _initialize_task_strategy_snapshot(task_id, snapshot_meta=snapshot_meta)
+    token = _CURRENT_TASK_ID.set(task_id)
+    try:
+        yield entry
+    finally:
+        _CURRENT_TASK_ID.reset(token)
+
+
+def _read_strategy_snapshot_meta(context) -> Optional[dict]:
+    """从 ProduceHIF__StrategySnapshotFlag.attach 安全读取前台注入的 T=0 快照元数据。"""
+    getter = getattr(context, "get_node_data", None)
+    if not callable(getter):
+        return None
+    try:
+        node = getter(STRATEGY_SNAPSHOT_NODE)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if not isinstance(node, dict):
+        return None
+    attach = node.get("attach")
+    return attach if isinstance(attach, dict) and attach else None
+
+
+def _get_frozen_strategy_doc(
+    *,
+    legacy_path: Optional[str | Path] = None,
+    default_legacy_name: Optional[str] = None,
+) -> Optional[dict]:
+    if not _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
+        return None
+    if _is_legacy_v1_redirect(legacy_path, default_legacy_name):
+        return None
+    task_id = _CURRENT_TASK_ID.get()
+    if not _is_valid_task_id(task_id):
+        return None
+    entry = _TASK_STRATEGY_CACHE.get((task_id, _norm_path(BASE_DIR)))
+    if entry is None:
+        return None
+    doc = entry.get("doc")
+    return doc if isinstance(doc, dict) else None
 
 
 def _active_strategy_v2_path(
@@ -113,10 +338,8 @@ def _active_strategy_v2_path(
     candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
     if not candidate.is_file():
         return None
-    if _same_path(BASE_DIR, _INITIAL_BASE_DIR) and legacy_path is not None and default_legacy_name is not None:
-        expected_legacy = Path(BASE_DIR) / "config" / "hif" / default_legacy_name
-        if not _same_path(legacy_path, expected_legacy):
-            return None
+    if _is_legacy_v1_redirect(legacy_path, default_legacy_name):
+        return None
     return candidate
 
 
@@ -146,7 +369,18 @@ def load_strategy_v2(
     default_legacy_name: Optional[str] = None,
     catalog=None,
 ):
-    """读取并校验 Schema v2 配置；传 profession 时返回该职业策略对象，未启用时返回 None。"""
+    """读取并校验 Schema v2 配置；在有效 task_id 作用域内命中任务级冻结快照，传 profession 时返回该职业策略对象。"""
+    if path is None and root is None:
+        frozen_doc = _get_frozen_strategy_doc(
+            legacy_path=legacy_path,
+            default_legacy_name=default_legacy_name,
+        )
+        if frozen_doc is not None:
+            if profession is not None:
+                if profession not in _strategy_v2.PROFESSIONS:
+                    raise ValueError(f"未知 HIF 职业: {profession!r}")
+                return copy.deepcopy(frozen_doc["professions"][profession])
+            return copy.deepcopy(frozen_doc)
     target_root = Path(BASE_DIR if root is None else root)
     cat = load_strategy_catalog() if catalog is None else catalog
     if path is not None:
@@ -299,15 +533,24 @@ def _hif_date_interrupt(cls):
     @wraps(original)
     def run(self, context, argv):
         _hif_recovery.bind(argv)
-        try:
-            return original(self, context, argv)
-        except _HifDateChanged:
-            _hif_recovery.date_requested = True
-            logger.warning('HIF日期变更: 已退出旧动作，交由日期恢复分支处理')
-            return False
-        except HifTaskStopped:
-            logger.info(f'{cls.__name__}: 收到任务停止请求，保留现场退出')
-            return False
+        task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
+        snapshot_meta = None
+        if (
+            _is_valid_task_id(task_id)
+            and _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH)
+            and not has_task_strategy_snapshot(task_id)
+        ):
+            snapshot_meta = _read_strategy_snapshot_meta(context)
+        with task_strategy_scope(task_id, snapshot_meta=snapshot_meta):
+            try:
+                return original(self, context, argv)
+            except _HifDateChanged:
+                _hif_recovery.date_requested = True
+                logger.warning('HIF日期变更: 已退出旧动作，交由日期恢复分支处理')
+                return False
+            except HifTaskStopped:
+                logger.info(f'{cls.__name__}: 收到任务停止请求，保留现场退出')
+                return False
 
     cls.run = run
     return cls

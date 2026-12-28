@@ -238,7 +238,7 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
             if (panel.Children.All(child => child.Tag as string != HifStrategyLinks.Tag
                 && (child as Border)?.Child?.Tag as string != HifStrategyLinks.Tag))
             {
-                var link = CreateOptionSurface(HifStrategyLinks.Create(() => HifLayout.ProfessionOf(source.InterfaceItem), BindIdleEnabled));
+                var link = CreateOptionSurface(HifStrategyLinks.Create(() => HifLayout.ProfessionOf(source.InterfaceItem)));
                 link.Margin = new Thickness(0, 4);
                 link.Tag = HifStrategyLinks.Tag;
                 panel.Children.Add(link);

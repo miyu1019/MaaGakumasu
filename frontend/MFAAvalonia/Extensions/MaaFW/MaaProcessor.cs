@@ -4009,7 +4009,14 @@ public class MaaProcessor
             runId = ViewModel?.BeginTaskRun(tasks, retainCompletedStates, retainedCompletedTasks) ?? 0;
             _currentRunId = runId;
             LoggerHelper.Info($"准备执行任务队列：任务数量={tasks.Count}");
-            var taskAndParams = tasks.Select((task, index) => CreateNodeAndParam(task, index + 1, runId)).ToList();
+        }
+        using var hifRunSnapshot = !onlyStart
+            && tasks!.Any(task => string.Equals(task.InterfaceItem?.Entry, "ProduceHIF", StringComparison.Ordinal))
+            ? HifRunSnapshot.TryCreateForRun(runId, () => !IsHifRunning && MaaTasker?.IsRunning != true)
+            : null;
+        if (!onlyStart)
+        {
+            var taskAndParams = tasks!.Select((task, index) => CreateNodeAndParam(task, index + 1, runId, hifRunSnapshot)).ToList();
             InitializeConnectionTasksAsync(token);
             AddCoreTasksAsync(taskAndParams, token);
         }
@@ -4172,7 +4179,7 @@ public class MaaProcessor
         }
     }
 
-    private NodeAndParam CreateNodeAndParam(DragItemViewModel task, int index, long runId)
+    private NodeAndParam CreateNodeAndParam(DragItemViewModel task, int index, long runId, HifRunSnapshot? hifRunSnapshot = null)
     {
         var taskModels = JsonConvert.DeserializeObject<Dictionary<string, JToken>>(JsonConvert.SerializeObject(task.InterfaceItem?.PipelineOverride ?? new Dictionary<string, JToken>(), new JsonSerializerSettings()
         {
@@ -4189,6 +4196,8 @@ public class MaaProcessor
             GetCurrentInterfaceController()?.SelectOptions,
             task.InterfaceItem?.Option);
         MergeAdvancedParams(taskModels, task.InterfaceItem?.Advanced);
+        if (hifRunSnapshot != null && string.Equals(task.InterfaceItem?.Entry, "ProduceHIF", StringComparison.Ordinal))
+            taskModels.Merge(hifRunSnapshot.BuildPipelineOverride());
 
         var taskParams = SerializeTaskParams(taskModels);
         // var settings = new JsonSerializerSettings

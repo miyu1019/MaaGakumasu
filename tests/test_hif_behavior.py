@@ -130,6 +130,7 @@ _DEFAULT_V1_TMPDIR = tempfile.TemporaryDirectory()
 atexit.register(_DEFAULT_V1_TMPDIR.cleanup)
 _DEFAULT_V1_CARDS_PATH = pathlib.Path(_DEFAULT_V1_TMPDIR.name) / "cards_priority.json"
 _DEFAULT_V1_CARDS_PATH.write_text(json.dumps(default_v1_cards_config(), ensure_ascii=False), encoding="utf-8")
+_ABSENT_V2_PATH = pathlib.Path(_DEFAULT_V1_TMPDIR.name) / "absent_strategy_v2.json"
 COMMON.CARDS_PRIORITY_CONFIG_PATH = str(_DEFAULT_V1_CARDS_PATH)
 
 
@@ -142,6 +143,10 @@ class _Context:
 
 
 class WantedCardSwapTest(unittest.TestCase):
+    def setUp(self):
+        # Legacy mock-context tests must stay isolated from packaged config/hif/strategy_v2.json.
+        self.enterContext(hif_patch("STRATEGY_V2_CONFIG_PATH", str(_ABSENT_V2_PATH)))
+
     def test_hif_move_reads_only_cropped_title_and_requires_full_name(self):
         action = PRODUCE.ProduceHIF__ProduceCardsAuto()
         title_image = object()

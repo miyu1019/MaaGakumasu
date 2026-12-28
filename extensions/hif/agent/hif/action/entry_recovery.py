@@ -392,11 +392,16 @@ def _flush_stopped_run_if_active(context, argv) -> Optional[dict[str, Any]]:
 
 
 def _clear_loop_page_hit_counts(context) -> None:
-    """清空换页节点命中计数，避免单次续跑/循环重入时卡在 ProduceLastPage/ProduceNextPage 上限。"""
+    """清空跨局有上限节点命中计数（翻页及防活锁兜底点击/跳过演出），避免多局连刷耗尽 max_hit 预算。"""
     clear = getattr(context, 'clear_hit_count', None)
     if not callable(clear):
         return
-    for node in ('ProduceHIF__ProduceLastPage', 'ProduceHIF__ProduceNextPage'):
+    for node in (
+        'ProduceHIF__ProduceLastPage',
+        'ProduceHIF__ProduceNextPage',
+        'ProduceHIF__Click_1',
+        'ProduceHIF__ProduceSkipShow',
+    ):
         try:
             clear(node)
         except Exception as error:  # pylint: disable=broad-except

@@ -122,7 +122,7 @@
                 </Border>
             </suki:GroupBox>
         </suki:GlassCard>
-        <!-- 许可�? -->
+        <!-- 许可证 -->
         
         <suki:GlassCard Classes="ScenicPanel" Padding="22,8,25,8"
                         IsVisible="{Binding HasResourceLicense}">
@@ -341,7 +341,8 @@
                 </StackPanel>
             </DockPanel>
         </suki:GlassCard>
-        <suki:GlassCard Classes="ScenicPanel" Padding="16,14">
+        <suki:GlassCard Classes="ScenicPanel" Padding="16,14"
+                        IsVisible="{Binding ShowTelemetryToggle}">
             <suki:SettingsRow>
                 <ToggleSwitch HorizontalAlignment="Right" Classes="Switch"
                               IsChecked="{Binding HelpImproveSoftware}"

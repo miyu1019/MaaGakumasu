@@ -118,7 +118,7 @@
     "HIF.本战1再挑战": {
       "type": "switch",
       "default_case": "No",
-      "description": "开启后本战1顺位非第一时点「再挑戦」",
+      "description": "开启后本战1结算分数低于「重开分数线」时点击「再挑戦」",
       "label": "本战1再挑战",
       "cases": [
         {
@@ -399,7 +399,7 @@
           "max_hit": "{produce_times}"
         }
       },
-      "label": "手动输入培育次数"
+      "label": "$手动输入培育次数"
     },
     "HIF.选拔回忆": {
       "type": "select",

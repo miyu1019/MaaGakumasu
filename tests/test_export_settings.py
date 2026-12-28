@@ -33,7 +33,8 @@ class ExportSettingsTests(unittest.TestCase):
             'resource/mfa_layout.json': b'{"layout":"personal"}',
         }
         for name, data in {**self.settings, 'debug/run.log': b'log', 'resource/template.png': b'image',
-                           'backup/old.zip': b'previous backup', 'MaaGakumasu.exe': b'program'}.items():
+                           'backup/old.zip': b'previous backup', 'MaaGakumasu.exe': b'program',
+                           'config/instances/hif.json.before-task-state-v1.bak': b'{"legacy_task_state":true}'}.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)

@@ -104,7 +104,15 @@ class EntryRecoveryAndRecoTest(unittest.TestCase):
         context = NS(tasker=NS(stopping=False), clear_hit_count=cleared.append)
         action = PRODUCE.ProduceHIF__ProduceLoopResetAuto()
         self.assertTrue(action.run(context, None))
-        self.assertEqual(cleared, ["ProduceHIF__ProduceLastPage", "ProduceHIF__ProduceNextPage"])
+        self.assertEqual(
+            cleared,
+            [
+                "ProduceHIF__ProduceLastPage",
+                "ProduceHIF__ProduceNextPage",
+                "ProduceHIF__Click_1",
+                "ProduceHIF__ProduceSkipShow",
+            ],
+        )
 
         # 无 clear_hit_count 的单测桩也安全通过
         self.assertTrue(action.run(NS(tasker=NS(stopping=False)), None))
@@ -123,7 +131,15 @@ class EntryRecoveryAndRecoTest(unittest.TestCase):
         PRODUCE._hif_recovery.reset(None)
         self.assertTrue(action.run(context, argv))
         self.assertTrue(action.run(context, argv))
-        self.assertEqual(cleared, ["ProduceHIF__ProduceLastPage", "ProduceHIF__ProduceNextPage"])
+        self.assertEqual(
+            cleared,
+            [
+                "ProduceHIF__ProduceLastPage",
+                "ProduceHIF__ProduceNextPage",
+                "ProduceHIF__Click_1",
+                "ProduceHIF__ProduceSkipShow",
+            ],
+        )
         obs_cls._cleared_task_id = None
         PRODUCE._hif_recovery.reset(None)
         MODULES["entry_recovery"].reset_history_session(reset_recall=True)

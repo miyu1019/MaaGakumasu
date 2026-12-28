@@ -581,7 +581,63 @@ def github_api(path):
     return urllib.request.Request('https://api.github.com/repos/' + REPOSITORY + '/releases/' + path, headers=headers)
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _normalize_http_proxy(raw):
+    if not raw:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    if '://' in value:
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            return None
+        return value
+    parsed = urllib.parse.urlsplit('http://' + value)
+    return 'http://' + value if parsed.netloc else None
+
+
+def configured_proxies(environ=None):
+    """Resolve HTTP/HTTPS proxies from environment variables with precedence over system proxy.
+
+    Returns ``None`` when no HTTP/HTTPS proxy env var is explicitly set so urllib keeps its
+    default (Windows registry) proxy behavior.
+    """
+    env = os.environ if environ is None else environ
+
+    def pick(*names):
+        for name in names:
+            value = env.get(name)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return None
+
+    raw_http = pick('http_proxy', 'HTTP_PROXY')
+    raw_https = pick('https_proxy', 'HTTPS_PROXY')
+    if raw_http is None and raw_https is None:
+        return None
+    http_url = _normalize_http_proxy(raw_http)
+    https_url = _normalize_http_proxy(raw_https) or http_url
+    proxies = {}
+    if http_url:
+        proxies['http'] = http_url
+    if https_url:
+        proxies['https'] = https_url
+    return proxies or None
+
+
 def open_url(request, timeout):
+    proxies = configured_proxies()
+    # Keep unittest mocks on urllib.request.urlopen working while explicitly prioritizing
+    # environment HTTP/HTTPS proxies over Windows registry proxies in real execution.
+    if proxies and urllib.request.urlopen is _STDLIB_URLOPEN:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies),
+            urllib.request.HTTPSHandler(context=https_context()),
+        )
+        return opener.open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout, context=https_context())
 
 

@@ -3,13 +3,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_hif_behavior import COMMON, PRODUCE, hif_patch
+from test_hif_behavior import COMMON, PRODUCE, _ABSENT_V2_PATH, hif_patch
 
 CUSTOM = PRODUCE.ProduceHIF__ProduceHIFCardCustomAuto
 
 
 class CustomShopGraceTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(hif_patch('STRATEGY_V2_CONFIG_PATH', str(_ABSENT_V2_PATH)))
         PRODUCE._hif_recovery.reset(None)
         CUSTOM._skip_heal_until = 0.0
         self.addCleanup(setattr, CUSTOM, '_skip_heal_until', 0.0)

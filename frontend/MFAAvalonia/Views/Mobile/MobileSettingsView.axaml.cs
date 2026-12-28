@@ -45,7 +45,7 @@ public partial class MobileSettingsView : UserControl
         if (ColorThemeSelector.SelectedItem is MobileColorThemeOption colorTheme)
             _theme.ChangeColorTheme(colorTheme.Theme);
 
-        LanguageSelector.ItemsSource = LanguageHelper.SupportedLanguages;
+        LanguageSelector.ItemsSource = LanguageHelper.AvailableLanguages;
         LanguageSelector.SelectedItem = LanguageHelper.GetLanguage(LanguageHelper.CurrentLanguage);
         RefreshInstances();
         UpdateLocalizedLabels(LanguageHelper.CurrentLanguage);

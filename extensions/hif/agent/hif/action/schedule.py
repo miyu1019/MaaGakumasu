@@ -49,11 +49,14 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
         return view.get("schedule") if view is not None else None
 
     def _get_preference(self, context: Context) -> dict:
-        """获取偏好设置：优先读管线「SP第一/第二优先级」，未配置时读 Schema v2 schedule.sp_priority，兜底 Da / Vo。
+        """获取 SP 偏好设置：优先读 Schema v2 schedule.sp_priority，未启用 v2 时回退读旧管线占位节点，兜底 Da / Vo。"""
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            sp = schedule.get("sp_priority")
+            first = sp[0] if isinstance(sp, list) and len(sp) >= 1 and sp[0] in self.PREFERENCE_LIST else "Da"
+            second = sp[1] if isinstance(sp, list) and len(sp) >= 2 and sp[1] in self.PREFERENCE_LIST else "Vo"
+            return {"first": first, "second": second}
 
-        前台 SP 优先级选项按**定制卡同款设计**：每个属性占位节点(ProduceHIF__ProduceHIFSPFirstDa/Vo/Vi 等)用 enabled
-        布尔承载选中值，代码读哪个节点 enabled(与 _item_enabled 一致)。别用非 enabled 字段(占位节点不落位)。
-        """
         def _enabled_attr(prefix):
             for attr in ("Da", "Vo", "Vi"):
                 try:
@@ -65,14 +68,6 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
         first = _enabled_attr("ProduceHIF__ProduceHIFSPFirst")
         second = _enabled_attr("ProduceHIF__ProduceHIFSPSecond")
-        if first not in self.PREFERENCE_LIST or second not in self.PREFERENCE_LIST:
-            schedule = self._v2_schedule(context)
-            sp = schedule.get("sp_priority") if isinstance(schedule, dict) else None
-            if isinstance(sp, list) and len(sp) >= 2:
-                if first not in self.PREFERENCE_LIST and sp[0] in self.PREFERENCE_LIST:
-                    first = sp[0]
-                if second not in self.PREFERENCE_LIST and sp[1] in self.PREFERENCE_LIST:
-                    second = sp[1]
         return {"first": first if first in self.PREFERENCE_LIST else "Da",
                 "second": second if second in self.PREFERENCE_LIST else "Vo"}
 
@@ -223,7 +218,12 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
         return False
 
     def _read_lesson_attr(self, context, node: str) -> Optional[str]:
-        """读前台「授业选属性」下拉框选中的属性(经 max_hit 编码)，未配置时读 Schema v2 schedule。"""
+        """读取授业属性配置；优先读 Schema v2 schedule，未启用 v2 时回退读旧管线节点。"""
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_attr" if node == self.MAXHIT_NODE["lesson2"] else "lesson1_attr"
+            attr = schedule.get(key)
+            return attr if attr in self.ATTRS else None
         try:
             nd = context.get_node_data(node)
             if nd is not None and nd.get("max_hit"):
@@ -231,13 +231,7 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
                 if attr:
                     return attr
         except Exception as e:
-            logger.info(f"HIF授业: 读前台属性配置异常 {e!r}")
-        schedule = self._v2_schedule(context)
-        if isinstance(schedule, dict):
-            key = "lesson2_attr" if node == self.MAXHIT_NODE["lesson2"] else "lesson1_attr"
-            attr = schedule.get(key)
-            if attr in self.ATTRS:
-                return attr
+            logger.info(f"HIF授业: 读取回退属性配置异常 {e!r}")
         return None
 
     @classmethod
@@ -440,12 +434,12 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
 
     @staticmethod
     def _enabled(context: Context, node_name: str) -> bool:
-        """读取前台动作选项；节点缺失或读取失败时保持默认休息。"""
+        """读取旧管线回退动作开关（仅在 Schema v2 未激活时使用）；缺失或读取失败时保持默认休息。"""
         try:
             node = context.get_node_data(node_name)
             return bool(node and node.get("enabled"))
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF行动: 读{node_name}选项异常 {e!r}")
+            logger.warning(f"HIF行动: 读取回退策略开关 {node_name} 异常 {e!r}")
             return False
 
     def _click_day3_supply(self, context: Context, image) -> bool:
@@ -499,18 +493,17 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
             return True
         _hif_recovery.bind(argv).progress(('行动日期', day))
         n = 7 - day
-        # 第3天仅可支给/休息；支给按钮由 OCR 直接定位，未命中时安全回退休息。
+        # 第3天仅可支给/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
         schedule = self._v2_schedule(context)
-        day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply") or (
-            isinstance(schedule, dict) and schedule.get("day3_action") == "supply"
-        )
+        if isinstance(schedule, dict):
+            day3_supply = schedule.get("day3_action") == "supply"
+            day6_consult = schedule.get("day6_action") == "consult"
+        else:
+            day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply")
+            day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult")
         if day == 4 and day3_supply:
             if self._click_day3_supply(context, image):
                 return True
-        # 第6天仅可相谈/休息，默认休息。
-        day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult") or (
-            isinstance(schedule, dict) and schedule.get("day6_action") == "consult"
-        )
         if day == 1 and day6_consult:
             # 相谈(仅第6天, 计数1)：由专用动作从行动页进入商店并在返回管线前完成购饮/终了。
             # 若只在这里点相談后返回，入口中的 ProduceHIF__ProduceHIFEndFlag 会在商店页抢先点終了。
@@ -581,7 +574,12 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
         return False
 
     def _read_category(self, context: Context) -> str:
-        """读取本次授业的卡类别；管线未配置时回退读取 Schema v2 schedule。"""
+        """读取本次授业的卡类别；优先读 Schema v2 schedule，未启用 v2 时回退读旧管线节点。"""
+        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_category" if self._lesson_index == 2 else "lesson1_category"
+            category = schedule.get(key)
+            return category if category in self.OPTION_POSITIONS else self.DEFAULT_CATEGORY
         try:
             node = context.get_node_data(self.CATEGORY_NODES[1 if self._lesson_index == 2 else 0])
             if node is not None and node.get("max_hit"):
@@ -589,13 +587,7 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
                 if category:
                     return category
         except Exception as e:  # pylint: disable=broad-except
-            logger.info(f"HIF授业选项: 读前台类别配置异常 {e!r}")
-        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
-        if isinstance(schedule, dict):
-            key = "lesson2_category" if self._lesson_index == 2 else "lesson1_category"
-            category = schedule.get(key)
-            if category in self.OPTION_POSITIONS:
-                return category
+            logger.info(f"HIF授业选项: 读取回退类别配置异常 {e!r}")
         return self.DEFAULT_CATEGORY
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:

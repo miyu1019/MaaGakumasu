@@ -329,7 +329,12 @@ class TestLegacyV1AutoArchive(unittest.TestCase):
             res = strategy_v2.ensure_strategy_v2(tmp)
             self.assertEqual(res["status"], "initialized")
             self.assertFalse(res["archived"])
-            self.assertTrue((Path(tmp) / "config" / "hif" / "strategy_v2.json").is_file())
+            installed = Path(tmp) / "config" / "hif" / "strategy_v2.json"
+            self.assertTrue(installed.is_file())
+            self.assertEqual(
+                installed.read_bytes(),
+                (ROOT / "extensions" / "hif" / "defaults" / "strategy_v2.json").read_bytes(),
+            )
             self.assertIsNone(strategy_v2.read_legacy_archive_marker(tmp))
             self.assertFalse((Path(tmp) / "backup").exists())
             loaded = strategy_v2.load_strategy_v2(tmp)
@@ -784,14 +789,18 @@ class TestActionModulesConsumeStrategyV2(unittest.TestCase):
             self.assertEqual(marker["legacy_files"], ["cards_priority.json"])
             self.assertFalse((cfg_dir / "cards_priority.json").exists())
 
-    def test_default_lesson_redraw_false_does_not_override_pipeline_no(self):
+    def test_strategy_v2_takes_precedence_and_legacy_flag_only_used_when_v2_inactive(self):
         defaults_path = ROOT / "extensions" / "hif" / "defaults" / "strategy_v2.json"
         ctx_no = _DummyContext("集中", nodes={DECK.ProduceHIF__ProduceHIFCardSwapAuto.LESSON_REDRAW_NODE: {"enabled": False}})
         ctx_yes = _DummyContext("集中", nodes={DECK.ProduceHIF__ProduceHIFCardSwapAuto.LESSON_REDRAW_NODE: {"enabled": True}})
         swap = DECK.ProduceHIF__ProduceHIFCardSwapAuto()
+        # Schema v2 激活时以 strategy_v2.json 为唯一真源（defaults 中 lesson_redraw=False），不再查询已删旧节点
         with hif_patch("STRATEGY_V2_CONFIG_PATH", str(defaults_path)):
             self.assertFalse(swap.redraw_switch_enabled(ctx_no, swap.LESSON_REDRAW_NODE, "授业"))
-            self.assertTrue(swap.redraw_switch_enabled(ctx_yes, swap.LESSON_REDRAW_NODE, "授业"))
+            self.assertFalse(swap.redraw_switch_enabled(ctx_yes, swap.LESSON_REDRAW_NODE, "授业"))
+        # Schema v2 未激活时，保留旧管线 Flag 回退兼容
+        self.assertFalse(swap.redraw_switch_enabled(ctx_no, swap.LESSON_REDRAW_NODE, "授业"))
+        self.assertTrue(swap.redraw_switch_enabled(ctx_yes, swap.LESSON_REDRAW_NODE, "授业"))
 
     def test_protect_from_swap_out_overrides_allow_customized_true(self):
         cat = strategy_v2.load_catalog()

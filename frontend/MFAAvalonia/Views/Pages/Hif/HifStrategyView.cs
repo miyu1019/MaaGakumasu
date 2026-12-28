@@ -107,7 +107,6 @@ public sealed class HifStrategyView : UserControl
         import.Click += async (_, _) => await EnsureCards().ImportProfessionAsync();
         _shareMenu.Flyout = new MenuFlyout { Items = { export, import } };
         ToolTip.SetTip(_shareMenu, "按模块导出/导入当前职业的 Schema v2 策略包（默认 battle + sequences，可选本战流程/获取定制/饮料）。");
-        _shareMenu.Bind(IsEnabledProperty, new Binding("Idle") { Source = Instances.RootViewModel });
         Grid.SetColumn(_shareMenu, 3);
         header.Children.Add(_shareMenu);
 
@@ -118,23 +117,27 @@ public sealed class HifStrategyView : UserControl
         Grid.SetColumn(_unsaved, 5);
         header.Children.Add(_unsaved);
 
-        ToolTip.SetTip(_save, "校验并原子保存所有标签的修改至 config/hif/strategy_v2.json；下次开始培育生效。");
+        ToolTip.SetTip(_save, "校验并原子保存所有标签的修改至 config/hif/strategy_v2.json；运行中的任务不受影响，下次重新开始任务时生效。");
         _save.Click += (_, _) => SaveAll();
         ToolTip.SetTip(_discard, "丢弃所有未保存的修改，重新读取 strategy_v2.json。");
         _discard.Click += (_, _) => DiscardAll();
-        _discard.Bind(IsEnabledProperty, new Binding("Idle") { Source = Instances.RootViewModel });
         Grid.SetColumn(_discard, 6);
         header.Children.Add(_discard);
         Grid.SetColumn(_save, 7);
         header.Children.Add(_save);
         root.Children.Add(header);
 
-        // 顶部通知区：运行中只读横幅 + 旧 v1 归档可关闭横幅 + 校验/加载错误横幅
+        // 顶部通知区：运行中非阻塞提示横幅 + 旧 v1 归档可关闭横幅 + 校验/加载错误横幅
         var running = new Border
         {
+            Name = "RunningEditHintBanner",
             Padding = new Thickness(12, 8),
             CornerRadius = new CornerRadius(8),
-            Child = new TextBlock { Text = "任务运行中，策略只读。停止任务后可编辑和保存；运行中的任务使用开始时已保存的策略。", TextWrapping = TextWrapping.Wrap }
+            Child = new TextBlock
+            {
+                Text = "当前任务运行中：现在可正常修改、导入并保存策略；正在运行的任务会继续使用开始时已保存的配置，新配置将在下次重新开始任务时生效。",
+                TextWrapping = TextWrapping.Wrap
+            }
         };
         running[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiPrimaryColor15");
         running.Bind(IsVisibleProperty, new Binding("!Idle") { Source = Instances.RootViewModel });
@@ -202,8 +205,6 @@ public sealed class HifStrategyView : UserControl
         root.Children.Add(tabs);
 
         var card = new GlassCard { Padding = new Thickness(16), Content = _host };
-        _host.Bind(IsEnabledProperty, new Binding("Idle") { Source = Instances.RootViewModel });
-        _save.Bind(IsVisibleProperty, new Binding("Idle") { Source = Instances.RootViewModel });
 
         _helpDrawer[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiCardBackground");
         _helpDrawer.BorderBrush = HifTheme.LineBrush;
@@ -430,7 +431,10 @@ public sealed class HifStrategyView : UserControl
             _store.Save();
             _errorBanner.IsVisible = false;
             _infoBanner.IsVisible = false;
-            var msg = $"已保存全部策略至 config/hif/strategy_v2.json（{_profession}）；下次开始培育生效。";
+            var isRunning = !Instances.RootViewModel.Idle;
+            var msg = isRunning
+                ? $"已保存全部策略至 config/hif/strategy_v2.json（{_profession}）；当前运行中任务仍使用启动时配置，新配置将在下次重新开始任务时生效。"
+                : $"已保存全部策略至 config/hif/strategy_v2.json（{_profession}）；下次重新开始任务时生效。";
             foreach (var panel in Panels) panel.OnStoreSaved(msg);
             RefreshAllPanels();
             LoggerHelper.UserAction("保存 HIF Schema v2 全部策略", $"职业={_profession}", operation: "HifStrategyPage");

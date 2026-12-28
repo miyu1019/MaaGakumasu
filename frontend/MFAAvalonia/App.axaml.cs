@@ -816,7 +816,7 @@ public partial class App : Application
                     }
 
                     // 输出到控制台（作为备份）
-                    Console.Error.WriteLine($"=== MFAAvalonia {title} ===");
+                    Console.Error.WriteLine($"=== MaaGakumasu-HIF {title} ===");
                     Console.Error.WriteLine(message);
 
                     if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -829,7 +829,7 @@ public partial class App : Application
                         if (downloadUrl != null)
                         {
                             // MB_YESNO | MB_ICONERROR = 0x04 | 0x10 = 0x14
-                            if (MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50014) == 6) // IDYES = 6
+                            if (MessageBox(IntPtr.Zero, shortMessage, $"MaaGakumasu-HIF {title}", 0x50014) == 6) // IDYES = 6
                             {
                                 Process.Start(new ProcessStartInfo(downloadUrl)
                                 {
@@ -839,7 +839,7 @@ public partial class App : Application
                         }
                         else
                         {
-                            MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50010); // MB_ICONERROR
+                            MessageBox(IntPtr.Zero, shortMessage, $"MaaGakumasu-HIF {title}", 0x50010); // MB_ICONERROR
                         }
                     }
                 }
@@ -849,7 +849,7 @@ public partial class App : Application
                         ? message.Substring(0, 2048) + "...\n\n(Log truncated)"
                         : message;
 
-                    MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50010); // MB_ICONERROR
+                    MessageBox(IntPtr.Zero, shortMessage, $"MaaGakumasu-HIF {title}", 0x50010); // MB_ICONERROR
                 }
             }
             else
@@ -904,7 +904,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("=== MFAAvalonia Startup Failed (Fatal) ===");
+            Console.Error.WriteLine("=== MaaGakumasu-HIF Startup Failed (Fatal) ===");
             Console.Error.WriteLine(ex.ToString());
             Console.Error.WriteLine("Original Exception:");
             Console.Error.WriteLine(exception.ToString());

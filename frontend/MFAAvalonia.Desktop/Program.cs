@@ -270,7 +270,7 @@ sealed class Program
                 {
                     MessageBox(IntPtr.Zero,
                         $"启动检测失败：无法加载 SkiaSharp 图形库组件。\n通常是因为缺少 Visual C++ 运行库或文件缺失。\n\n详细错误: {e.Message}\n{e.InnerException?.Message}",
-                        "MFA - 严重错误",
+                        "MaaGakumasu-HIF - 严重错误",
                         0x10); // MB_ICONERROR
                 }
                 else

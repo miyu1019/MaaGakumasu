@@ -336,6 +336,8 @@ internal static class StrategyPageQa
             host.Close();
         }
 
+        RunningStrategyEditQa.Run(root);
+
         foreach (var (path, hash) in before)
             Check(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) == hash, "Strategy page changed configuration: " + path);
         Console.WriteLine("Strategy page (Schema v2) passed: 7 tabs incl. schedule, profession pills, shared V2 store without prompts, independent custom_shop switches, all 28 drinks, library integer IDs, protect_from_swap_out, sequence drink links, help drawer, share menu, discard, reload, configuration unchanged.");

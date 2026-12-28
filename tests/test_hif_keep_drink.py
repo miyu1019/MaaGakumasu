@@ -324,9 +324,11 @@ class KeepDrinkTest(unittest.TestCase):
         for prof, cfg in defaults_v2['professions'].items():
             self.assertFalse(cfg['schedule']['custom_shop']['keep_drink_by_priority'], prof)
         action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
-        self.assertFalse(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
-        self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: {'enabled': True})))
         with tempfile.TemporaryDirectory() as tmp:
+            absent_v2 = Path(tmp) / 'absent_strategy_v2.json'
+            with hif_patch('STRATEGY_V2_CONFIG_PATH', str(absent_v2)):
+                self.assertFalse(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
+                self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: {'enabled': True})))
             v2_path = Path(tmp) / 'strategy_v2.json'
             defaults_v2['professions']['集中']['schedule']['custom_shop']['keep_drink_by_priority'] = True
             v2_path.write_text(json.dumps(defaults_v2, ensure_ascii=False), encoding='utf-8')

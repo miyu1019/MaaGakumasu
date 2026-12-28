@@ -197,29 +197,29 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         return view["schedule"].get("custom_shop") if view is not None else None
 
     def _buy_drinks_enabled(self, context: Context) -> bool:
-        """读取前台“相谈购买饮料”开关；节点未开启时回退读取 Schema v2 schedule.custom_shop。"""
+        """读取「相谈购买饮料」开关；优先读 Schema v2 schedule.custom_shop，未启用 v2 时回退读旧管线节点。"""
+        shop_cfg = self._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("consult_buy_drink", False))
         try:
             node = context.get_node_data(self.BUY_DRINK_NODE)
             if node and node.get("enabled") is True:
                 return True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF相谈: 读取购买饮料开关异常 {e!r}")
-        shop_cfg = self._v2_custom_shop(context)
-        if shop_cfg is not None:
-            return bool(shop_cfg.get("consult_buy_drink", False))
+            logger.warning(f"HIF相谈: 读取回退购买饮料开关异常 {e!r}")
         return False
 
     def _buy_custom_end_drinks_enabled(self, context: Context) -> bool:
-        """读取“技能卡定制后购买饮料”开关；节点未开启时回退读取 Schema v2 schedule.custom_shop。"""
+        """读取「技能卡定制后购买饮料」开关；优先读 Schema v2 schedule.custom_shop，未启用 v2 时回退读旧管线节点。"""
+        shop_cfg = self._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("custom_end_buy_drink", False))
         try:
             node = context.get_node_data(self.CUSTOM_END_BUY_DRINK_NODE)
             if node and node.get("enabled") is True:
                 return True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF相谈: 读取技能卡定制后购买饮料开关异常 {e!r}")
-        shop_cfg = self._v2_custom_shop(context)
-        if shop_cfg is not None:
-            return bool(shop_cfg.get("custom_end_buy_drink", False))
+            logger.warning(f"HIF相谈: 读取回退技能卡定制后购买饮料开关异常 {e!r}")
         return False
 
     def _read_shop_points(self, context: Context, image, interval: bool = False) -> Optional[int]:
@@ -1125,19 +1125,19 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         return False
 
     def _heal_before_customization(self, context: Context) -> bool:
-        """按中间回血开关执行回血；定制前与离店前各执行一次。"""
+        """按中间回血开关执行回血；定制前与离店前各执行一次。优先读 Schema v2 schedule.custom_shop。"""
         if common._hif_stopping(context):
             return False
-        try:
-            node = context.get_node_data(self.HEAL_NODE)
-            enabled = bool(node and node.get("enabled") is True)
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF中场回血: 读取开关失败，跳过回血 {e!r}")
-            return True
-        if not enabled:
-            shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
-            if shop_cfg is not None:
-                enabled = bool(shop_cfg.get("interval_heal", False))
+        shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
+        if shop_cfg is not None:
+            enabled = bool(shop_cfg.get("interval_heal", False))
+        else:
+            try:
+                node = context.get_node_data(self.HEAL_NODE)
+                enabled = bool(node and node.get("enabled") is True)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(f"HIF中场回血: 读取回退策略开关失败，跳过回血 {e!r}")
+                return True
         if not enabled:
             return True
 
@@ -1212,17 +1212,18 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
 
     @classmethod
     def _customization_enabled(cls, context: Context) -> bool:
+        """读取技能卡定制开关；优先读 Schema v2 schedule.custom_shop.enabled，未启用 v2 时回退读旧管线节点。"""
+        shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
+        if shop_cfg is not None:
+            return bool(shop_cfg.get("enabled", True))
         try:
             node = context.get_node_data(cls.CARD_CUSTOM_ENABLED_NODE)
             if node is not None and node.get("enabled") is False:
                 return False
+            return bool(node.get("enabled", True)) if node else True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF技能卡定制: 读取开关失败，保持开启 {e!r}")
+            logger.warning(f"HIF技能卡定制: 读取回退策略开关失败，保持开启 {e!r}")
             return True
-        shop_cfg = ProduceHIF__ProduceHIFConsultAuto._v2_custom_shop(context)
-        if shop_cfg is not None:
-            return bool(shop_cfg.get("enabled", True))
-        return bool(node.get("enabled", True)) if node else True
 
     @staticmethod
     def _read_left(context: Context, image, roi) -> Optional[int]:
@@ -2037,7 +2038,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
         self._unconfirmed_slots = []
         self._queue = list(self.custom_cards) if enabled else []
         if not enabled:
-            logger.info("HIF技能卡定制: 前台开关已关闭，跳过面板卡牌定制")
+            logger.info("HIF技能卡定制: 策略开关已关闭（本战流程），跳过面板卡牌定制")
         self._queue = self._queue[: self.MAX_CARDS]   # 一次育成最多6张,再多钱不够
         self._queue_idx = 0
         self.done_cards.clear()

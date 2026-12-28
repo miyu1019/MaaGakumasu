@@ -77,7 +77,7 @@ public class TrayIconManager
         menuItem3.Bind(NativeMenuItem.HeaderProperty, LanguageHelper.CreateI18nBinding(LangKeys.SwitchLanguage));
         menuItem3.Menu = new NativeMenu();
 
-        foreach (var lang in LanguageHelper.SupportedLanguages)
+        foreach (var lang in LanguageHelper.AvailableLanguages)
         {
             var langMenu = new NativeMenuItem
             {

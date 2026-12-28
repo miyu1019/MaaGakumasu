@@ -46,8 +46,13 @@ jobs:
         run: python tools/hif_build.py build
       - name: Verify before packaging
         run: python tools/hif_verify.py
-      - name: Package and checksum
-        run: python tools/hif_build.py package
+      - name: Package, audit and checksum
+        shell: pwsh
+        run: |
+          python tools/hif_build.py package
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          python tools/hif_audit.py --archive "dist/MaaGakumasu-HIF-win-x64-$env:HIF_VERSION.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Package audit failed' }
       - uses: actions/upload-artifact@v6
         with:
           name: HIF-win-x64

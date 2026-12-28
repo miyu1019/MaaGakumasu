@@ -21,9 +21,9 @@ var app = AppBuilder.Configure<Application>().UsePlatformDetect().SetupWithoutSt
 Application.Current!.Styles.Add(new FluentTheme());
 Application.Current.Styles.Add(new SukiUI.SukiTheme());
 var services = new ServiceCollection();
-if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view"))
+if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view"))
     services.AddSingleton<MFAAvalonia.ViewModels.Windows.RootViewModel>();
-if (modes.Contains("strategy-page") || modes.Contains("legacy-v1-archive"))
+if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive"))
     services.AddSingleton<MFAAvalonia.ViewModels.Other.InstanceTabBarViewModel>();
 services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
 services.AddSingleton<SukiUI.Dialogs.ISukiDialogManager, SukiUI.Dialogs.SukiDialogManager>();
@@ -102,6 +102,7 @@ foreach (var mode in modes)
         case "drink-limits": DrinkLimitsQa.Run(root); break;
         case "panel-help": PanelHelpQa.Run(root); break;
         case "strategy-page": StrategyPageQa.Run(root); break;
+        case "running-strategy-edit": RunningStrategyEditQa.Run(root); break;
         case "legacy-v1-archive": LegacyV1ArchiveQa.Run(root); break;
         case "hud-failsafe": HudFailSafeQa.Run(root); break;
         case "history-view": HistoryViewQa.Run(root); break;

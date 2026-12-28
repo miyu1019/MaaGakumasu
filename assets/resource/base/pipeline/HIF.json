@@ -1049,8 +1049,6 @@
       "ProduceHIF__ProduceHIFNormalStartPrompt",
       "ProduceHIF__ProduceExit",
       "ProduceHIF__ProduceHIFFinalDefeat",
-      "ProduceHIF__ProduceHIFRetryPrompt",
-      "ProduceHIF__ProduceHIFFinalBonus",
       "ProduceHIF__ProduceHIFFailedFlag",
       "[JumpBack]ProduceHIF__ProduceHIFCardsFlag",
       "[JumpBack]ProduceHIF__ProduceHIFSupportOKFlag",
@@ -1078,6 +1076,7 @@
       "[JumpBack]ProduceHIF__ProduceHIFConsultFlag",
       "[JumpBack]ProduceHIF__ProduceHIFReChallengeFlag",
       "[JumpBack]ProduceHIF__ProduceHIFNextFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFStarBonusTap",
       "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFGenerateFlag",
@@ -2386,6 +2385,7 @@
     "on_error": [
       "ProduceHIF__DateRequested"
     ],
+    "max_hit": 90,
     "recognition": {
       "type": "DirectHit",
       "param": {}
@@ -2687,6 +2687,7 @@
     }
   },
   "ProduceHIF__Click_1": {
+    "max_hit": 60,
     "recognition": {
       "type": "DirectHit",
       "param": {}
@@ -2703,7 +2704,7 @@
         ]
       }
     },
-    "post_delay": 0
+    "post_delay": 500
   },
   "ProduceHIF__CloseRoundButton": {
     "recognition": {
@@ -3541,5 +3542,48 @@
       "[JumpBack]ProduceHIF__ProduceSkip",
       "[JumpBack]ProduceHIF__Click_1"
     ]
+  },
+  "ProduceHIF__ProduceHIFStarBonusTap": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          120,
+          310,
+          485,
+          155
+        ],
+        "expected": [
+          "スター性獲得"
+        ]
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          360,
+          1120,
+          40,
+          30
+        ]
+      }
+    },
+    "post_delay": 500,
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: スター性獲得页-点击继续[/color]"
+    }
+  },
+  "ProduceHIF__StrategySnapshotFlag": {
+    "enabled": false,
+    "recognition": {
+      "type": "DirectHit",
+      "param": {}
+    },
+    "action": {
+      "type": "DoNothing",
+      "param": {}
+    }
   }
 }

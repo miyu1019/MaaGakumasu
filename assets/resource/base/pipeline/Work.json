@@ -375,43 +375,5 @@
       "type": "DoNothing",
       "param": {}
     }
-  },
-  "WorkTimeAutoShowFlag": {
-    "recognition": {
-      "type": "Custom",
-      "param": {
-        "custom_recognition": "WorkChooseTimeAuto",
-        "custom_recognition_param": {
-          "kind": "show"
-        }
-      }
-    },
-    "action": {
-      "type": "DoNothing",
-      "param": {}
-    },
-    "next": [
-      "WorkChooseShowTime",
-      "[JumpBack]DecideButton"
-    ]
-  },
-  "WorkTimeAutoLiveFlag": {
-    "recognition": {
-      "type": "Custom",
-      "param": {
-        "custom_recognition": "WorkChooseTimeAuto",
-        "custom_recognition_param": {
-          "kind": "live"
-        }
-      }
-    },
-    "action": {
-      "type": "DoNothing",
-      "param": {}
-    },
-    "next": [
-      "WorkChooseLiveTime",
-      "[JumpBack]DecideButton"
-    ]
   }
 }

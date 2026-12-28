@@ -35,7 +35,7 @@ RUN_TEST_FILES = (
 
 PANEL_QA_MODES = (
     'build-version', 'first-run', 'panels', 'sequences', 'priority-share', 'custom-counts', 'drink-limits',
-    'panel-help', 'strategy-page', 'legacy-v1-archive', 'hud-failsafe', 'history-view',
+    'panel-help', 'strategy-page', 'running-strategy-edit', 'legacy-v1-archive', 'hud-failsafe', 'history-view',
     'dashboard-maximize', 'task-description', 'task-list-layout',
     'instance-layout', 'live-view-off', 'keep-alive-page',
 )
@@ -89,6 +89,11 @@ def main():
         'Single-layer runtime must not contain upstream/ or upstream-provenance.json'
     assert not (runtime / 'resource/zh_CN').exists(), 'Single-layer runtime must not contain resource/zh_CN'
     assert not (runtime / 'resource/base/model/detect/choose.onnx').exists(), 'choose.onnx must not be packaged'
+    assert not (runtime / 'logo.png').exists(), 'logo.png must not be packaged in runtime root'
+    assert not (runtime / 'extensions/hif/first-run').exists(), 'extensions/hif/first-run must not be packaged'
+    assert not (runtime / 'extensions/hif/namespace.json').exists(), 'extensions/hif/namespace.json must not be packaged'
+    assert not (runtime / 'tools/run_hif_smoke.py').exists(), 'run_hif_smoke.py must not be packaged'
+    assert not (runtime / 'tools/verify_updates.py').exists(), 'verify_updates.py must not be packaged'
     assert (runtime / 'runtimes/win-x64/native/plugins').is_dir(), 'runtimes/win-x64/native/plugins/ must exist'
     assert (runtime / 'data').is_dir(), 'data/ must exist'
     assert (runtime / 'config/hif/strategy_v2.json').is_file(), 'config/hif/strategy_v2.json must be initialized'
@@ -115,9 +120,12 @@ def main():
     (fixture / 'debug').mkdir()
     (fixture / 'build').mkdir()
     shutil.copytree(ROOT / 'tests', fixture / 'tests', ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copytree(ROOT / 'extensions/hif/first-run', fixture / 'extensions/hif/first-run',
+                    ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'frontend', fixture / 'frontend',
                     ignore=shutil.ignore_patterns('bin', 'obj', '.avalonia-build-tasks', '__pycache__'))
-    for name in ('hif_audit.py', 'hif_build.py', 'sync_runtime_prepare.py', 'run_sync_installer.py', 'sync_runtime.ps1',
+    for name in ('hif_audit.py', 'hif_build.py', 'verify_updates.py', 'sync_runtime_prepare.py',
+                 'run_sync_installer.py', 'sync_runtime.ps1',
                  'sync_hif_customization_catalog.py', 'sync_hif_catalog.py'):
         shutil.copy2(ROOT / 'tools' / name, fixture / 'tools' / name)
     shutil.copy2(ROOT / 'sync_runtime_同步运行包.bat', fixture)

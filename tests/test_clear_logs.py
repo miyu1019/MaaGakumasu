@@ -20,10 +20,14 @@ class ClearLogsTests(unittest.TestCase):
         self.removable = ['logs/odd [2] !.log', 'logs/nested/old.log.zip',
                           'debug/custom/agent.log', 'debug/card.png', 'debug/a/b/photo.webp']
         self.protected = ['logs/logo.png', 'debug/verification.json', 'debug/other.zip',
-                          'resource/template.png', 'config/hif/cards_priority.json',
+                          'resource/template.png', 'config/hif/strategy_v2.json',
+                          'config/hif/cards_priority.json', 'config/instances/hif.json',
                           'config/config.json', 'backup/old.log',
+                          'backup/legacy_v1_20261228_184356/cards_priority.json',
+                          'data/hif/run_history.jsonl',
                           'config/cards_priority.before_visual_editor.json',
-                          'config/hif/cards_priority.before_visual_editor.json']
+                          'config/hif/cards_priority.before_visual_editor.json',
+                          'config/instances/hif.json.before-task-state-v1.bak']
         for name in self.removable + self.protected:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,11 +51,15 @@ class ClearLogsTests(unittest.TestCase):
         for name in self.protected:
             self.assertEqual((self.root / name).read_bytes(), b'preserve or remove exactly this file', name)
 
-    def test_optional_backup_flag_removes_only_editor_snapshots(self):
+    def test_optional_backup_flag_removes_only_editor_and_migration_snapshots(self):
         result = self.run_script('-PriorityBackup')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in self.protected:
-            self.assertEqual((self.root / name).exists(), not name.endswith('before_visual_editor.json'), name)
+            removable_backup = (
+                name.endswith('before_visual_editor.json')
+                or name.endswith('.before-task-state-v1.bak')
+            )
+            self.assertEqual((self.root / name).exists(), not removable_backup, name)
 
     def test_locked_log_is_kept_and_other_files_are_cleaned(self):
         path = self.root / self.removable[0]
@@ -60,18 +68,21 @@ class ClearLogsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertTrue(path.exists())
         self.assertFalse((self.root / self.removable[1]).exists())
-        self.assertTrue((self.root / 'config/hif/cards_priority.json').exists())
+        self.assertTrue((self.root / 'config/hif/strategy_v2.json').exists())
+        self.assertTrue((self.root / 'config/instances/hif.json').exists())
 
-    def test_batch_wrapper_keeps_legacy_flags(self):
+    def test_batch_wrapper_keeps_legacy_flags_and_config_backups_alias(self):
         shutil.copy2(ROOT / 'clear_logs_清除日志.bat', self.root)
         (self.root / 'tools').mkdir()
         shutil.copy2(SCRIPT, self.root / 'tools/clear_logs.ps1')
-        result = subprocess.run(['cmd.exe', '/c', str(self.root / 'clear_logs_清除日志.bat'),
-                                 '--dry-run', '--priority-backup', '--no-pause'],
-                                capture_output=True, text=True, errors='replace', timeout=30)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('7 files would be deleted', result.stdout)
-        self.assertTrue((self.root / self.removable[0]).exists())
+        for flag in ('--priority-backup', '--config-backups'):
+            with self.subTest(flag=flag):
+                result = subprocess.run(['cmd.exe', '/c', str(self.root / 'clear_logs_清除日志.bat'),
+                                         '--dry-run', flag, '--no-pause'],
+                                        capture_output=True, text=True, errors='replace', timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('8 files would be deleted', result.stdout)
+                self.assertTrue((self.root / self.removable[0]).exists())
 
     def test_junction_does_not_expose_external_logs_to_cleanup(self):
         outside = Path(self.directory.name) / 'outside'

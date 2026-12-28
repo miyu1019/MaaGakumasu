@@ -22,11 +22,11 @@ PLATFORM = 'win-x64'
 FRONTEND = ROOT / 'frontend'
 
 RUNTIME_TOOLS = (
-    'agent_entry.py', 'hif_app.py', 'hif_update.py', 'validate.py', 'run_hif_smoke.py', 'verify_updates.py',
+    'agent_entry.py', 'hif_app.py', 'hif_update.py', 'validate.py',
     'clear_logs.ps1', 'export_settings.ps1', 'import_settings.ps1', 'hif_update_runner.ps1',
 )
 ROOT_FILES = (
-    'README.md', 'LICENSE', 'logo.ico', 'logo.png', 'hif-release.json', 'requirements-hif.txt',
+    'README.md', 'LICENSE', 'logo.ico', 'hif-release.json', 'requirements-hif.txt',
     'clear_logs_清除日志.bat', 'export_settings_导出设置.bat', 'import_settings_导入设置.bat',
     'recover_update_恢复更新.bat',
 )
@@ -198,10 +198,17 @@ def stage(output, frontend, identity=None):
          '--implementation', 'cp', '--abi', 'cp' + ''.join(LOCK['python_version'].split('.')[:2]),
          '--target', python / 'Lib/site-packages', '-r', ROOT / 'requirements-hif.txt'])
 
+    def ignore_extensions(directory, names):
+        ignored = {'__pycache__'} | {name for name in names if name.endswith('.pyc')}
+        rel = Path(directory).resolve().relative_to((ROOT / 'extensions').resolve()).as_posix()
+        if rel == 'hif':
+            ignored |= {'first-run', 'namespace.json'}
+        return ignored
+
     # Single-layer copy: assets/* directly at runtime root, agent/ at agent/, extensions/hif/ without removed layers.
     shutil.copytree(ROOT / 'assets', output, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     shutil.copytree(ROOT / 'agent', output / 'agent', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-    shutil.copytree(ROOT / 'extensions', output / 'extensions', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copytree(ROOT / 'extensions', output / 'extensions', ignore=ignore_extensions)
     (output / 'tools').mkdir(exist_ok=True)
     for name in RUNTIME_TOOLS:
         shutil.copy2(ROOT / 'tools' / name, output / 'tools' / name)

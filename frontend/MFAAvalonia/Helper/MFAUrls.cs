@@ -16,5 +16,11 @@ public class MFAUrls
     
     public const string NewIssueUri = $"{GitHubIssues}/new?assignees=&labels=bug&template=cn-bug-report.yaml";
 
+    public const string HifGitHub = "https://github.com/miyu1019/MaaGakumasu";
+
+    public const string HifNewIssueUri = $"{HifGitHub}/issues/new?template=cn-bug-report.yaml";
+
+    public static string FeedbackNewIssueUri => HifLayout.IsIndependent ? HifNewIssueUri : NewIssueUri;
+
     public const string PurchaseLink = "https://mirrorchyan.com?rid=MFAAvalonia&source=mfaa-software";
 }

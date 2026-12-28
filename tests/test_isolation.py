@@ -217,6 +217,11 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 ('MaaGakumasu-HIF/resource/base/model/detect/choose.onnx', b'x'),
                 ('MaaGakumasu-HIF/resource/zh_CN/pipeline/a.json', '{}'),
                 ('MaaGakumasu-HIF/data/leaked.jsonl', '{}'),
+                ('MaaGakumasu-HIF/logo.png', b'png'),
+                ('MaaGakumasu-HIF/extensions/hif/first-run/config/config.json', '{}'),
+                ('MaaGakumasu-HIF/extensions/hif/namespace.json', '{}'),
+                ('MaaGakumasu-HIF/tools/run_hif_smoke.py', b'x'),
+                ('MaaGakumasu-HIF/tools/verify_updates.py', b'x'),
             ):
                 with self.subTest(bad_entry=bad_entry[0]), self.assertRaises(AssertionError):
                     audit_zip(make_zip([bad_entry]), root)

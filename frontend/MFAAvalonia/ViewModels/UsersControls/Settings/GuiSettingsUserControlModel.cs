@@ -222,7 +222,7 @@ public partial class GuiSettingsUserControlModel : ViewModelBase
 
     protected override void Initialize()
     {
-        SupportedLanguages = new AvaloniaList<SupportedLanguage>(LanguageHelper.SupportedLanguages);
+        SupportedLanguages = new AvaloniaList<SupportedLanguage>(LanguageHelper.AvailableLanguages);
         AvailableBackgroundStyles = new AvaloniaList<SukiBackgroundStyle>(Enum.GetValues<SukiBackgroundStyle>());
         foreach (var color in OtherColorThemes)
         {
@@ -401,7 +401,11 @@ public partial class GuiSettingsUserControlModel : ViewModelBase
 
     partial void OnBackgroundStyleChanged(SukiBackgroundStyle value) => HandlePropertyChanged(ConfigurationKeys.BackgroundStyle, value.ToString());
 
-    partial void OnCurrentLanguageChanged(string value) => HandlePropertyChanged(ConfigurationKeys.CurrentLanguage, value, LanguageHelper.ChangeLanguage);
+    partial void OnCurrentLanguageChanged(string value)
+    {
+        var normalized = LanguageHelper.NormalizeConfiguredLanguage(value);
+        HandlePropertyChanged(ConfigurationKeys.CurrentLanguage, normalized, LanguageHelper.ChangeLanguage);
+    }
 
     partial void OnMinLogLevelChanged(UiLogLevelFilterSetting value)
     {

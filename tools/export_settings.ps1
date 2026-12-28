@@ -41,6 +41,9 @@ while ($pending.Count -gt 0) {
     if ($item.PSIsContainer) {
         foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) { $pending.Push($child.FullName) }
     } else {
+        $relativeCheck = $item.FullName.Substring($rootPrefix.Length).Replace('\', '/')
+        # Skip MFAAvalonia v2.17.0 automatic migration backups inside config/instances/.
+        if ($relativeCheck -like 'config/instances/*.before-task-state-v1.bak') { continue }
         $files.Add($item)
     }
 }

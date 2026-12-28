@@ -56,7 +56,6 @@ def resolve_hif_image_dir(root, subdir):
     for candidate in (
         root / 'resource/base/image/hif' / subdir,
         root / 'assets/resource/base/image/hif' / subdir,
-        root / 'extensions/hif/resource/base/image/hif' / subdir,
     ):
         if candidate.is_dir():
             return candidate

@@ -20,7 +20,7 @@
 ## 功能
 
 - **HIF培育任务**：固定本战，沿用游戏中已选偶像，无需选择偶像、剧本或难度；任务面板精简保留按局控制开关（培育次数、体力药、培育道具、跳过准备阶段、三态选拔回忆手动更换、角色职业、SKIP本战1/2、本战1再挑战、本战2败退处理与 Debug）。
-- **HIF 策略页**（左侧导航，统一保存至 `config/hif/strategy_v2.json`，整数 `card_id`/`drink_id` 主键）：
+- **HIF 策略页**（左侧导航，统一保存至 `config/hif/strategy_v2.json`，整数 `card_id`/`drink_id` 主键；任务运行中亦可正常修改、导入并保存，当前运行中任务沿用启动时配置，新配置在下次重新开始任务时生效）：
   - **本战流程**：按职业配置授业属性与卡类别、SP 优先级、第 3/6 天行动、授业换卡与再抽选、老师活动、相谈与中场商店/回血/定制开关；切换职业自动联动全套日程与战斗策略；
   - **出牌优先级**：按职业设置战斗出牌顺序、按需惰性 HUD 条件规则（含左侧 Buff Fail-Safe 守护）、未配置卡偏好与保留卡；
   - **获取与定制**：授业换入、支给领卡时优先获取的卡，以及技能卡定制项目与目标次数；
@@ -68,7 +68,7 @@
 - 实例、任务与连接：`config/instances/`；
 - 运行数据：`data/`（含战绩记录 `data/hif/run_history.jsonl` 与完结截图；应用内更新与本地同步保留，不随设置导出脚本打包）。
 
-唯一公开默认模板 `extensions/hif/defaults/strategy_v2.json` 只在文件不存在时初始化，不会覆盖已有配置。首次升级时若检测到旧版 v1 策略文件（如 `cards_priority.json`、`hif_drink_profiles.json`、`hif_custom_card_selection.json`），会自动原样归档至 `backup/legacy_v1_<时间戳>/` 并在「HIF 策略」页顶部展示归档路径提示，绝不静默丢弃旧配置。
+唯一公开默认模板 `extensions/hif/defaults/strategy_v2.json` 只在文件不存在时初始化，不会覆盖已有配置。首次升级或导入旧备份时，无论 `strategy_v2.json` 是否已存在，只要检测到旧版 v1 策略文件（如 `cards_priority.json`、`hif_drink_profiles.json`、`hif_custom_card_selection.json`），都会自动原样归档至 `backup/legacy_v1_<时间戳>/` 并在「HIF 策略」页顶部展示归档路径提示，绝不静默丢弃旧配置，也不会覆写已有的 `strategy_v2.json`。
 
 ## 问题反馈
 
@@ -126,5 +126,5 @@ python tools/hif_build.py package    # 打包到 dist/
 
 - [MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu) 原作者及[全体贡献者](https://github.com/SuperWaterGod/MaaGakumasu/graphs/contributors)
 - [MaaFramework](https://github.com/MaaXYZ/MaaFramework)：自动化框架
-- [MFAAvalonia](https://github.com/SweetSmellFox/MFAAvalonia)：前台界面
+- [MFAAvalonia](https://github.com/MaaXYZ/MFAAvalonia)：前台界面
 - [Gakumas Tools](https://github.com/gakumas-tools)：卡牌、定制数据与卡图来源

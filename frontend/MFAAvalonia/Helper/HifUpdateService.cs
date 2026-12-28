@@ -4,6 +4,8 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using MFAAvalonia.Configuration;
 using MFAAvalonia.Extensions.MaaFW;
+using MFAAvalonia.Helper.Converters;
+using MFAAvalonia.ViewModels.UsersControls.Settings;
 using MFAAvalonia.Views.Pages.Hif;
 using MFAAvalonia.Views.Windows;
 using Newtonsoft.Json.Linq;
@@ -310,6 +312,73 @@ public static class HifUpdateService
         });
     }
 
+    private static void ApplyConfiguredHttpProxy(ProcessStartInfo info)
+    {
+        var proxyAddress = ConfigurationManager.Current.GetValue(ConfigurationKeys.ProxyAddress, string.Empty);
+        var proxyType = ConfigurationManager.Current.GetValue(
+            ConfigurationKeys.ProxyType,
+            VersionUpdateSettingsUserControlModel.UpdateProxyType.Http,
+            VersionUpdateSettingsUserControlModel.UpdateProxyType.Http,
+            new UniversalEnumConverter<VersionUpdateSettingsUserControlModel.UpdateProxyType>());
+
+        if (TryResolveHttpProxyUrl(proxyType, proxyAddress, out var proxyUrl, out var safeDisplay, out var warning))
+        {
+            info.Environment["HTTP_PROXY"] = proxyUrl!;
+            info.Environment["HTTPS_PROXY"] = proxyUrl!;
+            if (!OperatingSystem.IsWindows())
+            {
+                info.Environment["http_proxy"] = proxyUrl!;
+                info.Environment["https_proxy"] = proxyUrl!;
+            }
+            LoggerHelper.Info($"HIF 更新器已透传 HTTP 代理：{safeDisplay}");
+        }
+        else if (!string.IsNullOrWhiteSpace(warning))
+        {
+            LoggerHelper.Warning(warning);
+        }
+    }
+
+    internal static bool TryResolveHttpProxyUrl(
+        VersionUpdateSettingsUserControlModel.UpdateProxyType proxyType,
+        string? rawAddress,
+        out string? normalizedUrl,
+        out string? safeDisplay,
+        out string? warning)
+    {
+        normalizedUrl = null;
+        safeDisplay = null;
+        warning = null;
+
+        var trimmed = rawAddress?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0)
+            return false;
+
+        if (proxyType == VersionUpdateSettingsUserControlModel.UpdateProxyType.Socks5
+            || trimmed.StartsWith("socks", StringComparison.OrdinalIgnoreCase))
+        {
+            warning = "HIF 更新器仅支持 HTTP 代理，SOCKS5 已忽略，将按默认网络环境继续。";
+            return false;
+        }
+
+        var candidate = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : $"http://{trimmed}";
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri)
+            || (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            || string.IsNullOrWhiteSpace(uri.Host)
+            || uri.HostNameType == UriHostNameType.Unknown
+            || uri.Port is <= 0 or > 65535)
+        {
+            warning = "HIF 更新器代理地址格式无效，已忽略并按默认网络环境继续。";
+            return false;
+        }
+
+        var host = uri.Host;
+        var userInfo = string.IsNullOrEmpty(uri.UserInfo) ? string.Empty : $"{uri.UserInfo}@";
+        normalizedUrl = $"{uri.Scheme.ToLowerInvariant()}://{userInfo}{host}:{uri.Port}";
+        safeDisplay = $"{uri.Scheme.ToLowerInvariant()}://{host}:{uri.Port}";
+        return true;
+    }
+
     private static async Task<JObject> RunToolAsync(string command, string? package, CancellationToken token, string? expectedVersion = null, bool reinstall = false)
     {
         var info = new ProcessStartInfo
@@ -322,6 +391,7 @@ public static class HifUpdateService
         // 版本更新设置里的 GitHub Token 只用于 api.github.com，提高匿名接口的限流额度。
         var gitHubToken = SimpleEncryptionHelper.Decrypt(ConfigurationManager.Current.GetValue(ConfigurationKeys.GitHubToken, string.Empty)).Trim();
         if (gitHubToken.Length > 0) info.Environment["HIF_GITHUB_TOKEN"] = gitHubToken;
+        ApplyConfiguredHttpProxy(info);
         info.ArgumentList.Add(Path.Combine(AppPaths.DataRoot, "tools", "hif_app.py"));
         info.ArgumentList.Add(command);
         if (package != null) { info.ArgumentList.Add("--package"); info.ArgumentList.Add(package); }

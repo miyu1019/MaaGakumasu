@@ -219,6 +219,57 @@ class ForkUpdateTests(unittest.TestCase):
                 updater.prepare_update(self.root)
             download.assert_not_called()
 
+    def test_configured_proxies_normalizes_and_mirrors_env_http_proxy(self):
+        self.assertIsNone(updater.configured_proxies({}))
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': ' 127.0.0.1:7890 '}),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:7890'},
+        )
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': 'http://127.0.0.1:7890', 'HTTPS_PROXY': 'http://127.0.0.1:8888'}),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:8888'},
+        )
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': 'http://upper:1', 'http_proxy': 'http://lower:2'}),
+            {'http': 'http://lower:2', 'https': 'http://lower:2'},
+        )
+        self.assertIsNone(updater.configured_proxies({'HTTP_PROXY': 'socks5://127.0.0.1:1080', 'HTTPS_PROXY': 'socks5://127.0.0.1:1080'}))
+
+    def test_open_url_prefers_env_http_proxy_over_windows_registry_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                body = b'{"proxied":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), ProxyHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        proxy_url = f'http://127.0.0.1:{httpd.server_address[1]}'
+        env = {'HTTP_PROXY': proxy_url, 'HTTPS_PROXY': proxy_url, 'NO_PROXY': ''}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(updater.urllib.request, 'getproxies_registry',
+                             return_value={'http': 'http://127.0.0.1:1', 'https': 'http://127.0.0.1:1'}):
+            req = updater.urllib.request.Request('http://example.invalid/releases/latest')
+            with updater.open_url(req, timeout=5) as resp:
+                self.assertEqual(json.loads(resp.read().decode('utf-8')), {'proxied': True})
+        self.assertEqual(seen, ['http://example.invalid/releases/latest'])
+
 
 if __name__ == '__main__':
     unittest.main()

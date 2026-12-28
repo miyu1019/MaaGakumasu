@@ -176,12 +176,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
 
     def _priority_enabled(self, context):
         try:
-            node = context.get_node_data('ProduceHIF__ProduceHIFKeepDrinkPriority')
-            if node and node.get('enabled') is True:
-                return True
-        except (AttributeError, RuntimeError):
-            pass
-        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            profession = None
         view = common._safe_profession_view(
             profession,
             legacy_path=common.HIF_DRINK_PROFILES_PATH,
@@ -189,6 +186,12 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
         )
         if view is not None:
             return bool(view["schedule"].get("custom_shop", {}).get("keep_drink_by_priority", False))
+        try:
+            node = context.get_node_data('ProduceHIF__ProduceHIFKeepDrinkPriority')
+            if node and node.get('enabled') is True:
+                return True
+        except (AttributeError, RuntimeError):
+            pass
         return False
 
     @staticmethod

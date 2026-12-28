@@ -8,8 +8,9 @@ set "NO_PAUSE=0"
 if "%~1"=="" goto Run
 if /i "%~1"=="--dry-run" goto DryRun
 if /i "%~1"=="--priority-backup" goto PriorityBackup
+if /i "%~1"=="--config-backups" goto PriorityBackup
 if /i "%~1"=="--no-pause" goto NoPause
-echo Usage: clear_logs [--dry-run] [--priority-backup] [--no-pause]
+echo Usage: clear_logs [--dry-run] [--priority-backup ^| --config-backups] [--no-pause]
 exit /b 2
 :DryRun
 set "CLEAN_ARGS=%CLEAN_ARGS% -DryRun"

@@ -247,19 +247,20 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     @classmethod
     def redraw_switch_enabled(cls, context: Context, node_name: str, label: str) -> bool:
-        """读取前台授业/支给再抽选开关；优先消费管线开关，未开启时读 Schema v2 schedule。"""
-        try:
-            node = context.get_node_data(node_name)
-            if node and node.get("enabled") is True:
-                return True
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF{label}再抽選: 读取前台开关异常 {e!r}")
+        """读取授业/支给再抽选开关；优先读 Schema v2 schedule，未启用 v2 时回退兼容旧管线节点。"""
         schedule = cls._v2_schedule(context)
         if schedule is not None:
             if node_name == cls.LESSON_REDRAW_NODE:
                 return bool(schedule.get("lesson_redraw", False))
             if node_name == cls.SUPPLY_REDRAW_NODE:
                 return bool(schedule.get("supply_redraw", False))
+            return False
+        try:
+            node = context.get_node_data(node_name)
+            if node and node.get("enabled") is True:
+                return True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF{label}再抽選: 读取回退策略开关异常 {e!r}")
         return False
 
     @classmethod
@@ -308,30 +309,30 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     @classmethod
     def _delete_card_enabled(cls, context: Context) -> bool:
-        """读取前台「删卡」开关；未配置时回退读取 Schema v2 schedule.second_swap_mode。"""
+        """读取「删卡」模式；优先读 Schema v2 schedule.second_swap_mode，未启用 v2 时回退兼容旧管线节点。"""
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return schedule.get("second_swap_mode") == "consult_delete"
         try:
             node = context.get_node_data(cls.SECOND_SWAP_CONSULT_DELETE_NODE)
             if node and node.get("enabled") is True:
                 return True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF删卡: 读取前台开关异常 {e!r}")
-        schedule = cls._v2_schedule(context)
-        if schedule is not None:
-            return schedule.get("second_swap_mode") == "consult_delete"
+            logger.warning(f"HIF删卡: 读取回退策略开关异常 {e!r}")
         return False
 
     @classmethod
     def _wanted_card_swap_enabled(cls, context: Context) -> bool:
-        """读取前台「第二次优先获取卡」开关；未配置时回退读取 Schema v2 schedule.second_swap_mode。"""
+        """读取「第二次优先获取卡」模式；优先读 Schema v2 schedule.second_swap_mode，未启用 v2 时回退兼容旧管线节点。"""
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return schedule.get("second_swap_mode") == "prefer_first_out"
         try:
             node = context.get_node_data(cls.SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE)
             if node and node.get("enabled") is True:
                 return True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF第二次优先获取卡: 读取前台开关异常 {e!r}")
-        schedule = cls._v2_schedule(context)
-        if schedule is not None:
-            return schedule.get("second_swap_mode") == "prefer_first_out"
+            logger.warning(f"HIF第二次优先获取卡: 读取回退策略开关异常 {e!r}")
         return False
 
     @classmethod
@@ -341,16 +342,16 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     @classmethod
     def _teacher_event_enabled(cls, context: Context) -> bool:
-        """读取前台「老师活动」开关；未配置时回退读取 Schema v2 schedule.teacher_event。"""
+        """读取「老师活动」开关；优先读 Schema v2 schedule.teacher_event，未启用 v2 时回退兼容旧管线节点。"""
+        schedule = cls._v2_schedule(context)
+        if schedule is not None:
+            return bool(schedule.get("teacher_event", False))
         try:
             node = context.get_node_data(cls.TEACHER_EVENT_NODE)
             if node and node.get("enabled") is True:
                 return True
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF老师活动: 读取前台开关异常 {e!r}")
-        schedule = cls._v2_schedule(context)
-        if schedule is not None:
-            return bool(schedule.get("teacher_event", False))
+            logger.warning(f"HIF老师活动: 读取回退策略开关异常 {e!r}")
         return False
 
     @classmethod

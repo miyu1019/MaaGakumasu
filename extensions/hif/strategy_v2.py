@@ -1037,14 +1037,13 @@ def extract_required_hud_metrics(profession_cfg: Any) -> set[str]:
     return metrics
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_bytes(path: Path, raw_bytes: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
     tmp = path.with_suffix(path.suffix + f".{token}.tmp")
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     try:
-        with open(tmp, "w", encoding="utf-8") as file:
-            file.write(text)
+        with open(tmp, "wb") as file:
+            file.write(raw_bytes)
             file.flush()
             os.fsync(file.fileno())
         os.replace(tmp, path)
@@ -1055,6 +1054,11 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _resolve_defaults_path(root: Path, defaults_path: Optional[Path | str] = None) -> Path:
@@ -1083,16 +1087,19 @@ def ensure_strategy_v2(
     if strategy_exists and not legacy_found:
         return {"status": "existing", "strategy_path": str(strategy_path), "archived": False, "metadata": None}
 
-    default_data: Optional[dict[str, Any]] = None
+    default_bytes: Optional[bytes] = None
     if not strategy_exists:
         src_defaults = _resolve_defaults_path(root_path, defaults_path)
         if src_defaults.is_file():
-            default_data = json.loads(src_defaults.read_text(encoding="utf-8"))
+            raw_bytes = src_defaults.read_bytes()
+            json.loads(raw_bytes.decode("utf-8-sig"))
+            default_bytes = raw_bytes
         else:
-            default_data = blank_strategy_v2()
+            default_bytes = (json.dumps(blank_strategy_v2(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     if not legacy_found:
-        _atomic_write_json(strategy_path, default_data)
+        assert default_bytes is not None
+        _atomic_write_bytes(strategy_path, default_bytes)
         logger.info(f"HIF Schema v2: 已初始化默认配置 {strategy_path}")
         return {"status": "initialized", "strategy_path": str(strategy_path), "archived": False, "metadata": None}
 
@@ -1117,7 +1124,8 @@ def ensure_strategy_v2(
 
     # 全部复制并校验成功后，仅当 strategy_v2.json 尚不存在时写入默认模板；已有 strategy_v2.json 保持原样不覆写。
     if not strategy_exists:
-        _atomic_write_json(strategy_path, default_data)
+        assert default_bytes is not None
+        _atomic_write_bytes(strategy_path, default_bytes)
     rel_dir = archive_dir.relative_to(root_path).as_posix()
     metadata = {
         "schema_version": SCHEMA_VERSION,

@@ -335,7 +335,7 @@ public sealed class HifStrategyV2Store
         var catalog = HifStrategyCatalog.Load();
         var marker = EnsureStrategyV2();
         var path = StrategyPath;
-        var bytes = File.ReadAllBytes(path);
+        var bytes = ReadAllBytesShared(path);
         var hash = Convert.ToHexString(SHA256.HashData(bytes));
         var doc = JObject.Parse(Encoding.UTF8.GetString(bytes));
         var errors = ValidateStrategyV2(doc, catalog);
@@ -426,7 +426,7 @@ public sealed class HifStrategyV2Store
         if (!File.Exists(markerPath)) return null;
         try
         {
-            return ParseArchiveMarker(JObject.Parse(File.ReadAllText(markerPath, Encoding.UTF8)));
+            return ParseArchiveMarker(JObject.Parse(Encoding.UTF8.GetString(ReadAllBytesShared(markerPath))));
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -488,7 +488,7 @@ public sealed class HifStrategyV2Store
     public void Save()
     {
         var path = StrategyPath;
-        var currentHash = File.Exists(path) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) : "";
+        var currentHash = File.Exists(path) ? Convert.ToHexString(SHA256.HashData(ReadAllBytesShared(path))) : "";
         if (!string.IsNullOrEmpty(OriginalHash) && currentHash != OriginalHash)
             throw new InvalidOperationException("配置已被其他窗口修改，未保存。点「放弃修改」重新读取后再修改。");
 
@@ -512,20 +512,45 @@ public sealed class HifStrategyV2Store
             throw new InvalidOperationException(string.Join("；", errors.Take(5)));
 
         AtomicWriteJson(path, Document);
-        OriginalHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        OriginalHash = Convert.ToHexString(SHA256.HashData(ReadAllBytesShared(path)));
         ClearDirty();
+    }
+
+    /// <summary>允许读写与删除共享的读文件封装，避免 Windows 上与并发原子替换或快照复制互相触发共享冲突。</summary>
+    public static byte[] ReadAllBytesShared(string path)
+    {
+        const int maxAttempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var ms = new MemoryStream(stream.CanSeek && stream.Length is > 0 and <= int.MaxValue ? (int)stream.Length : 4096);
+                stream.CopyTo(ms);
+                return ms.ToArray();
+            }
+            catch (Exception ex) when (IsTransientFileLock(ex) && attempt < maxAttempts)
+            {
+                System.Threading.Thread.Sleep(attempt * 25);
+            }
+        }
     }
 
     public static void AtomicWriteJson(string path, JToken data)
     {
+        var bytes = new UTF8Encoding(false).GetBytes(data.ToString(Formatting.Indented) + "\n");
+        AtomicWriteBytes(path, bytes);
+    }
+
+    public static void AtomicWriteBytes(string path, byte[] bytes)
+    {
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
-        var content = data.ToString(Formatting.Indented) + "\n";
         try
         {
-            File.WriteAllText(temporary, content, new UTF8Encoding(false));
-            File.Move(temporary, path, overwrite: true);
+            File.WriteAllBytes(temporary, bytes);
+            MoveWithRetry(temporary, path);
         }
         finally
         {
@@ -533,9 +558,31 @@ public sealed class HifStrategyV2Store
             {
                 try { File.Delete(temporary); }
                 catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
     }
+
+    private static void MoveWithRetry(string sourcePath, string destinationPath)
+    {
+        const int maxAttempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (IsTransientFileLock(ex) && attempt < maxAttempts)
+            {
+                System.Threading.Thread.Sleep(attempt * 25);
+            }
+        }
+    }
+
+    private static bool IsTransientFileLock(Exception ex) =>
+        (ex is IOException and not FileNotFoundException and not DirectoryNotFoundException)
+        || ex is UnauthorizedAccessException;
 
     public static JObject BlankProfessionStrategy(string profession = "")
     {

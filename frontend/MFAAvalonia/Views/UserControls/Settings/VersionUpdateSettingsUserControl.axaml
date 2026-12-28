@@ -99,7 +99,7 @@
                         <TextBlock TextWrapping="Wrap"
                             FontSize="15"
                             FontWeight="SemiBold"
-                            Text="{markup:I18n {x:Static helper:LangKeys.ResourceUpdateChannel}}"
+                            Text="HIF 更新渠道"
                             VerticalAlignment="Center" />
                     </StackPanel>
                 </suki:SettingsRow>
@@ -314,7 +314,7 @@
                             VerticalAlignment="Center" />
                     </StackPanel>
                 </suki:SettingsRow>
-                <suki:SettingsRow>
+                <suki:SettingsRow IsVisible="{Binding !IsHif}">
                     <Button HorizontalAlignment="Right"
                         BorderBrush="Transparent"
                         BorderThickness="0"
@@ -329,9 +329,25 @@
                             FontSize="15"
                             FontWeight="SemiBold"
                             Text="{markup:I18n {x:Static helper:LangKeys.CheckResource}}"
-                            IsVisible="{Binding !IsHif}"
                             VerticalAlignment="Center" />
-                        <TextBlock FontSize="16" FontWeight="SemiBold" Text="检查并更新 HIF" IsVisible="{Binding IsHif}" />
+                    </StackPanel>
+                </suki:SettingsRow>
+                <suki:SettingsRow IsVisible="{Binding IsHif}">
+                    <Button HorizontalAlignment="Right"
+                        BorderBrush="Transparent"
+                        BorderThickness="0"
+                        Command="{Binding CheckResourceUpdateCommand}"
+                        Content="{fluent:FluentIcon Icon=ArrowRepeatAll,
+                                                          IconSize=Size16}"
+                        IsEnabled="{Binding HifUpdateButtonsEnabled}"
+                        Height="40"
+                        ToolTip.Tip="检查并更新 HIF" />
+                    <StackPanel HorizontalAlignment="Left" VerticalAlignment="Center">
+                        <TextBlock TextWrapping="Wrap"
+                            FontSize="15"
+                            FontWeight="SemiBold"
+                            Text="检查并更新 HIF"
+                            VerticalAlignment="Center" />
                     </StackPanel>
                 </suki:SettingsRow>
                 <suki:SettingsRow IsVisible="False">
@@ -371,7 +387,7 @@
                             VerticalAlignment="Center" />
                     </StackPanel>
                 </suki:SettingsRow>
-                <suki:SettingsRow>
+                <suki:SettingsRow IsVisible="{Binding !IsHif}">
                     <Button HorizontalAlignment="Right"
                         BorderBrush="Transparent"
                         BorderThickness="0"
@@ -386,10 +402,26 @@
                             FontSize="15"
                             FontWeight="SemiBold"
                             Text="{markup:I18n {x:Static helper:LangKeys.RedownloadResourceFullPackage}}"
-                            IsVisible="{Binding !IsHif}"
                             VerticalAlignment="Center" />
-                        <TextBlock FontSize="16" FontWeight="SemiBold" Text="重新安装 HIF" IsVisible="{Binding IsHif}" />
-                        <TextBlock FontSize="12" Opacity="0.7" TextWrapping="Wrap" IsVisible="{Binding IsHif}"
+                    </StackPanel>
+                </suki:SettingsRow>
+                <suki:SettingsRow IsVisible="{Binding IsHif}">
+                    <Button HorizontalAlignment="Right"
+                        BorderBrush="Transparent"
+                        BorderThickness="0"
+                        Command="{Binding RedownloadResourceCommand}"
+                        Content="{fluent:FluentIcon Icon=ArrowRepeatAll,
+                                                          IconSize=Size16}"
+                        IsEnabled="{Binding HifUpdateButtonsEnabled}"
+                        Height="40"
+                        ToolTip.Tip="重新安装 HIF" />
+                    <StackPanel HorizontalAlignment="Left" VerticalAlignment="Center">
+                        <TextBlock TextWrapping="Wrap"
+                            FontSize="15"
+                            FontWeight="SemiBold"
+                            Text="重新安装 HIF"
+                            VerticalAlignment="Center" />
+                        <TextBlock FontSize="12" Opacity="0.7" TextWrapping="Wrap"
                                    Text="重新下载当前渠道的最新完整包，只替换缺失或被改动的程序文件，用于修复。" />
                     </StackPanel>
                 </suki:SettingsRow>

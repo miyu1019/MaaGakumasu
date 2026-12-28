@@ -6,7 +6,7 @@
   "icon": "./logo.ico",
   "license": "./LICENSE",
   "welcome": "./resource/announcement/04_欢迎使用.md",
-  "description": "独立 HIF 培育；仅手动更新本 Fork 发布版本",
+  "description": "独立 HIF 培育；支持从本 Fork GitHub Releases 自动检查与增量更新",
   "languages": {
     "zh-CN": "./lang/zh-CN.json",
     "zh-Hant": "./lang/zh-Hant.json"
@@ -28,10 +28,6 @@
         "keyboard": "SendMessageWithCursorPos"
       },
       "permission_required": true
-    },
-    {
-      "name": "PlayCover",
-      "type": "PlayCover"
     }
   ],
   "resource": [
@@ -41,8 +37,7 @@
         "./resource/base"
       ],
       "controller": [
-        "模拟器",
-        "PlayCover"
+        "模拟器"
       ]
     },
     {
