@@ -19,7 +19,7 @@
 ## 单层架构与固定输入
 
 - **单层架构（`layout_version: 2`）**：已彻底拆除旧 `upstream/` 双层隔离壳、`upstream_commit`、`upstream-provenance.json` 与 `tools/sync_upstream.py`。`assets/` 与 `agent/` 为仓库直接维护的唯一真源，构建时直接落盘到运行包根下（`interface.json`、`resource/`、`tasks/`、`lang/`、`agent/`）；单进程 `tools/agent_entry.py` 统一注册日常、`idol_road` 与 HIF 全部回调（无 `--hif-only` 分叉）。
-- `frontend/` 是已定制的 MFAAvalonia v2.16.4 源码，与 HIF 一起提交、直接编译；基线提交与归档校验记录在 `hif-release.json`。前台升级须单独评估、三方合并并单独提交。
+- `frontend/` 是已定制的 MFAAvalonia v2.17.0 源码，与 HIF 一起提交、直接编译；基线提交与归档校验记录在 `hif-release.json`。前台升级须单独评估、三方合并并单独提交。
 - 固定输入：MaaFramework / maafw 5.16.1、Python 3.12.9（`requirements-hif.txt`）、.NET SDK 10；Windows 运行环境须具备 .NET Desktop Runtime 10 与 VC++ 2015–2022 x64 (v14.28+，`MSVCP140_ATOMIC_WAIT.dll`)。
 
 ## 目录职责

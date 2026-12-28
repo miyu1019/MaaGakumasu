@@ -34,7 +34,7 @@ static class SequenceQa
         content.Arrange(new Rect(0, 0, window.Width - 36, window.Height - 60));
         for (var frame = 0; frame < 3; frame++) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(16); }
         using var bitmap = new RenderTargetBitmap(new PixelSize((int)content.Bounds.Width, (int)content.Bounds.Height), new Vector(96, 96));
-        bitmap.Render(content); bitmap.Save(Path.Combine(root, "debug", name + ".png")); if (close) QaHost.Close(panel);
+        bitmap.Render(content); bitmap.Save(Path.Combine(root, "debug", name + ".png"), new PngBitmapEncoderOptions()); if (close) QaHost.Close(panel);
     }
 
     static HifLibraryCard Card(HifPriorityPanel panel, string name) => panel.LibraryCards().First(card => card.Name == name);

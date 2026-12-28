@@ -25,68 +25,119 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
     /// <summary>
     /// 加载任务列表
     /// </summary>
-    public void LoadTasks(
+    private static readonly string ClientLaunchId = Guid.NewGuid().ToString("N");
+    private bool _initialLoadAttempted;
+
+    public void UpdateInterface(MaaInterface? value) => maaInterface = value;
+
+    internal sealed record Prepared(object Identity, MaaInterface Catalogue, int SkippedNullTasks,
+        TaskQueueReconciler.Result Result, List<MaaInterface.MaaInterfaceTask> Templates)
+    {
+        internal bool Matches(InstanceConfiguration config, MaaInterface? catalogue) =>
+            !config.IsDeleted && Identity == config.TaskStateIdentity && Catalogue == catalogue;
+    }
+
+    internal static async System.Threading.Tasks.Task<Prepared?> PrepareInitialAsync(InstanceConfiguration config, MaaInterface? catalogue)
+    {
+        if (catalogue?.Task == null || config.IsDeleted) return null;
+        var identity = config.TaskStateIdentity;
+        // Resolve legacy fallbacks on the caller thread, then work only on detached task data.
+        if (!config.TryReadTaskState(out var saved, out _)) return null;
+        try
+        {
+            return await System.Threading.Tasks.Task.Run(() =>
+            {
+                var result = TaskQueueReconciler.ReconcileDetached(saved, catalogue, ClientLaunchId, true,
+                    AddTaskDialogViewModel.SpecialActionNames);
+                var templates = catalogue.Task.Select(t => t.Clone()).ToList();
+                return new Prepared(identity, catalogue, saved.SkippedNullTasks, result, templates);
+            });
+        }
+        catch (Exception)
+        {
+            // Let the regular load path classify failures and preserve the original queue.
+            return null;
+        }
+    }
+
+    internal bool LoadTasks(
         List<MaaInterface.MaaInterfaceTask> tasks,
-        ObservableCollection<DragItemViewModel> tasksSource,
+        Prepared? prepared,
         ref bool firstTask,
         IList<DragItemViewModel>? oldDrags = null)
     {
-        var instanceConfig = taskQueueViewModel.Processor.InstanceConfiguration;
-
-        var currentTasks = instanceConfig.GetValue(ConfigurationKeys.CurrentTasks, new List<string>());
-
-        if (currentTasks.Any(t => t.Contains(OLD_SEPARATOR) && !t.Contains(NEW_SEPARATOR)))
+        var allowRemoval = !_initialLoadAttempted;
+        _initialLoadAttempted = true;
+        var config = taskQueueViewModel.Processor.InstanceConfiguration;
+        using var publication = taskQueueViewModel.SuppressTaskStateSaving();
+        var failureKey = LangKeys.TaskConfigurationReadFailed;
+        try
         {
-            currentTasks = currentTasks
-                .Select(item =>
-                {
-                    var parts = item.Split(OLD_SEPARATOR, 2);
-                    return parts.Length == 2 ? $"{parts[0]}{NEW_SEPARATOR}{parts[1]}" : item;
-                })
-                .Distinct()
-                .ToList();
+            if (!allowRemoval || oldDrags != null || prepared?.Matches(config, maaInterface) != true) prepared = null;
+            TaskQueueState saved = new();
+            if (prepared == null && !config.TryReadTaskState(out saved, out var readError))
+                throw new InvalidOperationException(readError);
+            failureKey = LangKeys.TaskConfigurationDefinitionsNotLoaded;
+            if (maaInterface?.Task == null)
+                throw new InvalidOperationException("资源任务定义未完整加载，已保留原任务配置。");
+            if (oldDrags != null)
+                saved.Tasks = oldDrags.Where(item => !item.IsResourceOptionItem && item.InterfaceItem != null)
+                    .Select(item => item.InterfaceItem!.Clone()).ToList();
+
+            failureKey = LangKeys.TaskConfigurationDefinitionsInvalid;
+            var result = prepared?.Result ?? TaskQueueReconciler.ReconcileDetached(saved, maaInterface, ClientLaunchId,
+                allowRemoval, AddTaskDialogViewModel.SpecialActionNames);
+            failureKey = LangKeys.TaskConfigurationSaveFailed;
+            if (!config.TryCommitTaskState(result.State, out var saveError))
+            {
+                failureKey = TaskConfigurationFeedback.GetSaveFailureKey(config);
+                throw new InvalidOperationException(saveError);
+            }
+            failureKey = LangKeys.TaskConfigurationSyncFailed;
+            taskQueueViewModel.IsTaskConfigurationValid = true;
+            if (result.FollowingDefaultCount > 0)
+                LoggerHelper.Info($"选项值等于当前资源默认，已改为跟随默认：{result.FollowingDefaultCount} 项");
+            var skipped = prepared?.SkippedNullTasks ?? saved.SkippedNullTasks;
+            if (skipped > 0)
+                LoggerHelper.Warning($"任务配置中有 {skipped} 个空任务项（旧版本切换实例时误写），已忽略并清除");
+
+            if (firstTask)
+            {
+                InitializeResources();
+                firstTask = false;
+            }
+            var previousRows = (oldDrags ?? taskQueueViewModel.TaskItemViewModels)
+                .Where(item => !item.IsResourceOptionItem)
+                .GroupBy(item => (item.InterfaceItem?.Name,
+                    item.InterfaceItem?.Entry != null && AddTaskDialogViewModel.SpecialActionNames.Contains(item.InterfaceItem.Entry)))
+                .ToDictionary(group => group.Key, group => new Queue<DragItemViewModel>(group));
+            var drags = result.State.Tasks.Select(task =>
+            {
+                var item = new DragItemViewModel(task) { OwnerViewModel = taskQueueViewModel };
+                var isSpecial = task.Entry != null && AddTaskDialogViewModel.SpecialActionNames.Contains(task.Entry);
+                if (previousRows.TryGetValue((task.Name, isSpecial), out var previous) && previous.Count > 0)
+                    item.CopyRuntimeStateFrom(previous.Dequeue());
+                item.IsDefinitionAvailable = isSpecial || !result.MissingNames.Contains(task.Name ?? string.Empty);
+                item.UnavailableReasonKey = item.IsDefinitionAvailable ? null : result.CircuitBroken
+                    ? LangKeys.TaskCleanupPaused
+                    : LangKeys.TaskMissingFromResource;
+                if (isSpecial) task.Description = AddTaskDialogViewModel.GetSpecialTaskDescription(task.Entry!);
+                return item;
+            }).ToList();
+            UpdateViewModels(drags, prepared?.Templates ?? tasks.Select(t => t.Clone()).ToList());
+            if (result.CircuitBroken)
+                ToastHelper.Warn(LangKeys.TaskConfigurationTitle.ToLocalization(), LangKeys.TaskCleanupPaused.ToLocalization());
+            foreach (var group in result.RemovedNames.GroupBy(name => name))
+                LoggerHelper.Info($"自动移除仍缺失的资源任务：{group.Key}，数量={group.Count()}");
+            return true;
         }
-        // 如果传入了 oldDrags（用户当前的任务列表），优先使用它来保留用户的顺序和 check 状态
-        // 只有当 oldDrags 为空时，才从配置中读取
-        List<DragItemViewModel> drags;
-        if (oldDrags != null && oldDrags.Count > 0)
+        catch (Exception ex)
         {
-            drags = oldDrags.ToList();
+            taskQueueViewModel.IsTaskConfigurationValid = false;
+            LoggerHelper.Error("任务配置同步失败，未初始化或覆盖原任务队列。", ex);
+            ToastHelper.Warn(LangKeys.TaskConfigurationTitle.ToLocalization(), failureKey.ToLocalization());
+            return false;
         }
-        else
-        {
-            var items = instanceConfig.GetValue(ConfigurationKeys.TaskItems, new List<MaaInterface.MaaInterfaceTask>()) ?? new List<MaaInterface.MaaInterfaceTask>();
-            drags = items.Select(interfaceItem => new DragItemViewModel(interfaceItem) { OwnerViewModel = taskQueueViewModel }).ToList();
-        }
-
-        if (firstTask)
-        {
-            InitializeResources();
-            firstTask = false;
-        }
-
-        var (updateList, removeList) = SynchronizeTaskItems(ref currentTasks, drags, tasks);
-
-        instanceConfig.SetValue(ConfigurationKeys.CurrentTasks, currentTasks);
-        
-        updateList.RemoveAll(d => removeList.Contains(d));
-
-        // 同步保存 TaskItems，确保多实例 fallback 时 CurrentTasks 和 TaskItems 一致
-        // 避免非默认实例通过 fallback 读到已更新的 CurrentTasks 但旧的 TaskItems，
-        // 导致新任务被误判为"已删除"
-        // interface 加载失败时 maaInterface?.Task 为 null，此时不保存以免清空配置
-        // 注意：必须用 .ToList() 物化 LINQ 查询，否则存入 Config 字典的是懒惰 IEnumerable，
-        // 后续 GetValue<List<T>> 无法通过类型转换读取，会返回空列表
-        if (maaInterface?.Task != null)
-        {
-            instanceConfig.SetValue(ConfigurationKeys.TaskItems,
-                updateList.Where(m => !m.IsResourceOptionItem).Select(m => m.InterfaceItem).ToList());
-        }
-
-        UpdateViewModels(updateList, tasks, tasksSource);
-
-        // preset 是用户显式应用的快照，不是初始化默认值。全新实例继续使用 task.default_check；
-        // 基于 preset 创建的实例由 MaaProcessorManager 在实例创建流程中显式应用对应 preset。
     }
 
     private void InitializeResources()
@@ -119,20 +170,22 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         if (taskQueueViewModel.CurrentResources.Count > 0 && taskQueueViewModel.CurrentResources.All(r => r.Name != taskQueueViewModel.CurrentResource))
             taskQueueViewModel.CurrentResource = taskQueueViewModel.CurrentResources[0].Name ?? "Default";
 
-        // 初始化 global_option 的 SelectOptions（同时填充 Interface.GlobalSelectOptions 供 MergeGlobalOptionParams 使用）
+        // 初始化 global_option 与 setting 的 SelectOptions（存放于当前实例的 TaskQueueViewModel，展示于设置页）
         InitializeGlobalSelectOptions();
+        InitializeSettingSectionOptions();
 
-        // 初始化当前控制器的 SelectOptions（供 MergeControllerOptionParams 使用）
+        // 初始化当前控制器的 SelectOptions（供 OptionParameterMerger.MergeScopes 使用）
         InitializeControllerSelectOptions();
     }
 
     /// <summary>
-    /// 初始化 global_option 的 SelectOptions，并同步到 Interface.GlobalSelectOptions
+    /// 初始化 global_option 的 SelectOptions，写入当前实例并同步到 Interface.GlobalSelectOptions
     /// </summary>
     private void InitializeGlobalSelectOptions()
     {
         if (maaInterface == null || maaInterface.GlobalOption == null || maaInterface.GlobalOption.Count == 0)
         {
+            taskQueueViewModel.GlobalSelectOptions = [];
             if (maaInterface != null)
                 maaInterface.GlobalSelectOptions = null;
             return;
@@ -145,10 +198,12 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         var savedDict = savedGlobalOptions?.ToDictionary(o => o.Name ?? string.Empty)
             ?? new Dictionary<string, MaaInterface.MaaInterfaceSelectOption>();
 
-        var existingDict = maaInterface.GlobalSelectOptions?.ToDictionary(o => o.Name ?? string.Empty)
-            ?? new Dictionary<string, MaaInterface.MaaInterfaceSelectOption>();
+        var existingDict = (taskQueueViewModel.GlobalSelectOptions ?? [])
+            .Where(o => !string.IsNullOrWhiteSpace(o.Name))
+            .GroupBy(o => o.Name!)
+            .ToDictionary(g => g.Key, g => g.First());
 
-        maaInterface.GlobalSelectOptions = maaInterface.GlobalOption.Select(optionName =>
+        var initialized = maaInterface.GlobalOption.Select(optionName =>
         {
             if (savedDict.TryGetValue(optionName, out var saved))
             {
@@ -159,19 +214,103 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                     SelectedCases = saved.SelectedCases != null ? new List<string>(saved.SelectedCases) : null,
                     SubOptions = saved.SubOptions != null ? CloneSubOptions(saved.SubOptions) : null,
                 };
+                savedOption.CopySelectionFrom(saved);
                 savedOption.CopyInputDataFrom(saved);
-                SetDefaultOptionValue(maaInterface, savedOption);
+                PrepareOption(maaInterface, savedOption);
                 return savedOption;
             }
             if (existingDict.TryGetValue(optionName, out var existing))
             {
-                SetDefaultOptionValue(maaInterface, existing);
+                PrepareOption(maaInterface, existing);
                 return existing;
             }
             var opt = new MaaInterface.MaaInterfaceSelectOption { Name = optionName };
-            SetDefaultOptionValue(maaInterface, opt);
+            PrepareOption(maaInterface, opt);
             return opt;
         }).ToList();
+
+        taskQueueViewModel.GlobalSelectOptions = initialized;
+        maaInterface.GlobalSelectOptions = initialized;
+    }
+
+    /// <summary>
+    /// 初始化 PI v2.8.0 setting 分区中未归属于 global_option 的专属选项（线程安全，不触碰 UI）
+    /// </summary>
+    private void InitializeSettingSectionOptions()
+    {
+        if (maaInterface?.Setting is not { Count: > 0 })
+        {
+            taskQueueViewModel.SettingSectionOptions = new Dictionary<string, List<MaaInterface.MaaInterfaceSelectOption>>(StringComparer.Ordinal);
+            return;
+        }
+
+        var claimedOptionNames = new HashSet<string>(maaInterface.GlobalOption ?? [], StringComparer.Ordinal);
+        var config = taskQueueViewModel.Processor.InstanceConfiguration;
+        var savedBuckets = config.GetValue(
+            ConfigurationKeys.ResourceOptionItems,
+            new Dictionary<string, List<MaaInterface.MaaInterfaceSelectOption>>());
+
+        var nextSections = new Dictionary<string, List<MaaInterface.MaaInterfaceSelectOption>>(StringComparer.Ordinal);
+
+        foreach (var setting in maaInterface.Setting)
+        {
+            if (string.IsNullOrWhiteSpace(setting.Name) || setting.Option is not { Count: > 0 })
+                continue;
+
+            var settingOnlyNames = setting.Option
+                .Where(name => !string.IsNullOrWhiteSpace(name) && claimedOptionNames.Add(name))
+                .ToList();
+
+            if (settingOnlyNames.Count == 0)
+                continue;
+
+            var bucketKey = $"__Setting__{setting.Name}";
+            Dictionary<string, MaaInterface.MaaInterfaceSelectOption>? savedDict = null;
+            if (savedBuckets.TryGetValue(bucketKey, out var savedList) && savedList != null)
+            {
+                savedDict = savedList
+                    .Where(o => !string.IsNullOrWhiteSpace(o.Name))
+                    .GroupBy(o => o.Name!)
+                    .ToDictionary(g => g.Key, g => g.First());
+            }
+
+            Dictionary<string, MaaInterface.MaaInterfaceSelectOption>? existingDict = null;
+            if (taskQueueViewModel.SettingSectionOptions?.TryGetValue(setting.Name, out var existingList) == true)
+            {
+                existingDict = existingList
+                    .Where(o => !string.IsNullOrWhiteSpace(o.Name))
+                    .GroupBy(o => o.Name!)
+                    .ToDictionary(g => g.Key, g => g.First());
+            }
+
+            nextSections[setting.Name] = settingOnlyNames.Select(optionName =>
+            {
+                if (savedDict?.TryGetValue(optionName, out var saved) == true)
+                {
+                    var cloned = new MaaInterface.MaaInterfaceSelectOption
+                    {
+                        Name = saved.Name,
+                        Index = saved.Index,
+                        SelectedCases = saved.SelectedCases != null ? new List<string>(saved.SelectedCases) : null,
+                        SubOptions = saved.SubOptions != null ? CloneSubOptions(saved.SubOptions) : null,
+                    };
+                    cloned.CopySelectionFrom(saved);
+                    cloned.CopyInputDataFrom(saved);
+                    PrepareOption(maaInterface, cloned);
+                    return cloned;
+                }
+                if (existingDict?.TryGetValue(optionName, out var existing) == true)
+                {
+                    PrepareOption(maaInterface, existing);
+                    return existing;
+                }
+                var opt = new MaaInterface.MaaInterfaceSelectOption { Name = optionName };
+                PrepareOption(maaInterface, opt);
+                return opt;
+            }).ToList();
+        }
+
+        taskQueueViewModel.SettingSectionOptions = nextSections;
     }
 
     /// <summary>
@@ -240,21 +379,22 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                         SubOptions = savedOpt.SubOptions != null ? CloneSubOptions(savedOpt.SubOptions) : null,
                         SelectedCases = savedOpt.SelectedCases != null ? new List<string>(savedOpt.SelectedCases) : null,
                     };
+                    clonedOpt.CopySelectionFrom(savedOpt);
                     clonedOpt.CopyInputDataFrom(savedOpt);
-                    SetDefaultOptionValue(maaInterface, clonedOpt);
+                    PrepareOption(maaInterface, clonedOpt);
                     return clonedOpt;
                 }
                 if (existingDict.TryGetValue(optionName, out var existingOpt))
                 {
-                    SetDefaultOptionValue(maaInterface, existingOpt);
+                    PrepareOption(maaInterface, existingOpt);
                     return existingOpt;
                 }
-                // 最后创建新的并设置默认值
+                // 最后创建新的，只带名字，取值跟随当前默认
                 var selectOption = new MaaInterface.MaaInterfaceSelectOption
                 {
                     Name = optionName
                 };
-                SetDefaultOptionValue(maaInterface, selectOption);
+                PrepareOption(maaInterface, selectOption);
                 return selectOption;
             }).ToList();
     }
@@ -273,6 +413,7 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 SubOptions = opt.SubOptions != null ? CloneSubOptions(opt.SubOptions) : null,
                 SelectedCases = opt.SelectedCases != null ? new List<string>(opt.SelectedCases) : null,
             };
+            clone.CopySelectionFrom(opt);
             clone.CopyInputDataFrom(opt);
             return clone;
         }).ToList();
@@ -282,18 +423,13 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
     /// </summary>
     public string? GetCurrentControllerName()
     {
-        return GetControllerName(taskQueueViewModel.CurrentController, maaInterface);
+        return GetControllerName(taskQueueViewModel.CurrentController, maaInterface, taskQueueViewModel.GetCurrentControllerName());
     }
 
-    public static string? GetControllerName(MaaControllerTypes currentControllerType, MaaInterface? maaInterface)
+    public static string? GetControllerName(MaaControllerTypes currentControllerType, MaaInterface? maaInterface,
+        string? controllerName)
     {
-        var controllerTypeKey = currentControllerType.ToJsonKey();
-
-        // 从 interface 的 controller 配置中查找匹配的控制器
-        var controller = maaInterface?.Controller?.Find(c =>
-            c.Type != null && c.Type.Equals(controllerTypeKey, StringComparison.OrdinalIgnoreCase));
-
-        return controller?.Name;
+        return MaaInterfaceActivationHelper.ResolveControllerName(maaInterface, currentControllerType, controllerName);
     }
 
     /// <summary>
@@ -322,372 +458,26 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         }).ToList();
     }
 
-    private (List<DragItemViewModel> updateList, List<DragItemViewModel> removeList) SynchronizeTaskItems(
-        ref List<string> currentTasks,
-        IList<DragItemViewModel> drags,
-        List<MaaInterface.MaaInterfaceTask> tasks)
+    /// <summary>
+    /// 准备一个已保存或新建的选项：登记密码字段，并按当前定义把等于默认的值改为跟随默认、把合法旧序号补写为名称。
+    /// 不写入任何默认值，也不预建子选项；没有用户值的项在读取时由 OptionValues 取当前默认。
+    /// </summary>
+    /// <returns>改为跟随默认的已存值个数。</returns>
+    public static int PrepareOption(MaaInterface? @interface, MaaInterface.MaaInterfaceSelectOption option)
     {
-        var instanceConfig = taskQueueViewModel.Processor.InstanceConfiguration;
-        var presetKey = instanceConfig.GetValue(ConfigurationKeys.InstancePresetKey, string.Empty);
-        var presetTaskNames = ResolvePresetTaskNames(presetKey);
-
-        // 使用 HashSet 去重，解决 currentTasks 可能存在重复项的问题
-        var currentTaskSet = new HashSet<string>(currentTasks);
-
-        var removeList = new List<DragItemViewModel>();
-        var updateList = new List<DragItemViewModel>();
-
-        var taskDict = tasks
-            .GroupBy(t => (t.Name, t.Entry))
-            .ToDictionary(group => group.Key, group => group.Last());
-
-        var taskByEntry = tasks
-            .Where(t => !string.IsNullOrWhiteSpace(t.Entry))
-            .GroupBy(t => t.Entry!)
-            .ToDictionary(group => group.Key, group => group.Last());
-
-        foreach (var oldItem in drags)
-        {
-            var key = (oldItem.InterfaceItem?.Name, oldItem.InterfaceItem?.Entry);
-
-            if (taskDict.TryGetValue(key, out var exact))
-            {
-                UpdateExistingItem(oldItem, exact);
-                updateList.Add(oldItem);
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(oldItem.InterfaceItem?.Entry)
-                && taskByEntry.TryGetValue(oldItem.InterfaceItem.Entry!, out var byEntry))
-            {
-                UpdateExistingItem(oldItem, byEntry, true);
-                updateList.Add(oldItem);
-                continue;
-            }
-
-            // 特殊任务（如倒计时、系统通知等）不在 interface 定义中，但需要保留
-            if (!string.IsNullOrWhiteSpace(oldItem.InterfaceItem?.Entry)
-                && AddTaskDialogViewModel.SpecialActionNames.Contains(oldItem.InterfaceItem.Entry!))
-            {
-                // 强制更新 Description 为当前的 i18n key，兼容旧版保存的文本格式
-                oldItem.InterfaceItem.Description = AddTaskDialogViewModel.GetSpecialTaskDescription(oldItem.InterfaceItem.Entry!);
-                updateList.Add(oldItem);
-                continue;
-            }
-
-            removeList.Add(oldItem);
-        }
-
-        var existingKeys = new HashSet<string>(
-            updateList.Select(item => $"{item.InterfaceItem?.Name}{NEW_SEPARATOR}{item.InterfaceItem?.Entry}"));
-
-        // 计算用户手动删除的任务集合：
-        // 在 currentTaskSet 中存在（用户见过）但不在 existingKeys 中（不在当前任务列表）的任务
-        var deletedTaskKeys = new HashSet<string>(
-            currentTaskSet.Where(key => !existingKeys.Contains(key)));
-
-        // 用新的 HashSet 重建 currentTasks，确保无重复
-        var newCurrentTasks = new HashSet<string>(existingKeys);
-        // 保留已删除任务的记录，防止重启后被重新添加
-        newCurrentTasks.UnionWith(deletedTaskKeys);
-
-        foreach (var task in tasks)
-        {
-            var historyKey = $"{task.Name}{NEW_SEPARATOR}{task.Entry}";
-            
-            if (existingKeys.Contains(historyKey))
-            {
-                newCurrentTasks.Add(historyKey);
-                continue;
-            }
-            
-            // 用户之前见过并手动删除的任务，不再自动添回
-            if (deletedTaskKeys.Contains(historyKey))
-            {
-                continue;
-            }
-
-            // Existing independent task lists are user choices, not an invitation to add every upstream task.
-            if (HifLayout.IsIndependent && (currentTaskSet.Count > 0 || drags.Count > 0))
-                continue;
-
-            if (presetTaskNames != null
-                && (string.IsNullOrWhiteSpace(task.Name) || !presetTaskNames.Contains(task.Name)))
-            {
-                continue;
-            }
-    
-            // 真正的新任务：不在 existingKeys 中，也不在 deletedTaskKeys 中
-            var clonedTask = task.Clone();
-            var newItem = new DragItemViewModel(clonedTask) { OwnerViewModel = taskQueueViewModel };
-            if (clonedTask.Option != null)
-            {
-                clonedTask.Option.ForEach(option => SetDefaultOptionValue(maaInterface, option));
-            }
-            updateList.Add(newItem);
-            existingKeys.Add(historyKey);
-            newCurrentTasks.Add(historyKey);
-        }
-
-        currentTasks = newCurrentTasks.ToList();
-        return (updateList, removeList);
+        if (@interface?.Option == null) return 0;
+        option.ProtectInputData(@interface.Option);
+        return OptionValues.Normalize(@interface.Option, option);
     }
 
-    private HashSet<string>? ResolvePresetTaskNames(string? presetKey)
-    {
-        if (string.IsNullOrWhiteSpace(presetKey))
-            return null;
-
-        var preset = maaInterface?.Preset?.FirstOrDefault(p => string.Equals(p.Name, presetKey, StringComparison.Ordinal));
-        if (preset?.Task == null)
-            return new HashSet<string>(StringComparer.Ordinal);
-
-        return preset.Task
-            .Where(t => !string.IsNullOrWhiteSpace(t.Name))
-            .Select(t => t.Name!)
-            .ToHashSet(StringComparer.Ordinal);
-    }
-
-
-    private void UpdateExistingItem(DragItemViewModel oldItem, MaaInterface.MaaInterfaceTask newItem, bool updateName = false)
-    {
-        if (oldItem.InterfaceItem == null) return;
-        if (updateName) oldItem.InterfaceItem.Name = newItem.Name;
-        else if (oldItem.InterfaceItem.Name != newItem.Name) return;
-
-        oldItem.InterfaceItem.Entry = newItem.Entry;
-        oldItem.InterfaceItem.Label = newItem.Label;
-        oldItem.InterfaceItem.PipelineOverride = newItem.PipelineOverride;
-        oldItem.InterfaceItem.Description = newItem.Description;
-        oldItem.InterfaceItem.Document = newItem.Document;
-        oldItem.InterfaceItem.Repeatable = newItem.Repeatable;
-        oldItem.InterfaceItem.Resource = newItem.Resource;
-        oldItem.InterfaceItem.Controller = newItem.Controller;
-        oldItem.InterfaceItem.Icon = newItem.Icon;
-
-        // 更新图标
-        oldItem.InterfaceItem.InitializeIcon();
-        oldItem.ResolvedIcon = oldItem.InterfaceItem.ResolvedIcon;
-        oldItem.HasIcon = oldItem.InterfaceItem.HasIcon;
-
-        // 更新显示名称（保留自定义重命名/备注）
-        oldItem.RefreshDisplayName();
-
-        UpdateAdvancedOptions(oldItem, newItem);
-        UpdateOptions(oldItem, newItem);
-
-        // 更新 IsVisible 属性，确保设置图标的可见性正确
-        oldItem.IsVisible = oldItem.InterfaceItem is { Advanced.Count: > 0 }
-            || oldItem.InterfaceItem is { Option.Count: > 0 }
-            || oldItem.InterfaceItem.Repeatable == true
-            || !string.IsNullOrWhiteSpace(oldItem.InterfaceItem.Description)
-            || oldItem.InterfaceItem.Document is { Count: > 0 };
-    }
-
-
-    private void UpdateAdvancedOptions(DragItemViewModel oldItem, MaaInterface.MaaInterfaceTask newItem)
-    {
-        if (newItem.Advanced != null)
-        {
-            var tempDict = oldItem.InterfaceItem?.Advanced?.ToDictionary(t => t.Name) ?? new Dictionary<string, MaaInterface.MaaInterfaceSelectAdvanced>();
-            var advanceds = JsonConvert.DeserializeObject<List<MaaInterface.MaaInterfaceSelectAdvanced>>(JsonConvert.SerializeObject(newItem.Advanced));
-            oldItem.InterfaceItem!.Advanced = advanceds?.Select(opt =>
-            {
-                if (tempDict.TryGetValue(opt.Name ?? string.Empty, out var existing)) opt.Data = existing.Data;
-                return opt;
-            }).ToList();
-        }
-        else oldItem.InterfaceItem!.Advanced = null;
-    }
-
-    private void UpdateOptions(DragItemViewModel oldItem, MaaInterface.MaaInterfaceTask newItem)
-    {
-        if (newItem.Option != null)
-        {
-            var existingDict = oldItem.InterfaceItem?.Option?.ToDictionary(t => t.Name ?? string.Empty)
-                ?? new Dictionary<string, MaaInterface.MaaInterfaceSelectOption>();
-
-            var newOptions = new List<MaaInterface.MaaInterfaceSelectOption>();
-
-            foreach (var newOpt in newItem.Option)
-            {
-                var optName = newOpt.Name ?? string.Empty;
-
-                if (existingDict.TryGetValue(optName, out var existing))
-                {
-                    // 保留原有对象，只更新必要的属性（如果interface 定义变了需要调整）
-                    // 这样 UI 控件的事件处理器仍然引用同一个对象，用户的修改能正确反映
-                    if ((maaInterface?.Option?.TryGetValue(optName, out var io) ?? false) && io.Cases is { Count: > 0 })
-                    {
-                        // 只有当 Index 超出范围时才调整
-                        if (existing.Index.HasValue && existing.Index.Value >= io.Cases.Count)
-                        {
-                            existing.Index = io.Cases.Count - 1;
-                        }
-                    }
-                    // 为旧配置补齐隐式默认值和默认子树，避免“界面默认显示第 0 项，
-                    // 但模型里的 Index/SubOptions 实际还是空”的情况。
-                    SetDefaultOptionValue(maaInterface, existing);
-                    newOptions.Add(existing);
-                }
-                else
-                {
-                    // 新增的选项，创建新对象并设置默认值
-                    var opt = new MaaInterface.MaaInterfaceSelectOption
-                    {
-                        Name = newOpt.Name,
-                        Index = newOpt.Index
-                    };
-                    opt.CopyInputDataFrom(newOpt);
-                    SetDefaultOptionValue(maaInterface, opt);
-                    newOptions.Add(opt);
-                }
-            }
-
-            oldItem.InterfaceItem!.Option = newOptions;
-        }
-        else oldItem.InterfaceItem!.Option = null;
-    }
-
-    private List<MaaInterface.MaaInterfaceSelectOption> MergeSubOptions(List<MaaInterface.MaaInterfaceSelectOption> existingSubOptions)
-    {
-        return existingSubOptions.Select(subOpt =>
-        {
-            var newSubOpt = new MaaInterface.MaaInterfaceSelectOption
-            {
-                Name = subOpt.Name,
-                Index = subOpt.Index
-            };
-            newSubOpt.CopyInputDataFrom(subOpt);
-            if (subOpt.Data?.Count == 0) newSubOpt.Data = null;
-            if ((maaInterface?.Option?.TryGetValue(subOpt.Name ?? string.Empty, out var sio) ?? false) && sio.Cases is { Count: > 0 })
-                newSubOpt.Index = Math.Min(subOpt.Index ?? 0, sio.Cases.Count - 1);
-            if (subOpt.SubOptions?.Count > 0) newSubOpt.SubOptions = MergeSubOptions(subOpt.SubOptions);
-            return newSubOpt;
-        }).ToList();
-    }
-
-    public static void SetDefaultOptionValue(MaaInterface? @interface, MaaInterface.MaaInterfaceSelectOption option)
-    {
-        // Migrate saved passwords in inactive branches without activating those branches.
-        if (@interface?.Option != null) option.ProtectInputData(@interface.Option);
-        SetDefaultOptionValue(@interface, option, new HashSet<string>(StringComparer.Ordinal));
-    }
-
-    private static void SetDefaultOptionValue(
-        MaaInterface? @interface,
-        MaaInterface.MaaInterfaceSelectOption option,
-        HashSet<string> optionPath)
-    {
-        if (!(@interface?.Option?.TryGetValue(option.Name ?? string.Empty, out var io) ?? false)) return;
-        var hasName = !string.IsNullOrEmpty(option.Name);
-        if (hasName && !optionPath.Add(option.Name!))
-        {
-            LoggerHelper.Warning($"检测到循环嵌套的 option，已跳过默认子选项展开：{string.Join(" -> ", optionPath)} -> {option.Name}");
-            return;
-        }
-
-        try
-        {
-            var defaultIndex = io.Cases?.FindIndex(c => c.Name == io.DefaultCase) ?? -1;
-            if (defaultIndex != -1 && option.Index == null)
-            {
-                option.Index = defaultIndex;
-            }
-            else if (!io.IsInput && !io.IsHotkey && !io.IsCheckbox && io.Cases is { Count: > 0 } && option.Index == null)
-            {
-                // 若未显式声明 default_case，UI 会按第 0 个 case 展示，
-                // 数据层也需要同步落成 0，执行合并时才能命中默认分支。
-                option.Index = 0;
-            }
-            if (io.IsInput && io.Inputs != null)
-            {
-                option.InitializeInputData(io);
-            }
-            if (io.IsHotkey && io.Hotkeys != null)
-            {
-                option.Data ??= new Dictionary<string, string?>();
-                foreach (var hotkey in io.Hotkeys)
-                    if (!string.IsNullOrEmpty(hotkey.Name) && !option.Data.ContainsKey(hotkey.Name))
-                        option.Data[hotkey.Name] = hotkey.Default ?? string.Empty;
-            }
-            // checkbox 类型：从 DefaultCases 初始化 SelectedCases
-            if (io.IsCheckbox)
-            {
-                option.SelectedCases ??= new List<string>(io.DefaultCases ?? new List<string>());
-            }
-
-            EnsureDefaultSubOptions(@interface, option, io, optionPath);
-        }
-        finally
-        {
-            if (hasName)
-            {
-                optionPath.Remove(option.Name!);
-            }
-        }
-    }
-
-    private static void EnsureDefaultSubOptions(
-        MaaInterface? @interface,
-        MaaInterface.MaaInterfaceSelectOption option,
-        MaaInterface.MaaInterfaceOption interfaceOption,
-        HashSet<string> optionPath)
-    {
-        if (@interface?.Option == null || interfaceOption.Cases == null || interfaceOption.Cases.Count == 0)
-            return;
-
-        option.SubOptions ??= new List<MaaInterface.MaaInterfaceSelectOption>();
-
-        IEnumerable<string> activeSubOptionNames = Array.Empty<string>();
-        if (interfaceOption.IsCheckbox)
-        {
-            var selectedCases = option.SelectedCases ?? new List<string>();
-            activeSubOptionNames = interfaceOption.Cases
-                .Where(caseItem => !string.IsNullOrEmpty(caseItem.Name) && selectedCases.Contains(caseItem.Name!))
-                .SelectMany(caseItem => caseItem.Option ?? Enumerable.Empty<string>());
-        }
-        else if (option.Index is int index && index >= 0 && index < interfaceOption.Cases.Count)
-        {
-            activeSubOptionNames = interfaceOption.Cases[index].Option ?? Enumerable.Empty<string>();
-        }
-
-        foreach (var subOptionName in activeSubOptionNames.Distinct())
-        {
-            if (string.IsNullOrEmpty(subOptionName))
-            {
-                continue;
-            }
-
-            if (optionPath.Contains(subOptionName))
-            {
-                LoggerHelper.Warning($"检测到循环嵌套的 option，已跳过默认子选项展开：{string.Join(" -> ", optionPath)} -> {subOptionName}");
-                option.SubOptions.RemoveAll(o => o.Name == subOptionName);
-                continue;
-            }
-
-            var subOption = option.SubOptions.FirstOrDefault(o => o.Name == subOptionName);
-            if (subOption == null)
-            {
-                subOption = new MaaInterface.MaaInterfaceSelectOption
-                {
-                    Name = subOptionName
-                };
-                option.SubOptions.Add(subOption);
-            }
-
-            SetDefaultOptionValue(@interface, subOption, optionPath);
-        }
-    }
-
-    private void UpdateViewModels(IList<DragItemViewModel> drags, List<MaaInterface.MaaInterfaceTask> tasks, ObservableCollection<DragItemViewModel> tasksSource)
+    private void UpdateViewModels(IList<DragItemViewModel> drags, List<MaaInterface.MaaInterfaceTask> tasks)
     {
         // 克隆任务对象，避免多实例共享同一个 MaaInterfaceTask 对象
-        var newItems = tasks.Select(t => new DragItemViewModel(t.Clone()) { OwnerViewModel = taskQueueViewModel }).ToList();
+        var newItems = tasks.Select(t => new DragItemViewModel(t) { OwnerViewModel = taskQueueViewModel }).ToList();
         foreach (var item in newItems)
         {
             if (item.InterfaceItem?.Option != null && !drags.Any())
-                item.InterfaceItem.Option.ForEach(option => SetDefaultOptionValue(maaInterface, option));
+                item.InterfaceItem.Option.ForEach(option => PrepareOption(maaInterface, option));
         }
 
         // 检查当前资源是否有全局选项配置
@@ -695,25 +485,10 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
         var currentResource = taskQueueViewModel.CurrentResources
             .FirstOrDefault(r => r.Name == currentResourceName);
 
-        // 创建最终的任务列表
+        // 创建最终的任务列表（setting 与 global_option 已迁移至设置页，任务列表仅保留 resource.option、controller.option 与普通任务）
         var finalItems = new List<DragItemViewModel>();
 
-        // PI v2.8.0 setting：复用现有 option 渲染器生成独立设置分区。
-        foreach (var setting in maaInterface?.Setting ?? [])
-        {
-            var settingItem = CreateSettingItem(setting, drags);
-            if (settingItem != null) finalItems.Add(settingItem);
-        }
-
-        // 如果有 global_option，置顶显示一个全局设置项（包含所有全局选项）
-        if (maaInterface?.GlobalOption is { Count: > 0 } && maaInterface.GlobalSelectOptions is { Count: > 0 })
-        {
-            var globalOptionItem = CreateGlobalOptionItem(drags);
-            if (globalOptionItem != null)
-                finalItems.Add(globalOptionItem);
-        }
-
-        // 如果当前资源有 option 配置，在全局选项后添加资源设置项
+        // 如果当前资源有 option 配置，置顶添加资源设置项
         if (currentResource?.Option is {Count: > 0})
         {
             var resourceOptionItem = CreateResourceOptionItem(currentResource, drags);
@@ -732,93 +507,19 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 finalItems.Add(controllerOptionItem);
         }
 
-        // 添加普通任务项
-        if (drags.Any())
-        {
-            // 过滤掉已存在的资源设置项，避免重复
-            finalItems.AddRange(drags.Where(d => !d.IsResourceOptionItem));
-        }
-        else if (!HifLayout.IsIndependent)
-        {
-            finalItems.AddRange(newItems);
-        }
+        // An explicitly empty queue stays empty; seeding is owned by the reconciler.
+        finalItems.AddRange(drags.Where(item => !item.IsResourceOptionItem));
 
         // UI 线程更新集合，确保 TaskList 刷新
         DispatcherHelper.RunOnMainThread(() =>
         {
-            tasksSource.Clear();
-            foreach (var item in newItems) tasksSource.Add(item);
-
-            taskQueueViewModel.TaskItemViewModels.Clear();
-            foreach (var item in finalItems)
-            {
-                taskQueueViewModel.TaskItemViewModels.Add(item);
-            }
+            using var publication = taskQueueViewModel.SuppressTaskStateSaving();
+            taskQueueViewModel.Processor.TasksSource = new(newItems);
+            taskQueueViewModel.TaskItemViewModels = new(finalItems);
 
             // 根据当前资源更新任务的可见性
             taskQueueViewModel.UpdateTasksForResource(currentResourceName);
         });
-    }
-
-    private DragItemViewModel? CreateSettingItem(MaaInterface.MaaInterfaceSetting setting, IList<DragItemViewModel>? existingDrags)
-    {
-        if (setting.Option is not { Count: > 0 }) return null;
-        var syntheticName = $"__Setting__{setting.Name}";
-        var existing = existingDrags?.FirstOrDefault(d => d.IsResourceOptionItem && d.ResourceItem?.Name == syntheticName);
-        if (existing != null) return existing;
-
-        var saved = taskQueueViewModel.Processor.InstanceConfiguration.GetValue(
-            ConfigurationKeys.ResourceOptionItems,
-            new Dictionary<string, List<MaaInterface.MaaInterfaceSelectOption>>());
-        var savedOptions = saved.GetValueOrDefault(syntheticName)?.ToDictionary(x => x.Name ?? string.Empty);
-        var options = setting.Option.Select(name =>
-        {
-            var value = savedOptions?.GetValueOrDefault(name) ?? new MaaInterface.MaaInterfaceSelectOption { Name = name };
-            SetDefaultOptionValue(maaInterface, value);
-            return value;
-        }).ToList();
-        var synthetic = new MaaInterface.MaaInterfaceResource
-        {
-            Name = syntheticName,
-            Label = setting.Label ?? setting.Name,
-            Description = setting.Description,
-            Icon = setting.Icon,
-            SelectOptions = options
-        };
-        synthetic.InitializeDisplayName();
-        return new DragItemViewModel(synthetic)
-        {
-            OwnerViewModel = taskQueueViewModel,
-            IsVisible = true,
-            EnableSetting = setting.DefaultExpand ?? true
-        };
-    }
-
-    /// <summary>
-    /// 创建 global_option 的置顶任务项（包含所有全局选项，与资源选项项行为一致）
-    /// </summary>
-    private DragItemViewModel? CreateGlobalOptionItem(IList<DragItemViewModel>? existingDrags)
-    {
-        if (maaInterface?.GlobalSelectOptions == null || maaInterface.GlobalSelectOptions.Count == 0)
-            return null;
-
-        // 检查是否已存在全局选项项
-        var existing = existingDrags?.FirstOrDefault(d =>
-            d.IsResourceOptionItem && d.ResourceItem?.Name == "__GlobalOption__");
-        if (existing != null)
-            return existing;
-
-        // 创建合成资源，Name 固定为 "__GlobalOption__"，由 DragItemViewModel 按 Name 处理 i18n 显示
-        var syntheticResource = new MaaInterface.MaaInterfaceResource
-        {
-            Name = "__GlobalOption__",
-            SelectOptions = maaInterface.GlobalSelectOptions,
-        };
-        syntheticResource.InitializeDisplayName();
-
-        var item = new DragItemViewModel(syntheticResource) { OwnerViewModel = taskQueueViewModel };
-        item.IsVisible = true;
-        return item;
     }
 
     /// <summary>
@@ -826,14 +527,12 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
     /// </summary>
     private MaaInterface.MaaResourceController? GetCurrentControllerObject()
     {
-        var controllerName = GetCurrentControllerName();
-        if (string.IsNullOrWhiteSpace(controllerName)) return null;
-        return maaInterface?.Controller?.Find(c =>
-            c.Name != null && c.Name.Equals(controllerName, StringComparison.OrdinalIgnoreCase));
+        return MaaInterfaceActivationHelper.ResolveControllerDefinition(
+            maaInterface?.Controller, taskQueueViewModel.CurrentController, taskQueueViewModel.GetCurrentControllerName());
     }
 
     /// <summary>
-    /// 初始化当前控制器的 SelectOptions，供 MergeControllerOptionParams 使用
+    /// 初始化当前控制器的 SelectOptions，供 OptionParameterMerger.MergeScopes 使用
     /// </summary>
     private void InitializeControllerSelectOptions()
     {
@@ -867,17 +566,18 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                     SelectedCases = saved.SelectedCases != null ? new List<string>(saved.SelectedCases) : null,
                     SubOptions = saved.SubOptions != null ? CloneSubOptions(saved.SubOptions) : null,
                 };
+                savedOption.CopySelectionFrom(saved);
                 savedOption.CopyInputDataFrom(saved);
-                SetDefaultOptionValue(maaInterface, savedOption);
+                PrepareOption(maaInterface, savedOption);
                 return savedOption;
             }
             if (existingDict.TryGetValue(optionName, out var existing))
             {
-                SetDefaultOptionValue(maaInterface, existing);
+                PrepareOption(maaInterface, existing);
                 return existing;
             }
             var opt = new MaaInterface.MaaInterfaceSelectOption { Name = optionName };
-            SetDefaultOptionValue(maaInterface, opt);
+            PrepareOption(maaInterface, opt);
             return opt;
         }).ToList();
     }
@@ -948,10 +648,11 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
                 {
                     if (savedDict.TryGetValue(opt.Name ?? string.Empty, out var savedOpt))
                     {
-                        opt.Index = savedOpt.Index;
-                        opt.Data = savedOpt.Data;
-                        opt.SubOptions = savedOpt.SubOptions;
+                        opt.CopySelectionFrom(savedOpt);
+                        opt.CopyInputDataFrom(savedOpt);
+                        opt.SubOptions = savedOpt.SubOptions == null ? null : CloneSubOptions(savedOpt.SubOptions);
                         opt.SelectedCases = savedOpt.SelectedCases != null ? new List<string>(savedOpt.SelectedCases) : null;
+                        PrepareOption(maaInterface, opt);
                     }
                 }
             }
@@ -985,12 +686,11 @@ public class TaskLoader(MaaInterface? maaInterface, TaskQueueViewModel taskQueue
             if (existingDict.TryGetValue(newOpt.Name ?? string.Empty, out var existingOpt))
             {
                 // 保留用户选择的值
-                if (existingOpt.Index.HasValue)
-                    newOpt.Index = existingOpt.Index;
-                if (existingOpt.Data?.Count > 0)
-                    newOpt.Data = existingOpt.Data;
-                if (existingOpt.SubOptions?.Count > 0)
-                    newOpt.SubOptions = existingOpt.SubOptions;
+                newOpt.CopySelectionFrom(existingOpt);
+                newOpt.CopyInputDataFrom(existingOpt);
+                newOpt.SelectedCases = existingOpt.SelectedCases == null ? null : new(existingOpt.SelectedCases);
+                newOpt.SubOptions = existingOpt.SubOptions == null ? null : CloneSubOptions(existingOpt.SubOptions);
+                PrepareOption(maaInterface, newOpt);
             }
             return newOpt;
         }).ToList();

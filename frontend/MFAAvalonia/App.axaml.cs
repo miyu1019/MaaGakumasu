@@ -139,27 +139,31 @@ public partial class App : Application
     {
         try
         {
-            TelemetryService.InitializeBootstrapFromInterface(AppContext.BaseDirectory);
+            // Desktop already read the interface at the process entry point.
+            if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime)
+                TelemetryService.InitializeBootstrapFromInterface(AppContext.BaseDirectory);
             base.Initialize();
+            StartupDiagnostics.Stage("加载应用配置和资源");
             AppPaths.Initialize();
             LoggerHelper.InitializeLogger();
             if (!IsRuntimeMissingMode && !IsTempDirMode)
             {
                 MaaProcessor.StartInterfacePreload();
             }
-            AppPaths.CleanupObsoleteExecutableBackups(
-                message => LoggerHelper.Info(message),
-                message => LoggerHelper.Warning(message));
+            if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime)
+                CleanupExecutableBackups();
+            StartupDiagnostics.Stage("加载应用主题");
             AvaloniaXamlLoader.Load(this);
+            StartupDiagnostics.Stage("初始化语言和字体");
             LanguageHelper.Initialize();
             ConfigurationManager.Initialize();
             SystemSleepHelper.ApplyPreventSleep();
             FontService.Initialize();
 
-            // 保存引用以便在退出时正确释放
-            _memoryCracker = new AvaloniaMemoryCracker();
-            _memoryCracker.Cracker();
+            if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime)
+                StartMemoryMonitor();
 
+            StartupDiagnostics.Stage("初始化全局热键");
             GlobalHotkeyService.Initialize();
             TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException; //Task线程内未捕获异常处理事件
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException; //非UI线程内未捕获异常处理事件
@@ -173,8 +177,19 @@ public partial class App : Application
     }
 
 
+    internal static void CleanupExecutableBackups() => AppPaths.CleanupObsoleteExecutableBackups(
+        message => LoggerHelper.Info(message),
+        message => LoggerHelper.Warning(message));
+
+    internal static void StartMemoryMonitor()
+    {
+        _memoryCracker = new AvaloniaMemoryCracker();
+        _memoryCracker.Cracker();
+    }
+
     public override void OnFrameworkInitializationCompleted()
     {
+        StartupDiagnostics.Stage("框架初始化和依赖检查");
         try
         {
             if (IsRuntimeMissingMode)
@@ -182,6 +197,7 @@ public partial class App : Application
                 if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop1)
                 {
                     desktop1.MainWindow = new RuntimeMissingWindow();
+                    if (desktop1.MainWindow is { } desktop1Window) desktop1Window.Opened += (_, _) => StartupDiagnostics.WindowOpened();
                 }
                 base.OnFrameworkInitializationCompleted();
                 return;
@@ -192,6 +208,7 @@ public partial class App : Application
                 if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktopTemp)
                 {
                     desktopTemp.MainWindow = new TempDirWarningWindow();
+                    if (desktopTemp.MainWindow is { } desktopTempWindow) desktopTempWindow.Opened += (_, _) => StartupDiagnostics.WindowOpened();
                 }
                 base.OnFrameworkInitializationCompleted();
                 return;
@@ -210,22 +227,17 @@ public partial class App : Application
 
                 Services = services.BuildServiceProvider();
 
-                MaaProcessorManager.Instance.LoadInstanceConfig();
-                if (!OperatingSystem.IsAndroid())
-                {
-                    TelemetryService.InitializeFromInterface();
-
-                    // 启动懒加载：先加载 ActiveTab，再加载有定时任务的，最后加载其余
-                    _ = MaaProcessorManager.Instance.StartLazyLoadingAsync();
-                }
+                StartupDiagnostics.Stage("迁移实例配置");
+                // Resolve legacy settings before creating the shell. The active queue waits for its first frame.
+                MaaProcessorManager.Instance.PrepareConfiguration();
 
                 DataTemplates.Add(new ViewLocator(views));
 
+                StartupDiagnostics.Stage("创建主窗口");
                 var window = views.CreateView<RootViewModel>(Services) as Window;
 
                 desktop.MainWindow = window;
-
-                TrayIconManager.InitializeTrayIcon(this, Instances.RootView, Instances.RootViewModel);
+                StartupDiagnostics.Stage("等待主窗口显示");
 
                 if (GlobalConfiguration.HasFileAccessError)
                 {
@@ -397,9 +409,11 @@ public partial class App : Application
             .AddView<AdbEditorDialogView, AdbEditorDialogViewModel>(services)
             .AddView<PlayCoverEditorDialog, PlayCoverEditorDialogViewModel>(services)
             .AddView<RenameInstanceDialog, RenameInstanceDialogViewModel>(services)
+            .AddView<TabGroupNameDialog, TabGroupNameDialogViewModel>(services)
             .AddView<MultiInstanceEditorDialogView, MultiInstanceEditorDialogViewModel>(services)
             .AddView<CustomThemeDialogView, CustomThemeDialogViewModel>(services)
             .AddView<ConnectSettingsUserControl, ConnectSettingsUserControlModel>(services)
+            .AddView<InterfaceSettingsUserControl, InterfaceSettingsUserControlModel>(services)
             .AddView<GameSettingsUserControl, GameSettingsUserControlModel>(services)
             .AddView<GuiSettingsUserControl, GuiSettingsUserControlModel>(services)
             .AddView<StartSettingsUserControl, StartSettingsUserControlModel>(services)
@@ -646,6 +660,7 @@ public partial class App : Application
     /// </summary>
     public static void ShowStartupErrorAndExit(Exception exception, string stage = "启动")
     {
+        StartupDiagnostics.Failed(exception, stage);
         // 使用原子操作检查并设置标志，确保只有一个线程能进入
         if (System.Threading.Interlocked.CompareExchange(ref _hasShownStartupError, 1, 0) != 0)
         {
@@ -814,7 +829,7 @@ public partial class App : Application
                         if (downloadUrl != null)
                         {
                             // MB_YESNO | MB_ICONERROR = 0x04 | 0x10 = 0x14
-                            if (MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x14) == 6) // IDYES = 6
+                            if (MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50014) == 6) // IDYES = 6
                             {
                                 Process.Start(new ProcessStartInfo(downloadUrl)
                                 {
@@ -824,7 +839,7 @@ public partial class App : Application
                         }
                         else
                         {
-                            MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x10); // MB_ICONERROR
+                            MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50010); // MB_ICONERROR
                         }
                     }
                 }
@@ -834,7 +849,7 @@ public partial class App : Application
                         ? message.Substring(0, 2048) + "...\n\n(Log truncated)"
                         : message;
 
-                    MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x10); // MB_ICONERROR
+                    MessageBox(IntPtr.Zero, shortMessage, $"MFAAvalonia {title}", 0x50010); // MB_ICONERROR
                 }
             }
             else

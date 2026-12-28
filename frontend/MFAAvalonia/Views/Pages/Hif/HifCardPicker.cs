@@ -42,7 +42,7 @@ public sealed class HifCardPicker : UserControl
     private readonly Dictionary<HifSegmented, HashSet<int>> _chosen = new();
     private readonly ToggleSwitch _planOnly = new() { IsChecked = true, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _planLabel = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBox _search = new() { Watermark = "搜索卡名", Width = 200 };
+    private readonly TextBox _search = new() { PlaceholderText = "搜索卡名", Width = 200 };
     private readonly TextBlock _count = new() { VerticalAlignment = VerticalAlignment.Center, Opacity = HifTheme.SecondaryOpacity, TextWrapping = TextWrapping.Wrap };
     private readonly ItemsControl _rows = new();
     private readonly ScrollViewer _scroll = new() { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };

@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>WinExe</OutputType>
         <AssemblyName>MFAAvalonia</AssemblyName>
@@ -19,7 +19,7 @@
         <MaaFrameworkPlatform>$(RuntimeIdentifier)</MaaFrameworkPlatform>
         <OutputPath>../bin/$(Platform)/$(Configuration)/</OutputPath>
         <IntermediateOutputPath>obj/$(Platform)/$(Configuration)/$(TargetFramework)/</IntermediateOutputPath>
-        <PublishReadyToRun>false</PublishReadyToRun>
+        <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' == 'win-x64'">true</PublishReadyToRun>
         <PublishSingleFile>false</PublishSingleFile>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <PublishTrimmed>false</PublishTrimmed>
@@ -35,9 +35,12 @@
         <DebugSymbols>false</DebugSymbols>
     </PropertyGroup>
 
+    <!-- Keep large dependencies used after startup in IL to limit package growth. -->
+    <ItemGroup Condition="'$(PublishReadyToRun)' == 'true'">
+        <PublishReadyToRunExclude Include="Microsoft.CodeAnalysis.dll;Microsoft.CodeAnalysis.CSharp.dll;BouncyCastle.Cryptography.dll;MimeKit.dll;MailKit.dll;SoundFlow.dll;SharpCompress.dll" />
+    </ItemGroup>
     <ItemGroup>
-        <PackageReference Include="Avalonia.Desktop" Version="11.3.12"/>
-        <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="Avalonia.Diagnostics" Version="11.3.12"/>
+        <PackageReference Include="Avalonia.Desktop" Version="$(MfaAvaloniaVersion)"/>
         <PackageReference Include="nulastudio.NetBeauty" Version="2.1.5" />
     </ItemGroup>
 

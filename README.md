@@ -88,7 +88,7 @@ python tools/hif_verify.py           # 完整验证
 python tools/hif_build.py package    # 打包到 dist/
 ```
 
-固定版本：单层布局 `layout_version: 2`、MaaFramework 5.16.1、MFAAvalonia v2.16.4（定制源码位于 `frontend/`）、Python 3.12.9。前台升级与发布流程见[使用与构建](docs/hif/使用与构建.md)。
+固定版本：单层布局 `layout_version: 2`、MaaFramework 5.16.1、MFAAvalonia v2.17.0（定制源码位于 `frontend/`）、Python 3.12.9。前台升级与发布流程见[使用与构建](docs/hif/使用与构建.md)。
 
 | 目录 | 内容 |
 | --- | --- |

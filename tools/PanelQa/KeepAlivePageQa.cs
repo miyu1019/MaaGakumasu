@@ -71,7 +71,7 @@ static class KeepAlivePageQa
         Console.WriteLine("Keep-alive pages passed: home and strategy kept together, toggle releases on leave, other pages unload, rapid switching recovers.");
     }
 
-    static bool Attached(Control c) => c.GetVisualRoot() != null;
+    static bool Attached(Control c) => c.IsAttachedToVisualTree();
     static bool Shown(Control c) => Attached(c) && c.IsEffectivelyVisible;
 
     static bool Interactive(Control c)

@@ -1,4 +1,4 @@
-﻿ <root>
+ <root>
     <resheader name="resmimetype">
         <value>text/microsoft-resx</value>
     </resheader>
@@ -149,6 +149,9 @@
     </data>
     <data name="CannotStart" xml:space="preserve">
         <value>無法啟動任務</value>
+    </data>
+    <data name="TaskStartValidationFailure" xml:space="preserve">
+        <value>無法啟動任務「{0}」:請查看任務配置:{1}</value>
     </data>
     <data name="CaptureModeOption" xml:space="preserve">
         <value>捕獲方式</value>
@@ -439,10 +442,10 @@
         <value>Webhook 名稱</value>
     </data>
     <data name="ExternalNotificationEmailAccount" xml:space="preserve">
-        <value>電郵 帳戶</value>
+        <value>電郵地址</value>
     </data>
     <data name="ExternalNotificationEmailSecret" xml:space="preserve">
-        <value>電郵 Secret</value>
+        <value>SMTP 授權碼 / 應用程式密碼</value>
     </data>
     <data name="ExternalNotificationEnabled" xml:space="preserve">
         <value>啟用的通知配置</value>
@@ -873,6 +876,9 @@
     <data name="AutoConnectAfterRefresh" xml:space="preserve">
         <value>重新整理裝置列表後自動連線</value>
     </data>
+    <data name="ProjectSettings" xml:space="preserve">
+        <value>專案設定</value>
+    </data>
     <data name="RunningSettings" xml:space="preserve">
         <value>執行設定</value>
     </data>
@@ -1230,6 +1236,21 @@
     <data name="ExternalNotificationEnableCustomNotificationMessage" xml:space="preserve">
         <value>啟用自訂通知訊息</value>
     </data>
+    <data name="ExternalNotificationIncludeTaskList" xml:space="preserve">
+        <value>在外部通知中附帶任務結果列表</value>
+    </data>
+    <data name="ExternalNotificationSucceededTasks" xml:space="preserve">
+        <value>成功</value>
+    </data>
+    <data name="ExternalNotificationFailedTasks" xml:space="preserve">
+        <value>失敗</value>
+    </data>
+    <data name="ExternalNotificationSkippedTasks" xml:space="preserve">
+        <value>未執行</value>
+    </data>
+    <data name="ExternalNotificationMoreTasks" xml:space="preserve">
+        <value>... 等共 {0} 項</value>
+    </data>
     <data name="ExternalNotificationCustomNotificationContent" xml:space="preserve">
         <value>自訂通知內容</value>
     </data>
@@ -1512,6 +1533,9 @@
     <data name="Reset" xml:space="preserve">
         <value>重置</value>
      </data>
+    <data name="RestoreDefaultBackground" xml:space="preserve">
+        <value>還原預設背景</value>
+    </data>
     <data name="BackgroundImageTitle" xml:space="preserve">
         <value>背景圖片</value>
     </data>
@@ -1904,13 +1928,13 @@
         <value>全選與全不選</value>
     </data>
     <data name="TutorialStepSelectAllDesc" xml:space="preserve">
-        <value>這兩個按鈕可以快速勾選或取消勾選所有任務。左側為「全選」，右側為「全不選」。</value>
+        <value>開啟「更多任務操作」，可以全選或取消勾選所有任務。</value>
     </data>
     <data name="TutorialStepAddTaskBtnTitle" xml:space="preserve">
         <value>新增與重置任務</value>
     </data>
     <data name="TutorialStepAddTaskBtnDesc" xml:space="preserve">
-        <value>「新增任務」按鈕可以將新任務加入列表；「重置任務」按鈕可以將任務列表恢復為預設狀態。</value>
+        <value>點擊加號新增任務。如需還原預設任務或目前的預設組合，請在旁邊的更多選單中選擇重設。</value>
     </data>
     <data name="TutorialStepResetTaskTitle" xml:space="preserve">
         <value>開始任務</value>
@@ -2156,7 +2180,37 @@
         <value>刪除定時</value>
     </data>
   <data name="InstanceDropdownSearch" xml:space="preserve">
-    <value>搜尋配置</value>
+    <value>搜尋分組或執行個體</value>
+  </data>
+  <data name="TabGroupAll" xml:space="preserve">
+    <value>全部</value>
+  </data>
+  <data name="TabGroupUngrouped" xml:space="preserve">
+    <value>未分組</value>
+  </data>
+  <data name="TabGroupAdd" xml:space="preserve">
+    <value>新增分組</value>
+  </data>
+  <data name="TabGroupRename" xml:space="preserve">
+    <value>重新命名分組</value>
+  </data>
+  <data name="TabGroupRemove" xml:space="preserve">
+    <value>刪除分組</value>
+  </data>
+  <data name="TabGroupRemoveMessage" xml:space="preserve">
+    <value>刪除分組「{0}」？裡面的實例會回到「未分組」。</value>
+  </data>
+  <data name="TabGroupMoveTo" xml:space="preserve">
+    <value>移動到分組</value>
+  </data>
+  <data name="TabGroupNameRequired" xml:space="preserve">
+    <value>請輸入分組名稱</value>
+  </data>
+  <data name="TabGroupNameExists" xml:space="preserve">
+    <value>已經有同名的分組了</value>
+  </data>
+  <data name="TabGroupEmpty" xml:space="preserve">
+    <value>這個分組裡還沒有開啟的實例</value>
   </data>
   <data name="InstanceDropdownOpenConfigs" xml:space="preserve">
     <value>打開配置</value>
@@ -2288,11 +2342,71 @@
   <data name="AndroidVirtualDisplayMode" xml:space="preserve"><value>背景模式 · 虛擬螢幕</value></data>
   <data name="AndroidCurrentScreenMode" xml:space="preserve"><value>前景模式 · 目前螢幕</value></data>
   <data name="CurrentScreen" xml:space="preserve"><value>目前螢幕</value></data>
-  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>還原此項資源預設值</value></data>
-  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>還原本組資源預設值</value></data>
-  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>將「{0}」中 {1} 項已修改的內容還原為資源預設值。此操作使用資源宣告的預設值，不是預設方案中的值；未宣告預設值的欄位和子選項設定會保留。</value></data>
+  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>還原此項預設值</value></data>
+  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>還原本組預設值</value></data>
+  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>將「{0}」中 {1} 項還原為預設值，之後隨資源的預設設定變化。預設值不是預設方案中的值；子選項的設定會保留。</value></data>
   <data name="RestoreResourceDefaultsConfirm" xml:space="preserve"><value>還原本組</value></data>
-  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>重新啟動任務清單時，從上次未完成的任務繼續（自動跳過已成功的任務）</value></data>
+  <data name="ResetTasksToPreset" xml:space="preserve"><value>重置為預設「{0}」</value></data>
+  <data name="ChooseQueueRun" xml:space="preserve"><value>選擇執行方式</value></data>
+  <data name="QueueResumeHint" xml:space="preserve"><value>續跑會略過最近 12 小時內已成功的任務。若需重新啟動遊戲或登入，請執行全部勾選任務。</value></data>
+  <data name="ResumePending" xml:space="preserve"><value>續跑剩餘任務</value></data>
+  <data name="RunAllChecked" xml:space="preserve"><value>執行全部勾選任務</value></data>
+  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>允許續跑中斷的任務清單（手動啟動時可選擇，自動啟動時跳過已成功的任務）</value></data>
+  <data name="TaskConfigurationTitle" xml:space="preserve"><value>任務配置</value></data>
+  <data name="TaskCleanupPaused" xml:space="preserve"><value>資源中找不到多個任務，已暫停自動清理，請檢查資源包。</value></data>
+  <data name="TaskMissingFromResource" xml:space="preserve"><value>資源中已沒有這個任務；下次啟動軟體時若仍缺少，將自動移除。</value></data>
+  <data name="TaskConfigurationReadFailed" xml:space="preserve"><value>讀取任務配置失敗，已保留原配置。詳細資訊請查看日誌。</value></data>
+  <data name="TaskConfigurationDefinitionsNotLoaded" xml:space="preserve"><value>資源任務定義尚未完整載入，已保留原任務配置。詳細資訊請查看日誌。</value></data>
+  <data name="TaskConfigurationDefinitionsInvalid" xml:space="preserve"><value>資源任務定義無效，已保留原任務配置。請檢查資源包，詳細資訊請查看日誌。</value></data>
+  <data name="TaskConfigurationSaveFailed" xml:space="preserve"><value>儲存任務配置失敗，已保留原配置。詳細資訊請查看日誌。</value></data>
+  <data name="TaskConfigurationInstanceDeleted" xml:space="preserve"><value>實例已刪除，無法儲存任務配置。詳細資訊請查看日誌。</value></data>
+  <data name="TaskConfigurationSyncFailed" xml:space="preserve"><value>同步任務配置失敗，已阻止任務執行。詳細資訊請查看日誌。</value></data>
+  <data name="OptionCaseDefinitionInvalid" xml:space="preserve"><value>此選項的可選項目定義缺漏或名稱重複，請檢查資源包。</value></data>
+  <data name="OptionSavedSelectionInvalid" xml:space="preserve"><value>先前儲存的選擇已失效，請重新選擇。</value></data>
+  <data name="OptionDefaultCaseUnavailable" xml:space="preserve"><value>資源指定的預設選項不存在，請檢查資源包或重新選擇。</value></data>
+  <data name="TaskExecutionBlockedByOptions" xml:space="preserve"><value>全域、資源或控制器選項無效，已阻止執行任務：{0}。請在選項面板重新選擇或修正輸入。</value></data>
+  <data name="TaskSkippedInvalidOptions" xml:space="preserve"><value>任務選項無效，已略過：{0}。請在選項面板重新選擇或修正輸入。</value></data>
+
+  <data name="ExportLogSplitArchive" xml:space="preserve">
+      <value>日誌導出分卷</value>
+  </data>
+ 
+  <data name="MinLogLevelTitle" xml:space="preserve"><value>最低顯示日誌等級</value></data>
+  <data name="MinLogLevelDescription" xml:space="preserve"><value>過濾介面日誌面板顯示的最低等級（除錯模式開啟時自動包含 Debug）。該過濾只影響面板顯示，不會額外刪除檔案中的記錄；Debug 與 Trace 記錄仍只在除錯模式下寫入日誌檔案</value></data>
+  <data name="LogLevelFollowDefault" xml:space="preserve"><value>跟隨預設</value></data>
+    <data name="QueueChooseTask" xml:space="preserve">
+        <value>選擇任務以檢視設定</value>
+    </data>
+    <data name="QueueNoOptions" xml:space="preserve">
+        <value>目前沒有可調整的選項</value>
+    </data>
+    <data name="QueueNoDescription" xml:space="preserve">
+        <value>此任務暫無說明</value>
+    </data>
+    <data name="QueueNoLogs" xml:space="preserve">
+        <value>執行記錄將顯示於此</value>
+    </data>
+    <data name="QueueWaiting" xml:space="preserve">
+        <value>等待執行</value>
+    </data>
+    <data name="QueueSkipped" xml:space="preserve">
+        <value>已略過</value>
+    </data>
+    <data name="QueueMoreActions" xml:space="preserve">
+        <value>更多任務操作</value>
+    </data>
+    <data name="DashboardCollapse" xml:space="preserve">
+        <value>收合卡片</value>
+    </data>
+    <data name="DashboardExpand" xml:space="preserve">
+        <value>展開卡片</value>
+    </data>
+    <data name="QueueEmptyTitle" xml:space="preserve">
+        <value>還沒有任務</value>
+    </data>
+    <data name="QueueEmptyHint" xml:space="preserve">
+        <value>新增任務後，勾選要執行的項目，拖曳即可調整順序。</value>
+    </data>
 </root>
 
 

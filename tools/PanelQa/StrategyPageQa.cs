@@ -30,7 +30,7 @@ internal static class StrategyPageQa
     {
         Run();
         using var image = new RenderTargetBitmap(new PixelSize((int)window.Width, (int)window.Height));
-        image.Render(window); image.Save(path);
+        image.Render(window); image.Save(path, new PngBitmapEncoderOptions());
     }
 
     public static void Run(string root)

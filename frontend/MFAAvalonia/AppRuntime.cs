@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -34,7 +33,7 @@ public static class AppRuntime
     private static string? _instanceRecordPath;
     private static string? _pipeName;
     private static CancellationTokenSource? _pipeCancellation;
-    private static readonly ConcurrentQueue<LaunchCommand> PendingLaunchCommands = new();
+    private static readonly Queue<LaunchCommand> PendingLaunchCommands = new();
     private static Func<LaunchCommand, Task<bool>>? _launchCommandHandler;
 
     public static bool IsNewInstance { get; private set; } = true;
@@ -324,8 +323,14 @@ MFAAvalonia 命令行参数
 
     public static void RegisterLaunchCommandHandler(Func<LaunchCommand, Task<bool>> handler)
     {
-        _launchCommandHandler = handler;
-        while (PendingLaunchCommands.TryDequeue(out var command))
+        LaunchCommand[] pending;
+        lock (PendingLaunchCommands)
+        {
+            _launchCommandHandler = handler;
+            pending = PendingLaunchCommands.ToArray();
+            PendingLaunchCommands.Clear();
+        }
+        foreach (var command in pending)
             _ = handler(command);
     }
 
@@ -352,7 +357,12 @@ MFAAvalonia 命令行参数
 
                 if (command != null)
                 {
-                    var handler = _launchCommandHandler;
+                    Func<LaunchCommand, Task<bool>>? handler;
+                    lock (PendingLaunchCommands)
+                    {
+                        handler = _launchCommandHandler;
+                        if (handler == null) PendingLaunchCommands.Enqueue(command);
+                    }
                     if (handler != null)
                     {
                         var handled = await handler(command)
@@ -361,7 +371,6 @@ MFAAvalonia 命令行参数
                     }
                     else
                     {
-                        PendingLaunchCommands.Enqueue(command);
                         await writer.WriteLineAsync("OK");
                     }
                 }
@@ -390,7 +399,7 @@ MFAAvalonia 命令行参数
     public static void ReleaseMutex()
     {
         _pipeCancellation?.Cancel();
-        if (_mutexReleased || _mutex == null)
+        if (Volatile.Read(ref _mutexReleased) || _mutex == null)
         {
             return;
         }
@@ -401,17 +410,11 @@ MFAAvalonia 命令行参数
             {
                 _ = DispatcherHelper.RunOnMainThreadAsync(ReleaseMutexInternal);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                try
-                {
-                    _mutex?.Close();
-                    _mutex = null;
-                    _mutexReleased = true;
-                }
-                catch
-                {
-                }
+                // Mutex ownership belongs to the creating thread. Closing its
+                // handle here cannot establish that ownership was released.
+                LoggerHelper.Error("无法派发单实例锁释放操作", ex);
             }
             return;
         }
@@ -419,22 +422,53 @@ MFAAvalonia 命令行参数
         ReleaseMutexInternal();
     }
 
+    /// <summary>
+    /// 释放单实例锁，并等待释放动作真正执行完成。
+    /// 非创建线程调用时，释放动作会被派发到主线程执行；若调用方不等待就启动新进程，
+    /// 锁可能尚未释放，导致新进程被判为第二实例。
+    /// </summary>
+    public static async Task<bool> ReleaseMutexAsync(int timeoutMilliseconds = 2000)
+    {
+        _pipeCancellation?.Cancel();
+        if (Volatile.Read(ref _mutexReleased) || _mutex == null)
+            return true;
+
+        if (Environment.CurrentManagedThreadId == _mutexOwnerThreadId)
+        {
+            ReleaseMutexInternal();
+            return Volatile.Read(ref _mutexReleased);
+        }
+
+        try
+        {
+            await DispatcherHelper.RunOnMainThreadAsync(ReleaseMutexInternal)
+                .WaitAsync(TimeSpan.FromMilliseconds(timeoutMilliseconds));
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            // 派发本身失败时以实际状态为准，不假设释放成功
+        }
+
+        return Volatile.Read(ref _mutexReleased);
+    }
+
     private static void ReleaseMutexInternal()
     {
         lock (_mutexLock)
         {
-            if (_mutexReleased || _mutex == null)
+            if (Volatile.Read(ref _mutexReleased) || _mutex == null)
             {
                 return;
             }
 
             try
             {
-                if (_ownsMutex)
-                    _mutex.ReleaseMutex();
-                _mutex.Close();
-                _mutex = null;
-                _mutexReleased = true;
+                // Remove our record while still holding the mutex. Once it is
+                // released, another launch may already be writing its own record.
                 if (_ownsMutex && !string.IsNullOrEmpty(_instanceRecordPath))
                 {
                     try
@@ -445,19 +479,12 @@ MFAAvalonia 命令行参数
                     {
                     }
                 }
+                if (_ownsMutex)
+                    _mutex.ReleaseMutex();
+                _mutex.Close();
+                _mutex = null;
+                Volatile.Write(ref _mutexReleased, true);
                 _ownsMutex = false;
-            }
-            catch (ApplicationException)
-            {
-                try
-                {
-                    _mutex?.Close();
-                    _mutex = null;
-                    _mutexReleased = true;
-                }
-                catch (Exception)
-                {
-                }
             }
             catch (Exception e)
             {

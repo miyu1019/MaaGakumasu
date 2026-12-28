@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 
 namespace MFAAvalonia.Configuration;
 
@@ -23,10 +23,15 @@ public static class ConfigurationKeys
 
     public const string EnableEdit = "EnableEdit";
     public const string TaskItems = "TaskItems";
+    public const string DeletedTaskNames = "DeletedTaskNames";
+    public const string MissingTaskSessions = "MissingTaskSessions";
+    public const string KeepEmptyTaskQueue = "KeepEmptyTaskQueue";
     public const string ResourceOptionItems = "ResourceOptionItems";
     public const string GlobalOptionItems = "GlobalOptionItems";
     public const string ControllerOptionItems = "ControllerOptionItems";
     public const string InstancePresetKey = "InstancePresetKey";
+    /// <summary>选项值存储格式：2 = 只保存与资源默认不同的值。仅作诊断与将来升级用，读取不依赖它。</summary>
+    public const string OptionStorageVersion = "OptionStorageVersion";
 
     #endregion
 
@@ -120,6 +125,7 @@ public static class ConfigurationKeys
     public const string ShouldMinimizeToTray = "ShouldMinimizeToTray";
     public const string EnableShowIcon = "EnableShowIcon";
     public const string EnableToastNotification = "EnableToastNotification";
+    public const string MinLogLevel = "MinLogLevel";
 
     public const string OtherColorTheme = "OtherColorTheme";
     public const string BackgroundStyle = "BackgroundStyle";
@@ -178,6 +184,7 @@ public static class ConfigurationKeys
     public const string ExternalNotificationCustomWebhookContentType = "ExternalNotificationCustomWebhookContentType";
     public const string ExternalNotificationCustomWebhookPayloadTemplate = "ExternalNotificationCustomWebhookPayloadTemplate";
     public const string ExternalNotificationEnableCustomMessage = "ExternalNotificationEnableCustomMessage";
+    public const string ExternalNotificationIncludeTaskList = "ExternalNotificationIncludeTaskList";
     public const string ExternalNotificationCustomSuccessText = "ExternalNotificationCustomSuccessText";
     public const string ExternalNotificationCustomFailureText = "ExternalNotificationCustomFailureText";
 
@@ -229,6 +236,9 @@ public static class ConfigurationKeys
     {
         TaskItems,
         CurrentTasks,
+        DeletedTaskNames,
+        MissingTaskSessions,
+        KeepEmptyTaskQueue,
         InstancePresetKey,
         ResourceOptionItems,
         ControllerOptionItems,
@@ -288,6 +298,15 @@ public static class ConfigurationKeys
 
     /// <summary>最后激活的实例名称（当实例ID失效时用于回退匹配）</summary>
     public const string LastActiveInstanceName = "Instances.LastActiveName";
+
+    /// <summary>标签栏当前选中的分组（分组名；"*" 表示全部）</summary>
+    public const string InstanceTabGroup = "Instances.TabGroup";
+
+    /// <summary>用户自己建的标签分组，JSON 数组：[{"Name":"一组","InstanceIds":["..."]}]</summary>
+    public const string InstanceTabGroups = "Instances.TabGroups";
+
+    /// <summary>每个标签分组上次停留在哪个实例，JSON 对象：{"分组名":"实例ID"}（"未分组"的键是 U+0001）</summary>
+    public const string InstanceTabGroupLastActive = "Instances.TabGroupLastActive";
 
     /// <summary>实例名称（存储在各实例独立 JSON 中）</summary>
     public const string InstanceName = "InstanceName";

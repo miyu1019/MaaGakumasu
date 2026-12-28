@@ -30,7 +30,7 @@ public partial class GameSettingsUserControlModel : ViewModelBase
     {
         ConfigurationManager.Maa.SetValue(ConfigurationKeys.Recording, value);
         //  MaaProcessor.Global.SetOption_Recording(value);
-        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw || EnableSaveOnError;
+        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw;
         MaaProcessorManager.Instance.Current.SetTasker();
     }
 
@@ -38,7 +38,7 @@ public partial class GameSettingsUserControlModel : ViewModelBase
     {
         ConfigurationManager.Maa.SetValue(ConfigurationKeys.SaveDraw, value);
         MaaProcessor.Global.SetOption_SaveDraw(value);
-        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw || EnableSaveOnError;
+        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw;
         MaaProcessorManager.Instance.Current.SetTasker();
     }
 
@@ -46,7 +46,7 @@ public partial class GameSettingsUserControlModel : ViewModelBase
     {
         ConfigurationManager.Maa.SetValue(ConfigurationKeys.SaveOnError, value);
         MaaProcessor.Global.SetOption(GlobalOption.SaveOnError, value);
-        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw || EnableSaveOnError;
+        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw;
         MaaProcessorManager.Instance.Current.SetTasker();
     }
 
@@ -54,7 +54,7 @@ public partial class GameSettingsUserControlModel : ViewModelBase
     {
         ConfigurationManager.Maa.SetValue(ConfigurationKeys.ShowHitDraw, value);
         MaaProcessor.Global.SetOption_DebugMode(value);
-        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw || EnableSaveOnError;
+        Instances.RootViewModel.IsDebugMode = EnableSaveDraw || EnableRecording || ShowHitDraw;
         MaaProcessorManager.Instance.Current.SetTasker();
     }
 
@@ -70,7 +70,11 @@ public partial class GameSettingsUserControlModel : ViewModelBase
 
     partial void OnContinueRunningWhenErrorChanged(bool value) => HandlePropertyChanged(ConfigurationKeys.ContinueRunningWhenError, value);
 
-    partial void OnResumeInterruptedQueueChanged(bool value) => HandlePropertyChanged(ConfigurationKeys.ResumeInterruptedQueue, value);
+    partial void OnResumeInterruptedQueueChanged(bool value)
+    {
+        HandlePropertyChanged(ConfigurationKeys.ResumeInterruptedQueue, value);
+        Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel.RefreshQueueStartLabel();
+    }
 
     // [ObservableProperty] private ObservableCollection<MaaInterface.MaaCustomResource> _currentResources = [];
     //

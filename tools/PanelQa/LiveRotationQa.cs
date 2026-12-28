@@ -39,7 +39,7 @@ static class LiveRotationQa
         using var resource = new MaaResource();
         using var tasker = new MaaTasker { Controller = controller, Resource = resource, DisposeOptions = (DisposeOptions)0 };
         var processor = new MaaProcessor("live-rotation-qa");
-        processor.MaaTasker = tasker;
+        processor.SetTasker(tasker);
         processor.InstanceConfiguration.SetValue(ConfigurationKeys.EnableLiveView, false);
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
         typeof(MaaProcessor).GetField("_activeHifTasker", flags)!.SetValue(processor, tasker);
@@ -83,7 +83,7 @@ static class LiveRotationQa
             if (width > height) landscape++;
             Console.WriteLine($"FRAME {watch.Elapsed.TotalSeconds:F2}s {width}x{height}");
             if (processor.IsHifScreenshotRecoveryExpired) throw new Exception("Main screenshot recovery expired");
-            if (typeof(MaaProcessor).GetField("_screenshotTasker", flags)!.GetValue(processor) != null)
+            if (processor.ScreenshotTasker != null)
                 throw new Exception("Disabled preview created another controller");
             Thread.Sleep(150);
         }

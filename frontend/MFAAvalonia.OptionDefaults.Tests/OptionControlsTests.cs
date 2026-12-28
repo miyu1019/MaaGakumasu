@@ -22,15 +22,15 @@ using Xunit;
 
 namespace MFAAvalonia.OptionDefaults.Tests;
 
-public sealed class OptionControlsTestSession : IDisposable
+public sealed class OptionControlsTestSession : IAsyncDisposable
 {
     public HeadlessUnitTestSession Session { get; } =
         HeadlessUnitTestSession.StartNew(typeof(OptionControlsTestApplication));
 
-    public void Dispose() => Session.Dispose();
+    public ValueTask DisposeAsync() => Session.DisposeAsync();
 }
 
-public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixture<OptionControlsTestSession>
+public partial class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixture<OptionControlsTestSession>
 {
     [Fact]
     public Task SingleFieldRestoresLiteralNullWithoutDelayedSaves() => Run(() =>
@@ -51,7 +51,8 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
         Click(reset);
         Dispatcher.UIThread.RunJobs();
 
-        Assert.Equal("null", option.Data["text"]);
+        // Restoring clears the saved value; the field follows its default "null" again.
+        Assert.Null(option.Data);
         Assert.Equal("null", panel.GetVisualDescendants().OfType<TextBox>().Single().Text);
         Assert.Equal(1, context.Saves);
         Assert.False(reset.IsEnabled);
@@ -92,8 +93,7 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
         Click(context.Dialog.ActionButtons.OfType<Button>().Last());
         Dispatcher.UIThread.RunJobs();
         Assert.Equal(1, context.Saves);
-        foreach (var field in fields)
-            Assert.Equal(field.Default, option.Data[field.Name!]);
+        Assert.Null(option.Data);
         Assert.False(reset.IsEnabled);
         Assert.All(panel.GetVisualDescendants().OfType<TextBox>(), textBox => Assert.NotEqual("999", textBox.Text));
         var output = JObject.Parse(option.PipelineOverride);
@@ -141,7 +141,8 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
         Assert.True(reset.IsEnabled);
         Click(reset);
         Dispatcher.UIThread.RunJobs();
-        Assert.Equal("default", option.Data["text"]);
+        Assert.Null(option.Data);
+        Assert.Equal("default", panel.GetVisualDescendants().OfType<TextBox>().Single().Text);
         Assert.Equal(1, context.Saves);
 
         panel.GetVisualDescendants().OfType<TextBox>().Single().Text = "edited again";
@@ -239,7 +240,7 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
         Click(FindReset(panel, "RestoreResourceDefault:first"));
         Dispatcher.UIThread.RunJobs();
         Assert.Equal(1, context.Saves);
-        Assert.Equal("one", option.Data["first"]);
+        Assert.False(option.Data!.ContainsKey("first"));
         Assert.Equal("custom", option.Data["second"]);
     });
 
@@ -281,7 +282,7 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
         Click(context.Dialog.ActionButtons.OfType<Button>().Last());
         Dispatcher.UIThread.RunJobs();
 
-        Assert.Equal(["one"], option.SelectedCases);
+        Assert.Null(option.SelectedCases);
         var toggles = panel.GetVisualDescendants().OfType<ToggleButton>().ToArray();
         Assert.Equal(3, toggles.Length);
         Assert.True(toggles[0].IsChecked);
@@ -324,6 +325,62 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
     });
 
     [Fact]
+    public Task TaskHeaderMenuTracksInstanceAndIdleState() => Run(() =>
+    {
+        using var context = new OptionControlsTestContext();
+        context.Root.CurrentInstanceIdle = true;
+        Application.Current!.Resources["MdXamlPlugin"] = new Markdown.Avalonia.MdAvPlugins();
+        var view = new MFAAvalonia.Views.Pages.TaskQueueView();
+        var button = view.FindControl<Button>("TaskActionsButton")!;
+        var menu = Assert.IsType<MenuFlyout>(button.Flyout);
+        // Host only the action button to avoid initializing device discovery.
+        view.FindControl<StackPanel>("TaskListHeaderButtons")!.Children.Remove(button);
+        button.DataContext = context.TaskQueue;
+        context.Show(button);
+        menu.ShowAt(button);
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var actions = menu.Items.OfType<MenuItem>().ToArray();
+            Assert.Equal(3, actions.Length);
+            Assert.Same(context.TaskQueue.SelectAllCommand, actions[0].Command);
+            Assert.Same(context.TaskQueue.SelectNoneCommand, actions[1].Command);
+            Assert.Same(context.TaskQueue.ResetTasksCommand, actions[2].Command);
+            Assert.All(actions, action => Assert.True(action.IsEnabled));
+            context.Root.CurrentInstanceIdle = false;
+            Dispatcher.UIThread.RunJobs();
+            Assert.All(actions, action => Assert.False(action.IsEnabled));
+        }
+        finally { menu.Hide(); }
+    });
+
+    [Fact]
+    public Task OpenTaskMenuTracksIdleWithoutReopening() => Run(() =>
+    {
+        using var context = new OptionControlsTestContext();
+        Application.Current!.Resources["MdXamlPlugin"] = new Markdown.Avalonia.MdAvPlugins();
+        var view = new MFAAvalonia.Views.Pages.TaskQueueView();
+        var menu = Assert.IsType<ContextMenu>(view.Resources["TaskMenu"]);
+        var item = (MFAAvalonia.Helper.ValueType.DragItemViewModel)System.Runtime.CompilerServices.RuntimeHelpers
+            .GetUninitializedObject(typeof(MFAAvalonia.Helper.ValueType.DragItemViewModel));
+        var target = new Button { ContextMenu = menu, DataContext = item };
+        context.Show(target);
+        context.Root.Idle = false;
+        menu.Open(target);
+        var actions = menu.Items.OfType<MenuItem>().Take(2).ToList();
+        Assert.Equal(2, actions.Count);
+        Assert.All(actions, action => Assert.False(action.IsEnabled));
+        context.Root.Idle = true;
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(menu.IsOpen);
+        Assert.All(actions, action => Assert.True(action.IsEnabled));
+        item.IsResourceOptionItem = true;
+        Dispatcher.UIThread.RunJobs();
+        Assert.All(actions, action => Assert.False(action.IsEnabled));
+        menu.Close();
+    });
+
+    [Fact]
     public Task HotkeyInputPathDoesNotExposeRestoreButtons() => Run(() =>
     {
         using var context = new OptionControlsTestContext();
@@ -345,6 +402,11 @@ public class OptionControlsTests(OptionControlsTestSession fixture) : IClassFixt
             AutomationProperties.GetAutomationId(button)?.StartsWith("RestoreResourceDefault", StringComparison.Ordinal) == true);
         Assert.Equal("F7", option.Data["activate"]);
         Assert.Equal(0, context.Saves);
+        var box = panel.GetVisualDescendants().OfType<TextBox>().Single();
+        box.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.D1,
+            KeyModifiers = KeyModifiers.Control | KeyModifiers.Shift });
+        Assert.Equal("Ctrl+Shift+1", option.Data["activate"]);
+        Assert.Equal(1, context.Saves);
     });
 
     [Theory]

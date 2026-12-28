@@ -1,18 +1,12 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.Linq;
-using Avalonia.Interactivity;
-using Avalonia.Layout;
-using SukiUI.Enums;
-using Avalonia.Controls.Templates;
-using Avalonia.Data.Converters;
-using SukiUI.Theme;
-using System.Collections;
 using System.Collections.ObjectModel;
+using System.Globalization;
+using Avalonia.Interactivity;
+using Avalonia.Data.Converters;
+using Avalonia.Threading;
+using SukiUI.Enums;
 
 namespace SukiUI.Controls;
 
@@ -26,16 +20,15 @@ public class SukiSideMenu : TreeView
 
     public static readonly StyledProperty<bool> IsContentVisibleProperty =
         AvaloniaProperty.Register<SukiSideMenu, bool>(nameof(IsContentVisible), defaultValue: true);
-    
-    public static readonly StyledProperty<bool> SidebarToggleEnabledProperty =
-        AvaloniaProperty.Register<SukiSideMenu, bool>(nameof(SidebarToggleEnabled), defaultValue: true);
+
+    public static readonly StyledProperty<bool> SidebarToggleEnabledProperty = AvaloniaProperty.Register<SukiSideMenu, bool>(nameof(SidebarToggleEnabled), defaultValue: true);
 
     public bool IsContentVisible
     {
         get => GetValue(IsContentVisibleProperty);
         set => SetValue(IsContentVisibleProperty, value);
     }
-    
+
     public bool SidebarToggleEnabled
     {
         get => GetValue(SidebarToggleEnabledProperty);
@@ -72,49 +65,36 @@ public class SukiSideMenu : TreeView
         set => SetValue(IsMenuExpandedProperty, value);
     }
 
+    // The pane and its rows use the same width, including overrides and density changes.
     public static readonly StyledProperty<double> ClosePaneLengthProperty =
-        AvaloniaProperty.Register<SukiSideMenu, double>(nameof(ClosePaneLength), defaultValue: 48.0);
+        AvaloniaProperty.Register<SukiSideMenu, double>(nameof(ClosePaneLength), 48, inherits: true,
+            validate: value => double.IsFinite(value) && value > 0);
 
     public double ClosePaneLength
     {
         get => GetValue(ClosePaneLengthProperty);
-        set => SetValue(ClosePaneLengthProperty, value switch
-        {
-            >= 48.0 => value,
-            _ => throw new ArgumentOutOfRangeException($"OpenPaneLength must be greater than or equal to 150, but was {value}")
-        });
+        set => SetValue(ClosePaneLengthProperty, value >= 48 ? value : throw new ArgumentOutOfRangeException(nameof(value)));
     }
 
     public static readonly StyledProperty<int> OpenPaneLengthProperty =
-        AvaloniaProperty.Register<SukiSideMenu, int>(nameof(OpenPaneLength), defaultValue: 220);
+        AvaloniaProperty.Register<SukiSideMenu, int>(nameof(OpenPaneLength), defaultValue: 220,
+            coerce: (_, value) => Math.Max(150, value));
 
     public int OpenPaneLength
     {
         get => GetValue(OpenPaneLengthProperty);
-        set => SetValue(OpenPaneLengthProperty, value switch
-        {
-            >= 150 => value,
-            _ => throw new ArgumentOutOfRangeException($"OpenPaneLength must be greater than or equal to 150, but was {value}")
-        });
+        set => SetValue(OpenPaneLengthProperty, value);
     }
 
-    public static readonly StyledProperty<HorizontalAlignment> TogglePaneButtonPositionProperty =
-        AvaloniaProperty.Register<SukiSideMenu, HorizontalAlignment>(nameof(TogglePaneButtonPosition), defaultValue: HorizontalAlignment.Right);
+    public static readonly StyledProperty<SideMenuTogglePaneButtonPositionOptions> TogglePaneButtonPositionProperty =
+        AvaloniaProperty.Register<SukiSideMenu, SideMenuTogglePaneButtonPositionOptions>(
+            nameof(TogglePaneButtonPosition),
+            defaultValue: SideMenuTogglePaneButtonPositionOptions.Right);
 
     public SideMenuTogglePaneButtonPositionOptions TogglePaneButtonPosition
     {
-        get => GetValue(TogglePaneButtonPositionProperty) switch
-        {
-            HorizontalAlignment.Right => SideMenuTogglePaneButtonPositionOptions.Right,
-            HorizontalAlignment.Left => SideMenuTogglePaneButtonPositionOptions.Left,
-            _ => SideMenuTogglePaneButtonPositionOptions.Right
-        };
-        set => SetValue(TogglePaneButtonPositionProperty, value switch
-        {
-            SideMenuTogglePaneButtonPositionOptions.Right => HorizontalAlignment.Right,
-            SideMenuTogglePaneButtonPositionOptions.Left => HorizontalAlignment.Left,
-            _ => HorizontalAlignment.Right
-        });
+        get => GetValue(TogglePaneButtonPositionProperty);
+        set => SetValue(TogglePaneButtonPositionProperty, value);
     }
 
     public static readonly StyledProperty<bool> IsSelectedItemContentMovableProperty =
@@ -164,122 +144,157 @@ public class SukiSideMenu : TreeView
 
     public static readonly StyledProperty<ObservableCollection<SukiSideMenuItem>> FooterMenuItemsProperty =
         AvaloniaProperty.Register<SukiSideMenu, ObservableCollection<SukiSideMenuItem>>(
-            nameof(FooterMenuItems),
-            defaultValue: new ObservableCollection<SukiSideMenuItem>()
-        );
+            nameof(FooterMenuItems));
     public IList<SukiSideMenuItem> FooterMenuItems => GetValue(FooterMenuItemsProperty);
 
-    public IEnumerable<SukiSideMenuItem> FooterMenuItemsSource
+    public static readonly StyledProperty<IEnumerable<SukiSideMenuItem>?> FooterMenuItemsSourceProperty =
+        AvaloniaProperty.Register<SukiSideMenu, IEnumerable<SukiSideMenuItem>?>(nameof(FooterMenuItemsSource));
+
+    public IEnumerable<SukiSideMenuItem>? FooterMenuItemsSource
     {
         get => GetValue(FooterMenuItemsSourceProperty);
-        set
-        {
-            if (value is null)
-            {
-                ClearValue(FooterMenuItemsSourceProperty);
-            }
-            else
-            {
-                SetValue(FooterMenuItemsSourceProperty, value);
-            }
-        }
+        set => SetValue(FooterMenuItemsSourceProperty, value);
     }
 
-    public static readonly StyledProperty<SukiSideMenuItem?> SelectedItemProperty =
-        AvaloniaProperty.Register<SukiSideMenu, SukiSideMenuItem?>(nameof(SelectedItem));
+    public static readonly StyledProperty<object?> ContentProperty =
+        AvaloniaProperty.Register<SukiSideMenu, object?>(nameof(Content));
 
-    public SukiSideMenuItem? SelectedItem
+    public object? Content
     {
-        get => GetValue(SelectedItemProperty);
-        set
-        {
-            if (value != null)
-            {
-                if (GetValue(SelectedItemProperty) is SukiSideMenuItem oldValue)
-                    oldValue.IsSelected = false;
-                value.IsSelected = true;
-            }
-            SetValue(SelectedItemProperty, value);
-        }
+        get => GetValue(ContentProperty);
+        set => SetValue(ContentProperty, value);
     }
 
-    private static void OnFooterMenuItemsSourceChanged(object? sender, IEnumerable<SukiSideMenuItem>? newValue)
+    public static readonly StyledProperty<bool> UseCustomContentProperty =
+        AvaloniaProperty.Register<SukiSideMenu, bool>(nameof(UseCustomContent), defaultValue: false);
+
+    public bool UseCustomContent
     {
-        if (sender is SukiSideMenu menu)
-        {
-            menu.FooterMenuItems.Clear();
-            if (newValue is IEnumerable<SukiSideMenuItem> newItemsSource)
-            {
-                foreach (var item in newItemsSource)
-                {
-                    menu.FooterMenuItems.Add(item);
-                }
-            }
-
-        }
+        get => GetValue(UseCustomContentProperty);
+        set => SetValue(UseCustomContentProperty, value);
     }
 
-    /// <summary>Identifies the <see cref="FooterMenuItemsSource"/> dependency property.</summary>
-    public static readonly StyledProperty<IEnumerable<SukiSideMenuItem>> FooterMenuItemsSourceProperty =
-        AvaloniaProperty.Register<SukiSideMenu, IEnumerable<SukiSideMenuItem>>(nameof(FooterMenuItemsSource));
-
-    private ObservableCollection<SukiSideMenuItem> _allItems = new();
     private bool IsSpacerVisible => !IsMenuExpanded;
 
-
+    private INameScope? _parts;
     private SukiTransitioningContentControl? _contentControl;
     private Grid? _spacer;
-
+    private Button? _toggleButton;
 
     public SukiSideMenu()
     {
-
+        SelectionMode = SelectionMode.Single | SelectionMode.AlwaysSelected;
+        SetCurrentValue(FooterMenuItemsProperty, new ObservableCollection<SukiSideMenuItem>());
     }
 
-    private void MenuExpandedClicked()
-    {
-        IsMenuExpanded = !IsMenuExpanded;
-
-        UpdateMenuItemsExpansion();
-    }
+    /// <summary>A named part of the applied template (the motion animates them).</summary>
+    internal Control? Part(string name) => _parts?.Find<Control>(name);
 
     private void UpdateMenuItemsExpansion()
     {
-        if (_sideMenuItems.Any())
-            foreach (var item in _sideMenuItems)
-                item.IsTopMenuExpanded = IsMenuExpanded;
-
-        else
-        {
-            if (Items.FirstOrDefault() is SukiSideMenuItem)
-                foreach (SukiSideMenuItem? item in Items)
-                    item!.IsTopMenuExpanded = IsMenuExpanded;
-            foreach (var item in FooterMenuItems)
-                item!.IsTopMenuExpanded = IsMenuExpanded;
-        }
+        foreach (var item in GetMenuItems())
+            item.IsTopMenuExpanded = IsMenuExpanded;
     }
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
         base.OnApplyTemplate(e);
+        _parts = e.NameScope;
 
-        if (Items.Any() || FooterMenuItems.Any())
-        {
-            SelectedItem = Items.FirstOrDefault() as SukiSideMenuItem ?? FooterMenuItems.First();
-        }
-        foreach (SukiSideMenuItem? item in Items)
-        {
-            if (item != null)
-                _sideMenuItems.Add(item);
-        }
-        foreach (var item in FooterMenuItems)
-            _sideMenuItems.Add(item);
-        e.NameScope.Get<Button>("PART_SidebarToggleButton").Click += (_, _) => MenuExpandedClicked();
+        if (SelectedItem is null)
+            SelectedItem = Items.FirstOrDefault() ?? FooterMenuItems.FirstOrDefault();
+
+        if (_toggleButton is not null)
+            _toggleButton.Click -= ToggleButtonOnClick;
+        _toggleButton = e.NameScope.Get<Button>("PART_SidebarToggleButton");
+        _toggleButton.Click += ToggleButtonOnClick;
         _contentControl = e.NameScope.Get<SukiTransitioningContentControl>("PART_TransitioningContentControl");
+        SetContentControlContent();
         _spacer = e.NameScope.Get<Grid>("PART_Spacer");
-        if (_spacer != null) _spacer.IsVisible = IsSpacerVisible;
+        _spacer.IsVisible = IsSpacerVisible;
+    }
 
+    protected override void OnLoaded(RoutedEventArgs e)
+    {
+        base.OnLoaded(e);
+        SetContentControlContent();
+        UpdateMenuItemsExpansion();
+    }
 
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+
+        if (change.Property == SearchTextProperty)
+        {
+            FilterItems(change.GetNewValue<string?>());
+        }
+
+        if (change.Property == FooterMenuItemsSourceProperty)
+        {
+            var items = FooterMenuItemsSource?.ToArray() ?? [];
+            var selected = SelectedItem as SukiSideMenuItem;
+            var removedSelection = selected != null && FooterMenuItems.Contains(selected) && !items.Contains(selected);
+            if (removedSelection)
+                selected!.IsSelected = false;
+            FooterMenuItems.Clear();
+            foreach (var item in items)
+                FooterMenuItems.Add(item);
+            if (removedSelection || (SelectedItem == null && IsLoaded))
+                SelectedItem = Items.FirstOrDefault() ?? items.FirstOrDefault();
+        }
+        if (change.Property == SelectedItemProperty)
+        {
+            // Footer items are rendered by a separate ItemsControl, outside TreeView's containers.
+            if (change.OldValue is SukiSideMenuItem previous && FooterMenuItems.Contains(previous))
+                previous.IsSelected = false;
+            if (change.NewValue is SukiSideMenuItem current && FooterMenuItems.Contains(current))
+                current.IsSelected = true;
+        }
+        if (change.Property == SelectedItemProperty && !UseCustomContent)
+            SetContentControlContent(change.NewValue);
+        else if (change.Property == ContentProperty && UseCustomContent)
+            SetContentControlContent(change.NewValue);
+        else if (change.Property == UseCustomContentProperty)
+            SetContentControlContent();
+        else if (change.Property == IsMenuExpandedProperty)
+        {
+            if (_spacer != null)
+                _spacer.IsVisible = IsSpacerVisible;
+            UpdateMenuItemsExpansion();
+        }
+    }
+
+    protected virtual void FilterItems(string? search)
+    {
+        search = search?.Trim();
+        foreach (var item in GetMenuItems())
+            item.ApplyFilter(search);
+    }
+
+    protected virtual void SetContentControlContent(object? newContent)
+    {
+        if (_contentControl == null) return;
+        if (newContent is SukiSideMenuItem { PageContent: { } page } menuItem)
+            _contentControl.SetKeepAlive(page, menuItem.KeepContentAlive);
+        _contentControl.Content = newContent switch
+        {
+            SukiSideMenuItem item => item.PageContent,
+            _ => newContent
+        };
+    }
+
+    internal void OnItemKeepAliveChanged(SukiSideMenuItem item)
+    {
+        if (item.PageContent is { } page) _contentControl?.SetKeepAlive(page, item.KeepContentAlive);
+    }
+
+    protected virtual void SetContentControlContent()
+    {
+        if (UseCustomContent)
+            SetContentControlContent(Content);
+        else
+            SetContentControlContent(SelectedItem);
     }
 
     public bool UpdateSelectionFromPointerEvent(SukiSideMenuItem? item)
@@ -290,75 +305,69 @@ public class SukiSideMenu : TreeView
         return true;
     }
 
-    protected override void OnLoaded(RoutedEventArgs e)
+    protected override Control CreateContainerForItemOverride(object? item, int index, object? recycleKey)
     {
-        base.OnLoaded(e);
-        SetContentControlContent(SelectedItem);
-        UpdateMenuItemsExpansion();
+        var menuItem = (ItemTemplate != null && ItemTemplate.Match(item) &&
+                        ItemTemplate.Build(item) is SukiSideMenuItem sukiMenuItem)
+                ? sukiMenuItem
+                : new SukiSideMenuItem();
+        menuItem.IsTopMenuExpanded = IsMenuExpanded;
+        _sideMenuItems.Add(menuItem);
+        return menuItem;
     }
 
-    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    protected override void ClearContainerForItemOverride(Control element)
     {
-        base.OnPropertyChanged(change);
+        if (element is SukiSideMenuItem menuItem)
+            _sideMenuItems.Remove(menuItem);
+        base.ClearContainerForItemOverride(element);
+    }
 
-        if (change.Property == SearchTextProperty)
+    private IEnumerable<SukiSideMenuItem> GetMenuItems() =>
+        _sideMenuItems.Concat(Items.OfType<SukiSideMenuItem>()).Concat(FooterMenuItems).Distinct();
+
+    private void ToggleButtonOnClick(object? sender, RoutedEventArgs e) =>
+        SetCurrentValue(IsMenuExpandedProperty, !IsMenuExpanded);
+
+    // ---- the selection plate's hand-off ----------------------------------------------------
+    // Rows learn that they are selected or left one after the other, in an order the menu does
+    // not control. The plate must go from one to the other as a single gesture, so rows queue
+    // here and the menu settles them together, once everything has landed: it can then tell
+    // which way the selection travelled.
+
+    private readonly List<SukiSideMenuItem> _plateQueue = new();
+
+    internal void QueuePlateSync(SukiSideMenuItem item)
+    {
+        if (!_plateQueue.Contains(item))
+            _plateQueue.Add(item);
+        if (_plateQueue.Count == 1)
+            Dispatcher.UIThread.Post(SyncPlates, DispatcherPriority.Render);
+    }
+
+    private void SyncPlates()
+    {
+        var changed = _plateQueue.Where(i => i.IsPlateActive != i.IsSelected).ToList();
+        _plateQueue.Clear();
+        if (changed.Count == 0)
+            return;
+
+        var chosen = changed.FirstOrDefault(i => i.IsSelected);
+        var left = changed.FirstOrDefault(i => !i.IsSelected);
+        var flow = 0;
+        if (chosen is not null && left is not null &&
+            CenterY(chosen) is { } chosenY && CenterY(left) is { } leftY)
+            flow = Math.Sign(chosenY - leftY);
+
+        foreach (var item in changed)
         {
-            FilterItems(change.GetNewValue<string>());
+            item.SelectionFlow = flow;
+            item.IsPlateActive = item.IsSelected;
         }
-        if (change.Property == FooterMenuItemsSourceProperty)
-        {
-            OnFooterMenuItemsSourceChanged(this, change.NewValue as IEnumerable<SukiSideMenuItem>);
-        }
-        if (change.Property == SelectedItemProperty && _contentControl != null)
-            SetContentControlContent(change.NewValue);
-        if (change.Property == IsMenuExpandedProperty && _spacer != null)
-            _spacer.IsVisible = IsSpacerVisible;
     }
 
-    private void FilterItems(string search)
-    {
-        search = search.ToLower();
-
-        foreach (var item in _sideMenuItems)
-        {
-            var header = item.Header?.ToLower() ?? "";
-
-            if (header.Contains(search))
-            {
-                item.Show();
-            }
-            else
-            {
-                item.Hide();
-            }
-        }
-    }
-
-    private void SetContentControlContent(object? newContent)
-    {
-        if (_contentControl == null) return;
-        if (newContent is SukiSideMenuItem { PageContent: { } page } menuItem)
-            _contentControl.SetKeepAlive(page, menuItem.KeepContentAlive);
-        _contentControl.Content = newContent switch
-        {
-            SukiSideMenuItem { PageContent: { } sukiMenuPageContent } => sukiMenuPageContent,
-            _ => newContent
-        };
-    }
-
-    internal void OnItemKeepAliveChanged(SukiSideMenuItem item)
-    {
-        if (item.PageContent is { } page) _contentControl?.SetKeepAlive(page, item.KeepContentAlive);
-    }
-
-    // public bool UpdateSelectionFromPointerEvent(Control source) => UpdateSelectionFromEventSource(source);
-
-    // 容器管理
-    private readonly List<SukiSideMenuItem> _mainContainers = new();
-    private readonly List<SukiSideMenuItem> _footerContainers = new();
-
-
-    // 处理点击事件
+    private double? CenterY(SukiSideMenuItem item) =>
+        item.Row is { } row && row.TranslatePoint(new Point(0, row.Bounds.Height / 2), this) is { } p ? p.Y : null;
 
     private readonly List<SukiSideMenuItem> _sideMenuItems = new();
 
@@ -377,7 +386,7 @@ public class WindowBackgroundToCornerRadiusConverter : IValueConverter
         if (value == null)
             return new CornerRadius(0);
 
-        if ((bool)value == false)
+        if((bool)value == false)
             return new CornerRadius(17);
 
         return new CornerRadius(0);
@@ -398,8 +407,8 @@ public class WindowBackgroundToMarginConverter : IValueConverter
         if (value == null)
             return new Thickness(0);
 
-        if ((bool)value == false)
-            return new Thickness(10, 5, 0, 10);
+        if((bool)value == false)
+            return new Thickness(10,5,0,10);
 
         return new Thickness(0);
     }

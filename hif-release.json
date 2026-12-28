@@ -2,14 +2,14 @@
   "version": "v261228.1",
   "repository": "miyu1019/MaaGakumasu",
   "layout_version": 2,
-  "frontend_commit": "edfb87ac7a049a50b7921658cc206265c8b9e4e5",
-  "frontend_version": "2.16.4",
+  "frontend_commit": "dcb2ba1174983eb47a7ffcba0fa76ec91d1b83ff",
+  "frontend_version": "2.17.0",
   "framework_version": "5.16.1",
   "python_version": "3.12.9",
   "downloads": {
     "frontend": {
-      "url": "https://codeload.github.com/MaaXYZ/MFAAvalonia/tar.gz/edfb87ac7a049a50b7921658cc206265c8b9e4e5",
-      "sha256": "d486155fd4d949394198fe3ec996d6c3a9a0d23dfad092aefbd6ff5615d867a0"
+      "url": "https://codeload.github.com/MaaXYZ/MFAAvalonia/tar.gz/dcb2ba1174983eb47a7ffcba0fa76ec91d1b83ff",
+      "sha256": "d52016ec37e37ba79adc869b35e09718a7c83b6a8f41d333a1cb1f429cec3d82"
     },
     "framework": {
       "url": "https://github.com/MaaXYZ/MaaFramework/releases/download/v5.16.1/MAA-win-x86_64-v5.16.1.zip",

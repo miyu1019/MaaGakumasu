@@ -1,4 +1,4 @@
-﻿<root>
+<root>
   <resheader name="resmimetype">
     <value>text/microsoft-resx</value>
   </resheader>
@@ -102,6 +102,9 @@
   </data>
   <data name="CannotStart" xml:space="preserve">
     <value>タスクを開始できません</value>
+  </data>
+  <data name="TaskStartValidationFailure" xml:space="preserve">
+      <value>タスク「{0}」を開始できません:タスク設定を確認してください:{1}</value>
   </data>
   <data name="CaptureModeOption" xml:space="preserve">
     <value>キャプチャ方式</value>
@@ -283,6 +286,9 @@
   <data name="ResourceVersion" xml:space="preserve">
     <value>リソースバージョン</value>
   </data>
+  <data name="ProjectSettings" xml:space="preserve">
+    <value>プロジェクト設定</value>
+  </data>
   <data name="RunningSettings" xml:space="preserve">
     <value>実行設定</value>
   </data>
@@ -345,6 +351,9 @@
   </data>
   <data name="Warning" xml:space="preserve">
     <value>警告</value>
+  </data>
+  <data name="RestoreDefaultBackground" xml:space="preserve">
+    <value>背景を既定に戻す</value>
   </data>
   <data name="BackgroundImageTitle" xml:space="preserve">
     <value>背景画像</value>
@@ -725,10 +734,10 @@
     <value>Webhook 名</value>
   </data>
   <data name="ExternalNotificationEmailAccount" xml:space="preserve">
-    <value>メールアカウント</value>
+    <value>メールアドレス</value>
   </data>
   <data name="ExternalNotificationEmailSecret" xml:space="preserve">
-    <value>メールシークレット</value>
+    <value>SMTP 認証コード / アプリパスワード</value>
   </data>
   <data name="ExternalNotificationEnabled" xml:space="preserve">
     <value>設定を有効化</value>
@@ -810,6 +819,21 @@
   </data>
   <data name="ExternalNotificationEnableCustomNotificationMessage" xml:space="preserve">
     <value>カスタム通知メッセージを有効にする</value>
+  </data>
+  <data name="ExternalNotificationIncludeTaskList" xml:space="preserve">
+    <value>外部通知にタスク結果一覧を含める</value>
+  </data>
+  <data name="ExternalNotificationSucceededTasks" xml:space="preserve">
+    <value>成功</value>
+  </data>
+  <data name="ExternalNotificationFailedTasks" xml:space="preserve">
+    <value>失敗</value>
+  </data>
+  <data name="ExternalNotificationSkippedTasks" xml:space="preserve">
+    <value>スキップ</value>
+  </data>
+  <data name="ExternalNotificationMoreTasks" xml:space="preserve">
+    <value>... 他（計 {0} 件）</value>
   </data>
   <data name="ExternalNotificationCustomNotificationContent" xml:space="preserve">
     <value>カスタム通知内容</value>
@@ -947,7 +971,7 @@
     <value>LIVE</value>
   </data>
   <data name="InstanceDropdownSearch" xml:space="preserve">
-    <value>設定を検索</value>
+    <value>グループまたはインスタンスを検索</value>
   </data>
   <data name="InstanceDropdownOpenConfigs" xml:space="preserve">
     <value>開いている設定</value>
@@ -2088,13 +2112,13 @@
         <value>すべて選択/すべて選択解除</value>
     </data>
   <data name="TutorialStepSelectAllDesc" xml:space="preserve">
-        <value>これら 2 つのボタンは、すべてのタスクをすばやくオンまたはオフにします。左が「すべて選択」、右が「すべて選択解除」です。</value>
+        <value>「その他のタスク操作」から、すべてのタスクを選択または選択解除できます。</value>
     </data>
   <data name="TutorialStepAddTaskBtnTitle" xml:space="preserve">
         <value>タスクの追加とリセット</value>
     </data>
   <data name="TutorialStepAddTaskBtnDesc" xml:space="preserve">
-        <value>[タスクの追加] ボタンをクリックすると、新しいタスクがリストに追加されます。 [タスクをリセット] ボタンをクリックすると、タスク リストがデフォルトの状態に戻ります。</value>
+        <value>＋でタスクを追加します。初期設定または現在のプリセットに戻すには、隣のメニューからリセットを選びます。</value>
     </data>
   <data name="TutorialStepResetTaskTitle" xml:space="preserve">
         <value>Start Tasks</value>
@@ -2295,9 +2319,67 @@
   <data name="AndroidVirtualDisplayMode" xml:space="preserve"><value>バックグラウンド · 仮想ディスプレイ</value></data>
   <data name="AndroidCurrentScreenMode" xml:space="preserve"><value>フォアグラウンド · 現在の画面</value></data>
   <data name="CurrentScreen" xml:space="preserve"><value>現在の画面</value></data>
-  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>この項目をリソースの既定値に戻す</value></data>
-  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>このグループをリソースの既定値に戻す</value></data>
-  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>「{0}」で変更された {1} 項目を、プリセットではなくリソースに定義された既定値に戻します。既定値のない項目とサブオプションの設定は保持されます。</value></data>
+  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>この項目を既定値に戻す</value></data>
+  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>このグループを既定値に戻す</value></data>
+  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>「{0}」の {1} 項目を既定値に戻し、以後はリソースの既定値に従います。プリセットの値ではありません。サブオプションの設定は保持されます。</value></data>
   <data name="RestoreResourceDefaultsConfirm" xml:space="preserve"><value>グループを戻す</value></data>
-  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>キューを再開するとき、前回未完了のタスクから再開（成功済みタスクはスキップ）</value></data>
+  <data name="ResetTasksToPreset" xml:space="preserve"><value>プリセット「{0}」にリセット</value></data>
+  <data name="ChooseQueueRun" xml:space="preserve"><value>実行方法を選択</value></data>
+  <data name="QueueResumeHint" xml:space="preserve"><value>再開すると過去12時間以内に成功したタスクをスキップします。ゲームの再起動やログインが必要な場合は、選択したタスクをすべて実行してください。</value></data>
+  <data name="ResumePending" xml:space="preserve"><value>残りを再開</value></data>
+  <data name="RunAllChecked" xml:space="preserve"><value>選択分をすべて実行</value></data>
+  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>中断したキューの再開を許可（手動開始時は選択、自動開始時は成功済みのタスクをスキップ）</value></data>
+  <data name="TaskConfigurationTitle" xml:space="preserve"><value>タスク設定</value></data>
+  <data name="TaskCleanupPaused" xml:space="preserve"><value>リソース内に多くのタスクが見つからないため、自動削除を一時停止しました。リソースパッケージを確認してください。</value></data>
+  <data name="TaskMissingFromResource" xml:space="preserve"><value>このタスクはリソース内に存在しません。次回アプリ起動時にも見つからない場合、自動的に削除されます。</value></data>
+  <data name="TaskConfigurationReadFailed" xml:space="preserve"><value>タスク設定を読み込めませんでした。元の設定は保持されています。詳細はログを確認してください。</value></data>
+  <data name="TaskConfigurationDefinitionsNotLoaded" xml:space="preserve"><value>リソースのタスク定義が完全に読み込まれていません。元のタスク設定は保持されています。詳細はログを確認してください。</value></data>
+  <data name="TaskConfigurationDefinitionsInvalid" xml:space="preserve"><value>リソースのタスク定義が無効です。元のタスク設定は保持されています。リソースパッケージとログの詳細を確認してください。</value></data>
+  <data name="TaskConfigurationSaveFailed" xml:space="preserve"><value>タスク設定を保存できませんでした。元の設定は保持されています。詳細はログを確認してください。</value></data>
+  <data name="TaskConfigurationInstanceDeleted" xml:space="preserve"><value>このインスタンスは削除されているため、タスク設定を保存できません。詳細はログを確認してください。</value></data>
+  <data name="TaskConfigurationSyncFailed" xml:space="preserve"><value>タスク設定を同期できなかったため、タスクの実行をブロックしました。詳細はログを確認してください。</value></data>
+  <data name="OptionCaseDefinitionInvalid" xml:space="preserve"><value>このオプションの選択肢が定義されていないか、選択肢の名前が重複しています。リソースパッケージを確認してください。</value></data>
+  <data name="OptionSavedSelectionInvalid" xml:space="preserve"><value>保存された選択は無効になっています。もう一度選択してください。</value></data>
+  <data name="OptionDefaultCaseUnavailable" xml:space="preserve"><value>リソースで指定された既定の選択肢が存在しません。リソースパッケージを確認するか、別の選択肢を選んでください。</value></data>
+  <data name="TaskExecutionBlockedByOptions" xml:space="preserve"><value>グローバル、リソース、またはコントローラーのオプションが無効なため、次のタスクをブロックしました：{0}。オプション画面で選択し直すか、入力を修正してください。</value></data>
+  <data name="TaskSkippedInvalidOptions" xml:space="preserve"><value>タスクのオプションが無効なため、スキップしました：{0}。オプション画面で選択し直すか、入力を修正してください。</value></data>
+  <data name="ExportLogSplitArchive" xml:space="preserve">
+    <value>ログを分割アーカイブとしてエクスポート</value>
+  </data>
+  <data name="MinLogLevelTitle" xml:space="preserve"><value>最小表示ログレベル</value></data>
+  <data name="MinLogLevelDescription" xml:space="preserve"><value>UIログパネルに表示する最小ログレベルをフィルタリングします（デバッグモード時は自動的にDebugを含みます）。このフィルタはパネルの表示にのみ影響し、ファイルに書き込まれた記録を削除しません。DebugおよびTraceの記録は引き続きデバッグモード時のみログファイルに保存されます</value></data>
+  <data name="LogLevelFollowDefault" xml:space="preserve"><value>デフォルトに従う</value></data>
+    <data name="QueueChooseTask" xml:space="preserve">
+        <value>タスクを選択して設定を表示</value>
+    </data>
+    <data name="QueueNoOptions" xml:space="preserve">
+        <value>設定できる項目はありません</value>
+    </data>
+    <data name="QueueNoDescription" xml:space="preserve">
+        <value>このタスクに説明はありません</value>
+    </data>
+    <data name="QueueNoLogs" xml:space="preserve">
+        <value>実行ログがここに表示されます</value>
+    </data>
+    <data name="QueueWaiting" xml:space="preserve">
+        <value>実行待ち</value>
+    </data>
+    <data name="QueueSkipped" xml:space="preserve">
+        <value>スキップ済み</value>
+    </data>
+    <data name="QueueMoreActions" xml:space="preserve">
+        <value>その他のタスク操作</value>
+    </data>
+    <data name="DashboardCollapse" xml:space="preserve">
+        <value>カードを折りたたむ</value>
+    </data>
+    <data name="DashboardExpand" xml:space="preserve">
+        <value>カードを展開</value>
+    </data>
+    <data name="QueueEmptyTitle" xml:space="preserve">
+        <value>タスクはまだありません</value>
+    </data>
+    <data name="QueueEmptyHint" xml:space="preserve">
+        <value>タスクを追加し、実行する項目を選択します。ドラッグで順序を変更できます。</value>
+    </data>
 </root>

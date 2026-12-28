@@ -27,10 +27,10 @@ static class FullUpdateQa
         second.TaskQueue.Enqueue(new MFATask { Name = "background queue" });
         if (HifUpdateService.AllInstancesIdle()) throw new Exception("Background queued task was ignored");
         second.TaskQueue.Clear();
-        var active = typeof(MaaProcessor).GetField("_isTaskRunActive", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        active.SetValue(second, 1);
+        var gate = (TaskRunGate)typeof(MaaProcessor).GetField("_taskRunGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(second)!;
+        if (!gate.TryBegin(out var runId)) throw new Exception("Failed to acquire task run gate");
         if (HifUpdateService.AllInstancesIdle()) throw new Exception("Executing task with empty queue was ignored");
-        active.SetValue(second, 0);
+        gate.TryEnd(runId);
         using (var resource = new MaaFramework.Binding.MaaResource())
         using (var tasker = new MaaFramework.Binding.MaaTasker { Resource = resource, Controller = MaaFramework.Binding.MaaController.Null, DisposeOptions = (MaaFramework.Binding.DisposeOptions)0 })
         {
@@ -55,7 +55,8 @@ static class FullUpdateQa
         }
         typeof(HifUpdateService).GetProperty(nameof(HifUpdateService.IsCommitting))!.GetSetMethod(true)!.Invoke(null, [true]);
         var begin = typeof(MaaProcessor).GetMethod("TryBeginTaskRun", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        if ((bool)begin.Invoke(second, null)!) throw new Exception("A new task crossed the installation barrier");
+        object?[] beginArgs = [0L];
+        if ((bool)begin.Invoke(second, beginArgs)!) throw new Exception("A new task crossed the installation barrier");
         var lockedFile = Path.Combine(AppPaths.ConfigDirectory, "save-failure-qa.json");
         File.WriteAllText(lockedFile, "{\"old\":true}");
         using (var locked = File.Open(lockedFile, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -73,10 +74,11 @@ static class FullUpdateQa
             Option = [new() { Name = "old", Index = 1 }, new() { Name = "removed", Index = 0 }] });
         var updated = new MaaInterface.MaaInterfaceTask { Name = "task", Entry = "entry",
             Option = [new() { Name = "old" }, new() { Name = "new" }] };
-        var loader = new TaskLoader(definition, null!);
-        typeof(TaskLoader).GetMethod("UpdateOptions", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(loader, [old, updated]);
-        var options = old.InterfaceItem!.Option!;
-        if (options.Count != 2 || options.Single(o => o.Name == "old").Index != 1 || options.Single(o => o.Name == "new").Index != 1)
+        var merged = TaskQueueReconciler.MergeDefinition(old.InterfaceItem, updated, definition);
+        var options = merged.Option!;
+        var oldOk = OptionValues.TryGetCaseIndex(definition.Option!["old"], options.Single(o => o.Name == "old"), out var oldIdx, out _);
+        var newOk = OptionValues.TryGetCaseIndex(definition.Option!["new"], options.Single(o => o.Name == "new"), out var newIdx, out _);
+        if (options.Count != 2 || !oldOk || oldIdx != 1 || !newOk || newIdx != 1)
             throw new Exception("Task update failed to preserve choice and initialize the new default");
         Console.WriteLine("Native full-update policy passed: switches/6-hour interval, background queues, active tasks, start barrier, save failure, new option defaults.");
     }

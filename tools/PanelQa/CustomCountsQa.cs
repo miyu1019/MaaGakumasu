@@ -110,7 +110,7 @@ internal static class CustomCountsQa
         content.Arrange(new Rect(0, 0, 900, 670));
         using var bitmap = new RenderTargetBitmap(new PixelSize(900, 670));
         bitmap.Render(content);
-        bitmap.Save(Path.Combine(root, "custom-counts.png"));
+        bitmap.Save(Path.Combine(root, "custom-counts.png"), new PngBitmapEncoderOptions());
         QaHost.Close(visual);
         Console.WriteLine("Customization counts: old-config notice, controls, round trip, professions, invalid values and conflict checks passed.");
     }

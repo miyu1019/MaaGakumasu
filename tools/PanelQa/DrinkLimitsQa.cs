@@ -125,7 +125,7 @@ internal static class DrinkLimitsQa
             content.Arrange(new Rect(0, 0, width, 680));
             using var bitmap = new RenderTargetBitmap(new PixelSize(width, 680));
             bitmap.Render(content);
-            bitmap.Save(Path.Combine(root, width == 920 ? "drink-limits.png" : "drink-limits-min-width.png"));
+            bitmap.Save(Path.Combine(root, width == 920 ? "drink-limits.png" : "drink-limits-min-width.png"), new PngBitmapEncoderOptions());
         }
         QaHost.Close(visual);
         Console.WriteLine("Drink limits: defaults, controls, old-config notice, save/reopen, professions, invalid values and help text passed.");

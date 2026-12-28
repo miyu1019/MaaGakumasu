@@ -108,8 +108,8 @@ return;
 void FirstRun()
 {
     var scan = typeof(MaaProcessorManager).GetMethod("ScanAllInstanceFiles", BindingFlags.NonPublic | BindingFlags.Static)!;
-    var ids = (List<string>)scan.Invoke(null, null)!;
-    if (!ids.SequenceEqual(new[] { "hif" })) throw new Exception("First run must contain only the public HIF instance");
+    var ids = (Dictionary<string, string?>)scan.Invoke(null, null)!;
+    if (!ids.Keys.SequenceEqual(new[] { "hif" })) throw new Exception("First run must contain only the public HIF instance");
     var config = new MFAAvalonia.Configuration.InstanceConfiguration("hif");
     if (config.GetValue("InstanceName", "") != "一键培育") throw new Exception("Unexpected initial instance name");
     var tasks = config.GetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>());
@@ -146,56 +146,96 @@ void AgentDemand()
         || typeof(MaaProcessor).GetMethod("EnsureTaskAgentAsync", flags) != null
         || typeof(MaaProcessor).GetMethod("StopTaskAgent", flags) != null)
         throw new Exception("Legacy dual-Agent split methods were not removed");
-    using var resource = new MaaFramework.Binding.MaaResource();
-    using var tasker = new MaaFramework.Binding.MaaTasker
+    var startAgentsMethod = typeof(AgentHelper).GetMethod("StartAgentsAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var stopAgentMethod = typeof(AgentHelper).GetMethod("StopAgent", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var processField = typeof(AgentContext).GetField("Process", flags)!;
+    var stoppingField = typeof(AgentContext).GetField("Stopping", flags)!;
+    var sessionType = typeof(MaaProcessor).GetField("_agents", flags)!.FieldType;
+    var sessionContextsField = sessionType.GetField("_contexts", flags)!;
+    var sessionIsReadyProp = sessionType.GetProperty("IsReady")!;
+    var sessionTryActivate = sessionType.GetMethod("TryActivate")!;
+    var sessionStop = sessionType.GetMethod("Stop")!;
+    var stopPredicate = Delegate.CreateDelegate(typeof(Predicate<AgentContext>), stopAgentMethod);
+    Predicate<AgentContext> healthyPredicate = ctx =>
+        !(bool)stoppingField.GetValue(ctx)! && processField.GetValue(ctx) is not System.Diagnostics.Process { HasExited: true };
+
+    var processor = new MaaProcessor("agent-demand-qa");
+    MaaFramework.Binding.MaaResource? resource = null;
+    MaaFramework.Binding.MaaTasker? tasker = null;
+    void AttachFreshTasker()
     {
-        Resource = resource, Controller = MaaFramework.Binding.MaaController.Null,
-        DisposeOptions = (MaaFramework.Binding.DisposeOptions)0
-    };
-    var processor = new MaaProcessor("agent-demand-qa") { MaaTasker = tasker };
-    var startMain = typeof(MaaProcessor).GetMethod("StartMainAgentsAsync", flags)!;
-    var contexts = (List<AgentContext>)Field(processor, "_agentContexts");
+        resource = new MaaFramework.Binding.MaaResource();
+        tasker = new MaaFramework.Binding.MaaTasker
+        {
+            Resource = resource, Controller = MaaFramework.Binding.MaaController.Null,
+            DisposeOptions = (MaaFramework.Binding.DisposeOptions)0
+        };
+        processor.SetTasker(tasker);
+    }
+    List<AgentContext> CurrentContexts() => (List<AgentContext>)sessionContextsField.GetValue(Field(processor, "_agents"))!;
+    bool IsAgentReady() => (bool)sessionIsReadyProp.GetValue(Field(processor, "_agents"))!;
     bool StartAgent(CancellationToken token, Action? whileStarting = null)
     {
-        var startup = (Task<bool>)startMain.Invoke(processor, [tasker, token])!;
+        if (IsAgentReady()) return true;
+        var session = Activator.CreateInstance(sessionType, stopPredicate)!;
+        typeof(MaaProcessor).GetField("_agents", flags)!.SetValue(processor, session);
+        // Bind fresh session to main tasker so SetTasker(null) cleans it up through MainTaskerSession.
+        AttachFreshTasker();
+        var startup = (Task)startAgentsMethod.Invoke(null, [tasker!, MaaProcessor.Interface!.Agent!, processor.InstanceConfiguration, processor, session, token])!;
         var deadline = DateTime.UtcNow.AddSeconds(20);
-        while (!startup.IsCompleted)
+        try
         {
-            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            whileStarting?.Invoke();
-            if (DateTime.UtcNow > deadline) throw new Exception("Agent startup check timed out");
-            Thread.Sleep(10);
+            while (!startup.IsCompleted)
+            {
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                whileStarting?.Invoke();
+                if (DateTime.UtcNow > deadline) throw new Exception("Agent startup check timed out");
+                Thread.Sleep(10);
+            }
+            startup.GetAwaiter().GetResult();
+            if (!(bool)sessionTryActivate.Invoke(session, [healthyPredicate])!)
+                throw new InvalidOperationException("Agent exited during activation");
+            return true;
         }
-        return startup.GetAwaiter().GetResult();
+        catch
+        {
+            sessionStop.Invoke(session, null);
+            processor.SetTasker();
+            resource?.Dispose();
+            resource = null;
+            tasker = null;
+            throw;
+        }
     }
     void StopAgent()
     {
-        processor.MaaTasker = null;
         processor.SetTasker();
-        processor.MaaTasker = tasker;
+        resource?.Dispose();
+        resource = null;
+        tasker = null;
     }
     try
     {
-        if (contexts.Count != 0 || (bool)Field(processor, "_agentStarted"))
+        if (CurrentContexts().Count != 0 || IsAgentReady())
             throw new Exception("Idle instance started an Agent");
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         try { StartAgent(canceled.Token); throw new Exception("Canceled request started an Agent"); }
         catch (OperationCanceledException) { }
-        if (((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0 || (bool)Field(processor, "_agentStarted"))
+        if (CurrentContexts().Count != 0 || IsAgentReady())
             throw new Exception("Canceled request leaked an Agent");
         if (!StartAgent(CancellationToken.None))
             throw new Exception("Single main Agent failed to start");
-        contexts = (List<AgentContext>)Field(processor, "_agentContexts");
+        var contexts = CurrentContexts();
         if (contexts.Count != 1 || contexts[0].Config!.ChildArgs!.Contains("--hif-only"))
             throw new Exception("Main tasker did not start exactly one unified Agent");
-        var processId = contexts[0].Process!.Id;
+        var processId = ((System.Diagnostics.Process)processField.GetValue(contexts[0])!).Id;
         if (!StartAgent(CancellationToken.None))
             throw new Exception("Adjacent tasks failed to reuse main Agent");
-        if (contexts.Count != 1 || contexts[0].Process!.Id != processId)
+        if (CurrentContexts().Count != 1 || ((System.Diagnostics.Process)processField.GetValue(CurrentContexts()[0])!).Id != processId)
             throw new Exception("Adjacent tasks restarted the shared main Agent");
         StopAgent();
-        if (((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0 || (bool)Field(processor, "_agentStarted"))
+        if (CurrentContexts().Count != 0 || IsAgentReady())
             throw new Exception("SetTasker cleanup retained an Agent");
         try
         {
@@ -214,8 +254,8 @@ void AgentDemand()
             }];
             try { StartAgent(CancellationToken.None); throw new Exception("Failed startup was accepted"); }
             catch (InvalidOperationException) { }
-            if (((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0
-                || (bool)Field(processor, "_agentStarted")) throw new Exception("Failed startup retained an Agent");
+            if (CurrentContexts().Count != 0 || IsAgentReady())
+                throw new Exception("Failed startup retained an Agent");
             foreach (var pid in File.ReadAllLines(Path.Combine(root, "temp", "failed-agent-pids.txt")))
             {
                 try
@@ -246,9 +286,7 @@ void AgentDemand()
                 throw new Exception("Canceled startup was accepted");
             }
             catch (OperationCanceledException) { }
-            if (!File.Exists(canceledPidFile)
-                || ((List<AgentContext>)Field(processor, "_agentContexts")).Count != 0
-                || (bool)Field(processor, "_agentStarted"))
+            if (!File.Exists(canceledPidFile) || CurrentContexts().Count != 0 || IsAgentReady())
                 throw new Exception("Startup cancellation was not exercised or retained an Agent");
             try
             {
@@ -260,22 +298,21 @@ void AgentDemand()
         finally { MaaProcessor.Interface.Agent = originalAgents; }
         if (!StartAgent(CancellationToken.None))
             throw new Exception("Main Agent failed to restart after cleanup");
-        contexts = (List<AgentContext>)Field(processor, "_agentContexts");
-        if (contexts.Count != 1 || contexts[0].Process!.Id == processId)
+        contexts = CurrentContexts();
+        if (contexts.Count != 1 || ((System.Diagnostics.Process)processField.GetValue(contexts[0])!).Id == processId)
             throw new Exception("Main Agent did not restart with a fresh process");
         Console.WriteLine("Single main Agent lifecycle passed: idle/canceled=0, unified=1, reuse, SetTasker cleanup, startup failure and restart.");
     }
     finally
     {
-        processor.MaaTasker = null;
-        processor.SetTasker();
+        StopAgent();
     }
-    tasker.Dispose();
 }
 
 async Task AgentCleanup()
 {
     // A controller-free native lifecycle test; never connects to or clicks the game.
+    var processField = typeof(AgentContext).GetField("Process", BindingFlags.NonPublic | BindingFlags.Instance)!;
     foreach (var alreadyExited in new[] { false, true })
     {
         using var resource = new MaaFramework.Binding.MaaResource();
@@ -304,7 +341,9 @@ async Task AgentCleanup()
             process.Kill(true);
             process.WaitForExit();
         }
-        AgentHelper.KillAllAgents([new AgentContext { Client = client, Process = process }]);
+        var ctx = new AgentContext { Client = client };
+        processField.SetValue(ctx, process);
+        AgentHelper.KillAllAgents([ctx]);
         tasker.Dispose(); // Formerly threw InvalidOperationException and replaced the successful result.
         try
         {

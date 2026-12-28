@@ -20,7 +20,7 @@ internal static class PanelHelpQa
         content.Measure(new Size(window.Width, window.Height));
         content.Arrange(new Rect(0, 0, window.Width, window.Height));
         using var image = new RenderTargetBitmap(new PixelSize((int)window.Width, (int)window.Height));
-        image.Render(content); image.Save(path);
+        image.Render(content); image.Save(path, new PngBitmapEncoderOptions());
     }
     public static void Run(string root)
     {
