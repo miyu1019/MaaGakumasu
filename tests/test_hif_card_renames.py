@@ -38,9 +38,11 @@ class CardRenameTest(unittest.TestCase):
             '受け取ってくれる?+': '受け取ってくれる？+',
             'おてつき注意!+': 'おてつき注意！+',
             '私を超えて(翔)+': '私を超えて（翔）+',
+            'コール&レスポンス+': 'コール＆レスポンス+',
         }
         for old, new in expected.items():
             self.assertEqual(renames[old], new)
+        self.assertEqual(custom[141], 'コール＆レスポンス+')
         self.assertEqual(custom[243], 'ストレッチ談議+')
         self.assertEqual(custom[367], 'こうかい……？+')
 

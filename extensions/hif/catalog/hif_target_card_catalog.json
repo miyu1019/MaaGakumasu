@@ -622,7 +622,7 @@
   },
   {
     "id": 141,
-    "name": "コール&レスポンス+",
+    "name": "コール＆レスポンス+",
     "rarity": "SSR",
     "plan": "sense",
     "type": "active",
@@ -4327,5 +4327,68 @@
     "type": "mental",
     "sourceType": "pIdol",
     "upgraded": false
+  },
+  {
+    "id": 937,
+    "name": "スーパースターの光+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 939,
+    "name": "私のなりたい姿+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "active",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 941,
+    "name": "海底のゆりかご+",
+    "rarity": "SSR",
+    "plan": "logic",
+    "type": "active",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 947,
+    "name": "叶えた夢は、いまも+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 949,
+    "name": "皆さんを夢中に+",
+    "rarity": "SSR",
+    "plan": "sense",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 953,
+    "name": "夢みたいな現実+",
+    "rarity": "SSR",
+    "plan": "logic",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
+  },
+  {
+    "id": 955,
+    "name": "伝われ～～～っ！+",
+    "rarity": "SSR",
+    "plan": "logic",
+    "type": "mental",
+    "sourceType": "pIdol",
+    "upgraded": true
   }
 ]

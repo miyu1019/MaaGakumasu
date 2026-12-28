@@ -1,5 +1,5 @@
 {
-  "sourceRevision": "824f1f8a3285366e4e646f4d1eabd25f78dd908d",
+  "sourceRevision": "782be6fbd277bfa26357496c17f2acb8f3a1e4a5",
   "cards": [
     {
       "id": 25,
@@ -145,7 +145,7 @@
           "max": 1
         },
         {
-          "id": 27,
+          "id": 28,
           "name": "元気追加",
           "max": 1
         }
@@ -295,8 +295,8 @@
           "max": 1
         },
         {
-          "id": 29,
-          "name": "コスト値-",
+          "id": 30,
+          "name": "体力消費コスト値-",
           "max": 1
         }
       ]
@@ -1095,6 +1095,11 @@
       "sourceType": "produce",
       "options": [
         {
+          "id": 29,
+          "name": "コスト値-",
+          "max": 1
+        },
+        {
           "id": 52,
           "name": "好調+",
           "max": 2
@@ -1102,11 +1107,6 @@
         {
           "id": 3,
           "name": "パラメータ追加",
-          "max": 1
-        },
-        {
-          "id": 29,
-          "name": "コスト値-",
           "max": 1
         }
       ]
@@ -1428,7 +1428,7 @@
     },
     {
       "id": 141,
-      "name": "コール&レスポンス+",
+      "name": "コール＆レスポンス+",
       "rarity": "SSR",
       "plan": "sense",
       "type": "active",
@@ -1755,13 +1755,13 @@
       "sourceType": "produce",
       "options": [
         {
-          "id": 7,
-          "name": "好印象分パラメータ追加",
+          "id": 19,
+          "name": "好印象+",
           "max": 1
         },
         {
-          "id": 19,
-          "name": "好印象+",
+          "id": 7,
+          "name": "好印象分パラメータ追加",
           "max": 1
         }
       ]
@@ -2275,13 +2275,13 @@
       "sourceType": "support",
       "options": [
         {
-          "id": 19,
-          "name": "好印象+",
+          "id": 21,
+          "name": "やる気+",
           "max": 1
         },
         {
-          "id": 21,
-          "name": "やる気+",
+          "id": 19,
+          "name": "好印象+",
           "max": 1
         }
       ]
@@ -2565,13 +2565,13 @@
       "sourceType": "produce",
       "options": [
         {
-          "id": 19,
-          "name": "好印象+",
+          "id": 21,
+          "name": "やる気+",
           "max": 1
         },
         {
-          "id": 21,
-          "name": "やる気+",
+          "id": 19,
+          "name": "好印象+",
           "max": 1
         }
       ]
@@ -2785,13 +2785,13 @@
       "sourceType": "support",
       "options": [
         {
-          "id": 5,
-          "name": "好印象分パラメータ+",
+          "id": 10,
+          "name": "元気分パラメータ+",
           "max": 1
         },
         {
-          "id": 10,
-          "name": "元気分パラメータ+",
+          "id": 5,
+          "name": "好印象分パラメータ+",
           "max": 1
         }
       ]
@@ -3075,9 +3075,9 @@
       "sourceType": "produce",
       "options": [
         {
-          "id": 29,
-          "name": "コスト値-",
-          "max": 1
+          "id": 77,
+          "name": "成長追加",
+          "max": 3
         },
         {
           "id": 75,
@@ -3085,9 +3085,9 @@
           "max": 3
         },
         {
-          "id": 77,
-          "name": "成長追加",
-          "max": 3
+          "id": 29,
+          "name": "コスト値-",
+          "max": 1
         }
       ]
     },
@@ -5647,5 +5647,5 @@
       ]
     }
   ],
-  "customizationRevision": "824f1f8a3285366e4e646f4d1eabd25f78dd908d"
+  "customizationRevision": "782be6fbd277bfa26357496c17f2acb8f3a1e4a5"
 }

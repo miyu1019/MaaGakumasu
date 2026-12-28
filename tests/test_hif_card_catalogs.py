@@ -57,6 +57,13 @@ class CardCatalogTests(unittest.TestCase):
             932: ("噛み合わないプライド+", "SSR", "anomaly", "active", "pIdol", True),
             934: ("勝たしてもらうで！+", "SSR", "sense", "mental", "support", True),
             935: ("恩に報いる一番星", "L", "anomaly", "mental", "pIdol", False),
+            937: ("スーパースターの光+", "SSR", "sense", "mental", "pIdol", True),
+            939: ("私のなりたい姿+", "SSR", "sense", "active", "pIdol", True),
+            941: ("海底のゆりかご+", "SSR", "logic", "active", "pIdol", True),
+            947: ("叶えた夢は、いまも+", "SSR", "sense", "mental", "pIdol", True),
+            949: ("皆さんを夢中に+", "SSR", "sense", "mental", "pIdol", True),
+            953: ("夢みたいな現実+", "SSR", "logic", "mental", "pIdol", True),
+            955: ("伝われ～～～っ！+", "SSR", "logic", "mental", "pIdol", True),
         }
         for card_id, (name, rarity, plan, card_type, source_type, upgraded) in expected.items():
             with self.subTest(card_id=card_id):

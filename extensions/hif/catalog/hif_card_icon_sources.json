@@ -1,5 +1,5 @@
 {
-  "revision": "7b15f90e975acdfc2004ebf938c10918cf0aed8c",
+  "revision": "3774fc13c07fc54b71fb68ee342610cbce1117e6",
   "icons": {
     "2": {
       "source": "2.webp",
@@ -1928,6 +1928,34 @@
     "935": {
       "source": "935.webp",
       "sha256": "7c084ba017af02247d2dc0d3fb44d8776f19cdf9a154882b283ccd332f5af033"
+    },
+    "937": {
+      "source": "937.webp",
+      "sha256": "f7ed0ce35812a84adb82cc3d1372c7429760cd98eb1634063ef3d0f1b633afc0"
+    },
+    "939": {
+      "source": "939.webp",
+      "sha256": "9b56798d6f611084bae392ae67c834db62e289e61611e68f7103723be5cb5376"
+    },
+    "941": {
+      "source": "941.webp",
+      "sha256": "76e669238e2eddeef4232797440e70eab2c287efb30e2507ac7081ecc7443901"
+    },
+    "947": {
+      "source": "947.webp",
+      "sha256": "8abf65ba23d3ccc2e05ac76717c0a582895a4141007ad3477c93e5a30be18579"
+    },
+    "949": {
+      "source": "949.webp",
+      "sha256": "5e0d32eb9cd3b54c76ec2079ffe8cea88178ac5cc4cc82f9a32d1a2cdc254542"
+    },
+    "953": {
+      "source": "953.webp",
+      "sha256": "fe865f154ec16f9c3c1b63d67c407ba97562797ab8d72701ccb1669ab769408c"
+    },
+    "955": {
+      "source": "955.webp",
+      "sha256": "ce6ea800c36e29bec65659f8522818c58ac584b95b068a2d3a373a6f784d0d0f"
     }
   }
 }
