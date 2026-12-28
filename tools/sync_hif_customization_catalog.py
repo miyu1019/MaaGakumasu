@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "86acfe50c11f17b67668be8eab749bbf7c1c8d95"
+REVISION = "782be6fbd277bfa26357496c17f2acb8f3a1e4a5"
 OUTPUT = ROOT / "extensions/hif/catalog/hif_customization_catalog.json"
 
 
