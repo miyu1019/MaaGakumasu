@@ -59,10 +59,35 @@ static class PriorityShareQa
                 var summary = HifPriorityShare.SummarizeModule(fullExport, mod, catalog);
                 Check(!string.IsNullOrWhiteSpace(summary), "Module summary empty: " + mod);
             }
+            var scheduleSummary = HifPriorityShare.SummarizeModule(fullExport, "schedule", catalog);
+            Check(scheduleSummary.Contains("授业1=") && scheduleSummary.Contains("授业2=")
+                  && scheduleSummary.Contains("第3/6天=") && scheduleSummary.Contains("二次换卡="),
+                "Schedule summary missing active profession workflow fields: " + scheduleSummary);
+            Check(!scheduleSummary.Contains("本战1分数线") && !scheduleSummary.Contains("本战2败退") && !scheduleSummary.Contains("选拔回忆"),
+                "Schedule summary still shows removed task-level fields: " + scheduleSummary);
             Check(HifPriorityShare.SummarizeModule(fullExport, "sequences", catalog).Contains("国民的アイドル+"),
                 "Sequence summary did not resolve Japanese card name from catalog");
             Check(HifPriorityShare.SummarizeModule(fullExport, "drinks", catalog).Contains("初星黒酢"),
                 "Drinks summary did not resolve Japanese drink name from catalog");
+
+            // 含 schedule 模块（及历史可选字段与 heal_reserve/drink_reserve）的完整分享包导入导出正常通过。
+            var fullWithLegacy = (JObject)fullExport.DeepClone();
+            var fullSched = (JObject)fullWithLegacy["data"]!["schedule"]!;
+            fullSched["day3_action"] = "supply";
+            fullSched["day6_action"] = "consult";
+            fullSched["rest_days"] = new JArray();
+            fullSched["second_swap_mode"] = "consult_delete";
+            fullSched["exam1_retry_threshold"] = 750000;
+            ((JObject)fullSched["custom_shop"]!)["heal_reserve"] = 140;
+            ((JObject)fullSched["custom_shop"]!)["drink_reserve"] = 90;
+            var legacySummary = HifPriorityShare.SummarizeModule(fullWithLegacy, "schedule", catalog);
+            Check(legacySummary.Contains("第3/6天=支给/相谈") && legacySummary.Contains("二次换卡=相谈删卡")
+                  && !legacySummary.Contains("本战1分数线") && !legacySummary.Contains("本战2败退"),
+                "Updated schedule summary mismatch: " + legacySummary);
+            var importedFull = HifPriorityShare.Import(store.Document, fullWithLegacy, "集中", HifPriorityShare.AllModules, catalog);
+            Check((int)importedFull["professions"]!["集中"]!["schedule"]!["custom_shop"]!["heal_reserve"]! == 140
+                  && (int)importedFull["professions"]!["集中"]!["schedule"]!["custom_shop"]!["drink_reserve"]! == 90,
+                "Full share import lost heal_reserve / drink_reserve");
 
             foreach (var profession in HifStrategyV2Store.Professions)
                 HifPriorityShare.Validate(HifPriorityShare.Export(store.Document, profession, HifPriorityShare.AllModules, catalog), profession, catalog);

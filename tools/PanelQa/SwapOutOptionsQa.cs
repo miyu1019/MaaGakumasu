@@ -6,7 +6,7 @@ using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
 using Newtonsoft.Json.Linq;
 
-/// <summary>Schema v2 授业换出卡选项（acquisition.swap_out_card_ids / swap_out_options 整数键、auto_clear_trouble）。</summary>
+/// <summary>Schema v2 授业换出卡选项（acquisition.swap_out_card_ids / swap_out_options 整数键、无未接线 auto_clear_trouble 控件且兼容保留历史 JSON 字段）。</summary>
 static class SwapOutOptionsQa
 {
     static object Field(object window, string name) => window.GetType()
@@ -31,6 +31,7 @@ static class SwapOutOptionsQa
             var acq = (JObject)before["professions"]!["集中"]!["acquisition"]!;
             acq["swap_out_card_ids"] = new JArray(id1, id2);
             acq["swap_out_options"] = new JObject();
+            // 保留历史可选字段以验证向后兼容读取不报错且写回不破坏。
             acq["auto_clear_trouble"] = true;
             File.WriteAllText(path, before.ToString());
 
@@ -43,10 +44,9 @@ static class SwapOutOptionsQa
             Check(controls.All(row => row.Length == 2 && row.All(check => check.IsChecked == true)), "New switches must default on");
             controls[0][0].IsChecked = false;
             controls[0][1].IsChecked = false;
-            var autoClear = ((WrapPanel)Field(window, "_settings")).GetLogicalDescendants().OfType<CheckBox>()
-                .Single(c => ((string?)c.Content ?? "").Contains("自动清理干扰卡"));
-            Check(autoClear.IsChecked == true, "auto_clear_trouble did not default on");
-            autoClear.IsChecked = false;
+            Check(!window.GetLogicalDescendants().OfType<CheckBox>()
+                .Any(c => ((string?)c.Content ?? "").Contains("自动清理干扰卡")),
+                "Removed auto_clear_trouble checkbox must not be rendered in swap-out panel");
 
             Invoke(window, "SaveCore");
             var saved = JObject.Parse(File.ReadAllText(path));
@@ -54,7 +54,7 @@ static class SwapOutOptionsQa
             var policy = savedAcq["swap_out_options"]![key1]!;
             Check((bool)policy["prefer_uncustomized"]! == false && (bool)policy["allow_customized"]! == false,
                 "Explicit false swap_out_options values were lost");
-            Check((bool)savedAcq["auto_clear_trouble"]! == false, "auto_clear_trouble false value was lost");
+            Check((bool)savedAcq["auto_clear_trouble"]! == true, "Legacy auto_clear_trouble JSON field was mutated unexpectedly");
             Check(JToken.DeepEquals(before["professions"]!["集中"]!["battle"], saved["professions"]!["集中"]!["battle"]),
                 "Saving swap-out options mutated battle configuration");
             Check(JToken.DeepEquals(before["professions"]!["全力"], saved["professions"]!["全力"]),
@@ -69,7 +69,7 @@ static class SwapOutOptionsQa
                 "Switches leaked to another card or profession");
             QaHost.Close(window);
             QaHost.Close(reopened);
-            Console.WriteLine("Swap-out panel (Schema v2) passed: integer card_id keys, per-card defaults on, explicit false save/reopen, auto_clear_trouble, other sections preserved.");
+            Console.WriteLine("Swap-out panel (Schema v2) passed: integer card_id keys, per-card defaults on, explicit false save/reopen, no unwired auto_clear_trouble checkbox, legacy field compatibility preserved.");
         }
         finally
         {

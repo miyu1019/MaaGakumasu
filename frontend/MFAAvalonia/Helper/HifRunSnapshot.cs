@@ -20,6 +20,7 @@ namespace MFAAvalonia.Helper;
 public sealed class HifRunSnapshot : IDisposable
 {
     public const string SnapshotNodeName = "ProduceHIF__StrategySnapshotFlag";
+    public const string DebugNodeName = "ProduceHIF__ProduceHIFDebug";
 
     private static readonly Regex SnapshotFilePattern =
         new(@"^strategy_v2_p(?<pid>\d+)_.*\.json$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -93,6 +94,21 @@ public sealed class HifRunSnapshot : IDisposable
             }
         }
     };
+
+    /// <summary>
+    /// 当启用「保存截图 (用于调试)」（<c>save_draw</c>）时，为 <c>ProduceHIF</c> 构造
+    /// <c>ProduceHIF__ProduceHIFDebug.enabled = true</c> 覆盖项；未启用时返回 <c>null</c>（保持管道默认 <c>enabled: false</c>）。
+    /// </summary>
+    public static Dictionary<string, JToken>? BuildDebugPipelineOverride(bool saveDrawEnabled) =>
+        saveDrawEnabled
+            ? new Dictionary<string, JToken>
+            {
+                [DebugNodeName] = new JObject
+                {
+                    ["enabled"] = true
+                }
+            }
+            : null;
 
     /// <summary>
     /// 释放当前运行的快照引用；仅当调用方确认原生任务已停稳（<paramref name="canDeleteFile"/> 为 true）时尝试删除文件。

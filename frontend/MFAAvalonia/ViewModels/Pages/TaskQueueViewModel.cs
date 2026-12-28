@@ -157,11 +157,22 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
         return $"controller={controller}, resource={resource}, device={device}";
     }
 
+    private static string ResolveTaskDisplayName(DragItemViewModel task)
+    {
+        if (!string.IsNullOrWhiteSpace(task.Name))
+            return task.Name;
+        if (task.InterfaceItem != null)
+            return LanguageHelper.GetLocalizedDisplayName(
+                task.InterfaceItem.DisplayName,
+                task.InterfaceItem.Name ?? task.InterfaceItem.Entry ?? "<unnamed>");
+        return "<unnamed>";
+    }
+
     private string DescribeSelectedTasks()
     {
         var selectedTasks = TaskItemViewModels
             .Where(task => !task.IsResourceOptionItem && (task.IsChecked || task.IsCheckedWithNull == null))
-            .Select(task => task.InterfaceItem?.Name ?? task.InterfaceItem?.Entry ?? "<unnamed>")
+            .Select(ResolveTaskDisplayName)
             .ToList();
 
         return $"selectedTasks={selectedTasks.Count} [{string.Join(", ", selectedTasks)}]";
@@ -289,7 +300,7 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
 
             foreach (var item in TaskItemViewModels.Where(item => item.RunId == runId && !item.IsResourceOptionItem))
             {
-                var localizedName = LanguageHelper.GetLocalizedString(item.InterfaceItem?.Name ?? item.Name);
+                var localizedName = ResolveTaskDisplayName(item);
                 switch (item.RunState)
                 {
                     case TaskRunState.Succeeded:
@@ -326,7 +337,7 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
         var completed = runTasks.Count(item => item.RunState is
             TaskRunState.Succeeded or TaskRunState.Failed or TaskRunState.Stopped or TaskRunState.Skipped);
         var current = runTasks.FirstOrDefault(item => item.RunState == TaskRunState.Running);
-        var currentName = current?.InterfaceItem?.Name ?? current?.Name ?? CurrentTaskName ?? string.Empty;
+        var currentName = current != null ? ResolveTaskDisplayName(current) : CurrentTaskName ?? string.Empty;
         PlatformRunProgress.Update?.Invoke(new RunProgressSnapshot(
             Processor.InstanceId,
             MaaProcessor.Interface?.Name ?? "MFA",

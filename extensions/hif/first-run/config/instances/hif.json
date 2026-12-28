@@ -4,12 +4,12 @@
   "CurrentControllerName": "模拟器",
   "Resource": "官服",
   "CurrentTasks": [
-    "HIF培育<|||>ProduceHIF"
+    "HIF本战<|||>ProduceHIF"
   ],
   "TaskItems": [
     {
-      "name": "HIF培育",
-      "label": "$HIF培育",
+      "name": "HIF本战",
+      "label": "$HIF本战",
       "entry": "ProduceHIF",
       "default_check": true,
       "resource": [
@@ -17,7 +17,7 @@
         "DMM"
       ],
       "doc": [
-        "$HIF培育说明"
+        "$HIF本战说明"
       ],
       "option": [
         {
@@ -71,10 +71,6 @@
         {
           "name": "HIF.本战2败退处理",
           "index": 0
-        },
-        {
-          "name": "HIF.HIF Debug",
-          "index": 1
         }
       ],
       "pipeline_override": {

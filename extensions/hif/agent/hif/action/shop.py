@@ -196,6 +196,26 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         )
         return view["schedule"].get("custom_shop") if view is not None else None
 
+    @staticmethod
+    def _parse_reserve_points(shop_cfg: Optional[dict], key: str) -> int:
+        """解析非负整数保留 P 点数；非法值或 <=0 视为不限（0）。"""
+        if not isinstance(shop_cfg, dict):
+            return 0
+        raw = shop_cfg.get(key, 0)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return 0
+        return raw
+
+    @classmethod
+    def _drink_reserve_points(cls, context: Context) -> int:
+        """读取 Schema v2 schedule.custom_shop.drink_reserve（买饮保留 P 点数下限）；未启用或未配置返回 0。"""
+        return cls._parse_reserve_points(cls._v2_custom_shop(context), "drink_reserve")
+
+    @classmethod
+    def _heal_reserve_points(cls, context: Context) -> int:
+        """读取 Schema v2 schedule.custom_shop.heal_reserve（回血保留 P 点数下限）；未启用或未配置返回 0。"""
+        return cls._parse_reserve_points(cls._v2_custom_shop(context), "heal_reserve")
+
     def _buy_drinks_enabled(self, context: Context) -> bool:
         """读取「相谈购买饮料」开关；优先读 Schema v2 schedule.custom_shop，未启用 v2 时回退读旧管线节点。"""
         shop_cfg = self._v2_custom_shop(context)
@@ -361,8 +381,10 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         if not priority_names:
             logger.info("HIF技能卡定制后购饮: 当前职业饮料名单为空，不购买")
             return
+        drink_reserve = self._drink_reserve_points(context)
         refresh_count = 0
         while not common._hif_stopping(context):
+            self._last_selection_price_unknown = False
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return
@@ -374,11 +396,22 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 if not common._hif_stopping(context):
                     logger.warning("HIF技能卡定制后购饮: 重读后仍无法确认稳定 P 点，停止购买和刷新")
                 return
+            if drink_reserve > 0 and points_before <= drink_reserve:
+                logger.info(
+                    f"HIF技能卡定制后购饮: 当前P点={points_before}P ≤ 买饮保留下限={drink_reserve}P，跳过买饮"
+                )
+                return
             if points_before < self.CUSTOM_END_MIN_POINTS:
                 logger.info(f"HIF技能卡定制后购饮: P 点={points_before}，不足{self.CUSTOM_END_MIN_POINTS} P，停止")
                 return
-            chosen = self._select_priority_shop_drink(
-                context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before
+            chosen = (
+                self._select_priority_shop_drink(
+                    context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before, drink_reserve
+                )
+                if drink_reserve > 0
+                else self._select_priority_shop_drink(
+                    context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before
+                )
             )
             if common._hif_stopping(context):
                 return
@@ -397,6 +430,17 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 if not self._wait_after_custom_end_exchange(context):
                     return
                 continue
+            if drink_reserve > 0 and getattr(self, "_last_selection_price_unknown", False):
+                logger.warning(
+                    f"HIF技能卡定制后购饮: 已设买饮保留下限={drink_reserve}P 且名单饮料价格未知，保守停止购买和刷新"
+                )
+                return
+            if drink_reserve > 0 and points_before - drink_reserve < self.CUSTOM_END_MIN_POINTS:
+                logger.info(
+                    f"HIF技能卡定制后购饮: 当前P点={points_before}P 相对买饮保留下限={drink_reserve}P "
+                    f"可用预算={points_before - drink_reserve}P，不足{self.CUSTOM_END_MIN_POINTS} P，停止刷新"
+                )
+                return
             if refresh_count >= self.CUSTOM_END_MAX_REFRESHES:
                 logger.warning(
                     f"HIF技能卡定制后购饮: 已达到刷新上限{self.CUSTOM_END_MAX_REFRESHES}次，停止"
@@ -535,12 +579,19 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         return bool(self._read_ocr(context, image, roi, self.REDEEMED_EXPECTED))
 
     def _select_priority_shop_drink(
-        self, context: Context, slots, priority_names: list[str], available_points: Optional[int] = None,
+        self,
+        context: Context,
+        slots,
+        priority_names: list[str],
+        available_points: Optional[int] = None,
+        drink_reserve: int = 0,
     ):
-        """读完本页饮料格并择优；传入 available_points 时跳过余额不足项；None=无名单命中，False=复选未确认。"""
+        """读完本页饮料格并择优；传入 available_points/drink_reserve 时遵守余额与保留下限；None=无可选，False=复选未确认。"""
         priority = {common._hif_drink_name_key(name): rank for rank, name in enumerate(priority_names)}
         candidates = []
         blocked = False
+        self._last_selection_price_unknown = False
+        reserve = drink_reserve if isinstance(drink_reserve, int) and not isinstance(drink_reserve, bool) and drink_reserve > 0 else 0
         for index, pos in enumerate(slots):
             if common._hif_stopping(context):
                 return None
@@ -550,7 +601,32 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             rank = priority.get(common._hif_drink_name_key(name))
             if rank is None or image is None:
                 continue
-            if available_points is not None:
+            if reserve > 0:
+                if available_points is None:
+                    logger.warning(
+                        f"HIF商店饮料: 第{index + 1}格「{name}」设置了买饮保留下限={reserve}P，但当前P点未知，保守跳过"
+                    )
+                    continue
+                price = self._read_slot_price(context, image, pos)
+                if price is None:
+                    self._last_selection_price_unknown = True
+                    logger.warning(
+                        f"HIF商店饮料: 第{index + 1}格「{name}」设置了买饮保留下限={reserve}P，但价格未知，保守跳过"
+                    )
+                    continue
+                if price > available_points:
+                    logger.info(
+                        f"HIF商店饮料: 第{index + 1}格「{name}」价格={price}P > 当前P点={available_points}P，余额不足跳过"
+                    )
+                    continue
+                remaining_after = available_points - price
+                if remaining_after < reserve:
+                    logger.info(
+                        f"HIF商店饮料: 第{index + 1}格「{name}」价格={price}P，"
+                        f"买后剩余P点={remaining_after}P < 买饮保留下限={reserve}P，跳过"
+                    )
+                    continue
+            elif available_points is not None:
                 price = self._read_slot_price(context, image, pos)
                 if price is not None and price > available_points:
                     logger.info(
@@ -788,6 +864,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             logger.info("HIF相谈: 当前职业饮料名单为空，不购买")
             self._finish_consult(context)
             return True
+        drink_reserve = self._drink_reserve_points(context)
         for purchase_index in range(self.MAX_PURCHASES):
             if common._hif_stopping(context):
                 return False
@@ -798,11 +875,31 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 logger.info("HIF相谈: 左下饮料栏已满 → 终了")
                 break
             available_points = self._read_shop_points(context, image)
+            if drink_reserve > 0:
+                if available_points is None:
+                    logger.warning(
+                        f"HIF相谈: 设置了买饮保留下限={drink_reserve}P，但当前P点未知，保守跳过买饮"
+                    )
+                    break
+                if available_points <= drink_reserve:
+                    logger.info(
+                        f"HIF相谈: 当前P点={available_points}P ≤ 买饮保留下限={drink_reserve}P，跳过买饮"
+                    )
+                    break
+            reserve_note = f"，买饮保留下限={drink_reserve}P" if drink_reserve > 0 else ""
             logger.info(
                 f"HIF相谈: 饮料未满，检查商店饮料（第{purchase_index + 1}次购买，当前P点="
-                f"{available_points if available_points is not None else '未知'}）"
+                f"{available_points if available_points is not None else '未知'}{reserve_note}）"
             )
-            chosen = self._select_priority_shop_drink(context, self.DRINK_SLOTS, priority_names, available_points)
+            chosen = (
+                self._select_priority_shop_drink(
+                    context, self.DRINK_SLOTS, priority_names, available_points, drink_reserve
+                )
+                if drink_reserve > 0
+                else self._select_priority_shop_drink(
+                    context, self.DRINK_SLOTS, priority_names, available_points
+                )
+            )
             if common._hif_stopping(context):
                 return False
             if not chosen:
@@ -1124,6 +1221,15 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 return False
         return False
 
+    @staticmethod
+    def _heal_reserve_points(context: Context) -> int:
+        return ProduceHIF__ProduceHIFConsultAuto._heal_reserve_points(context)
+
+    @staticmethod
+    def _read_p_points(context: Context, image) -> Optional[int]:
+        """复用中场商店已校准的 P 点余额 OCR（ROI=[320, 80, 130, 60]）。"""
+        return ProduceHIF__ProduceHIFConsultAuto()._read_shop_points(context, image, interval=True)
+
     def _heal_before_customization(self, context: Context) -> bool:
         """按中间回血开关执行回血；定制前与离店前各执行一次。优先读 Schema v2 schedule.custom_shop。"""
         if common._hif_stopping(context):
@@ -1140,6 +1246,28 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 return True
         if not enabled:
             return True
+
+        heal_reserve = self._heal_reserve_points(context)
+        if heal_reserve > 0:
+            image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return False
+            current_points = self._read_p_points(context, image)
+            if common._hif_stopping(context):
+                return False
+            if current_points is None:
+                logger.warning(
+                    f"HIF中场回血: 设置了回血保留下限={heal_reserve}P，但无法确认当前P点，保守跳过回血"
+                )
+                return True
+            if current_points <= heal_reserve:
+                logger.info(
+                    f"HIF中场回血: 当前P点={current_points}P ≤ 回血保留下限={heal_reserve}P，跳过回血"
+                )
+                return True
+            logger.info(
+                f"HIF中场回血: 当前P点={current_points}P > 回血保留下限={heal_reserve}P，允许执行回血"
+            )
 
         for attempt in range(2):
             logger.info(f"HIF中场回血: 点回復打开弹窗（第{attempt + 1}次）")

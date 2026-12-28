@@ -443,7 +443,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
 
     public override string HelpText => _sequenceMode ? SequenceHelp : (_swapOutMode
         ? "换出顺序\n按卡片顺序依次优先，卡图左侧的数字为顺位。空名单沿用基本卡规则。\n\n" +
-          "自动清理干扰卡\n开启后自动清理「眠気」等干扰卡。\n\n" +
           "优先换出未定制版本 / 允许换出定制版本\n同名卡可按卡独立控制是否优先换出未定制版，以及是否允许换出定制版。\n\n"
         : "基础优先级（整数 card_id 排序）\n列表自上而下依次为第 1 位（基础优先级 0）、第 2 位（1）……，数字越小越优先；拖动左侧 ⋮⋮ 或点右侧 ↑/↓ 调整顺序。\n\n" +
           "兜底优先级与未配置卡策略\n未加入卡表或暂未识别的卡牌按兜底优先级参与排序，可设置智能策略、类型偏好、按剩余回合切换及优先强化卡。\n\n" +
@@ -1162,20 +1161,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
 
     private void RenderSwapOutCards()
     {
-        var acq = Acquisition();
-        var clearTrouble = new CheckBox
-        {
-            Content = "自动清理干扰卡（眠気等）",
-            IsChecked = (bool?)acq["auto_clear_trouble"] ?? true,
-            Margin = new Thickness(8, 4, 16, 6)
-        };
-        clearTrouble.IsCheckedChanged += (_, _) =>
-        {
-            acq["auto_clear_trouble"] = clearTrouble.IsChecked == true;
-            MarkChanged("swap_out");
-        };
-        _settings.Children.Add(clearTrouble);
-
         var ids = ReadIntIds(SwapOutIds());
         if (ids.Count == 0)
         {

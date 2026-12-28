@@ -41,6 +41,10 @@ internal static class PanelHelpQa
             Check((bool)panel.GetType().GetField("_loaded", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(panel)!, name + " failed to load");
             QaHost.Show(panel);
             Check(panel.HelpText.Split("\n\n").Count(part => part.Contains('\n')) >= 3, name + " missing help sections");
+            if (name == "schedule")
+                Check(panel.HelpText.Contains("任务设置") && !panel.HelpText.Contains("兜底购买"), "schedule help text out of sync");
+            if (name == "swap-out")
+                Check(!panel.HelpText.Contains("自动清理干扰卡"), "swap-out help text still mentions removed auto_clear_trouble");
             Check(!panel.GetLogicalDescendants().OfType<Button>().Any(b => b.Content as string is "使用说明" or "导入卡牌" or "导入职业配置" or "导出职业配置"),
                 name + " still shows help, import or profession-share buttons");
             Snapshot(panel, Path.Combine(root, name + "-panel.png"));

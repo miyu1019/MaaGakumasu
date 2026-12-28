@@ -1896,7 +1896,7 @@
       "param": {}
     },
     "focus": {
-      "Node.Action.Succeeded": "HIF培育次数已完成"
+      "Node.Action.Succeeded": "HIF本战培育次数已完成"
     }
   },
   "ProduceHIF__ProduceHIFLackAPStop": {

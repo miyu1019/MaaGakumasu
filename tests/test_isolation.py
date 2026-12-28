@@ -41,10 +41,10 @@ class SingleLayerArchitectureTests(unittest.TestCase):
             'task': [{'name': '启动游戏', 'entry': 'StartUp', 'option': []}],
         }
         write(content / 'interface.json', interface)
-        write(content / 'lang/zh-CN.json', {'HIF培育': 'HIF培育'})
-        write(content / 'lang/zh-Hant.json', {'HIF培育': 'HIF培育'})
+        write(content / 'lang/zh-CN.json', {'HIF本战': 'HIF本战'})
+        write(content / 'lang/zh-Hant.json', {'HIF本战': 'HIF本戰'})
         write(content / 'tasks/produce_hif.json', {
-            'task': [{'name': 'HIF培育', 'entry': 'ProduceHIF', 'resource': ['官服', 'DMM'], 'option': ['HIF.培育次数']}],
+            'task': [{'name': 'HIF本战', 'entry': 'ProduceHIF', 'resource': ['官服', 'DMM'], 'option': ['HIF.培育次数']}],
             'option': {'HIF.培育次数': {'type': 'select', 'cases': [{
                 'name': '1',
                 'pipeline_override': {
@@ -144,7 +144,7 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 {**read(content / 'interface.json'), 'agent': {'child_exec': './python/python.exe', 'child_args': ['--hif-only']}}),
              '--hif-only'),
             ('lang_mismatch', lambda root, content: write(
-                content / 'lang/zh-Hant.json', {'HIF培育': 'HIF培育', '多余键': '多余'}),
+                content / 'lang/zh-Hant.json', {'HIF本战': 'HIF本戰', '多余键': '多余'}),
              '简繁语言键不一致'),
             ('legacy_default', lambda root, content: write(
                 root / 'extensions/hif/defaults/cards_priority.json', {}),

@@ -13,9 +13,12 @@ using System.Linq;
 
 namespace MFAAvalonia.Views.Pages.Hif;
 
-/// <summary>「本战流程」页签：按职业编辑 strategy_v2.json 中 schedule 分区的全部 17 项日程、本战与商店配置。</summary>
+/// <summary>「本战流程」页签：按职业编辑 strategy_v2.json 中 schedule 分区的 3 组职业流派配置（授业与 SP 训练、日程行动/重抽与二次换卡、相谈与中场定制商店）；局级开关由右侧任务设置统一控制。</summary>
 public sealed class HifSchedulePanel : HifStrategyPanel
 {
+    private const string HealReserveTip = "中场回血前检查当前 P 点：低于或等于此值（或无法读取 P 点）时跳过回血；0 表示不限。";
+    private const string DrinkReserveTip = "相谈与定制结束后买饮时，确保购买后剩余 P 点不低于此值（无法读取 P 点或价格时保守跳过）；0 表示不限。";
+
     private static readonly string[] Attrs = ["Vo", "Da", "Vi"];
     private static readonly string[] AttrLabels = ["Vo（ボーカル）", "Da（ダンス）", "Vi（ビジュアル）"];
     private static readonly string[] LessonCategories = ["好调", "集中", "不限"];
@@ -35,22 +38,6 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         ("none", "不做额外处理"),
         ("prefer_first_out", "优先换出首次换入卡"),
         ("consult_delete", "相谈删卡")
-    ];
-    private static readonly (string Value, string Label)[] Exam2FailOptions =
-    [
-        ("stop", "停止任务"),
-        ("retry", "再挑战"),
-        ("continue", "直接继续结算"),
-        ("retry_then_continue", "再挑战，仍败则继续"),
-        ("retry_then_stop", "再挑战，仍败则停止")
-    ];
-    private static readonly (string Value, string Label)[] RecallSwapOptions =
-    [
-        ("skip", "跳过回忆切换"),
-        ("first", "仅首次切换"),
-        ("always", "每次切换"),
-        ("manual_first", "首次手动确认"),
-        ("manual_every", "每次手动确认")
     ];
 
     private readonly HifStrategyV2Store? _store;
@@ -111,13 +98,11 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     }
 
     public override string HelpText =>
-        "按职业独立配置\n本页全部日程、本战与商店开关均归属当前所选职业，保存在 config/hif/strategy_v2.json 的 schedule 分区。\n\n" +
+        "按职业独立配置\n本页聚焦 3 张职业流派卡片（授业与 SP 训练、日程行动/重抽与二次换卡、相谈与中场定制商店），全部归属当前所选职业，保存在 config/hif/strategy_v2.json 的 schedule 分区。\n\n" +
         "授业与 SP 训练\n分别指定第 1 次和第 2 次授业的属性（Vo/Da/Vi）与流派分类，并设置 SP 训练出现时的三维属性优先顺位。\n\n" +
-        "第 3 / 第 6 天行动与休息日\n切换第 3 天（休息/支给）或第 6 天（休息/相谈）会自动同步休息日列表（rest_days）。\n\n" +
-        "本战 1 分数线再挑战\n设为大于 0 的整数时，本战 1 低于该分数自动再挑战；设为 0 表示不设分数线。\n\n" +
-        "本战 2 败退处理\n可选择停止任务、再挑战、继续结算，或再挑战失败后再继续/停止。\n\n" +
-        "选拔回忆与二次换卡\n控制进入选拔回忆时的自动/手动切换行为，以及第二次授业换卡或相谈删卡策略。\n\n" +
-        "相谈与中场定制商店\n「启用中场技能卡定制」仅控制中场技能卡定制队列；中场低体力回血、相谈/定制后买饮、饮料满槽按优先级留饮与兜底购买以及 P 点数保留下限均独立生效。";
+        "日程行动、重抽与二次换卡\n配置第 3 天（休息/支给）与第 6 天（休息/相谈）行动，同时控制老师事件、授业/支给再抽选及第二次授业换卡或相谈删卡策略。\n\n" +
+        "相谈与中场定制商店\n「启用中场技能卡定制」仅控制中场技能卡定制队列；中场低体力回血、相谈/定制后买饮、饮料满槽按优先级留饮及回血/买饮保留 P 点数下限（0 表示不限）均独立生效。\n\n" +
+        "按局调整的任务设置\n培育次数、道具、选拔回忆、本战 1 再挑战与分数线、本战 2 败退处理均在右侧「HIF本战」任务设置中按局调整，不在此处重复配置。";
 
     public override void ReloadFromStore()
     {
@@ -163,7 +148,6 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         _content.Children.Clear();
         if (_store == null) return;
         var schedule = _store.Schedule(_profession);
-        var useItems = schedule["use_items"] as JObject ?? (JObject)(schedule["use_items"] = new JObject { ["support_point"] = false, ["note"] = false });
         var shop = schedule["custom_shop"] as JObject ?? (JObject)(schedule["custom_shop"] = new JObject
         {
             ["enabled"] = true,
@@ -178,8 +162,6 @@ public sealed class HifSchedulePanel : HifStrategyPanel
 
         _content.Children.Add(BuildLessonCard(schedule));
         _content.Children.Add(BuildDailyActionCard(schedule));
-        _content.Children.Add(BuildExamCard(schedule));
-        _content.Children.Add(BuildItemsCard(useItems));
         _content.Children.Add(BuildShopCard(shop));
     }
 
@@ -236,11 +218,10 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private Border BuildDailyActionCard(JObject schedule)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("日程行动、重抽与二次换卡", "控制第 3/6 天行动（自动同步休息日）、老师事件、卡池再抽选及二次换卡方式。"));
+        body.Children.Add(CardHeader("日程行动、重抽与二次换卡", "控制第 3/6 天行动、老师事件、卡池再抽选及二次换卡方式。"));
 
         var day3 = (string?)schedule["day3_action"] ?? "rest";
         var day6 = (string?)schedule["day6_action"] ?? "rest";
-        var restSummary = new TextBlock { FontSize = 12, Opacity = HifTheme.SecondaryOpacity, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
 
         void SyncRestDays()
         {
@@ -249,14 +230,12 @@ public sealed class HifSchedulePanel : HifStrategyPanel
             if ((string?)schedule["day6_action"] == "rest") days.Add(6);
             days.Sort();
             schedule["rest_days"] = new JArray(days);
-            restSummary.Text = days.Count == 0 ? "当前休息日：无" : $"当前休息日：第 {string.Join("、", days)} 天";
         }
         SyncRestDays();
 
         var dayRow = new WrapPanel { Orientation = Orientation.Horizontal };
         dayRow.Children.Add(LabeledOptionCombo("第 3 天行动", Day3Options, day3, v => { schedule["day3_action"] = v; SyncRestDays(); MarkChanged(); }, 185));
         dayRow.Children.Add(LabeledOptionCombo("第 6 天行动", Day6Options, day6, v => { schedule["day6_action"] = v; SyncRestDays(); MarkChanged(); }, 205));
-        dayRow.Children.Add(restSummary);
         body.Children.Add(dayRow);
 
         var toggles = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -272,60 +251,10 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         return SectionCard(body);
     }
 
-    private Border BuildExamCard(JObject schedule)
-    {
-        var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("本战与选拔回忆", "配置本战 1 分数线再挑战门槛、本战 2 败退策略及选拔回忆切换模式。"));
-
-        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
-
-        var thrPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 20, 6) };
-        thrPanel.Children.Add(new TextBlock { Text = "本战 1 再挑战分数线", VerticalAlignment = VerticalAlignment.Center });
-        var thr = new NumericUpDown
-        {
-            Minimum = 0,
-            Maximum = 9999999,
-            Increment = 1000,
-            FormatString = "0",
-            Width = 140,
-            Name = "exam1_retry_threshold",
-            Value = Math.Max(0, (int?)schedule["exam1_retry_threshold"] ?? 0)
-        };
-        ToolTip.SetTip(thr, "本战 1 低于该分数时自动再挑战；0 表示不设分数线。");
-        thr.ValueChanged += (_, _) =>
-        {
-            if (thr.Value is not { } v) return;
-            var iv = Math.Max(0, (int)Math.Round(v));
-            if (iv != v) thr.Value = iv;
-            schedule["exam1_retry_threshold"] = iv;
-            MarkChanged();
-        };
-        thrPanel.Children.Add(thr);
-        thrPanel.Children.Add(new TextBlock { Text = "（0 为不限）", FontSize = 12, Opacity = HifTheme.SecondaryOpacity, VerticalAlignment = VerticalAlignment.Center });
-        wrap.Children.Add(thrPanel);
-
-        wrap.Children.Add(LabeledOptionCombo("本战 2 败退处理", Exam2FailOptions, (string?)schedule["exam2_fail_policy"] ?? "stop", v => { schedule["exam2_fail_policy"] = v; MarkChanged(); }, 205));
-        wrap.Children.Add(LabeledOptionCombo("选拔回忆切换", RecallSwapOptions, (string?)schedule["recall_swap_mode"] ?? "skip", v => { schedule["recall_swap_mode"] = v; MarkChanged(); }, 175));
-        body.Children.Add(wrap);
-
-        return SectionCard(body);
-    }
-
-    private Border BuildItemsCard(JObject useItems)
-    {
-        var body = new StackPanel { Spacing = 8 };
-        body.Children.Add(CardHeader("携带培育道具", "开局自动勾选携带的支援点数与笔记道具。"));
-        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        wrap.Children.Add(LabeledSwitch("支援点数道具 (support_point)", (bool?)useItems["support_point"] == true, v => { useItems["support_point"] = v; MarkChanged(); }));
-        wrap.Children.Add(LabeledSwitch("笔记道具 (note)", (bool?)useItems["note"] == true, v => { useItems["note"] = v; MarkChanged(); }));
-        body.Children.Add(wrap);
-        return SectionCard(body);
-    }
-
     private Border BuildShopCard(JObject shop)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("相谈与中场定制商店", "「启用中场技能卡定制」仅控制中场定制队列；回血、相谈/定制后买饮与满槽留饮均独立生效。"));
+        body.Children.Add(CardHeader("相谈与中场定制商店", "「启用中场技能卡定制」仅控制中场定制队列；回血、相谈/定制后买饮、满槽留饮及 P 点数保留下限均独立生效。"));
 
         var enabled = (bool?)shop["enabled"] ?? true;
         var topRow = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -341,12 +270,11 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         switches.Children.Add(LabeledSwitch("相谈购买饮料", (bool?)shop["consult_buy_drink"] == true, v => { shop["consult_buy_drink"] = v; MarkChanged(); }));
         switches.Children.Add(LabeledSwitch("定制结束后购买饮料", (bool?)shop["custom_end_buy_drink"] == true, v => { shop["custom_end_buy_drink"] = v; MarkChanged(); }));
         switches.Children.Add(LabeledSwitch("饮料满槽按优先级留饮", (bool?)shop["keep_drink_by_priority"] == true, v => { shop["keep_drink_by_priority"] = v; MarkChanged(); }));
-        switches.Children.Add(LabeledSwitch("买饮兜底购买", (bool?)shop["drink_fallback_buy"] == true, v => { shop["drink_fallback_buy"] = v; MarkChanged(); }, "未命中优先购买清单时仍尝试兜底买饮"));
         body.Children.Add(switches);
 
         var reserves = new WrapPanel { Orientation = Orientation.Horizontal };
-        reserves.Children.Add(LabeledInt("回血保留 P 点数", (int?)shop["heal_reserve"] ?? 0, 0, 9999, 10, v => { shop["heal_reserve"] = v; MarkChanged(); }, "heal_reserve"));
-        reserves.Children.Add(LabeledInt("买饮保留 P 点数", (int?)shop["drink_reserve"] ?? 0, 0, 9999, 10, v => { shop["drink_reserve"] = v; MarkChanged(); }, "drink_reserve"));
+        reserves.Children.Add(LabeledInt("回血保留 P 点数", (int?)shop["heal_reserve"] ?? 0, 0, 9999, 10, v => { shop["heal_reserve"] = v; MarkChanged(); }, "heal_reserve", HealReserveTip));
+        reserves.Children.Add(LabeledInt("买饮保留 P 点数", (int?)shop["drink_reserve"] ?? 0, 0, 9999, 10, v => { shop["drink_reserve"] = v; MarkChanged(); }, "drink_reserve", DrinkReserveTip));
         body.Children.Add(reserves);
 
         return SectionCard(body);
@@ -402,7 +330,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         return panel;
     }
 
-    private static StackPanel LabeledInt(string label, int value, int min, int max, int step, Action<int> onChanged, string name)
+    private static StackPanel LabeledInt(string label, int value, int min, int max, int step, Action<int> onChanged, string name, string? tip = null)
     {
         var num = new NumericUpDown
         {
@@ -424,6 +352,11 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 22, 6) };
         panel.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
         panel.Children.Add(num);
+        if (!string.IsNullOrEmpty(tip))
+        {
+            ToolTip.SetTip(panel, tip);
+            ToolTip.SetTip(num, tip);
+        }
         return panel;
     }
 }

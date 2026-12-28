@@ -4,7 +4,7 @@
 
 ## 项目定位
 
-本仓库是 MaaGakumasu（《学園アイドルマスター》MaaFramework 自动化助手）的 Fork，聚焦 **HIF 本战培育路线**（「HIF培育」任务、「HIF 策略」页、「HIF 战绩」页、定制前台与独立 HIF 发行包/更新器），同时保留日常任务与「偶像之路（`IdolRoad`）」。本 Fork **不做**非 HIF 培育剧本（初 / NIA / 上游 `开始培育` 及培育数据库）、HIF 预选拔、插件版汉化（`zh_CN/`）及原版支援卡识别。
+本仓库是 MaaGakumasu（《学園アイドルマスター》MaaFramework 自动化助手）的 Fork，聚焦 **HIF 本战培育路线**（「HIF本战」任务，内部键 `HIF本战` / `entry: ProduceHIF`、「HIF 策略」页、「HIF 战绩」页、定制前台与独立 HIF 发行包/更新器），同时保留日常任务与「偶像之路（`IdolRoad`）」。本 Fork **不做**非 HIF 培育剧本（初 / NIA / 上游 `开始培育` 及培育数据库）、HIF 预选拔、插件版汉化（`zh_CN/`）及原版支援卡识别。
 
 目标环境为 Windows x64、MuMu 模拟器、`1280x720 (240DPI)` 基准；不再构建或发布 Linux 包。自动培育属测试性质，不要描述为稳定功能。
 
@@ -27,7 +27,7 @@
 - `assets/`：唯一运行时资源、任务、双语与界面真源（构建时直接复制到运行包根下）：
   - `assets/interface.json`：仅暴露 `官服`（`./resource/base`）与 `DMM`（`./resource/base`、`./resource/DMM`），无 `zh_CN`、无原版更新/镜像字段；
   - `assets/resource/base/`：合并后的日常 + `IdolRoad.json` + `HIF*.json` 流水线、去重后的基础图与 `image/hif/`、OCR 模型与唯一 `model/detect/cards.onnx`（无 `choose.onnx`）；
-  - `assets/tasks/`：`produce_hif.json`（已精简至 13 项局级开关，职业强绑定的授业/SP/第3&6天/换卡再抽选/商店回血定制等已迁入 `strategy_v2.json`）、保留日常任务与 `idol_road.json`；
+  - `assets/tasks/`：`produce_hif.json`（已精简至 12 项局级开关，与「HIF 策略」页保持单一真源边界——培育次数/体力药/道具/跳过准备/选拔回忆/SKIP本战1&2/本战1再挑战与分数线/本战2败退处理仅归任务设置，职业强绑定的授业/SP/第3&6天/授业与支给再抽选/老师事件/二次换卡/商店开关及 `heal_reserve`/`drink_reserve` 保留 P 点数下限统一归入 `strategy_v2.json`；HIF 手牌诊断截图已改为联动「设置 → 启用保存截图 (用于调试)」并保留内部节点 `ProduceHIF__ProduceHIFDebug`）、保留日常任务与 `idol_road.json`；
   - `assets/lang/`：单层合并后的 `zh-CN.json`、`zh-Hant.json`，新增或精简选项时两种语言保持 100% 键镜像一致（由 `tools/validate.py` 校验）。
 - `agent/`：日常任务与独立抽离的 `idol_road` 自定义动作/识别，与 `extensions/hif/agent/hif` 在同一 Agent 进程中注册（零回调重名）。
 - `extensions/hif/agent/hif/action/`：HIF 自定义动作，按职责分模块。`produce.py` 负责导入各模块完成注册并保留导出名；`common.py` 放路径解析（`hif_resource_root()` 等）、可中断交互原语、Schema v2 投影加载与共用工具；`battle.py` 的 `ProduceCardsAuto` 由 `battle_recognition.py`、`battle_drink.py`、`battle_decision.py` 三个 mixin 组成；`drinks.py`、`deck.py`、`shop.py`、`schedule.py`、`entry_recovery.py` 分别对应饮料页、换卡删卡、相谈与定制、日程行动、日期/入口恢复与战绩落盘。`common.py` 与 `battle_decision.py` 不得导入 maa（由 `tests/test_hif_decision_standalone.py` 守护）；跨模块调用共用函数写作 `common.X` / `drinks.X`，测试用 `hif_patch` 打补丁。
@@ -36,7 +36,7 @@
 - `extensions/hif/defaults/`：唯一公开默认策略模板 `strategy_v2.json`（Schema v2，统一整数 `card_id`/`drink_id` 主键，仅含集中职业策略，其他 5 职业保持空白模板）；首次运行经 `tools/hif_app.py::initialize_defaults`（调用 `strategy_v2.ensure_strategy_v2`）安装到 `config/hif/strategy_v2.json`，已存在不覆盖；无论 `strategy_v2.json` 是否已存在，只要在 `config/hif/` 下检测到旧版 v1 配置文件均自动原样归档至 `backup/legacy_v1_<ts>/` 并写入 `config/hif/.legacy_v1_archived.json` 供前台横幅提示（不覆写已有 `strategy_v2.json`）。
 - `extensions/hif/first-run/`：新运行包的首次启动模板（界面设置、不含设备信息的 HIF 实例、布局 `resource/mfa_layout.json`）。
 - 运行时用户私有区：`config/`（`config/hif/strategy_v2.json` 与实例配置）、`resource/mfa_layout.json`（界面布局）、`appsettings.json` 及 `data/`（用户运行数据区，如单局战绩 `data/hif/run_history.jsonl` 与完结截图；跨更新与本地同步保留，不随 `export_settings.ps1` 打包进设置备份）。
-- `frontend/MFAAvalonia/Views/Pages/Hif/`：左侧导航「HIF 策略」页（`HifStrategyView.cs` 及含「本战流程」`HifSchedulePanel.cs` 与 HUD 条件编辑器的嵌入面板，共用 `HifStrategyPanel` 基类；支持任务运行中正常修改、导入与保存，前台在点击「开始任务」的 `T=0` 瞬间锁定策略快照并经 `ProduceHIF__StrategySnapshotFlag` 透传给 Agent，后端按 `task_id` 冻结整次运行的内存配置副本，新保存策略于下次重新开始任务时生效）与独立侧栏「HIF 战绩」页（`HifHistoryView.cs`，挂机期间可实时查看/刷新）；`frontend/MFAAvalonia/Helper/Hif*.cs`：单层路径布局（`HifLayout.cs`）、Schema v2 存储与校验（`HifStrategyV2Store.cs`）、战绩读取（`HifRunHistoryStore.cs`）、出牌编排校验、模块化职业配置分享（`HifPriorityShare.cs`）与 HIF 更新服务。面板新增字段时同步 Agent 端校验和导入校验。
+- `frontend/MFAAvalonia/Views/Pages/Hif/`：左侧导航「HIF 策略」页（`HifStrategyView.cs` 及含「本战流程」`HifSchedulePanel.cs`（聚焦 3 张职业流派卡片，不含与任务设置重复或未接线控件）与 HUD 条件编辑器的嵌入面板，共用 `HifStrategyPanel` 基类；支持任务运行中正常修改、导入与保存，前台在点击「开始任务」的 `T=0` 瞬间锁定策略快照并经 `ProduceHIF__StrategySnapshotFlag` 透传给 Agent，后端按 `task_id` 冻结整次运行的内存配置副本，新保存策略于下次重新开始任务时生效）与独立侧栏「HIF 战绩」页（`HifHistoryView.cs`，挂机期间可实时查看/刷新）；`frontend/MFAAvalonia/Helper/Hif*.cs`：单层路径布局（`HifLayout.cs`）、Schema v2 存储与校验（`HifStrategyV2Store.cs`）、战绩读取（`HifRunHistoryStore.cs`）、出牌编排校验、模块化职业配置分享（`HifPriorityShare.cs`）与 HIF 更新服务。面板新增字段时同步 Agent 端校验和导入校验。
 - `tools/`：`hif_build.py`（build/package，覆盖 SDK DLL 前先清旧 `native/*.dll` 并保留 `native/plugins/`）、`hif_verify.py`（完整单层验证）、`hif_audit.py`（发行包审计）、`validate.py`（单层图与原生加载校验）、`agent_entry.py`（统一 Agent 入口）、`sync_runtime.ps1`（本地同步运行包）、`hif_update.py` + `hif_update_runner.ps1`（含 VC++ 预检、空目录/空 `.dist-info` 清扫与 `native/plugins/`、`data/` 保护）、`sync_hif_catalog.py`（三源固定 SHA 校验/同步）与 `sync_hif_customization_catalog.py`、设置导出/导入与清理脚本；`tools/PanelQa/` 为前台原生面板验证。
 - `docs/hif/`：使用与构建、发布说明（`发布说明.md` 为当前版本说明，作为正式 Release 正文）。
 

@@ -90,12 +90,12 @@ class PublicDefaultsTests(unittest.TestCase):
             'SKIP本战1': 'No',
             'SKIP本战2': 'No',
             '本战1再挑战': 'No',
-            'HIF Debug': 'No',
         }.items():
             self.assertEqual(options['HIF.' + key]['default_case'], expected)
 
-        # 职业强绑定选项与重复策略面板占位项均已从任务栏瘦身迁入 strategy_v2.json
+        # 职业强绑定选项、重复策略面板占位项及已合并至全局「启用保存截图 (用于调试)」的 HIF Debug 均不再暴露于任务栏
         for migrated in (
+            'HIF.HIF Debug',
             'HIF.第1次授业属性', 'HIF.第1次授业卡类别', 'HIF.第2次授业属性', 'HIF.第2次授业卡类别',
             'HIF.SP第一优先级', 'HIF.SP第二优先级', 'HIF.第3天行动', 'HIF.第6天行动',
             'HIF.老师活动', 'HIF.授业再抽选', 'HIF.支给再抽选', 'HIF.所持上限页按优先级保留',
@@ -105,7 +105,7 @@ class PublicDefaultsTests(unittest.TestCase):
         ):
             self.assertNotIn(migrated, task_options)
             self.assertNotIn(migrated, options)
-        self.assertLessEqual(len(task_options), 14)
+        self.assertEqual(len(task_options), 12)
 
     def test_slimmed_hif_pipeline_placeholders_and_lang_parity(self):
         hif_pipe = json.loads((resource_root(ROOT) / 'base/pipeline/HIF.json').read_text(encoding='utf-8'))
@@ -145,12 +145,30 @@ class PublicDefaultsTests(unittest.TestCase):
             'ProduceHIF__ProduceHIFFinalDefeatPolicyFlag',
         ):
             self.assertIn(kept, hif_pipe)
+        debug_node = hif_pipe['ProduceHIF__ProduceHIFDebug']
+        self.assertIs(debug_node['enabled'], False)
+        self.assertEqual(debug_node['recognition']['type'], 'DirectHit')
+        self.assertEqual(debug_node['action']['type'], 'DoNothing')
         self.assertTrue(hif_pipe['ProduceHIF__ProduceHIFSupplyCardFlag']['enabled'])
         self.assertTrue(hif_pipe['ProduceHIF__ProduceHIFConsultShopFlag']['enabled'])
 
         zh_cn = json.loads((lang_root(ROOT) / 'zh-CN.json').read_text(encoding='utf-8'))
         zh_hant = json.loads((lang_root(ROOT) / 'zh-Hant.json').read_text(encoding='utf-8'))
         self.assertEqual(set(zh_cn), set(zh_hant))
+        self.assertNotIn('HIF培育', zh_cn)
+        self.assertNotIn('HIF培育说明', zh_cn)
+        self.assertEqual(zh_cn['HIF本战'], 'HIF本战')
+        self.assertEqual(zh_hant['HIF本战'], 'HIF本戰')
+        self.assertIn('HIF本战', zh_cn['HIF本战说明'])
+        self.assertIn('HIF本戰', zh_hant['HIF本战说明'])
+        self.assertIn('heal_reserve', zh_cn['HIF本战说明'])
+        self.assertIn('drink_reserve', zh_cn['HIF本战说明'])
+        self.assertIn('heal_reserve', zh_hant['HIF本战说明'])
+        self.assertIn('drink_reserve', zh_hant['HIF本战说明'])
+        self.assertNotIn('Debug 诊断开关', zh_cn['HIF本战说明'])
+        self.assertNotIn('开启 Debug 可保存', zh_cn['HIF本战说明'])
+        self.assertNotIn('Debug 診斷開關', zh_hant['HIF本战说明'])
+        self.assertNotIn('開啟 Debug 可儲存', zh_hant['HIF本战说明'])
         self.assertNotIn('所持上限页按优先级保留', zh_cn)
         self.assertNotIn('所持上限页按优先级保留说明', zh_cn)
 
@@ -158,12 +176,21 @@ class PublicDefaultsTests(unittest.TestCase):
         root = ROOT / 'extensions/hif/first-run'
         instance = json.loads((root / 'config/instances/hif.json').read_text(encoding='utf-8'))
         self.assertEqual(instance['InstanceName'], '一键培育')
-        self.assertEqual(instance['CurrentTasks'], ['HIF培育<|||>ProduceHIF'])
+        self.assertEqual(instance['CurrentTasks'], ['HIF本战<|||>ProduceHIF'])
         self.assertEqual([task['entry'] for task in instance['TaskItems']], ['ProduceHIF'])
+        self.assertEqual(instance['TaskItems'][0]['name'], 'HIF本战')
+        self.assertEqual(instance['TaskItems'][0]['label'], '$HIF本战')
+        self.assertEqual(instance['TaskItems'][0]['doc'], ['$HIF本战说明'])
         self.assertFalse(any('Device' in key or 'Preset' in key for key in instance))
 
         task_def = json.loads((tasks_root(ROOT) / 'produce_hif.json').read_text(encoding='utf-8'))['task'][0]
-        self.assertEqual([opt['name'] for opt in instance['TaskItems'][0]['option']], task_def['option'])
+        self.assertEqual(task_def['name'], 'HIF本战')
+        self.assertEqual(task_def['label'], '$HIF本战')
+        self.assertEqual(task_def['doc'], '$HIF本战说明')
+        instance_options = [opt['name'] for opt in instance['TaskItems'][0]['option']]
+        self.assertEqual(instance_options, task_def['option'])
+        self.assertNotIn('HIF.HIF Debug', instance_options)
+        self.assertEqual(len(instance_options), 12)
         self.assertEqual(instance['TaskItems'][0]['pipeline_override'], task_def['pipeline_override'])
 
         ui = json.loads((root / 'config/config.json').read_text(encoding='utf-8'))

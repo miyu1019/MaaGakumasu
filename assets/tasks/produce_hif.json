@@ -1,7 +1,7 @@
 {
   "task": [
     {
-      "name": "HIF培育",
+      "name": "HIF本战",
       "entry": "ProduceHIF",
       "option": [
         "HIF.培育次数",
@@ -15,16 +15,15 @@
         "HIF.SKIP本战2",
         "HIF.本战1再挑战",
         "HIF.重开分数线",
-        "HIF.本战2败退处理",
-        "HIF.HIF Debug"
+        "HIF.本战2败退处理"
       ],
       "resource": [
         "官服",
         "DMM"
       ],
       "default_check": false,
-      "doc": "$HIF培育说明",
-      "label": "$HIF培育",
+      "doc": "$HIF本战说明",
+      "label": "$HIF本战",
       "pipeline_override": {
         "ProduceHIF__ProduceLackAPCancel": {
           "next": [
@@ -71,30 +70,6 @@
     }
   ],
   "option": {
-    "HIF.HIF Debug": {
-      "type": "switch",
-      "default_case": "No",
-      "label": "Debug（HIF诊断截图）",
-      "description": "开启后保存手牌识别异常截图，以及未选中时的点击前后对照截图；默认关闭，关闭时仍保留文字日志。仅作用于 HIF。",
-      "cases": [
-        {
-          "name": "Yes",
-          "pipeline_override": {
-            "ProduceHIF__ProduceHIFDebug": {
-              "enabled": true
-            }
-          }
-        },
-        {
-          "name": "No",
-          "pipeline_override": {
-            "ProduceHIF__ProduceHIFDebug": {
-              "enabled": false
-            }
-          }
-        }
-      ]
-    },
     "HIF.重开分数线": {
       "type": "input",
       "label": "​",
@@ -176,7 +151,7 @@
       "type": "select",
       "label": "HIF战斗出牌优先级配置",
       "default_case": "打开原生面板",
-      "description": "打开左侧「HIF 策略」页，按当前「角色职业」统一编辑 Schema v2 策略（config/hif/strategy_v2.json）：包含本战流程（授业属性与类别、SP优先级、第3/6天行动、授业换卡与再抽选、老师活动、相谈与中场商店开关）、出牌优先级与 HUD 条件规则、换卡与技能卡定制、出牌编排及饮料配置；保存后下次开始培育生效，仅作用于 HIF。",
+      "description": "打开左侧「HIF 策略」页，按当前「角色职业」统一编辑 Schema v2 策略（config/hif/strategy_v2.json）：管理本战流程（授业属性与类别、SP优先顺位、第3/6天行动、授业/支给再抽选、老师事件、二次换卡、相谈与中场定制商店开关及回血/买饮保留P点数下限）、战斗出牌与 HUD 条件、获取与定制、授业换出卡、出牌编排及饮料配置；局级控制（培育次数、体力药、道具、跳过准备、选拔回忆、SKIP本战1/2、本战1再挑战与分数线、本战2败退处理）统一由本任务设置控制，无重复配置。保存后下次开始任务生效，仅作用于 HIF。",
       "cases": [
         {
           "name": "打开原生面板"
@@ -187,7 +162,7 @@
       "type": "select",
       "default_case": "集中",
       "label": "角色职业",
-      "description": "选择 HIF 使用的职业策略配置（config/hif/strategy_v2.json），切换职业会自动联动该职业的本战流程、出牌优先级、HUD 条件规则、获取与定制、授业换出卡、出牌编排及饮料配置。六种职业独立保存；空表表示该职业未配置。",
+      "description": "选择 HIF 使用的职业策略配置（config/hif/strategy_v2.json），切换职业会自动联动该职业在「HIF 策略」页管理的本战流程（授业属性与类别、SP优先顺位、第3/6天行动、授业/支给再抽选、老师事件、二次换卡、相谈与中场定制商店开关及回血/买饮保留P点数下限）、战斗出牌与 HUD 条件、获取与定制、授业换出卡、出牌编排及饮料配置；培育次数、体力药、道具、跳过准备、选拔回忆、SKIP本战1/2、本战1再挑战与分数线及本战2败退处理仍归本任务设置按局控制。六种职业独立保存；空表表示该职业未配置。",
       "cases": [
         {
           "name": "好调",

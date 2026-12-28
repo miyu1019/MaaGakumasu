@@ -36,10 +36,10 @@ public sealed class HifStrategyView : UserControl
 {
     private static readonly (HifStrategyTab Tab, string Label, string Description)[] Tabs =
     [
-        (HifStrategyTab.Schedule, "本战流程", "授业属性与 SP 顺位、休息日与第 3/6 天行动、本战再挑战、选拔回忆及中场定制商店。"),
+        (HifStrategyTab.Schedule, "本战流程", "授业属性与 SP 顺位、第 3/6 天行动与重抽、二次换卡及相谈/中场定制商店（含 P 点数保留下限）。"),
         (HifStrategyTab.Priority, "出牌优先级", "按整数 card_id 排序出牌，内联编辑按职业动态显隐的 HUD 条件规则与使用限制。"),
         (HifStrategyTab.Customization, "获取与定制", "授业换入和支给领卡的优先获取名单、定制版换出保护及技能卡定制目标次数。"),
-        (HifStrategyTab.SwapOut, "授业换出卡", "授业换卡时的优先换出顺位、干扰卡自动清理与定制版换出选项。"),
+        (HifStrategyTab.SwapOut, "授业换出卡", "授业换卡时的优先换出顺位与定制版换出选项。"),
         (HifStrategyTab.Sequences, "出牌编排", "以起始卡为单位编排前置/后置/等待用饮、后续候选衔接与 HUD 触发条件。"),
         (HifStrategyTab.Library, "卡库", "按职业筛选全部卡牌，点卡直接加入或移出所选名单。"),
         (HifStrategyTab.Drinks, "饮料", "饮料领取优先级、满槽保留、商店购买、禁用与支持 HUD 条件的本战用饮规则。")

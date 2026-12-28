@@ -59,6 +59,11 @@ internal static class RunningStrategyEditQa
         var originalBytes = HifStrategyV2Store.ReadAllBytesShared(strategyPath);
         var originalSha = Sha256Lower(originalBytes);
         var originalIdle = Instances.RootViewModel.Idle;
+        var maaOptionPath = Path.Combine(AppPaths.ConfigDirectory, "maa_option.json");
+        var maaOptionExisted = File.Exists(maaOptionPath);
+        byte[]? originalMaaOptionBytes = maaOptionExisted ? File.ReadAllBytes(maaOptionPath) : null;
+        var hadSaveDrawKey = ConfigurationManager.Maa.ContainsKey(ConfigurationKeys.SaveDraw);
+        var originalSaveDraw = ConfigurationManager.Maa.GetValue(ConfigurationKeys.SaveDraw, false);
         Pump(); // 让 RootViewModel 初始化投递的 AttachCurrentInstance 先执行完毕，避免后续覆盖测试设置的 Idle 状态。
         var snapshotDir = HifRunSnapshot.SnapshotDirectory;
         var snapshotDirExisted = Directory.Exists(snapshotDir);
@@ -158,7 +163,19 @@ internal static class RunningStrategyEditQa
                 .SetValue(processor, new InstanceConfiguration("hif"));
             var createMethod = typeof(MaaProcessor).GetMethod("CreateNodeAndParam", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-            var hifItem = new DragItemViewModel(new MaaInterface.MaaInterfaceTask { Name = "HIF培育", Entry = "ProduceHIF" });
+            var hifItem = new DragItemViewModel(new MaaInterface.MaaInterfaceTask { Name = "HIF本战", Entry = "ProduceHIF" });
+            var dailyItem = new DragItemViewModel(new MaaInterface.MaaInterfaceTask { Name = "收取活动费", Entry = "ActivityFee" });
+
+            // 验证 SaveDraw（启用保存截图用于调试）与 ProduceHIF__ProduceHIFDebug 的联动及静态 helper。
+            Check(HifRunSnapshot.BuildDebugPipelineOverride(false) == null,
+                "BuildDebugPipelineOverride(false) should return null");
+            var helperDebugOverride = HifRunSnapshot.BuildDebugPipelineOverride(true);
+            Check(helperDebugOverride != null
+                  && helperDebugOverride.TryGetValue(HifRunSnapshot.DebugNodeName, out var helperDebugNode)
+                  && (bool?)helperDebugNode["enabled"] == true,
+                "BuildDebugPipelineOverride(true) did not produce ProduceHIF__ProduceHIFDebug.enabled == true");
+
+            ConfigurationManager.Maa.SetValue(ConfigurationKeys.SaveDraw, false);
             var hifMerged = (MaaProcessor.NodeAndParam)createMethod.Invoke(processor, [hifItem, 1, 101L, snap1])!;
             var hifTokens = JArray.Parse(hifMerged.Param!);
             var attach = hifTokens.OfType<JObject>()
@@ -169,11 +186,40 @@ internal static class RunningStrategyEditQa
                   && (string?)attach["snapshot_path"] == snap1.SnapshotPath
                   && (string?)attach["sha256"] == snap1.Sha256,
                 "Injected attach fields did not match snap1: " + attach.ToString());
+            var debugWhenOff = hifTokens.OfType<JObject>()
+                .Select(obj => obj[HifRunSnapshot.DebugNodeName] as JObject)
+                .LastOrDefault(d => d != null);
+            Check(debugWhenOff == null || (bool?)debugWhenOff["enabled"] != true,
+                "CreateNodeAndParam must not enable ProduceHIF__ProduceHIFDebug when SaveDraw is false");
 
-            var dailyItem = new DragItemViewModel(new MaaInterface.MaaInterfaceTask { Name = "收取活动费", Entry = "ActivityFee" });
+            ConfigurationManager.Maa.SetValue(ConfigurationKeys.SaveDraw, true);
+            var hifMergedDebug = (MaaProcessor.NodeAndParam)createMethod.Invoke(processor, [hifItem, 1, 101L, snap1])!;
+            var hifTokensDebug = JArray.Parse(hifMergedDebug.Param!);
+            var debugWhenOn = hifTokensDebug.OfType<JObject>()
+                .Select(obj => obj[HifRunSnapshot.DebugNodeName] as JObject)
+                .LastOrDefault(d => d != null);
+            Check(debugWhenOn != null && (bool?)debugWhenOn["enabled"] == true,
+                "CreateNodeAndParam did not inject ProduceHIF__ProduceHIFDebug.enabled == true when SaveDraw is true");
+            var attachWhenDebugOn = hifTokensDebug.OfType<JObject>()
+                .Select(obj => obj[HifRunSnapshot.SnapshotNodeName]?["attach"] as JObject)
+                .LastOrDefault(a => a != null);
+            Check(attachWhenDebugOn != null && (string?)attachWhenDebugOn["run_id"] == snap1.RunId,
+                "Injecting ProduceHIF__ProduceHIFDebug interfered with ProduceHIF__StrategySnapshotFlag.attach");
+
+            var hifMergedDebugNoSnap = (MaaProcessor.NodeAndParam)createMethod.Invoke(processor, [hifItem, 1, 101L, null])!;
+            var debugWithoutSnap = JArray.Parse(hifMergedDebugNoSnap.Param!).OfType<JObject>()
+                .Select(obj => obj[HifRunSnapshot.DebugNodeName] as JObject)
+                .LastOrDefault(d => d != null);
+            Check(debugWithoutSnap != null && (bool?)debugWithoutSnap["enabled"] == true,
+                "CreateNodeAndParam must still inject ProduceHIF__ProduceHIFDebug.enabled == true even when hifRunSnapshot is null");
+
             var dailyMerged = (MaaProcessor.NodeAndParam)createMethod.Invoke(processor, [dailyItem, 2, 101L, snap1])!;
             Check(!dailyMerged.Param!.Contains(HifRunSnapshot.SnapshotNodeName, StringComparison.Ordinal),
                 "Non-ProduceHIF task should not receive ProduceHIF__StrategySnapshotFlag override");
+            Check(!dailyMerged.Param!.Contains(HifRunSnapshot.DebugNodeName, StringComparison.Ordinal),
+                "Non-ProduceHIF task should not receive ProduceHIF__ProduceHIFDebug override when SaveDraw is true");
+
+            ConfigurationManager.Maa.SetValue(ConfigurationKeys.SaveDraw, false);
 
             // 4. 在 Idle == false 运行中实际修改策略并验证 OnPageEntered 保留未保存编辑，再点击保存原子落盘。
             var store = (HifStrategyV2Store)Field(view, "_store");
@@ -263,10 +309,18 @@ internal static class RunningStrategyEditQa
                     try { Directory.Delete(snapshotDir); } catch (IOException) { }
             }
             HifStrategyV2Store.AtomicWriteBytes(strategyPath, originalBytes);
+            if (hadSaveDrawKey)
+                ConfigurationManager.Maa.Config[ConfigurationKeys.SaveDraw] = originalSaveDraw;
+            else
+                ConfigurationManager.Maa.Config.Remove(ConfigurationKeys.SaveDraw);
+            if (maaOptionExisted && originalMaaOptionBytes != null)
+                File.WriteAllBytes(maaOptionPath, originalMaaOptionBytes);
+            else if (!maaOptionExisted && File.Exists(maaOptionPath))
+                try { File.Delete(maaOptionPath); } catch (IOException) { }
             Instances.RootViewModel.Idle = originalIdle;
             Pump();
         }
 
-        Console.WriteLine("Running strategy edit & T=0 snapshot QA passed: Idle=false edit/save unlocked, RunningEditHintBanner verified, HifStrategyLinks cleaned & unlocked, shared read + retry move verified, T=0 snapshot immutable across live edits, stale PID sweep preserves active snapshots.");
+        Console.WriteLine("Running strategy edit, SaveDraw->ProduceHIFDebug linkage & T=0 snapshot QA passed: Idle=false edit/save unlocked, RunningEditHintBanner verified, HifStrategyLinks cleaned & unlocked, SaveDraw linkage verified, shared read + retry move verified, T=0 snapshot immutable across live edits, stale PID sweep preserves active snapshots.");
     }
 }

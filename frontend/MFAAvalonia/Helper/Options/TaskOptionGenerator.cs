@@ -461,16 +461,19 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
         var tooltipText = GetTooltipText(description, document);
         if (!string.IsNullOrWhiteSpace(tooltipText))
         {
-            label.RowDefinitions = new RowDefinitions("Auto,Auto");
-            label.HorizontalAlignment = HorizontalAlignment.Stretch;
-            var details = new OptionDescription();
-            details.Bind(OptionDescription.DescriptionProperty, new ResourceBinding(tooltipText));
-            Grid.SetRow(details, 1);
-            Grid.SetColumn(details, 1);
-            Grid.SetColumnSpan(details, 3);
-            label.Children.Add(details);
-            Grid.SetColumn(details.Help, 2);
-            label.Children.Add(details.Help);
+            var tooltipBlock = new TooltipBlock
+            {
+                Margin = new Thickness(4, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            tooltipBlock.Bind(TooltipBlock.TooltipTextProperty, new ResourceBinding(tooltipText));
+            tooltipBlock.Bind(Visual.IsVisibleProperty, new Binding(nameof(TooltipBlock.TooltipText))
+            {
+                Source = tooltipBlock,
+                Converter = new FuncValueConverter<string?, bool>(text => !string.IsNullOrWhiteSpace(text))
+            });
+            Grid.SetColumn(tooltipBlock, 2);
+            label.Children.Add(tooltipBlock);
         }
 
         return label;
@@ -537,33 +540,13 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
         input.VerticalAlignment = VerticalAlignment.Center;
         input.MinHeight = Math.Max(input.MinHeight, RowHeight);
         grid.ColumnSpacing = compact ? 6 : 12;
-        // Keep the editor centered on the title, independent of description height.
-        // Group headers have no editor and keep their own inline description.
-        var title = label as Grid;
-        var details = title?.Children.OfType<OptionDescription>().SingleOrDefault();
-        if (details != null)
-        {
-            title!.Children.Remove(details);
-            title.RowDefinitions.Clear();
-            Grid.SetColumn(details, 0);
-            Grid.SetColumnSpan(details, lastColumn + 1);
-            Grid.SetRow(details, 1);
-            grid.RowDefinitions = new RowDefinitions("Auto,Auto");
-            grid.Children.Add(details);
-        }
-        else grid.RowSpacing = RowGap;
+        grid.RowSpacing = RowGap;
 
         grid.SizeChanged += (_, e) =>
         {
             var stacked = e.NewSize.Width < threshold;
             if (stacked == (Grid.GetRow(input) == 1)) return;
-            if (details != null)
-            {
-                grid.RowDefinitions = new RowDefinitions(stacked ? "Auto,Auto,Auto" : "Auto,Auto");
-                Grid.SetRow(details, stacked ? 2 : 1);
-                input.Margin = stacked ? new Thickness(0, RowGap, 0, 0) : default;
-            }
-            else if (stacked)
+            if (stacked)
                 grid.RowDefinitions = new RowDefinitions("Auto,Auto");
             else
                 grid.RowDefinitions.Clear();

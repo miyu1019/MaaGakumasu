@@ -159,7 +159,7 @@ def main():
     assert instance.get('UI.LiveView.EnableLiveView', False) is False
     assert instance['InstanceName'] == '一键培育'
     assert len(instance['TaskItems']) == 1 and instance['TaskItems'][0]['entry'] == 'ProduceHIF'
-    assert instance['CurrentTasks'] == ['HIF培育<|||>ProduceHIF']
+    assert instance['CurrentTasks'] == ['HIF本战<|||>ProduceHIF']
     assert not any('Position' in key or 'Instance.' in key for key in read(first_run / 'config/config.json'))
     verify_defaults(defaults)
     audit_single_layer_source(ROOT)

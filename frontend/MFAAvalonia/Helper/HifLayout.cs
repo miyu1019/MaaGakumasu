@@ -38,7 +38,7 @@ public static class HifLayout
         return index >= 0 && index < cases.Count ? cases[index].Name ?? "集中" : "集中";
     }
 
-    /// <summary>当前实例任务列表中「HIF培育」所选的职业。</summary>
+    /// <summary>当前实例任务列表中「HIF本战」所选的职业。</summary>
     public static string ActiveTaskProfession()
     {
         try

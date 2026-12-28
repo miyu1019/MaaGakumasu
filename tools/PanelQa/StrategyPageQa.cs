@@ -94,9 +94,33 @@ internal static class StrategyPageQa
                 if (label == "饮料") Snapshot(host, Path.Combine(root, "strategy-page-drinks.png"));
             }
 
-            // 本战流程页签：关闭「启用中场技能卡定制」不得锁死下方独立商店开关；修改后本战流程页签标未保存点。
+            // 本战流程页签：聚焦 3 张职业流派卡片（不含重复任务设置与未接线控件）；保留 P 点数具备准确提示且可编辑；关闭「启用中场技能卡定制」不得锁死下方独立商店开关。
             Click(Tab(view, "本战流程"));
             var schedulePanel = (HifSchedulePanel)Panel(view);
+            var scheduleCards = ((StackPanel)Field(schedulePanel, "_content")).Children.OfType<Border>().ToList();
+            Check(scheduleCards.Count == 3, $"Expected 3 profession cards in HifSchedulePanel, got {scheduleCards.Count}");
+            var scheduleTexts = schedulePanel.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+            foreach (var removedText in new[] { "本战与选拔回忆", "携带培育道具", "本战 1 再挑战分数线", "本战 2 败退处理", "选拔回忆切换", "买饮兜底购买", "当前休息日" })
+                Check(!scheduleTexts.Any(t => t.Contains(removedText, StringComparison.Ordinal)),
+                    "Removed schedule UI text still rendered: " + removedText);
+            Check(!schedulePanel.GetLogicalDescendants().OfType<NumericUpDown>().Any(n => n.Name == "exam1_retry_threshold"),
+                "Removed exam1_retry_threshold NumericUpDown still rendered");
+            Check(!schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>().Any(t => (string?)t.Tag is "买饮兜底购买" or "支援点数道具 (support_point)" or "笔记道具 (note)"),
+                "Removed schedule ToggleSwitch still rendered");
+
+            var healReserve = schedulePanel.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "heal_reserve");
+            var drinkReserve = schedulePanel.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "drink_reserve");
+            var healTip = ToolTip.GetTip(healReserve) as string ?? "";
+            var drinkTip = ToolTip.GetTip(drinkReserve) as string ?? "";
+            Check(healTip.Contains("低于或等于此值") && healTip.Contains("0 表示不限"), "heal_reserve tooltip mismatch: " + healTip);
+            Check(drinkTip.Contains("确保购买后剩余 P 点不低于此值") && drinkTip.Contains("0 表示不限"), "drink_reserve tooltip mismatch: " + drinkTip);
+            healReserve.Value = 160;
+            drinkReserve.Value = 110;
+            Run();
+            Check((int)Store(view).Schedule("全力")["custom_shop"]!["heal_reserve"]! == 160
+                  && (int)Store(view).Schedule("全力")["custom_shop"]!["drink_reserve"]! == 110,
+                "Editing heal_reserve / drink_reserve did not update strategy_v2 custom_shop");
+
             var customShopToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
                 .Single(t => (string?)t.Tag == "启用中场技能卡定制");
             var intervalHealToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
@@ -248,8 +272,8 @@ internal static class StrategyPageQa
                 if (grid == "swap-out")
                 {
                     Check(((StackPanel)Field(cards, "_rows")).GetLogicalDescendants().OfType<CheckBox>().All(c => c.IsChecked == true), "New swap-out switches are not on");
-                    Check(((WrapPanel)Field(cards, "_settings")).GetLogicalDescendants().OfType<CheckBox>().Any(c => ((string?)c.Content ?? "").Contains("自动清理干扰卡")),
-                        "auto_clear_trouble checkbox missing in swap-out tab");
+                    Check(!cards.GetLogicalDescendants().OfType<CheckBox>().Any(c => ((string?)c.Content ?? "").Contains("自动清理干扰卡")),
+                        "Removed auto_clear_trouble checkbox still shown in swap-out tab");
                 }
                 var narrow = PerRow(grid);
                 var shot = grid == "cards" ? "acquire-customize" : grid;
@@ -310,6 +334,9 @@ internal static class StrategyPageQa
             Check(drawer.IsVisible && sections.Children.Count >= 4, "Help drawer did not show sections");
             Click(Tab(view, "本战流程"));
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("本战流程") && sections.Children.Count >= 6, "Schedule help drawer missing");
+            var scheduleHelpJoined = string.Join("\n", sections.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? ""));
+            Check(scheduleHelpJoined.Contains("任务设置") && !scheduleHelpJoined.Contains("兜底购买"),
+                "Schedule help drawer wording out of sync");
             Click(Tab(view, "出牌编排"));
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("出牌编排") && sections.Children.Count >= 4, "Help drawer did not follow sequence tab");
             var sequenceBody = (Grid)Field(cards, "_body");

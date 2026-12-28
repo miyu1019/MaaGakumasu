@@ -6,7 +6,7 @@ using System;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>任务设置中「HIF培育」的策略入口：一个按钮，跳转到「HIF 策略」页并切到任务所选职业。</summary>
+/// <summary>任务设置中「HIF本战」的策略入口：一个按钮，跳转到「HIF 策略」页并切到任务所选职业。</summary>
 public static class HifStrategyLinks
 {
     public const string Tag = "hif-strategy-links";

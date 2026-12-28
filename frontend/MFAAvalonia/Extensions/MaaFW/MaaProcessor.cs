@@ -3945,10 +3945,10 @@ public class MaaProcessor
                 && !OptionSelection.ValidateActive(Interface.Option, model?.Option, out _, Applicable, InputError);
             if (task.HasValidationError)
             {
-                LoggerHelper.Warning($"任务选项无效，已跳过：{model?.Name}");
+                LoggerHelper.Warning($"任务选项无效，已跳过：{ResolveTaskDisplayName(task)}");
                 if (selected)
                     AddLogByKey(LangKeys.TaskSkippedInvalidOptions, UiLogLevel.Warning, BrushHelper.ConvertToBrush("DarkGoldenrod"),
-                        false, false, task.Name);
+                        false, false, ResolveTaskDisplayName(task));
                 continue;
             }
             if (selected) executable.Add(task);
@@ -3956,10 +3956,21 @@ public class MaaProcessor
         return executable;
     }
 
+    private static string ResolveTaskDisplayName(DragItemViewModel task)
+    {
+        if (!string.IsNullOrWhiteSpace(task.Name))
+            return task.Name;
+        if (task.InterfaceItem != null)
+            return LanguageHelper.GetLocalizedDisplayName(
+                task.InterfaceItem.DisplayName,
+                task.InterfaceItem.Name ?? task.InterfaceItem.Entry ?? "<未命名>");
+        return "<未命名>";
+    }
+
     private static void LogResumedQueue(IReadOnlyList<DragItemViewModel> completed, DragItemViewModel nextTask)
     {
-        var completedNames = string.Join("、", completed.Select(task => task.InterfaceItem?.Name ?? task.Name));
-        var nextName = nextTask.InterfaceItem?.Name ?? nextTask.Name;
+        var completedNames = string.Join("、", completed.Select(ResolveTaskDisplayName));
+        var nextName = ResolveTaskDisplayName(nextTask);
         LoggerHelper.Info(
             $"续跑：勾选中存在未成功任务，跳过近期已成功的 {completed.Count} 个任务（{completedNames}），本轮从「{nextName}」开始");
     }
@@ -4196,8 +4207,13 @@ public class MaaProcessor
             GetCurrentInterfaceController()?.SelectOptions,
             task.InterfaceItem?.Option);
         MergeAdvancedParams(taskModels, task.InterfaceItem?.Advanced);
-        if (hifRunSnapshot != null && string.Equals(task.InterfaceItem?.Entry, "ProduceHIF", StringComparison.Ordinal))
-            taskModels.Merge(hifRunSnapshot.BuildPipelineOverride());
+        if (string.Equals(task.InterfaceItem?.Entry, "ProduceHIF", StringComparison.Ordinal))
+        {
+            if (hifRunSnapshot != null)
+                taskModels.Merge(hifRunSnapshot.BuildPipelineOverride());
+            if (HifRunSnapshot.BuildDebugPipelineOverride(ConfigurationManager.Maa.GetValue(ConfigurationKeys.SaveDraw, false)) is { } debugOverride)
+                taskModels.Merge(debugOverride);
+        }
 
         var taskParams = SerializeTaskParams(taskModels);
         // var settings = new JsonSerializerSettings

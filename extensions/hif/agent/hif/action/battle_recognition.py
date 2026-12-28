@@ -355,11 +355,12 @@ class BattleRecognitionMixin:
 
     @staticmethod
     def _load_hif_debug(context: Context) -> bool:
+        """读取内部节点 ProduceHIF__ProduceHIFDebug（由前台「设置 → 启用保存截图 (用于调试)」通过 pipeline_override 联动控制）。"""
         try:
             node = context.get_node_data("ProduceHIF__ProduceHIFDebug")
             return isinstance(node, dict) and node.get("enabled") is True
         except Exception as exc:
-            logger.warning(f"HIF Debug开关读取失败，关闭诊断截图保存: {exc!r}")
+            logger.warning(f"HIF诊断截图节点读取失败，关闭诊断截图保存: {exc!r}")
             return False
 
     def _hif_log_detection(self, image, results: list, reason: str) -> None:

@@ -204,7 +204,7 @@ static class SequenceQa
             QaHost.Close(reopened);
 
             // 瘦身后不应暴露已移除的旧任务选项。
-            foreach (var removed in new[] { "HIF.国民脚光等待回合", "HIF.老师活动", "HIF.HIF技能卡定制", "HIF.HIF饮料配置" })
+            foreach (var removed in new[] { "HIF.国民脚光等待回合", "HIF.老师活动", "HIF.HIF技能卡定制", "HIF.HIF饮料配置", "HIF.HIF Debug" })
                 Check(!MFAAvalonia.Extensions.MaaFW.MaaProcessor.Interface!.Option!.ContainsKey(removed), "Removed task option remains exposed: " + removed);
 
             // 六职业出牌优先级详情内联 HUD 规则 + 有额外回合禁用 + 保留开关 + 保存/重开。

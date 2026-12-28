@@ -197,9 +197,9 @@ def validate(root, native=False):
         raise ValueError('tasks/produce_hif.json 必须仅定义入口为 ProduceHIF 的主任务。')
     hif_options = hif_tasks[0].get('option', [])
     if not all(str(x).startswith('HIF.') for x in hif_options):
-        raise ValueError('HIF培育任务选项必须全部以 HIF. 开头。')
+        raise ValueError('HIF本战任务选项必须全部以 HIF. 开头。')
     if FORBIDDEN_HIF_OPTIONS & set(hif_options):
-        raise ValueError('HIF培育任务包含已废弃的旧选项。')
+        raise ValueError('HIF本战任务包含已废弃的旧选项。')
 
     # Validate callbacks across agent/ and extensions/hif/agent/
     daily_cbs, daily_dups = _collect_callbacks(root / 'agent')

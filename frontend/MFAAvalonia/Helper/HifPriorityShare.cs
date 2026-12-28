@@ -227,8 +227,26 @@ public static class HifPriorityShare
                 var sch = payload["schedule"] as JObject;
                 var l1 = $"{sch?["lesson1_attr"]}/{sch?["lesson1_category"]}";
                 var l2 = $"{sch?["lesson2_attr"]}/{sch?["lesson2_category"]}";
-                var e1 = (int?)sch?["exam1_retry_threshold"] ?? 0;
-                return $"授业1={l1}，授业2={l2}，本战1分数线={(e1 > 0 ? e1.ToString() : "不限")}，本战2败退={sch?["exam2_fail_policy"]}";
+                var d3 = (string?)sch?["day3_action"] switch
+                {
+                    "supply" => "支给",
+                    "rest" => "休息",
+                    var other => other ?? "休息"
+                };
+                var d6 = (string?)sch?["day6_action"] switch
+                {
+                    "consult" => "相谈",
+                    "rest" => "休息",
+                    var other => other ?? "休息"
+                };
+                var swap = (string?)sch?["second_swap_mode"] switch
+                {
+                    "prefer_first_out" => "优先换出首入卡",
+                    "consult_delete" => "相谈删卡",
+                    "none" => "无",
+                    var other => other ?? "无"
+                };
+                return $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
             }
             case "acquisition":
             {

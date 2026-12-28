@@ -282,6 +282,7 @@ public sealed class InstanceConfiguration
                 throw new JsonSerializationException("InstancePresetKey 必须是字符串或 null");
             state.PresetKey = preset?.Value<string>();
             state.ExtraValues = ReadExtraValues();
+            MigrateLegacyHifTaskState(state);
             TaskStateError = null;
             return true;
         }
@@ -295,6 +296,101 @@ public sealed class InstanceConfiguration
             return false;
         }
     }
+
+    private const string LegacyHifTaskName = "HIF培育";
+    private const string CanonicalHifTaskName = "HIF本战";
+    private const string HifTaskEntry = "ProduceHIF";
+    private const string LegacyHifTaskLabel = "$HIF培育";
+    private const string CanonicalHifTaskLabel = "$HIF本战";
+    private const string LegacyHifTaskDoc = "$HIF培育说明";
+    private const string CanonicalHifTaskDoc = "$HIF本战说明";
+    private const string LegacyHifHistoryKey = LegacyHifTaskName + TaskQueueReconciler.HistorySeparator + HifTaskEntry;
+    private const string CanonicalHifHistoryKey = CanonicalHifTaskName + TaskQueueReconciler.HistorySeparator + HifTaskEntry;
+    private const string LegacyHifOldHistoryKey = LegacyHifTaskName + ":" + HifTaskEntry;
+    private const string CanonicalHifOldHistoryKey = CanonicalHifTaskName + ":" + HifTaskEntry;
+
+    /// <summary>
+    /// HIF 独立布局下将旧内部键 <c>HIF培育</c>（<c>entry: ProduceHIF</c>）幂等无损迁移为 <c>HIF本战</c>，
+    /// 完整保留用户的勾选状态、职业、分数线与全部局级开关。
+    /// </summary>
+    internal static bool MigrateLegacyHifTaskState(TaskQueueState state)
+    {
+        if (!HifLayout.IsIndependent || !state.IsInitialized)
+            return false;
+
+        var changed = false;
+        var hasLegacyTask = false;
+        var hasProduceHifTask = false;
+
+        foreach (var task in state.Tasks)
+        {
+            if (!string.Equals(task.Entry, HifTaskEntry, StringComparison.Ordinal))
+                continue;
+            hasProduceHifTask = true;
+            if (!string.Equals(task.Name, LegacyHifTaskName, StringComparison.Ordinal))
+                continue;
+
+            hasLegacyTask = true;
+            task.Name = CanonicalHifTaskName;
+            changed = true;
+
+            if (string.Equals(task.Label, LegacyHifTaskLabel, StringComparison.Ordinal))
+                task.Label = CanonicalHifTaskLabel;
+
+            if (task.Document != null)
+            {
+                for (var i = 0; i < task.Document.Count; i++)
+                {
+                    if (string.Equals(task.Document[i], LegacyHifTaskDoc, StringComparison.Ordinal))
+                        task.Document[i] = CanonicalHifTaskDoc;
+                }
+            }
+        }
+
+        var hasLegacyHistory = state.CurrentTasks.Any(IsLegacyHifHistoryKey);
+        if (hasLegacyHistory)
+        {
+            var migrated = new List<string>(state.CurrentTasks.Count);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var key in state.CurrentTasks)
+            {
+                var normalized = IsLegacyHifHistoryKey(key) ? CanonicalHifHistoryKey : key;
+                if (seen.Add(normalized))
+                    migrated.Add(normalized);
+            }
+            state.CurrentTasks = migrated;
+            changed = true;
+        }
+
+        var referencesProduceHif = hasLegacyTask
+            || hasProduceHifTask
+            || hasLegacyHistory
+            || state.CurrentTasks.Any(key =>
+                string.Equals(key, CanonicalHifHistoryKey, StringComparison.Ordinal)
+                || string.Equals(key, CanonicalHifOldHistoryKey, StringComparison.Ordinal));
+
+        if (referencesProduceHif)
+        {
+            if (state.DeletedTaskNames.Remove(LegacyHifTaskName))
+            {
+                if (!hasProduceHifTask)
+                    state.DeletedTaskNames.Add(CanonicalHifTaskName);
+                changed = true;
+            }
+
+            if (state.MissingTaskSessions.Remove(LegacyHifTaskName, out var session))
+            {
+                state.MissingTaskSessions.TryAdd(CanonicalHifTaskName, session);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool IsLegacyHifHistoryKey(string key) =>
+        string.Equals(key, LegacyHifHistoryKey, StringComparison.Ordinal)
+        || string.Equals(key, LegacyHifOldHistoryKey, StringComparison.Ordinal);
 
     /// <summary>Commit the complete queue state, retaining every unrelated configuration key.</summary>
     public bool TryCommitTaskState(TaskQueueState state, out string? error)

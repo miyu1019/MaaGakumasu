@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.LogicalTree;
 using Avalonia.Themes.Fluent;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
@@ -21,9 +22,9 @@ var app = AppBuilder.Configure<Application>().UsePlatformDetect().SetupWithoutSt
 Application.Current!.Styles.Add(new FluentTheme());
 Application.Current.Styles.Add(new SukiUI.SukiTheme());
 var services = new ServiceCollection();
-if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view"))
+if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view") || modes.Contains("task-description"))
     services.AddSingleton<MFAAvalonia.ViewModels.Windows.RootViewModel>();
-if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive"))
+if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("task-description"))
     services.AddSingleton<MFAAvalonia.ViewModels.Other.InstanceTabBarViewModel>();
 services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
 services.AddSingleton<SukiUI.Dialogs.ISukiDialogManager, SukiUI.Dialogs.SukiDialogManager>();
@@ -59,13 +60,13 @@ void EnsureNative()
 void CheckHifTask()
 {
     var tasks = MaaProcessor.Interface!.Task!;
-    var hifTask = tasks.Single(t => t.Name == "HIF培育");
+    var hifTask = tasks.Single(t => t.Name == "HIF本战");
     var expectedOptions = new[]
     {
         "HIF.培育次数", "HIF.使用体力药", "HIF.使用道具", "HIF.跳过准备阶段",
         "HIF.选拔回忆", "HIF.角色职业", "HIF.HIF战斗出牌优先级配置",
         "HIF.SKIP本战1", "HIF.SKIP本战2", "HIF.本战1再挑战", "HIF.重开分数线",
-        "HIF.本战2败退处理", "HIF.HIF Debug"
+        "HIF.本战2败退处理"
     };
     var actualOptions = hifTask.Option!.Select(o => o.Name).ToArray();
     if (hifTask.Entry != "ProduceHIF" || !actualOptions.SequenceEqual(expectedOptions))
@@ -75,7 +76,8 @@ void CheckHifTask()
         "HIF.培育难度", "HIF.培育偶像", "HIF.跳过选择偶像",
         "HIF.老师活动", "HIF.第1次授业属性", "HIF.第2次授业属性",
         "HIF.HIF优先获取卡配置", "HIF.HIF授业优先换出卡配置", "HIF.HIF饮料配置", "HIF.HIF自定义卡配置",
-        "HIF.HIF中场休息回血", "HIF.HIF技能卡定制", "HIF.所持上限页按优先级保留"
+        "HIF.HIF中场休息回血", "HIF.HIF技能卡定制", "HIF.所持上限页按优先级保留",
+        "HIF.HIF Debug"
     };
     foreach (var removed in removedOptions)
     {
@@ -140,8 +142,8 @@ void FirstRun()
     var firstRunExpected = JObject.Parse(File.ReadAllText(Path.Combine(root, "extensions/hif/first-run/config/instances/hif.json")));
     var expectedOptionArray = (JArray)firstRunExpected["TaskItems"]![0]!["option"]!;
     var selected = JArray.FromObject(tasks[0].Option!);
-    if (expectedOptionArray.Count != 13 || selected.Count != 13)
-        throw new Exception($"Expected 13 slimmed first-run HIF options, got expected={expectedOptionArray.Count}, actual={selected.Count}");
+    if (expectedOptionArray.Count != 12 || selected.Count != 12)
+        throw new Exception($"Expected 12 slimmed first-run HIF options, got expected={expectedOptionArray.Count}, actual={selected.Count}");
     foreach (var option in expectedOptionArray)
     {
         var actual = selected.Single(item => (string?)item["name"] == (string?)option["name"]);
@@ -174,7 +176,7 @@ void FirstRun()
             || card.GridRowSpan != (int)cell["row_span"]! || card.GridColumnSpan != (int)cell["col_span"]!)
             throw new Exception("Initial dashboard layout differs: " + card.CardId);
     }
-    Console.WriteLine("First-run native parser passed: one cultivation instance, 13 slimmed HIF options, Schema v2 strategy_v2.json and dashboard layout.");
+    Console.WriteLine("First-run native parser passed: one cultivation instance, 12 slimmed HIF options, Schema v2 strategy_v2.json and dashboard layout.");
 }
 
 void AgentDemand()
@@ -413,20 +415,47 @@ void Panels()
     var backup = File.ReadAllBytes(strategyPath);
     try
     {
-        // 1. 本战流程面板 (HifSchedulePanel)
+        // 1. 本战流程面板 (HifSchedulePanel)：向后兼容含历史可选字段的 JSON + 不渲染已移除重复/未接线控件 + heal_reserve/drink_reserve 经 UI 控件编辑落盘。
+        var legacySeed = JObject.Parse(File.ReadAllText(strategyPath));
+        var legacySched = (JObject)legacySeed["professions"]!["集中"]!["schedule"]!;
+        legacySched["exam1_retry_threshold"] = 720000;
+        legacySched["exam2_fail_policy"] = "retry_then_continue";
+        legacySched["recall_swap_mode"] = "manual_first";
+        legacySched["use_items"] = new JObject { ["support_point"] = true, ["note"] = true };
+        ((JObject)legacySched["custom_shop"]!)["drink_fallback_buy"] = true;
+        ((JObject)legacySeed["professions"]!["集中"]!["acquisition"]!)["auto_clear_trouble"] = false;
+        File.WriteAllText(strategyPath, legacySeed.ToString());
+
         var schedule = new HifSchedulePanel("集中");
         Loaded(schedule);
+        if (schedule.GetLogicalDescendants().OfType<NumericUpDown>().Any(n => n.Name == "exam1_retry_threshold")
+            || schedule.GetLogicalDescendants().OfType<ToggleSwitch>().Any(t => (string?)t.Tag is "买饮兜底购买" or "支援点数道具 (support_point)" or "笔记道具 (note)")
+            || schedule.GetLogicalDescendants().OfType<TextBlock>().Any(t => (t.Text ?? "").Contains("当前休息日") || (t.Text ?? "").Contains("本战与选拔回忆") || (t.Text ?? "").Contains("携带培育道具")))
+            throw new Exception("HifSchedulePanel still renders removed duplicate or unwired controls");
+
         var schedStore = (HifStrategyV2Store)Field(schedule, "_store");
+        var healInput = schedule.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "heal_reserve");
+        var drinkInput = schedule.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "drink_reserve");
+        healInput.Value = 150;
+        drinkInput.Value = 120;
         schedStore.Schedule("集中")["day3_action"] = "supply";
         schedStore.Schedule("集中")["rest_days"] = new JArray(6);
-        schedStore.Schedule("集中")["exam1_retry_threshold"] = 720000;
         Save(schedule);
+
         var scheduleAgain = new HifSchedulePanel("集中");
         Loaded(scheduleAgain);
         var schedAgainStore = (HifStrategyV2Store)Field(scheduleAgain, "_store");
+        var savedShop = (JObject)schedAgainStore.Schedule("集中")["custom_shop"]!;
         if ((string?)schedAgainStore.Schedule("集中")["day3_action"] != "supply"
-            || (int?)schedAgainStore.Schedule("集中")["exam1_retry_threshold"] != 720000)
-            throw new Exception("Schedule save/reopen failed");
+            || (int?)savedShop["heal_reserve"] != 150
+            || (int?)savedShop["drink_reserve"] != 120
+            || (int?)schedAgainStore.Schedule("集中")["exam1_retry_threshold"] != 720000
+            || (string?)schedAgainStore.Schedule("集中")["exam2_fail_policy"] != "retry_then_continue"
+            || (string?)schedAgainStore.Schedule("集中")["recall_swap_mode"] != "manual_first"
+            || (bool?)schedAgainStore.Schedule("集中")["use_items"]?["support_point"] != true
+            || (bool?)savedShop["drink_fallback_buy"] != true
+            || (bool?)schedAgainStore.Acquisition("集中")["auto_clear_trouble"] != false)
+            throw new Exception("Schedule save/reopen or legacy optional field preservation failed");
         Snapshot(scheduleAgain);
 
         // 2. 出牌优先级面板 (HifPriorityPanel)
