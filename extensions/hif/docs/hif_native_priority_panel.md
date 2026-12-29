@@ -7,7 +7,7 @@
 从「HIF本战」任务设置的「HIF 策略」按钮或左侧导航进入，默认打开任务所选职业，顶部可切换 6 职业（好调、集中、好印象、元気、全力、強気，不改主界面职业）；页顶「使用说明」抽屉随标签切换。页面共 7 个标签：**本战流程、出牌优先级、获取与定制、授业换出卡、出牌编排、卡库、饮料**。
 
 - **存储与运行中可改**：全部标签共用 `config/hif/strategy_v2.json`（Schema v2，顶层 `schema_version: 2`，`professions.<职业>` 分 `schedule`/`battle`/`acquisition`/`drinks`，整数 `card_id`/`drink_id` 主键），顶部「保存」原子写入（并发修改时拒绝覆盖）。**任务运行中可正常修改、导入并保存**：点击「开始任务」的 `T=0` 锁定快照，运行中任务沿用旧快照，新策略于下次启动任务生效。
-- **默认模板与归档**：`extensions/hif/defaults/strategy_v2.json` 仅预置集中策略，其余 5 职业空白，不覆盖已有文件；检测到旧版 v1 配置时自动原样归档至 `backup/legacy_v1_<时间戳>/`（不自动迁入微调）。
+- **默认模板与归档**：`extensions/hif/defaults/strategy_v2.json` 仅预置集中策略，其余 5 职业空白，不覆盖已有文件；检测到旧版 v1 配置时自动原样归档至 `backup/legacy_v1_<时间戳>/`（不自动迁入微调），可用 `convert_legacy_config_转换旧版配置.bat` 手动迁移（先备份至 `backup/pre_convert_*`）。
 - **任务边界**：培育次数、体力药、道具（`HIF.使用道具`）、跳过准备、选拔回忆、SKIP 本战 1/2、本战 1 再挑战与分数线、本战 2 败退归属「HIF本战」任务设置（`assets/tasks/produce_hif.json`，12 项按局控制）；职业流程、卡表与饮料归本页。
 
 ## 出牌优先级与未配置卡

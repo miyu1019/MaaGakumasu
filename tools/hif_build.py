@@ -22,13 +22,13 @@ PLATFORM = 'win-x64'
 FRONTEND = ROOT / 'frontend'
 
 RUNTIME_TOOLS = (
-    'agent_entry.py', 'hif_app.py', 'hif_update.py', 'validate.py',
+    'agent_entry.py', 'convert_legacy_config.py', 'hif_app.py', 'hif_update.py', 'validate.py',
     'clear_logs.ps1', 'export_settings.ps1', 'import_settings.ps1', 'hif_update_runner.ps1',
 )
 ROOT_FILES = (
     'README.md', 'LICENSE', 'logo.ico', 'hif-release.json', 'requirements-hif.txt',
-    'clear_logs_清除日志.bat', 'export_settings_导出设置.bat', 'import_settings_导入设置.bat',
-    'recover_update_恢复更新.bat',
+    'clear_logs_清除日志.bat', 'convert_legacy_config_转换旧版配置.bat',
+    'export_settings_导出设置.bat', 'import_settings_导入设置.bat', 'recover_update_恢复更新.bat',
 )
 FORBIDDEN_EXTENSION_ENTRIES = ('resource', 'tasks', 'lang', 'resource-variants.json')
 LEGACY_DEFAULT_FILES = ('cards_priority.json', 'hif_drink_profiles.json', 'hif_custom_card_selection.json')

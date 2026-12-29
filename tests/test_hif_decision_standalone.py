@@ -21,6 +21,8 @@ EXPECTED_PURE_HELPER_MODULES: tuple[str, ...] = (
     "drink_vision",
     "followups",
     "hud_vision",
+    "legacy_instance_converter",
+    "legacy_strategy_converter",
     "recovery",
     "run_history",
     "show_screen",
@@ -94,7 +96,7 @@ class DecisionStandaloneTest(unittest.TestCase):
                 {"key": None, "box": [380, 884, 180, 250], "conf": 0.99}]
         self.assertEqual(Probe()._decide(None, hand), {"type": "play", "box": [190, 884, 180, 250], "combo": None, "key": "B"})
 
-    def test_all_eleven_pure_python_hif_helpers_import_without_maa_or_cv2(self):
+    def test_all_pure_python_hif_helpers_import_without_maa_or_cv2(self):
         discovered = tuple(sorted(p.stem for p in HIF_HELPERS_DIR.glob("*.py") if p.stem != "__init__"))
         self.assertEqual(discovered, EXPECTED_PURE_HELPER_MODULES)
 

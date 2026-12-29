@@ -23,7 +23,7 @@
 - **「HIF 策略」页**：按职业保存至 `config/hif/strategy_v2.json`（流程/出牌/定制/换出/编排/卡库/饮料与 HUD 条件），支持[按职业分享配置](extensions/hif/docs/hif_native_priority_panel.md#按职业分享配置)；运行中可改，下次启动生效。仅预置「集中」（含 `国民的アイドル+ → 脚光+` 等待，缺 `初星黒酢` 最多空过 3 回合，可在「出牌编排」调小或移除）。
 - **「HIF 战绩」页**：记录得分、评级、结局与截图至 `data/hif/run_history.jsonl`，挂机期间可实时刷新与导出 CSV/JSON。
 - **日常与偶像之路**：保留常用日常、商店兑换与 `IdolRoad`。
-- **更新与备份**：应用内增量更新（失败回滚）与一键备份/导入设置脚本。
+- **更新与备份**：应用内增量更新（失败回滚）、一键备份/导入设置脚本与旧版配置转换脚本。
 
 ## 运行环境
 
@@ -39,7 +39,7 @@
 ## 更新与配置
 
 - **更新**：「设置 → 更新设置」可切「正式版」（`vYYMMDD.序号`）或「测试版 (AutoBuild)」，仅从本 Fork 更新。旧双层版请解压完整包后用 `export_settings_导出设置.bat` / `import_settings_导入设置.bat` 迁移（见[一键备份与导入](docs/hif/使用与构建.md#一键备份与导入设置和个人策略)）。
-- **数据**：策略存 `config/hif/strategy_v2.json`，实例存 `config/instances/`，战绩存 `data/`（更新保留，备份不打包）。旧 v1 策略自动原样归档至 `backup/legacy_v1_<时间戳>/`，**不自动迁入个人微调**。
+- **数据**：策略存 `config/hif/strategy_v2.json`，实例存 `config/instances/`，战绩存 `data/`（更新保留，备份不打包）。旧 v1 策略自动原样归档至 `backup/legacy_v1_<时间戳>/`，**不自动迁入个人微调**。如需迁移旧配置，可退出前台后运行 `convert_legacy_config_转换旧版配置.bat`（支持旧目录、`maa-settings-*.zip`、`backup/legacy_v1_*` 或单职业分享 JSON，写入前自动备份至 `backup/pre_convert_*`，详见[旧版配置转换](docs/hif/使用与构建.md#旧版配置转换)）。
 
 ## 问题反馈
 

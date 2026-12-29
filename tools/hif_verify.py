@@ -114,7 +114,8 @@ def main():
             shutil.copytree(runtime / name, fixture / name, ignore=shutil.ignore_patterns('__pycache__'))
     for name in ('interface.json', 'hif-release.json', 'hif-build-info.json', 'MFAAvalonia.runtimeconfig.json',
                  'requirements-hif.txt', 'README.md', 'clear_logs_清除日志.bat',
-                 'export_settings_导出设置.bat', 'import_settings_导入设置.bat', 'recover_update_恢复更新.bat'):
+                 'convert_legacy_config_转换旧版配置.bat', 'export_settings_导出设置.bat',
+                 'import_settings_导入设置.bat', 'recover_update_恢复更新.bat'):
         shutil.copy2(runtime / name, fixture / name)
     shutil.copytree(runtime / 'docs', fixture / 'docs')
     (fixture / 'temp').mkdir()
