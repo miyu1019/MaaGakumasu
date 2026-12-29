@@ -366,7 +366,9 @@ internal static class StrategyPageQa
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("卡库") && sections.Children.Count >= 4, "Library help missing");
             helpToggle.IsChecked = false; Run();
             Check(!drawer.IsVisible && !host.OwnedWindows.Any(), "Help drawer did not close or opened a window");
-            Check(((Button)Field(view, "_shareMenu")).Flyout is MenuFlyout menu && menu.Items.Count == 2, "Profession share menu missing");
+            Check(((Button)Field(view, "_shareMenu")).Flyout is MenuFlyout menu && menu.Items.Count == 3
+                && menu.Items.OfType<MenuItem>().Any(item => ((string?)item.Header ?? "").Contains("对比内置默认策略", StringComparison.Ordinal)),
+                "Profession share menu missing");
 
             // 放弃修改：重新读取 strategy_v2.json，所有未保存状态归零。
             Click((Button)Field(view, "_discard"));

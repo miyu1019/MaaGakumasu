@@ -7,11 +7,13 @@ using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using MFAAvalonia.Helper;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SukiUI.Controls;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace MFAAvalonia.Views.Pages.Hif;
@@ -77,6 +79,7 @@ public sealed class HifStrategyView : UserControl
     private HifDrinkPanel? _drinks;
     private HifCustomCardPanel? _custom;
     private HifCardLibraryView? _library;
+    private bool _comparingDefault;
 
     private IEnumerable<HifStrategyPanel> Panels =>
         new HifStrategyPanel?[] { _schedule, _cards, _drinks, _custom }.OfType<HifStrategyPanel>();
@@ -97,8 +100,10 @@ public sealed class HifStrategyView : UserControl
         export.Click += async (_, _) => await EnsureCards().ExportProfessionAsync();
         var import = new MenuItem { Header = "导入职业策略…" };
         import.Click += async (_, _) => await EnsureCards().ImportProfessionAsync();
-        _shareMenu.Flyout = new MenuFlyout { Items = { export, import } };
-        ToolTip.SetTip(_shareMenu, "按模块导出/导入当前职业策略（默认含出牌与编排，可选流程/获取/饮料）。");
+        var compareDefault = new MenuItem { Name = "CompareDefaultStrategyMenuItem", Header = "对比内置默认策略…" };
+        compareDefault.Click += async (_, _) => await CompareDefaultStrategyAsync();
+        _shareMenu.Flyout = new MenuFlyout { Items = { export, import, compareDefault } };
+        ToolTip.SetTip(_shareMenu, "导出/导入当前职业策略，或对比合入内置默认策略。");
         Grid.SetColumn(_shareMenu, 3);
         header.Children.Add(_shareMenu);
 
@@ -376,6 +381,161 @@ public sealed class HifStrategyView : UserControl
             _errorBanner.IsVisible = true;
         }
     }
+
+    private async Task CompareDefaultStrategyAsync()
+    {
+        if (_comparingDefault) return;
+        EnsureStore();
+        if (_store == null) return;
+
+        var profession = _profession;
+        _comparingDefault = true;
+        try
+        {
+            var defaultPath = HifStrategyV2Store.DefaultStrategyPath;
+            if (!File.Exists(defaultPath))
+            {
+                OnShareFeedback(false, "未找到内置默认策略文件，无法进行对比。");
+                return;
+            }
+
+            var defaultBytes = HifStrategyV2Store.ReadAllBytesShared(defaultPath);
+            var defaultDoc = JObject.Parse(
+                Encoding.UTF8.GetString(defaultBytes),
+                new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+            var defaultErrors = HifStrategyV2Store.ValidateStrategyV2(defaultDoc, _store.Catalog);
+            if (defaultErrors.Count > 0)
+            {
+                OnShareFeedback(false, "内置默认策略校验失败：" + string.Join("；", defaultErrors.Take(3)));
+                return;
+            }
+
+            var currentDoc = BuildCurrentDocumentForDiff(_store, profession);
+            var report = HifDefaultStrategyDiff.BuildDiff(
+                currentDoc,
+                defaultDoc,
+                profession,
+                _store.Catalog.CardName,
+                _store.Catalog.DrinkName);
+
+            if (report.IsDefaultEmpty)
+            {
+                OnShareFeedback(true, "当前职业暂未内置默认策略，不会改动你的现有配置");
+                return;
+            }
+            if (!report.HasChanges)
+            {
+                OnShareFeedback(true, "当前职业与内置默认策略一致，无需更新");
+                return;
+            }
+
+            var owner = TopLevel.GetTopLevel(this) as Window ?? Instances.RootView;
+            if (owner == null)
+            {
+                OnShareFeedback(false, "无法打开对比窗口：未找到宿主窗口。");
+                return;
+            }
+
+            var hasUnsaved = _store.IsDirty || Panels.Any(panel => panel.HasUnsavedChanges);
+            var dialog = new HifDefaultStrategyDiffDialog(
+                report,
+                selectedKeys => BuildValidatedMergedDocument(_store, currentDoc, defaultDoc, profession, selectedKeys),
+                hasUnsaved);
+            await dialog.ShowDialog(owner);
+
+            if (!dialog.Confirmed || dialog.MergedDocument == null || dialog.AppliedKeys.Count == 0)
+                return;
+            if (_store == null || _profession != profession)
+            {
+                OnShareFeedback(false, "职业已切换，未合入所选内置默认策略，请重新对比。");
+                return;
+            }
+            if (dialog.MergedDocument["professions"]?[profession] is not JObject mergedProf)
+            {
+                OnShareFeedback(false, $"合入失败：缺少 {profession} 职业配置。");
+                return;
+            }
+
+            _store.Document["professions"]![profession] = mergedProf.DeepClone();
+            var markedAny = false;
+            foreach (var entry in report.Entries)
+            {
+                if (!dialog.AppliedKeys.Contains(entry.Key)) continue;
+                _store.MarkDirty(DirtySectionForDiffEntry(entry), profession);
+                markedAny = true;
+            }
+            if (!markedAny)
+                _store.MarkDirty("battle", profession);
+
+            RefreshAllPanels();
+            OnShareFeedback(true, $"已合入 {dialog.AppliedKeys.Count} 项内置默认策略（{profession}），请点顶部「保存」生效。");
+            LoggerHelper.UserAction("合入 HIF 内置默认策略", $"职业={profession}, 项数={dialog.AppliedKeys.Count}", operation: "HifStrategyPage");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
+        {
+            OnShareFeedback(false, $"对比内置默认策略失败：{error.Message}");
+            using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifStrategyPage");
+            LoggerHelper.Error("对比或合入 HIF 内置默认策略失败", error);
+        }
+        finally
+        {
+            _comparingDefault = false;
+        }
+    }
+
+    private static JObject BuildCurrentDocumentForDiff(HifStrategyV2Store store, string profession)
+    {
+        var clone = (JObject)store.Document.DeepClone();
+        if (clone["professions"]?[profession] is JObject profObj)
+        {
+            if (profObj["battle"] is JObject battle)
+            {
+                if ((string?)battle["unconfigured_card_policy"] == "smart")
+                    battle["unconfigured_card_policy"] = "default";
+                if (battle["play_sequences"] is JArray seqs)
+                {
+                    for (var i = seqs.Count - 1; i >= 0; i--)
+                    {
+                        if (seqs[i] is JObject seq && HifPlaySequenceConfig.IsEmpty(seq))
+                            seqs.RemoveAt(i);
+                    }
+                }
+            }
+            if (profObj["drinks"] is JObject drinks)
+                HifStrategyV2Store.SyncFollowDefaultDrinkRules(drinks);
+            if (profObj["schedule"] is JObject schedule)
+                HifStrategyV2Store.SyncScheduleRestDays(schedule);
+        }
+        return clone;
+    }
+
+    private static JObject BuildValidatedMergedDocument(
+        HifStrategyV2Store store,
+        JObject currentDoc,
+        JObject defaultDoc,
+        string profession,
+        IReadOnlySet<string> selectedKeys)
+    {
+        var merged = HifDefaultStrategyDiff.ApplySelected(currentDoc, defaultDoc, profession, selectedKeys);
+        if (merged["professions"]?[profession] is not JObject mergedProf)
+            throw new InvalidOperationException($"合入结果缺少 {profession} 职业配置。");
+        var errors = HifStrategyV2Store.ValidateProfessionStrategy(mergedProf, store.Catalog, $"professions.{profession}");
+        if (errors.Count > 0)
+            throw new InvalidOperationException("合入后的配置校验失败：" + string.Join("；", errors.Take(3)));
+        return merged;
+    }
+
+    private static string DirtySectionForDiffEntry(HifDefaultDiffEntry entry) => entry.Section switch
+    {
+        HifDefaultStrategyDiff.SectionPriorityCards => "battle",
+        HifDefaultStrategyDiff.SectionPlaySequences => "sequences",
+        HifDefaultStrategyDiff.SectionTargetCards => "acquisition",
+        HifDefaultStrategyDiff.SectionCustomCards => "acquisition",
+        HifDefaultStrategyDiff.SectionSwapOutCards => "swap_out",
+        HifDefaultStrategyDiff.SectionDrinks => "drinks",
+        HifDefaultStrategyDiff.SectionScheduleAndShop => "schedule",
+        _ => "battle"
+    };
 
     private void RefreshAllPanels()
     {

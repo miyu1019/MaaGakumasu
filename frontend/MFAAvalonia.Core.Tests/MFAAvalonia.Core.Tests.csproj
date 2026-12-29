@@ -33,6 +33,8 @@
     <Compile Include="../MFAAvalonia/Helper/Logging/UiLogLevel.cs" Link="Logging/UiLogLevel.cs" />
     <Compile Include="../MFAAvalonia/ViewModels/Other/InstanceTabGrouping.cs" Link="InstanceTabGrouping.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifProduceCountLogic.cs" Link="HifProduceCountLogic.cs" />
+    <Compile Include="../MFAAvalonia/Helper/HifTaskLoopGuard.cs" Link="HifTaskLoopGuard.cs" />
+    <Compile Include="../MFAAvalonia/Helper/HifDefaultStrategyDiff.cs" Link="HifDefaultStrategyDiff.cs" />
     <Compile Include="../MFAAvalonia/Extensions/MaaFW/MaaToken.cs" Link="MaaToken.cs" />
   </ItemGroup>
 </Project>

@@ -581,9 +581,12 @@ public class MaaProcessor
         if (parsed.LockColor)
             changeColor = false;
 
+        var effectiveLevel = parsed.MatchedPrefix ? parsed.Level : level;
+        ObserveHifLoopGuardLog(effectiveLevel, parsed.CleanContent);
+
         var recordTime = DateTime.Now;
         var record = new LogEntryRecord(
-            parsed.MatchedPrefix ? parsed.Level : level,
+            effectiveLevel,
             parsed.CleanContent,
             recordTime.ToString("HH':'mm':'ss"),
             parsed.Brush,
@@ -646,6 +649,12 @@ public class MaaProcessor
     private void EnqueueKeyLog(string key, UiLogLevel level, IBrush? brush, bool changeColor,
         bool transformKey, string[] args, bool markdown)
     {
+        if (IsHifRunning && level is not (UiLogLevel.Trace or UiLogLevel.Debug))
+        {
+            var logText = args is { Length: > 0 } ? $"{key} {string.Join(" ", args)}" : key;
+            ObserveHifLoopGuardLog(level, logText);
+        }
+
         var now = DateTime.Now;
         _pendingLogs.Enqueue(new LogEntryRecord(level, key, now.ToString("HH':'mm':'ss"),
             brush ?? Brushes.Black, Brushes.Transparent, "Regular", changeColor,
@@ -728,11 +737,17 @@ public class MaaProcessor
     /// <summary>
     /// 设置 modal 等待状态（由 FocusHandler 调用）
     /// </summary>
-    public void SetWaitingForModal(bool waiting) => _isWaitingForModal = waiting;
+    public void SetWaitingForModal(bool waiting)
+    {
+        _isWaitingForModal = waiting;
+        if (IsHifRunning && Volatile.Read(ref _hifLoopGuard) is { } guard)
+            guard.SetExternalPause(waiting);
+    }
 
     public void Dispose()
     {
         _isClosed = true;
+        ResetHifLoopGuardOnManualStop();
         // 关闭后正在阻塞的占位立即退出，之后也不会再投递。
         _queueHold.Close();
         // 让仍在执行的任务链尽快退出，避免其在已关闭的处理器上继续初始化新 tasker。
@@ -1362,6 +1377,61 @@ public class MaaProcessor
             }
             AddLog("HIF 主截图120秒未恢复，任务停止，请检查模拟器连接。", Brushes.OrangeRed);
         });
+        tasker.Stop(); // Do not wait on the worker being stopped.
+    }
+
+    private const int HifLoopGuardStateActive = 0;
+    private const int HifLoopGuardStateTriggered = 1;
+    private const int HifLoopGuardStateStopped = 2;
+    private HifTaskLoopGuard? _hifLoopGuard;
+    private int _hifLoopGuardState = HifLoopGuardStateStopped;
+    private int _hifLoopGuardTriggeredInRun;
+
+    private void ObserveHifLoopGuardLog(UiLogLevel level, string content)
+    {
+        if (!IsHifRunning
+            || level is UiLogLevel.Trace or UiLogLevel.Debug
+            || Volatile.Read(ref _hifLoopGuardState) != HifLoopGuardStateActive)
+            return;
+
+        Volatile.Read(ref _hifLoopGuard)?.Record(content);
+    }
+
+    private void ResetHifLoopGuardOnManualStop()
+    {
+        Interlocked.Exchange(ref _hifLoopGuardState, HifLoopGuardStateStopped);
+        Interlocked.Exchange(ref _hifLoopGuard, null)?.Reset();
+    }
+
+    private void CheckHifLoopGuard()
+    {
+        if (!IsHifRunning
+            || Volatile.Read(ref _hifLoopGuardState) != HifLoopGuardStateActive
+            || Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0
+            || CancellationTokenSource?.IsCancellationRequested == true)
+            return;
+
+        var guard = Volatile.Read(ref _hifLoopGuard);
+        if (guard == null)
+            return;
+
+        var verdict = guard.Check(_isWaitingForModal);
+        if (!verdict.IsTriggered)
+            return;
+
+        var tasker = Volatile.Read(ref _activeHifTasker);
+        if (tasker == null || CancellationTokenSource?.IsCancellationRequested == true)
+            return;
+
+        if (Interlocked.CompareExchange(ref _hifLoopGuardState, HifLoopGuardStateTriggered, HifLoopGuardStateActive) != HifLoopGuardStateActive)
+            return;
+
+        Interlocked.Exchange(ref _hifLoopGuardTriggeredInRun, 1);
+        Interlocked.Exchange(ref _hifLoopGuard, null)?.Reset();
+
+        var message = HifTaskLoopGuard.FormatTriggerMessage(verdict);
+        LoggerHelper.Error(message);
+        AddLog(message, UiLogLevel.Error, Brushes.OrangeRed, changeColor: false);
         tasker.Stop(); // Do not wait on the worker being stopped.
     }
 
@@ -4119,6 +4189,7 @@ public class MaaProcessor
     async private Task<TaskQueueResult> ExecuteTasks(CancellationToken token)
     {
         var completedWithFailures = false;
+        Interlocked.Exchange(ref _hifLoopGuardTriggeredInRun, 0);
         while (!token.IsCancellationRequested && TaskQueue.TryDequeue(out var task))
         {
             // 占位只跨「MaaFW 任务 → MaaFW 任务」的边界。进入 modal 等待或非 MaaFW 任务（前后置脚本、检查更新）前先放行，
@@ -4137,7 +4208,7 @@ public class MaaProcessor
             if (result.Status == MFATask.MFATaskStatus.FAILED)
             {
                 completedWithFailures = true;
-                if (result.ContinueQueue)
+                if (result.ContinueQueue && Volatile.Read(ref _hifLoopGuardTriggeredInRun) == 0)
                     continue;
             }
 
@@ -4772,13 +4843,16 @@ public class MaaProcessor
         {
             if (IsHifScreenshotRecoveryExpired)
                 StopHifForScreenshotTimeout();
+            else
+                CheckHifLoopGuard();
         }, null, Timeout.Infinite, Timeout.Infinite);
         var callbackAttached = false;
         var watchdogDrainedOnce = false;
         void DrainWatchdog()
         {
-            // Clear active tasker before draining timer so a late tick cannot stop the shared main tasker.
+            // Clear active tasker and loop guard before draining timer so a late tick cannot stop the shared main tasker.
             Volatile.Write(ref _activeHifTasker, null);
+            Interlocked.Exchange(ref _hifLoopGuard, null)?.Reset();
             if (watchdogDrainedOnce) return;
             watchdogDrainedOnce = true;
             using var watchdogDrained = new ManualResetEvent(false);
@@ -4787,6 +4861,13 @@ public class MaaProcessor
         Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
         Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
         Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
+        Interlocked.Exchange(ref _hifLoopGuardTriggeredInRun, 0);
+        var loopGuard = new HifTaskLoopGuard();
+        if (_isWaitingForModal) loopGuard.SetExternalPause(true);
+        Volatile.Write(ref _hifLoopGuard, loopGuard);
+        Interlocked.Exchange(ref _hifLoopGuardState,
+            token.IsCancellationRequested ? HifLoopGuardStateStopped : HifLoopGuardStateActive);
+        using var manualStopRegistration = token.Register(ResetHifLoopGuardOnManualStop);
         Volatile.Write(ref _activeHifTaskItem, sourceItem);
         try
         {
@@ -4806,7 +4887,8 @@ public class MaaProcessor
                 name: "HIF任务", catchException: true, shouldLog: false);
             // Drain before evaluating timeout so return status and finally cleanup observe the exact same state.
             DrainWatchdog();
-            if (Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0)
+            if (Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0
+                || Volatile.Read(ref _hifLoopGuardState) == HifLoopGuardStateTriggered)
                 return MaaJobStatus.Failed;
             return job.Id > 0 && Interlocked.Read(ref _lastCancelledTaskId) == job.Id ? MFATask.CancelledStatus : result;
         }
@@ -4814,11 +4896,13 @@ public class MaaProcessor
         {
             Volatile.Write(ref _activeHifTaskItem, null);
             DrainWatchdog();
-            var timedOut = Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0;
+            var timedOut = Volatile.Read(ref _hifScreenshotRecoveryFailed) != 0
+                || Volatile.Read(ref _hifLoopGuardState) == HifLoopGuardStateTriggered;
             if (callbackAttached)
                 controller.Callback -= HandleHifControllerCallback;
             Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0);
             Interlocked.Exchange(ref _hifScreenshotRecoveryFailed, 0);
+            Interlocked.Exchange(ref _hifLoopGuardState, HifLoopGuardStateStopped);
             if (timedOut)
             {
                 // Waiting for the original job is insufficient after PostStop clears its status.
@@ -4923,6 +5007,8 @@ public class MaaProcessor
     public void Stop(MFATask.MFATaskStatus status, bool finished = false, bool onlyStart = false,
         Action? action = null, bool queueCompleted = false, TaskRunSummary? runSummary = null)
     {
+        if (!finished && status == MFATask.MFATaskStatus.STOPPED)
+            ResetHifLoopGuardOnManualStop();
         lock (_commandThreadLock)
         {
             var runId = _taskRunGate.ActiveRunId;
@@ -5039,6 +5125,7 @@ public class MaaProcessor
 
     private void CancelOperations()
     {
+        ResetHifLoopGuardOnManualStop();
         SetWaitingForModal(false);
         _emulatorCancellationTokenSource?.SafeCancel();
         CancellationTokenSource.SafeCancel();

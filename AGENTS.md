@@ -28,16 +28,16 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 - `assets/tasks/`：`produce_hif.json` 与「HIF 策略」页维持**单一真源边界**——局级开关（次数/体力药/道具/跳过/本战重试与败退等）归任务设置，职业绑定配置（日程含第 3 天 `rest`/`supply`/`go_out` 外出、重抽/换卡/商店与 `heal_reserve`/`drink_reserve` 等）归 `strategy_v2.json`；手牌诊断截图联动「设置 → 运行设置 → 启用保存截图 (用于调试)」（保留节点 `ProduceHIF__ProduceHIFDebug`）。
 - `agent/`：日常与 `idol_road` 自定义动作/识别，同进程零回调重名。
 - `extensions/hif/`：
-  - `agent/hif/action/`：`produce.py` 注册导出；`common.py`、`battle.py`（识别/用饮/决策三 mixin）及 `drinks`/`deck`/`shop`/`schedule`/`entry_recovery`/`mid_events`（通用领卡/事件强化/通用选项与满体力弹窗/防 `戻す` 确认）分模块。**硬约束**：`common.py`、`battle_decision.py` 及 `extensions/hif/` 根下纯 Python 辅助模块（含 `card_fallback.py`）**严禁导入 `maa`**（`tests/test_hif_decision_standalone.py` 守护）；跨模块共用调用写作 `common.X` / `drinks.X`，测试用 `hif_patch` 打补丁。`agent/hif/reco/` 放 HIF 识别（含纯只读中间事件与中间纯 TAP 过场识别器）。
+  - `agent/hif/action/`：`produce.py` 注册导出；`common.py`（含 `end_hold` 抗惯性滚动，`_HIF_SAFE_SCENES` 含 `ProduceHIFCloseCardDetail`）、`battle.py`（识别/用饮/决策三 mixin）及 `drinks`/`deck`/`shop`/`schedule`/`entry_recovery`/`mid_events`（领卡/强化/通用选项与外出比价/满体力弹窗/防 `戻す` 确认）分模块。**硬约束**：`common.py`、`battle_decision.py` 及 `extensions/hif/` 根下纯 Python 辅助模块（含 `card_fallback.py`/`battle_vision.py`/`drink_vision.py`/`drink_keep.py`）**严禁导入 `maa`**（`tests/test_hif_decision_standalone.py` 守护）；跨模块共用调用写作 `common.X` / `drinks.X`，测试用 `hif_patch` 打补丁。`agent/hif/reco/` 放 HIF 识别（含纯只读中间事件、卡详情关闭与中间纯 TAP 过场识别器）。
   - `catalog/`：卡牌/定制/饮料目录与图源清单（`hif_card_icon_sources.json` 固定 gk-img 修订与 SHA-256）。
   - `defaults/strategy_v2.json`：唯一公开默认策略（Schema v2，整数 `card_id`/`drink_id` 主键，仅含集中，余 5 职业留空）。首次运行经 `tools/hif_app.py::initialize_defaults` 落盘 `config/hif/strategy_v2.json`（不覆盖）；遇旧 v1 自动原样归档至 `backup/legacy_v1_<时间戳>/` 并写 `config/hif/.legacy_v1_archived.json` 供前台提示，**不覆写 v2、不迁入旧微调**（手动迁移走 `tools/convert_legacy_config.py` / `convert_legacy_config_转换旧版配置.bat`）。
   - `first-run/`：首次启动模板（界面、无设备信息 HIF 实例、`resource/mfa_layout.json`）。
 - 用户私有区：`config/`、`resource/mfa_layout.json`、`appsettings.json`、`data/`（`data/hif/run_history.jsonl` 与完结截图；跨更新/同步保留，不随 `export_settings.ps1` 导出）。
 - `frontend/MFAAvalonia/`：
   - `Views/Pages/Hif/`：「HIF 策略」页（共用 `HifStrategyPanel`）与「HIF 战绩」页（挂机实时看）。支持**运行中修改保存**：点「开始任务」`T=0` 锁快照经 `ProduceHIF__StrategySnapshotFlag` 透传 Agent，后端按 `task_id` 冻结整次运行配置，新保存策略下次启动生效。
-  - `Helper/Hif*.cs`：布局、v2 读写校验、战绩、编排、分享、更新及 `HifProduceCountControl`（经 `ProduceHIF__ProduceRoundProgress` 以 `DispatcherPriority.Send` 实时 `-1`）；新增面板字段须同步 Agent 与导入校验。
+  - `Helper/Hif*.cs`：布局、v2 读写校验、战绩、编排、分享、`HifDefaultStrategyDiff`（可选内置默认策略差异合入）、更新、`HifProduceCountControl`（经 `ProduceHIF__ProduceRoundProgress` 以 `DispatcherPriority.Send` 实时 `-1`）及 `HifTaskLoopGuard`（`MaaProcessor` 接入的长挂机循环/静默看门狗，豁免选拔回忆暂停）；新增面板字段须同步 Agent 与导入校验。
   - 约定：单任务选项说明用标题旁 `?` 悬停（`TooltipBlock`）；`InstanceConfiguration.cs` 加载旧实例自动迁移 `HIF培育` → `HIF本战` 及旧培育次数无损迁移。
-- `tools/`：`hif_build.py`（覆写 SDK 前清旧 `native/*.dll` 保 `native/plugins/`）、`hif_verify.py`/`hif_audit.py`/`validate.py`/`PanelQa/`、`agent_entry.py`、`convert_legacy_config.py`（旧版 v1 配置迁移）、`sync_runtime.ps1`、更新器（`hif_update.py` + `hif_update_runner.ps1`，VC++ 预检、清扫空目录/`.dist-info`、保 `native/plugins/` 与 `data/`）、目录同步与备份脚本。
+- `tools/`：`hif_build.py`（覆写 SDK 前清旧 `native/*.dll` 保 `native/plugins/`）、`hif_verify.py`/`hif_audit.py`/`validate.py`/`hif_vision_bench.py`/`PanelQa/`（含 `AvaloniaLogGuard` 零告警门禁）、`agent_entry.py`、`convert_legacy_config.py`（旧版 v1 配置迁移）、`sync_runtime.ps1`、更新器（`hif_update.py` + `hif_update_runner.ps1`，VC++ 预检、清扫空目录/`.dist-info`、保 `native/plugins/` 与 `data/`）、目录同步与备份脚本。
 - `docs/hif/`：使用与构建、`发布说明.md`（正式 Release 正文）。
 
 ## 构建、验证与同步

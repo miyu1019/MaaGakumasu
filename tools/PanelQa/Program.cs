@@ -18,14 +18,16 @@ var modesIndex = Array.IndexOf(args, "--modes");
 var modes = modesIndex >= 0
     ? args[modesIndex + 1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
     : [args.Skip(1).Select(a => a.StartsWith("--") && a.EndsWith("-only") ? a[2..^5] : null).FirstOrDefault(a => a != null) ?? "panels"];
+var logGuard = AvaloniaLogGuard.Install();
 var app = AppBuilder.Configure<Application>().UsePlatformDetect().SetupWithoutStarting();
 Application.Current!.Styles.Add(new FluentTheme());
 Application.Current.Styles.Add(new SukiUI.SukiTheme());
 var services = new ServiceCollection();
-if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view") || modes.Contains("task-description") || modes.Contains("produce-count"))
+if (modes.Contains("build-version") || modes.Contains("strategy-page") || modes.Contains("default-strategy-diff") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("history-view") || modes.Contains("task-description") || modes.Contains("produce-count"))
+{
     services.AddSingleton<MFAAvalonia.ViewModels.Windows.RootViewModel>();
-if (modes.Contains("strategy-page") || modes.Contains("running-strategy-edit") || modes.Contains("legacy-v1-archive") || modes.Contains("task-description") || modes.Contains("produce-count"))
     services.AddSingleton<MFAAvalonia.ViewModels.Other.InstanceTabBarViewModel>();
+}
 services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
 services.AddSingleton<SukiUI.Dialogs.ISukiDialogManager, SukiUI.Dialogs.SukiDialogManager>();
 services.AddSingleton<MFAAvalonia.ViewModels.UsersControls.Settings.GuiSettingsUserControlModel>();
@@ -95,6 +97,7 @@ void CheckHifTask()
 foreach (var mode in modes)
 {
     var watch = System.Diagnostics.Stopwatch.StartNew();
+    logGuard.Clear();
     switch (mode)
     {
         case "build-version": BuildVersionQa.Run(root); break;
@@ -104,9 +107,11 @@ foreach (var mode in modes)
         case "drink-limits": DrinkLimitsQa.Run(root); break;
         case "panel-help": PanelHelpQa.Run(root); break;
         case "strategy-page": StrategyPageQa.Run(root); break;
+        case "default-strategy-diff": DefaultStrategyDiffQa.Run(root); break;
         case "running-strategy-edit": RunningStrategyEditQa.Run(root); break;
         case "legacy-v1-archive": LegacyV1ArchiveQa.Run(root); break;
         case "hud-failsafe": HudFailSafeQa.Run(root); break;
+        case "cross-lang-vectors": CrossLangVectorsQa.Run(root, args); break;
         case "history-view": HistoryViewQa.Run(root); break;
         case "dashboard-maximize": DashboardMaximizeQa.Run(); break;
         case "keep-alive-page": KeepAlivePageQa.Run(); break;
@@ -125,6 +130,8 @@ foreach (var mode in modes)
         case "panels": EnsureNative(); CheckHifTask(); Panels(); break;
         default: throw new Exception("Unknown PanelQa mode: " + mode);
     }
+    Avalonia.Threading.Dispatcher.UIThread.RunJobs(Avalonia.Threading.DispatcherPriority.Loaded);
+    logGuard.ThrowIfAny(mode);
     // 个别检查（如 repair）会换掉应用的服务容器；换回来，后续检查仍用启动时注册的服务。
     servicesProperty.GetSetMethod(true)!.Invoke(null, [provider]);
     if (modes.Length > 1) Console.WriteLine($"[PanelQa] {mode} passed ({watch.Elapsed.TotalSeconds:0.0}s)");
