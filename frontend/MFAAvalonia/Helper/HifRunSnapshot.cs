@@ -44,6 +44,7 @@ public sealed class HifRunSnapshot : IDisposable
         try
         {
             CleanupStaleSnapshots();
+            _ = HifDebugVisionGuard.TriggerAsync();
             var strategyPath = HifStrategyV2Store.StrategyPath;
             if (!File.Exists(strategyPath))
                 HifStrategyV2Store.EnsureStrategyV2();

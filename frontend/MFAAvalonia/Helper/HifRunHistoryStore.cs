@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MFAAvalonia.Helper;
@@ -47,6 +48,12 @@ public sealed record HifRunHistoryLoadResult(
     int CorruptLineCount,
     string FilePath,
     bool FileExists);
+
+public sealed record HifRunHistoryDeleteResult(
+    int DeletedCount,
+    int RemainingCount,
+    int DeletedScreenshots,
+    bool FileDeleted);
 
 public sealed record HifRunHistorySummary(
     int TotalRuns,
@@ -108,6 +115,12 @@ public static class HifRunHistoryStore
 
     private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly Action<string> WarnLogger = ResolveWarnLogger();
+
+    private const int IoRetryMaxAttempts = 5;
+    private const int IoRetryDelayMs = 40;
 
     public static string DataHifDirectory(string? dataRoot = null) =>
         Path.Combine(ResolveDataRoot(dataRoot), "data", "hif");
@@ -138,32 +151,7 @@ public static class HifRunHistoryStore
                 if (trimmed.Length == 0)
                     continue;
 
-                JObject? obj;
-                try
-                {
-                    using var sr = new StringReader(trimmed);
-                    using var jr = new JsonTextReader(sr) { DateParseHandling = DateParseHandling.None };
-                    var token = JToken.ReadFrom(jr);
-                    if (jr.Read())
-                    {
-                        corruptCount++;
-                        continue;
-                    }
-                    obj = token as JObject;
-                }
-                catch (JsonException)
-                {
-                    corruptCount++;
-                    continue;
-                }
-
-                if (obj == null)
-                {
-                    corruptCount++;
-                    continue;
-                }
-
-                if (TryParseRecord(obj, order, out var record))
+                if (TryParseJsonLine(trimmed, order, out var record))
                 {
                     records.Add(record);
                     order++;
@@ -176,14 +164,156 @@ public static class HifRunHistoryStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LoggerHelper.Warning($"读取 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
+            LogWarning($"读取 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
             return new HifRunHistoryLoadResult(records, corruptCount, filePath, FileExists: File.Exists(filePath));
         }
 
         if (corruptCount > 0)
-            LoggerHelper.Warning($"HIF 战绩加载跳过 {corruptCount} 行损坏或非法记录：{filePath}");
+            LogWarning($"HIF 战绩加载跳过 {corruptCount} 行损坏或非法记录：{filePath}");
 
         return new HifRunHistoryLoadResult(records, corruptCount, filePath, FileExists: true);
+    }
+
+    public static HifRunHistoryDeleteResult DeleteByRunIds(IEnumerable<string> runIds, string? dataRoot = null) =>
+        DeleteByRunIdsFromFile(HistoryFilePath(dataRoot), runIds, dataRoot);
+
+    public static HifRunHistoryDeleteResult DeleteByRunIdsFromFile(
+        string filePath,
+        IEnumerable<string> runIds,
+        string? dataRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+
+        var targetIds = new HashSet<string>(StringComparer.Ordinal);
+        if (runIds != null)
+        {
+            foreach (var rawId in runIds)
+            {
+                var trimmed = rawId?.Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                    targetIds.Add(trimmed);
+            }
+        }
+
+        if (targetIds.Count == 0)
+        {
+            var existingCount = LoadFromFile(filePath).Records.Count;
+            return new HifRunHistoryDeleteResult(0, existingCount, 0, FileDeleted: false);
+        }
+
+        List<(string RawLine, HifRunRecord Record)> entries;
+        int corruptCount;
+        try
+        {
+            (entries, corruptCount) = ReadHistoryEntriesWithRetry(filePath);
+        }
+        catch (FileNotFoundException)
+        {
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogWarning($"删除前读取 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+        }
+
+        if (corruptCount > 0)
+            LogWarning($"HIF 战绩删除跳过 {corruptCount} 行损坏或非法记录：{filePath}");
+
+        var effectiveDataRoot = ResolveScreenshotDataRoot(filePath, dataRoot);
+        var keptRawLines = new List<string>(entries.Count);
+        var retainedScreenshots = new HashSet<string>(PathComparer);
+        var candidateScreenshots = new HashSet<string>(PathComparer);
+        var deletedCount = 0;
+
+        foreach (var (rawLine, record) in entries)
+        {
+            if (targetIds.Contains(record.RunId))
+            {
+                deletedCount++;
+                var resolved = TryResolveScreenshotPath(record.FinishScreenshot, effectiveDataRoot, requireFileExists: true);
+                if (resolved != null)
+                    candidateScreenshots.Add(Path.GetFullPath(resolved));
+            }
+            else
+            {
+                keptRawLines.Add(rawLine);
+                var resolved = TryResolveScreenshotPath(record.FinishScreenshot, effectiveDataRoot, requireFileExists: false);
+                if (resolved != null)
+                    retainedScreenshots.Add(Path.GetFullPath(resolved));
+            }
+        }
+
+        if (deletedCount == 0)
+            return new HifRunHistoryDeleteResult(0, keptRawLines.Count, 0, FileDeleted: false);
+
+        var payload = keptRawLines.Count == 0
+            ? []
+            : Utf8NoBom.GetBytes(string.Join("\n", keptRawLines) + "\n");
+
+        try
+        {
+            WriteAtomicBytes(filePath, payload);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogWarning($"写入更新后的 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
+            return new HifRunHistoryDeleteResult(0, entries.Count, 0, FileDeleted: false);
+        }
+
+        var deletedScreenshots = DeleteUnreferencedScreenshots(candidateScreenshots, retainedScreenshots);
+        return new HifRunHistoryDeleteResult(deletedCount, keptRawLines.Count, deletedScreenshots, FileDeleted: false);
+    }
+
+    public static HifRunHistoryDeleteResult DeleteAll(string? dataRoot = null) =>
+        DeleteAllFromFile(HistoryFilePath(dataRoot), dataRoot);
+
+    public static HifRunHistoryDeleteResult DeleteAllFromFile(string filePath, string? dataRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+
+        List<(string RawLine, HifRunRecord Record)> entries;
+        try
+        {
+            (entries, _) = ReadHistoryEntriesWithRetry(filePath);
+        }
+        catch (FileNotFoundException)
+        {
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogWarning($"清空前读取 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
+            return new HifRunHistoryDeleteResult(0, 0, 0, FileDeleted: false);
+        }
+
+        var effectiveDataRoot = ResolveScreenshotDataRoot(filePath, dataRoot);
+        var candidateScreenshots = new HashSet<string>(PathComparer);
+        foreach (var (_, record) in entries)
+        {
+            var resolved = TryResolveScreenshotPath(record.FinishScreenshot, effectiveDataRoot, requireFileExists: true);
+            if (resolved != null)
+                candidateScreenshots.Add(Path.GetFullPath(resolved));
+        }
+
+        var fileDeleted = TryDeleteFileWithRetry(filePath);
+        if (!fileDeleted)
+        {
+            try
+            {
+                WriteAtomicBytes(filePath, []);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogWarning($"清空 HIF 战绩文件失败：{filePath}，原因={ex.Message}");
+                return new HifRunHistoryDeleteResult(0, entries.Count, 0, FileDeleted: false);
+            }
+        }
+
+        var deletedScreenshots = DeleteUnreferencedScreenshots(candidateScreenshots, retainedScreenshots: null);
+        return new HifRunHistoryDeleteResult(entries.Count, 0, deletedScreenshots, fileDeleted);
     }
 
     public static IReadOnlyList<HifRunRecord> Filter(
@@ -599,15 +729,18 @@ public static class HifRunHistoryStore
                 var extra = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var prop in obj.Properties())
                 {
-                    if (prop.Name == "kind" || prop.Value.Type is JTokenType.Null or JTokenType.Undefined)
+                    if (prop.Name == "kind" || prop.Value is not { } propValue)
                         continue;
-                    var strVal = prop.Value.Type == JTokenType.String
-                        ? (string?)prop.Value ?? string.Empty
-                        : prop.Value.ToString(Formatting.None);
+                    var propType = propValue.Type;
+                    if (propType is JTokenType.Null or JTokenType.Undefined)
+                        continue;
+                    var strVal = propType == JTokenType.String
+                        ? propValue.Value<string>() ?? string.Empty
+                        : propValue.ToString(Formatting.None);
                     if (string.IsNullOrEmpty(strVal))
                         continue;
-                    compact[prop.Name] = prop.Value.Type is JTokenType.String or JTokenType.Integer or JTokenType.Float or JTokenType.Boolean
-                        ? prop.Value.DeepClone()
+                    compact[prop.Name] = propType is JTokenType.String or JTokenType.Integer or JTokenType.Float or JTokenType.Boolean
+                        ? propValue.DeepClone()
                         : strVal;
                     if (prop.Name == "detail")
                         detail = strVal;
@@ -838,7 +971,18 @@ public static class HifRunHistoryStore
         try
         {
             File.WriteAllBytes(temporary, bytes);
-            File.Move(temporary, destinationPath, overwrite: true);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temporary, destinationPath, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt + 1 < IoRetryMaxAttempts)
+                {
+                    Thread.Sleep(IoRetryDelayMs);
+                }
+            }
         }
         finally
         {
@@ -850,4 +994,151 @@ public static class HifRunHistoryStore
             }
         }
     }
+
+    private static bool TryParseJsonLine(string trimmedLine, int order, out HifRunRecord record)
+    {
+        record = null!;
+        JObject? obj;
+        try
+        {
+            using var sr = new StringReader(trimmedLine);
+            using var jr = new JsonTextReader(sr) { DateParseHandling = DateParseHandling.None };
+            var token = JToken.ReadFrom(jr);
+            if (jr.Read())
+                return false;
+            obj = token as JObject;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        return obj != null && TryParseRecord(obj, order, out record);
+    }
+
+    private static (List<(string RawLine, HifRunRecord Record)> Entries, int CorruptCount) ReadHistoryEntriesWithRetry(string filePath)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                var entries = new List<(string RawLine, HifRunRecord Record)>();
+                var corruptCount = 0;
+                var order = 0;
+                using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                while (reader.ReadLine() is { } line)
+                {
+                    var trimmed = line.Trim();
+                    if (trimmed.Length == 0)
+                        continue;
+
+                    if (TryParseJsonLine(trimmed, order, out var record))
+                    {
+                        entries.Add((trimmed, record));
+                        order++;
+                    }
+                    else
+                    {
+                        corruptCount++;
+                    }
+                }
+                return (entries, corruptCount);
+            }
+            catch (FileNotFoundException)
+            {
+                throw;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt + 1 < IoRetryMaxAttempts)
+            {
+                Thread.Sleep(IoRetryDelayMs);
+            }
+        }
+    }
+
+    private static bool TryDeleteFileWithRetry(string filePath)
+    {
+        for (var attempt = 0; attempt < IoRetryMaxAttempts; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(filePath))
+                    return true;
+                File.Delete(filePath);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (!File.Exists(filePath))
+                    return true;
+                if (attempt + 1 < IoRetryMaxAttempts)
+                    Thread.Sleep(IoRetryDelayMs);
+            }
+        }
+        return !File.Exists(filePath);
+    }
+
+    private static string? ResolveScreenshotDataRoot(string filePath, string? dataRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(dataRoot))
+            return dataRoot;
+        try
+        {
+            var hifDir = Directory.GetParent(Path.GetFullPath(filePath));
+            var dataDir = hifDir?.Parent;
+            var rootDir = dataDir?.Parent;
+            if (hifDir != null && dataDir != null && rootDir != null
+                && string.Equals(hifDir.Name, "hif", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(dataDir.Name, "data", StringComparison.OrdinalIgnoreCase))
+            {
+                return rootDir.FullName;
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or PathTooLongException or NotSupportedException)
+        {
+        }
+        return null;
+    }
+
+    private static int DeleteUnreferencedScreenshots(
+        HashSet<string> candidateScreenshots,
+        HashSet<string>? retainedScreenshots)
+    {
+        var deleted = 0;
+        foreach (var fullPath in candidateScreenshots)
+        {
+            if (retainedScreenshots != null && retainedScreenshots.Contains(fullPath))
+                continue;
+            try
+            {
+                if (!File.Exists(fullPath))
+                    continue;
+                File.Delete(fullPath);
+                deleted++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogWarning($"清理 HIF 战绩完结截图失败，已跳过：{fullPath}，原因={ex.Message}");
+            }
+        }
+        return deleted;
+    }
+
+    private static Action<string> ResolveWarnLogger()
+    {
+        var stringMethod = typeof(LoggerHelper).GetMethod("Warning", [typeof(string)]);
+        if (stringMethod != null)
+            return (Action<string>)Delegate.CreateDelegate(typeof(Action<string>), stringMethod);
+
+        var objectMethod = typeof(LoggerHelper).GetMethod("Warning", [typeof(object)]);
+        if (objectMethod != null)
+        {
+            var action = (Action<object?>)Delegate.CreateDelegate(typeof(Action<object?>), objectMethod);
+            return msg => action(msg);
+        }
+
+        return static msg => LoggerHelper.Info(msg);
+    }
+
+    private static void LogWarning(string message) => WarnLogger(message);
 }

@@ -7,6 +7,7 @@ using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using MFAAvalonia.Helper;
+using MFAAvalonia.ViewModels.Windows;
 using SukiUI.Controls;
 using System;
 using System.Collections.Generic;
@@ -45,6 +46,8 @@ public sealed class HifHistoryView : UserControl
 
     private static readonly FilePickerFileType CsvFileType = new("CSV 表格") { Patterns = ["*.csv"] };
     private static readonly FilePickerFileType JsonFileType = new("JSON 数据") { Patterns = ["*.json"] };
+    private static readonly IBrush DangerTextBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+    private static readonly IBrush DangerFillBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38));
 
     public static Action? ShowPage { get; set; }
 
@@ -54,10 +57,65 @@ public sealed class HifHistoryView : UserControl
     private readonly ComboBox _professionBox = new() { MinWidth = 120, VerticalAlignment = VerticalAlignment.Center };
     private readonly ComboBox _outcomeBox = new() { MinWidth = 128, VerticalAlignment = VerticalAlignment.Center };
     private readonly HifSegmented _timeRange = new(TimeRangeFilters.Select(item => item.Label));
+    private readonly Button _batchManageButton = new() { Name = "BatchManageButton", Content = "批量管理", Classes = { "Basic" }, IsEnabled = false };
+    private readonly Button _clearAllButton = new() { Name = "ClearAllButton", Content = "清空全部", Classes = { "Basic" }, Foreground = DangerTextBrush, IsEnabled = false };
     private readonly Button _refreshButton = new() { Content = "刷新", Classes = { "Flat" }, MinWidth = 76 };
     private readonly Button _resetFilterButton = new() { Content = "重置筛选", Classes = { "Basic" }, IsVisible = false, VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _exportCsvButton = new() { Content = "导出 CSV", Classes = { "Basic" }, IsEnabled = false };
     private readonly Button _exportJsonButton = new() { Content = "导出 JSON", Classes = { "Basic" }, IsEnabled = false };
+    private readonly Border _batchBar = new()
+    {
+        Name = "BatchActionBar",
+        Padding = new Thickness(8, 6),
+        Margin = new Thickness(0, 6, 0, 0),
+        CornerRadius = new CornerRadius(8),
+        BorderThickness = new Thickness(1),
+        IsVisible = false
+    };
+    private readonly TextBlock _batchCountText = new()
+    {
+        Name = "BatchSelectedCountText",
+        Text = "已选 0 项",
+        FontSize = 12,
+        FontWeight = FontWeight.SemiBold,
+        VerticalAlignment = VerticalAlignment.Center
+    };
+    private readonly Button _selectAllVisibleButton = new()
+    {
+        Name = "SelectAllVisibleButton",
+        Content = "全选当前",
+        Classes = { "Basic" },
+        FontSize = 12,
+        Padding = new Thickness(7, 3)
+    };
+    private readonly Button _clearSelectionButton = new()
+    {
+        Name = "ClearSelectionButton",
+        Content = "取消全选",
+        Classes = { "Basic" },
+        FontSize = 12,
+        Padding = new Thickness(7, 3),
+        IsEnabled = false
+    };
+    private readonly Button _deleteSelectedButton = new()
+    {
+        Name = "DeleteSelectedButton",
+        Content = "删除所选 (0)",
+        Classes = { "Basic" },
+        Foreground = DangerTextBrush,
+        FontSize = 12,
+        Padding = new Thickness(8, 3),
+        HorizontalAlignment = HorizontalAlignment.Left,
+        IsEnabled = false
+    };
+    private readonly Button _exitBatchButton = new()
+    {
+        Name = "ExitBatchButton",
+        Content = "完成",
+        Classes = { "Basic" },
+        FontSize = 12,
+        Padding = new Thickness(8, 3)
+    };
     private readonly TextBlock _statusText = new()
     {
         FontSize = 12,
@@ -87,12 +145,21 @@ public sealed class HifHistoryView : UserControl
     private string? _selectedOutcome;
     private HifHistoryTimeRange _selectedTimeRange = HifHistoryTimeRange.All;
     private bool _updatingControls;
+    private bool _batchMode;
+    private bool _updatingChecks;
+    private bool _deleteBusy;
+    private readonly HashSet<string> _checkedRunIds = new(StringComparer.Ordinal);
+    private readonly List<WeakReference<CheckBox>> _visibleCheckBoxes = [];
 
     public IReadOnlyList<HifRunRecord> AllRecords => _allRecords;
     public IReadOnlyList<HifRunRecord> FilteredRecords => _filteredRecords;
     public HifRunHistorySummary CurrentSummary => _summary;
     public HifRunRecord? SelectedRecord => _selected;
     public int CorruptLineCount => _corruptLineCount;
+    public bool IsBatchMode => _batchMode;
+    public IReadOnlySet<string> CheckedRunIds => _checkedRunIds;
+
+    internal Func<string, string, string, Task<bool>>? ConfirmDeleteOverrideAsync { get; set; }
 
     public HifHistoryView() : this(null)
     {
@@ -140,14 +207,15 @@ public sealed class HifHistoryView : UserControl
 
     public void ResetFilters() => SetFilters(string.Empty, string.Empty, HifHistoryTimeRange.All);
 
-    public void Refresh()
+    public void Refresh() => ReloadHistory(_selected?.RunId);
+
+    private void ReloadHistory(string? preferredRunId, string? feedbackPrefix = null)
     {
-        var previousRunId = _selected?.RunId;
         var loaded = HifRunHistoryStore.Load(_dataRootOverride);
         _allRecords = loaded.Records;
         _corruptLineCount = loaded.CorruptLineCount;
         _fileExists = loaded.FileExists;
-        ApplyFiltersAndRender(previousRunId);
+        ApplyFiltersAndRender(preferredRunId, feedbackPrefix);
     }
 
     private void BuildLayout()
@@ -161,7 +229,7 @@ public sealed class HifHistoryView : UserControl
 
         var header = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
             ColumnSpacing = 10
         };
         header.Children.Add(new TextBlock
@@ -174,17 +242,35 @@ public sealed class HifHistoryView : UserControl
         Grid.SetColumn(_statusText, 1);
         header.Children.Add(_statusText);
 
+        var headerActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        ToolTip.SetTip(_batchManageButton, "开启批量勾选模式以删除多条战绩");
+        ToolTip.SetTip(_clearAllButton, "删除全部战绩记录及关联完结截图");
         ToolTip.SetTip(_exportCsvButton, "导出当前筛选结果为 CSV（Excel 可直接打开）");
-        Grid.SetColumn(_exportCsvButton, 2);
-        header.Children.Add(_exportCsvButton);
-
         ToolTip.SetTip(_exportJsonButton, "导出当前筛选结果与汇总为 JSON");
-        Grid.SetColumn(_exportJsonButton, 3);
-        header.Children.Add(_exportJsonButton);
-
         ToolTip.SetTip(_refreshButton, "重新读取战绩，任务运行中也可随时刷新");
-        Grid.SetColumn(_refreshButton, 4);
-        header.Children.Add(_refreshButton);
+
+        headerActions.Children.Add(_batchManageButton);
+        headerActions.Children.Add(_clearAllButton);
+        var actionDivider = new Border
+        {
+            Width = 1,
+            Height = 18,
+            Margin = new Thickness(2, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        actionDivider[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiLightBorderBrush");
+        headerActions.Children.Add(actionDivider);
+        headerActions.Children.Add(_exportCsvButton);
+        headerActions.Children.Add(_exportJsonButton);
+        headerActions.Children.Add(_refreshButton);
+
+        Grid.SetColumn(headerActions, 2);
+        header.Children.Add(headerActions);
 
         root.Children.Add(header);
 
@@ -224,9 +310,14 @@ public sealed class HifHistoryView : UserControl
 
         _runList.ItemTemplate = new FuncDataTemplate<HifRunRecord>(BuildRunListItem, supportsRecycling: false);
 
+        BuildBatchBar();
+        var leftHeader = new StackPanel { Spacing = 0 };
+        leftHeader.Children.Add(_listHeaderText);
+        leftHeader.Children.Add(_batchBar);
+
         _listEmptyNotice.Child = _listEmptyText;
         var leftGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 8 };
-        leftGrid.Children.Add(_listHeaderText);
+        leftGrid.Children.Add(leftHeader);
         var listHost = new Grid();
         listHost.Children.Add(_runList);
         listHost.Children.Add(_listEmptyNotice);
@@ -268,8 +359,44 @@ public sealed class HifHistoryView : UserControl
         Content = root;
     }
 
+    private void BuildBatchBar()
+    {
+        var batchContent = new StackPanel { Spacing = 6 };
+
+        var topRow = new DockPanel();
+        var selectButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        selectButtons.Children.Add(_selectAllVisibleButton);
+        selectButtons.Children.Add(_clearSelectionButton);
+        DockPanel.SetDock(selectButtons, Dock.Right);
+        topRow.Children.Add(selectButtons);
+        topRow.Children.Add(_batchCountText);
+        batchContent.Children.Add(topRow);
+
+        var bottomRow = new DockPanel();
+        DockPanel.SetDock(_exitBatchButton, Dock.Right);
+        bottomRow.Children.Add(_exitBatchButton);
+        bottomRow.Children.Add(_deleteSelectedButton);
+        batchContent.Children.Add(bottomRow);
+
+        _batchBar.Child = batchContent;
+        _batchBar[!Border.BorderBrushProperty] = new DynamicResourceExtension("SukiLightBorderBrush");
+        _batchBar[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiCardBackground");
+    }
+
     private void WireEvents()
     {
+        _batchManageButton.Click += (_, _) => ToggleBatchMode();
+        _clearAllButton.Click += async (_, _) => await DeleteAllRecordsAsync();
+        _selectAllVisibleButton.Click += (_, _) => SelectAllVisible();
+        _clearSelectionButton.Click += (_, _) => ClearBatchSelection();
+        _deleteSelectedButton.Click += async (_, _) => await DeleteSelectedRecordsAsync();
+        _exitBatchButton.Click += (_, _) => ExitBatchMode();
+
         _refreshButton.Click += (_, _) => Refresh();
         _resetFilterButton.Click += (_, _) => ResetFilters();
         _exportCsvButton.Click += async (_, _) => await ExportCsvAsync();
@@ -302,18 +429,30 @@ public sealed class HifHistoryView : UserControl
         };
     }
 
-    private void ApplyFiltersAndRender(string? preferredRunId = null)
+    private void ApplyFiltersAndRender(string? preferredRunId = null, string? feedbackPrefix = null)
     {
         _filteredRecords = HifRunHistoryStore.Filter(_allRecords, _selectedProfession, _selectedOutcome, _selectedTimeRange);
         _summary = HifRunHistoryStore.Summarize(_filteredRecords);
 
+        // 切换筛选条件或刷新后自动裁掉不在当前筛选结果内的勾选 ID，防止误删不可见记录。
+        if (_allRecords.Count == 0)
+        {
+            _batchMode = false;
+            _checkedRunIds.Clear();
+        }
+        else if (_checkedRunIds.Count > 0)
+        {
+            var visibleIds = _filteredRecords.Select(r => r.RunId).ToHashSet(StringComparer.Ordinal);
+            _checkedRunIds.IntersectWith(visibleIds);
+        }
+
         _exportCsvButton.IsEnabled = _filteredRecords.Count > 0;
         _exportJsonButton.IsEnabled = _filteredRecords.Count > 0;
-        _resetFilterButton.IsVisible = !string.IsNullOrEmpty(_selectedProfession)
-            || !string.IsNullOrEmpty(_selectedOutcome)
-            || _selectedTimeRange != HifHistoryTimeRange.All;
+        _resetFilterButton.IsVisible = IsFilterActive();
 
         var statusParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(feedbackPrefix))
+            statusParts.Add(feedbackPrefix);
         if (_allRecords.Count == 0)
         {
             statusParts.Add(_fileExists ? "暂无有效战绩" : "尚无战绩记录");
@@ -343,6 +482,7 @@ public sealed class HifHistoryView : UserControl
             targetSelection = _filteredRecords.FirstOrDefault(r => string.Equals(r.RunId, preferredRunId, StringComparison.Ordinal));
         targetSelection ??= _filteredRecords.FirstOrDefault();
 
+        _visibleCheckBoxes.Clear();
         _updatingControls = true;
         try
         {
@@ -355,6 +495,7 @@ public sealed class HifHistoryView : UserControl
             _updatingControls = false;
         }
 
+        UpdateBatchUiState();
         RenderDetail(_selected);
     }
 
@@ -457,10 +598,26 @@ public sealed class HifHistoryView : UserControl
         return border;
     }
 
-    private static Control BuildRunListItem(HifRunRecord? record, INameScope _)
+    private Control BuildRunListItem(HifRunRecord? record, INameScope _)
     {
         if (record == null)
             return new Border();
+
+        var checkBox = new CheckBox
+        {
+            Name = "BatchItemCheckBox",
+            Tag = record.RunId,
+            IsVisible = _batchMode,
+            IsChecked = _batchMode && _checkedRunIds.Contains(record.RunId),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        checkBox.IsCheckedChanged += (_, _) =>
+        {
+            if (_updatingChecks) return;
+            OnItemCheckedChanged(record.RunId, checkBox.IsChecked == true);
+        };
+        _visibleCheckBoxes.Add(new WeakReference<CheckBox>(checkBox));
 
         var stack = new StackPanel { Spacing = 4 };
 
@@ -514,9 +671,17 @@ public sealed class HifHistoryView : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis
         });
 
+        var rowGrid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*")
+        };
+        rowGrid.Children.Add(checkBox);
+        Grid.SetColumn(stack, 1);
+        rowGrid.Children.Add(stack);
+
         var itemBorder = new Border
         {
-            Child = stack,
+            Child = rowGrid,
             Padding = new Thickness(8, 6),
             Margin = new Thickness(0, 2),
             CornerRadius = new CornerRadius(8),
@@ -545,20 +710,41 @@ public sealed class HifHistoryView : UserControl
 
         var headerRow = new DockPanel();
         var screenshotPath = HifRunHistoryStore.TryResolveScreenshotPath(record.FinishScreenshot, _dataRootOverride, requireFileExists: true);
+        var detailActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0)
+        };
         if (screenshotPath != null)
         {
             var openShot = new Button
             {
+                Name = "OpenScreenshotButton",
                 Content = "打开完结截图",
                 Classes = { "Flat" },
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0)
+                VerticalAlignment = VerticalAlignment.Center
             };
             ToolTip.SetTip(openShot, "打开本局完结截图");
             openShot.Click += (_, _) => OpenScreenshotSafely(screenshotPath);
-            DockPanel.SetDock(openShot, Dock.Right);
-            headerRow.Children.Add(openShot);
+            detailActions.Children.Add(openShot);
         }
+
+        var deleteBtn = new Button
+        {
+            Name = "DeleteSingleButton",
+            Content = "删除",
+            Classes = { "Basic" },
+            Foreground = DangerTextBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        ToolTip.SetTip(deleteBtn, "删除本条战绩及关联完结截图");
+        deleteBtn.Click += async (_, _) => await DeleteSingleRecordAsync(record);
+        detailActions.Children.Add(deleteBtn);
+
+        DockPanel.SetDock(detailActions, Dock.Right);
+        headerRow.Children.Add(detailActions);
 
         var titleStack = new StackPanel { Spacing = 4 };
         var badgesRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -684,6 +870,390 @@ public sealed class HifHistoryView : UserControl
         }
 
         _detailPanel.Children.Add(SectionCard(eventSection));
+    }
+
+    private void ToggleBatchMode()
+    {
+        if (_allRecords.Count == 0)
+        {
+            ExitBatchMode();
+            return;
+        }
+        _batchMode = !_batchMode;
+        if (!_batchMode)
+            _checkedRunIds.Clear();
+        SyncRowCheckBoxes();
+        UpdateBatchUiState();
+    }
+
+    private void ExitBatchMode()
+    {
+        _batchMode = false;
+        _checkedRunIds.Clear();
+        SyncRowCheckBoxes();
+        UpdateBatchUiState();
+    }
+
+    private void SelectAllVisible()
+    {
+        if (!_batchMode || _filteredRecords.Count == 0)
+            return;
+        foreach (var record in _filteredRecords)
+            _checkedRunIds.Add(record.RunId);
+        SyncRowCheckBoxes();
+        UpdateBatchUiState();
+    }
+
+    private void ClearBatchSelection()
+    {
+        if (_checkedRunIds.Count == 0)
+            return;
+        _checkedRunIds.Clear();
+        SyncRowCheckBoxes();
+        UpdateBatchUiState();
+    }
+
+    private void OnItemCheckedChanged(string runId, bool isChecked)
+    {
+        if (string.IsNullOrEmpty(runId))
+            return;
+        if (isChecked)
+            _checkedRunIds.Add(runId);
+        else
+            _checkedRunIds.Remove(runId);
+        SyncRowCheckBoxes();
+        UpdateBatchUiState();
+    }
+
+    private void SyncRowCheckBoxes()
+    {
+        _updatingChecks = true;
+        try
+        {
+            for (var i = _visibleCheckBoxes.Count - 1; i >= 0; i--)
+            {
+                if (!_visibleCheckBoxes[i].TryGetTarget(out var checkBox))
+                {
+                    _visibleCheckBoxes.RemoveAt(i);
+                    continue;
+                }
+                checkBox.IsVisible = _batchMode;
+                var id = checkBox.Tag as string;
+                checkBox.IsChecked = _batchMode && !string.IsNullOrEmpty(id) && _checkedRunIds.Contains(id);
+            }
+        }
+        finally
+        {
+            _updatingChecks = false;
+        }
+    }
+
+    private void UpdateBatchUiState()
+    {
+        var hasAny = _allRecords.Count > 0;
+        _batchManageButton.IsEnabled = hasAny;
+        _clearAllButton.IsEnabled = hasAny;
+        _batchManageButton.Classes.Set("Flat", _batchMode && hasAny);
+        _batchManageButton.Classes.Set("Basic", !(_batchMode && hasAny));
+
+        _batchBar.IsVisible = _batchMode && hasAny;
+        var checkedCount = _checkedRunIds.Count;
+        _batchCountText.Text = $"已选 {checkedCount} 项";
+        _deleteSelectedButton.Content = $"删除所选 ({checkedCount})";
+        _deleteSelectedButton.IsEnabled = checkedCount > 0;
+        _clearSelectionButton.IsEnabled = checkedCount > 0;
+
+        var visibleDistinctCount = _filteredRecords.Select(r => r.RunId).Distinct(StringComparer.Ordinal).Count();
+        _selectAllVisibleButton.IsEnabled = visibleDistinctCount > 0 && checkedCount < visibleDistinctCount;
+    }
+
+    internal async Task<HifRunHistoryDeleteResult?> DeleteSingleRecordAsync(HifRunRecord record)
+    {
+        if (_deleteBusy || record == null)
+            return null;
+        _deleteBusy = true;
+        try
+        {
+            var rankSuffix = string.IsNullOrEmpty(record.Rank) ? string.Empty : $"（{record.Rank}）";
+            var lines = new List<string>
+            {
+                "确定要删除以下战绩记录吗？",
+                string.Empty,
+                $"职业：{record.Profession}",
+                $"时间：{HifRunHistoryStore.FormatTimestampLocal(record.FinishedAt)}",
+                $"结局：{HifRunHistoryStore.OutcomeLabel(record.Outcome)}{rankSuffix}",
+                string.Empty,
+                "将同时清理仅由本条记录引用的完结截图，此操作不可撤销。"
+            };
+            if (IsTaskRunning())
+            {
+                lines.Add(string.Empty);
+                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+            }
+
+            if (!await ConfirmDeleteAsync("确认删除战绩", string.Join("\n", lines), "确认删除"))
+                return null;
+
+            var removedSet = new HashSet<string>(StringComparer.Ordinal) { record.RunId };
+            var nextRunId = PickNextSelectionAfterRemoving(removedSet);
+            var result = HifRunHistoryStore.DeleteByRunIds([record.RunId], _dataRootOverride);
+            _checkedRunIds.Remove(record.RunId);
+
+            LoggerHelper.UserAction(
+                "删除 HIF 战绩",
+                $"方式=单条, run_id={record.RunId}, 删除={result.DeletedCount}, 清理截图={result.DeletedScreenshots}",
+                operation: "HifHistoryPage");
+
+            ReloadHistory(nextRunId, FormatDeleteFeedback("已删除", result));
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LoggerHelper.Warning($"删除 HIF 战绩失败：{ex.Message}");
+            _statusText.Text = $"删除战绩失败：{ex.Message}";
+            return null;
+        }
+        finally
+        {
+            _deleteBusy = false;
+        }
+    }
+
+    internal async Task<HifRunHistoryDeleteResult?> DeleteSelectedRecordsAsync()
+    {
+        if (_deleteBusy)
+            return null;
+
+        // 仅以当前筛选可见且已勾选的记录为准，彻底避免误删筛选外的隐藏记录。
+        var idsToDelete = _filteredRecords
+            .Where(r => _checkedRunIds.Contains(r.RunId))
+            .Select(r => r.RunId)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (idsToDelete.Count == 0)
+            return null;
+
+        _deleteBusy = true;
+        try
+        {
+            var lines = new List<string>
+            {
+                $"确定要删除已选中的 {idsToDelete.Count} 条战绩记录吗？",
+                string.Empty,
+                "将同时清理仅由这些记录引用的完结截图，此操作不可撤销。"
+            };
+            if (IsTaskRunning())
+            {
+                lines.Add(string.Empty);
+                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+            }
+
+            if (!await ConfirmDeleteAsync("确认批量删除战绩", string.Join("\n", lines), $"删除所选 ({idsToDelete.Count})"))
+                return null;
+
+            var removedSet = idsToDelete.ToHashSet(StringComparer.Ordinal);
+            var nextRunId = PickNextSelectionAfterRemoving(removedSet);
+            var result = HifRunHistoryStore.DeleteByRunIds(idsToDelete, _dataRootOverride);
+            _checkedRunIds.Clear();
+            if (result.RemainingCount == 0)
+                _batchMode = false;
+
+            LoggerHelper.UserAction(
+                "批量删除 HIF 战绩",
+                $"请求={idsToDelete.Count}, 删除={result.DeletedCount}, 清理截图={result.DeletedScreenshots}",
+                operation: "HifHistoryPage");
+
+            ReloadHistory(nextRunId, FormatDeleteFeedback("已批量删除", result));
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LoggerHelper.Warning($"批量删除 HIF 战绩失败：{ex.Message}");
+            _statusText.Text = $"批量删除战绩失败：{ex.Message}";
+            return null;
+        }
+        finally
+        {
+            _deleteBusy = false;
+        }
+    }
+
+    internal async Task<HifRunHistoryDeleteResult?> DeleteAllRecordsAsync()
+    {
+        if (_deleteBusy || _allRecords.Count == 0)
+            return null;
+
+        _deleteBusy = true;
+        try
+        {
+            var totalCount = _allRecords.Count;
+            var lines = new List<string>
+            {
+                $"确定要清空全部 {totalCount} 条战绩记录及关联完结截图吗？",
+                string.Empty,
+                "此操作不可撤销。"
+            };
+            if (IsFilterActive())
+            {
+                lines.Add(string.Empty);
+                lines.Add($"注意：当前处于筛选状态（仅显示 {_filteredRecords.Count} / {totalCount} 条），确认后将清空全部 {totalCount} 条记录，而非仅当前筛选结果。");
+            }
+            if (IsTaskRunning())
+            {
+                lines.Add(string.Empty);
+                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+            }
+
+            if (!await ConfirmDeleteAsync("确认清空全部战绩", string.Join("\n", lines), "确认清空"))
+                return null;
+
+            var result = HifRunHistoryStore.DeleteAll(_dataRootOverride);
+            _batchMode = false;
+            _checkedRunIds.Clear();
+
+            LoggerHelper.UserAction(
+                "清空全部 HIF 战绩",
+                $"删除={result.DeletedCount}, 清理截图={result.DeletedScreenshots}, 删除文件={result.FileDeleted}",
+                operation: "HifHistoryPage");
+
+            ReloadHistory(null, FormatDeleteFeedback("已清空全部", result));
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LoggerHelper.Warning($"清空全部 HIF 战绩失败：{ex.Message}");
+            _statusText.Text = $"清空战绩失败：{ex.Message}";
+            return null;
+        }
+        finally
+        {
+            _deleteBusy = false;
+        }
+    }
+
+    private async Task<bool> ConfirmDeleteAsync(string title, string message, string confirmButtonText)
+    {
+        if (ConfirmDeleteOverrideAsync is { } confirmOverride)
+            return await confirmOverride(title, message, confirmButtonText);
+
+        var confirmed = false;
+        var dialog = new SukiWindow
+        {
+            Title = title,
+            Width = 440,
+            Height = 260,
+            MinWidth = 380,
+            MinHeight = 220,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+
+        var root = new Grid
+        {
+            RowDefinitions = new RowDefinitions("*,Auto"),
+            Margin = new Thickness(20, 16, 20, 16),
+            RowSpacing = 14
+        };
+
+        var messageScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = new TextBlock
+            {
+                Name = "ConfirmDeleteMessageText",
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 20
+            }
+        };
+        root.Children.Add(messageScroll);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        var cancelButton = new Button
+        {
+            Name = "CancelDeleteButton",
+            Content = "取消",
+            Classes = { "Basic" },
+            MinWidth = 80,
+            IsCancel = true
+        };
+        cancelButton.Click += (_, _) => dialog.Close();
+
+        var confirmButton = new Button
+        {
+            Name = "ConfirmDeleteButton",
+            Content = confirmButtonText,
+            Classes = { "Flat" },
+            MinWidth = 96,
+            Background = DangerFillBrush,
+            Foreground = Brushes.White
+        };
+        confirmButton.Click += (_, _) =>
+        {
+            confirmed = true;
+            dialog.Close();
+        };
+
+        buttons.Children.Add(cancelButton);
+        buttons.Children.Add(confirmButton);
+        Grid.SetRow(buttons, 1);
+        root.Children.Add(buttons);
+
+        dialog.Content = root;
+        await dialog.ShowDialog(OwnerWindow);
+        return confirmed;
+    }
+
+    private string? PickNextSelectionAfterRemoving(IReadOnlySet<string> removedIds)
+    {
+        if (_selected != null && !removedIds.Contains(_selected.RunId))
+            return _selected.RunId;
+
+        var selectedIdx = -1;
+        if (_selected != null)
+        {
+            for (var i = 0; i < _filteredRecords.Count; i++)
+            {
+                if (string.Equals(_filteredRecords[i].RunId, _selected.RunId, StringComparison.Ordinal))
+                {
+                    selectedIdx = i;
+                    break;
+                }
+            }
+        }
+
+        if (selectedIdx >= 0)
+        {
+            for (var i = selectedIdx + 1; i < _filteredRecords.Count; i++)
+                if (!removedIds.Contains(_filteredRecords[i].RunId))
+                    return _filteredRecords[i].RunId;
+            for (var i = selectedIdx - 1; i >= 0; i--)
+                if (!removedIds.Contains(_filteredRecords[i].RunId))
+                    return _filteredRecords[i].RunId;
+        }
+
+        return _filteredRecords.FirstOrDefault(r => !removedIds.Contains(r.RunId))?.RunId;
+    }
+
+    private bool IsFilterActive() =>
+        !string.IsNullOrEmpty(_selectedProfession)
+        || !string.IsNullOrEmpty(_selectedOutcome)
+        || _selectedTimeRange != HifHistoryTimeRange.All;
+
+    private static bool IsTaskRunning() =>
+        Instances.TryGetResolved<RootViewModel>(out var rootVm) && !rootVm.Idle;
+
+    private static string FormatDeleteFeedback(string actionVerb, HifRunHistoryDeleteResult result)
+    {
+        if (result.DeletedCount == 0 && !result.FileDeleted)
+            return "未删除任何战绩记录（可能已被更新或文件暂被占用）";
+        var shotSuffix = result.DeletedScreenshots > 0 ? $"，清理 {result.DeletedScreenshots} 张截图" : string.Empty;
+        return $"{actionVerb} {result.DeletedCount} 条战绩{shotSuffix}";
     }
 
     private void OpenScreenshotSafely(string validatedFullPath)

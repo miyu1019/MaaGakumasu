@@ -35,6 +35,8 @@
     <Compile Include="../MFAAvalonia/Helper/HifProduceCountLogic.cs" Link="HifProduceCountLogic.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifTaskLoopGuard.cs" Link="HifTaskLoopGuard.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifDefaultStrategyDiff.cs" Link="HifDefaultStrategyDiff.cs" />
+    <Compile Include="../MFAAvalonia/Helper/HifDebugVisionGuard.cs" Link="HifDebugVisionGuard.cs" />
+    <Compile Include="../MFAAvalonia/Helper/HifRunHistoryStore.cs" Link="HifRunHistoryStore.cs" />
     <Compile Include="../MFAAvalonia/Extensions/MaaFW/MaaToken.cs" Link="MaaToken.cs" />
   </ItemGroup>
 </Project>

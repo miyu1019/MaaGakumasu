@@ -2416,6 +2416,7 @@ public class MaaProcessor
             var activeRunId = Interlocked.Read(ref _currentRunId);
             var activeHifItem = Volatile.Read(ref _activeHifTaskItem);
             PostHifRoundProgress(ViewModel, hifRoundProgress, activeRunId, activeHifItem);
+            _ = HifDebugVisionGuard.TriggerAsync();
         }
         var shouldTraceNodeEvent = ShouldTraceNodeEvent(jObject, args.Message);
         if (CancellationTokenSource?.IsCancellationRequested != true
@@ -5110,6 +5111,8 @@ public class MaaProcessor
                 if (ViewModel != null)
                     ViewModel.ToggleEnable = true;
             });
+            if (!onlyStart)
+                _ = HifDebugVisionGuard.TriggerAsync();
         }
     }
 
