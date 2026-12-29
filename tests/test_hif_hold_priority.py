@@ -88,7 +88,7 @@ class HoldPageTest(unittest.TestCase):
         action, context, clicks, tasks, swipes = self._action(names, keys=["羽ばたけ！+", "わたしは、風！+"])
         action._hold_source = "モチベ+"
         self.assertTrue(self._run(action, context))
-        self.assertEqual(clicks, [(139, 569), (286, 569), (286, 569)])
+        self.assertEqual(clicks, [(139, 569), (286, 569)])
         self.assertEqual(swipes, [])
         self.assertEqual(tasks, [MOVE])
         self.assertIsNone(action._hold_source)
@@ -98,8 +98,8 @@ class HoldPageTest(unittest.TestCase):
         action, context, clicks, tasks, swipes = self._action(
             names, keys=["羽ばたけ！", "わたしは、風！"], ordered=True)
         self.assertTrue(self._run(action, context))
-        # 首屏四行，下滑一行后只扫新露出的第五行，找到第一顺位即停，直接点选（已在可点范围）。
-        self.assertEqual(len(clicks), 16 + 3 + 1)
+        # 首屏四行，下滑一行后只扫新露出的第五行，找到第一顺位即停，沿用当前选中态免冗余复点。
+        self.assertEqual(len(clicks), 16 + 3)
         self.assertEqual(clicks[-1], (433, 569 + 4 * 147 - 147))
         self.assertEqual(swipes, [1])
         self.assertEqual(tasks, [MOVE])
@@ -123,7 +123,7 @@ class HoldPageTest(unittest.TestCase):
         names = {(580, 604): "羽ばたけ！+"}
         action, context, clicks, tasks, swipes = self._action(names, keys=["羽ばたけ！"], low=False)
         self.assertTrue(self._run(action, context))
-        self.assertEqual(clicks, action.MOVE_GRID[:8] + [(580, 604)])
+        self.assertEqual(clicks, action.MOVE_GRID[:8])
         self.assertEqual((tasks, swipes), ([MOVE], []))
 
     def test_honryou_selects_two_with_second_tap_and_cancels_when_none_found(self):
@@ -204,9 +204,12 @@ class HoldPageTest(unittest.TestCase):
             self.assertIsNone(action._move_cell_selected(None, (x, y)))
 
     def test_mismatched_title_after_reselect_does_not_move(self):
+        # 扫完其他格后回选 (286, 569) 时（_move_last_tap != location），复读标题不符必须拒绝移动。
         names = {(286, 569): "羽ばたけ！+"}
-        action, context, clicks, tasks, _ = self._action(names, keys=["羽ばたけ！"])
-        reads = iter(["其他卡", "羽ばたけ！+", "其他卡"])
+        action, context, clicks, tasks, _ = self._action(
+            names, keys=["先頭カード", "羽ばたけ！"], ordered=True, rows_per_scroll=(),
+        )
+        reads = iter(["其他卡", "羽ばたけ！+"] + ["其他卡"] * 14 + ["其他卡"])
         action._read_move_title_stable = lambda _context: next(reads)
         self.assertFalse(self._run(action, context))
         self.assertEqual(tasks, [])

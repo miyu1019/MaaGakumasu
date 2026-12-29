@@ -165,8 +165,7 @@ class MidOverlayRevertRecognitionTest(unittest.TestCase):
             seen_rois,
             [
                 [80, 320, 560, 170],
-                [60, 900, 600, 325],
-                list(reco.DIALOGUE_SPEAKER_ROI),
+                [31, 894, 639, 331],
             ],
         )
 

@@ -2,6 +2,7 @@
 import os
 import re
 import json
+import math
 import time
 import unicodedata
 from collections import Counter
@@ -190,7 +191,20 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     CUSTOM_END_DRINK_SLOTS = [(437, 757), (597, 757)]
     CUSTOM_END_MIN_POINTS = 50
     CUSTOM_END_REFRESH_POS = (118, 1058)
-    CUSTOM_END_MAX_REFRESHES = 10
+    # リフレッシュ按钮下方白胶囊右侧 P 点费用（避开 x=52..70 黄色 P 标防粘连成 "P 40"，实机 10/10 帧 1.000 命中）。
+    CUSTOM_END_REFRESH_COST_ROI = [74, 1091, 104, 36]
+    CUSTOM_END_REFRESH_COST_MAX = 999
+    CUSTOM_END_REFRESH_COST_MIN_SCORE = 0.70
+    # 放宽人工刷新上限作防死循环兜底；常规退出交由刷新费/余额门禁、持饮上限与连续未扣费防呆收口。
+    CUSTOM_END_MAX_REFRESHES = 40
+    CUSTOM_END_MAX_STALE_REFRESHES = 2
+    # 中场货架 126×126 图标 0 点击视觉预筛门禁（严格高分/大分差，仅跳过确定不可买项，零盲买风险）。
+    SHOP_PRESCREEN_MIN_SCORE = 0.84
+    SHOP_PRESCREEN_MIN_MARGIN = 0.08
+    SHOP_PRESCREEN_TARGET_GAP = 0.12
+    SHOP_PRESCREEN_TARGET_ABS_CEIL = 0.72
+    SHOP_PRESCREEN_COLLISION_MARGIN = 0.14
+    SHOP_PRESCREEN_COLLISION_SECOND_CEIL = 0.75
     # P 点余额 ROI 区分相谈（y=100..154）与中场（y=80..140），支持四位数与千分位逗号。
     SHOP_POINTS_ROI = [320, 100, 130, 54]
     INTERVAL_SHOP_POINTS_ROI = [320, 80, 130, 60]
@@ -401,6 +415,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return None
             points = self._read_shop_points(context, image, True) if interval else self._read_shop_points(context, image)
             if points is not None and points == previous:
+                self._last_points_image = image
                 return points
             previous = points
         return None
@@ -554,6 +569,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         fallback_buy: bool,
         profession: str,
         disabled_names: Iterable[str],
+        prescreen_image=None,
     ):
         """调用选饮方法；若已被单测打桩替换则保持旧位置签名向后兼容。"""
         selector = self._select_priority_shop_drink
@@ -570,10 +586,264 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 fallback_buy=fallback_buy,
                 profession=profession,
                 disabled_names=disabled_names,
+                prescreen_image=prescreen_image,
             )
         if drink_reserve > 0:
             return selector(context, slots, priority_names, available_points, drink_reserve)
         return selector(context, slots, priority_names, available_points)
+
+    def _read_refresh_cost(self, context: Context, image) -> Optional[int]:
+        """读取中场商店リフレッシュ下方 P 点刷新费用；读不出或异常返回 None（安全回落既有行为）。"""
+        if (
+            context is None
+            or image is None
+            or common._hif_stopping(context)
+            or not callable(getattr(context, "run_recognition", None))
+        ):
+            return None
+        results = ui_ops.read_ocr_results(
+            context,
+            image,
+            list(self.CUSTOM_END_REFRESH_COST_ROI),
+            r"[0-9０-９]+",
+            log_label="HIF技能卡定制后购饮刷新费用",
+        )
+        if not results:
+            return None
+        valid = []
+        for res in results:
+            score = getattr(res, "score", None)
+            if score is not None:
+                try:
+                    score_val = float(score)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(score_val) or score_val < self.CUSTOM_END_REFRESH_COST_MIN_SCORE:
+                    continue
+            text = unicodedata.normalize("NFKC", getattr(res, "text", "") or "").strip()
+            digits = re.findall(r"[0-9]+", text)
+            if len(digits) != 1:
+                continue
+            valid.append((getattr(res, "box", None), digits[0]))
+        if not valid:
+            return None
+        if len(valid) == 1:
+            value = int(valid[0][1])
+            return value if 1 <= value <= self.CUSTOM_END_REFRESH_COST_MAX else None
+        if any(box is None or len(box) < 4 for box, _ in valid):
+            return None
+        valid.sort(key=lambda item: item[0][0])
+        prev_box = valid[0][0]
+        for box, _ in valid[1:]:
+            gap = box[0] - (prev_box[0] + prev_box[2])
+            cy_diff = abs((prev_box[1] + prev_box[3] / 2.0) - (box[1] + box[3] / 2.0))
+            if not (-4 <= gap <= 8) or cy_diff > 6:
+                return None
+            prev_box = box
+        value = int("".join(tok for _, tok in valid))
+        return value if 1 <= value <= self.CUSTOM_END_REFRESH_COST_MAX else None
+
+    @staticmethod
+    def _drink_unbuyable_reason(
+        name: str,
+        *,
+        priority_keys: set[str],
+        held_by_key: dict[str, int],
+        drinks_view: Optional[dict],
+        is_pre_battle2: bool,
+        fallback_buy: bool,
+        profession: str,
+        disabled_keys: set[str],
+    ) -> Optional[tuple[str, str]]:
+        """判定已知饮料名是否确定不可购买；可买返回 None，不可买返回 (kind, detail)。"""
+        name_key = common._hif_drink_name_key(name)
+        if not name_key:
+            return None
+        if name_key not in priority_keys:
+            if not fallback_buy:
+                return ("non_target", "非目标")
+            if name_key in disabled_keys:
+                return ("disabled", "已禁用")
+            if drink_policy.score_drink(name, profession)[1] <= 0:
+                return ("non_catalog", "不在饮料目录中")
+        cap = strategy_v2.resolve_drink_owned_limit(
+            drinks_view, name, is_pre_battle2=is_pre_battle2
+        )
+        if cap is not None:
+            held = held_by_key.get(name_key, 0)
+            if held >= cap:
+                return ("at_cap", f"已持有 {held}/上限 {cap}")
+        return None
+
+    def _prescreen_shop_drink_slot(
+        self,
+        image,
+        pos,
+        *,
+        priority_keys: set[str],
+        held_by_key: dict[str, int],
+        drinks_view: Optional[dict],
+        is_pre_battle2: bool,
+        fallback_buy: bool,
+        profession: str,
+        disabled_keys: set[str],
+    ) -> Optional[tuple[str, str, str, float, float]]:
+        """对 720p 中场货架 126×126 图标做 0 点击预筛；仅高置信确定不可买时返回 (name, kind, detail, score, margin)。"""
+        if not _is_image_array(image):
+            return None
+        height, width = int(image.shape[0]), int(image.shape[1])
+        if (width, height) != common.PRODUCE_FRAME_SIZE:
+            return None
+        half = self.SLOT_BOX_HALF
+        x0, y0 = int(pos[0]) - half, int(pos[1]) - half
+        x1, y1 = x0 + half * 2, y0 + half * 2
+        if x0 < 0 or y0 < 0 or x1 > width or y1 > height:
+            return None
+        crop = image[y0:y1, x0:x1]
+        if crop.shape[:2] != (half * 2, half * 2):
+            return None
+        try:
+            from extensions.hif import drink_vision
+            matched_name, scores = drink_vision.match_square_drink_icon(crop)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(f"HIF商店饮料: 视觉预筛异常，回落点击OCR {exc!r}")
+            return None
+        if not isinstance(matched_name, str) or not matched_name or not scores or len(scores) < 2:
+            return None
+        if common._hif_drink_name_key(str(scores[0][1])) != common._hif_drink_name_key(matched_name):
+            return None
+        try:
+            top_score = float(scores[0][0])
+            second_score = float(scores[1][0])
+        except (TypeError, ValueError, IndexError):
+            return None
+        margin = top_score - second_score
+        if (
+            not math.isfinite(top_score)
+            or not math.isfinite(second_score)
+            or top_score < self.SHOP_PRESCREEN_MIN_SCORE
+            or margin < self.SHOP_PRESCREEN_MIN_MARGIN
+        ):
+            return None
+        unbuyable = self._drink_unbuyable_reason(
+            matched_name,
+            priority_keys=priority_keys,
+            held_by_key=held_by_key,
+            drinks_view=drinks_view,
+            is_pre_battle2=is_pre_battle2,
+            fallback_buy=fallback_buy,
+            profession=profession,
+            disabled_keys=disabled_keys,
+        )
+        if unbuyable is None:
+            return None
+        # 高相似碰撞对或可买候选近分时禁止 0 点击跳过，回落点击详情 OCR 复核。
+        partners: set[str] = set()
+        for pair in getattr(drink_vision, "HIGH_COLLISION_PAIRS", ()):
+            if matched_name in pair:
+                partners.update(pair)
+        partners.discard(matched_name)
+        score_by_name: dict[str, float] = {}
+        for raw_score, raw_name in scores:
+            if not raw_name:
+                continue
+            try:
+                val = float(raw_score)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                score_by_name[str(raw_name)] = val
+        for partner in partners:
+            partner_score = score_by_name.get(partner)
+            if partner_score is not None and (
+                top_score - partner_score < self.SHOP_PRESCREEN_COLLISION_MARGIN
+                or partner_score >= self.SHOP_PRESCREEN_COLLISION_SECOND_CEIL
+            ):
+                return None
+            if (
+                self._drink_unbuyable_reason(
+                    partner,
+                    priority_keys=priority_keys,
+                    held_by_key=held_by_key,
+                    drinks_view=drinks_view,
+                    is_pre_battle2=is_pre_battle2,
+                    fallback_buy=fallback_buy,
+                    profession=profession,
+                    disabled_keys=disabled_keys,
+                )
+                is None
+            ):
+                return None
+        target_ceil = min(top_score - self.SHOP_PRESCREEN_TARGET_GAP, self.SHOP_PRESCREEN_TARGET_ABS_CEIL)
+        for raw_score, cand_name in scores[1:]:
+            try:
+                cand_score = float(raw_score)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(cand_score) or cand_score < target_ceil:
+                continue
+            if (
+                self._drink_unbuyable_reason(
+                    str(cand_name),
+                    priority_keys=priority_keys,
+                    held_by_key=held_by_key,
+                    drinks_view=drinks_view,
+                    is_pre_battle2=is_pre_battle2,
+                    fallback_buy=fallback_buy,
+                    profession=profession,
+                    disabled_keys=disabled_keys,
+                )
+                is None
+            ):
+                return None
+        kind, detail = unbuyable
+        return (matched_name, kind, detail, top_score, margin)
+
+    def _unbuyable_sibling_skip_reason(
+        self,
+        slots,
+        chosen_pos,
+        slot_observations: dict,
+        *,
+        priority_names: list[str],
+        held_counts: dict[str, int],
+        drinks_view: Optional[dict],
+        is_pre_battle2: bool,
+        fallback_buy: bool,
+        profession: str,
+        disabled_names: Iterable[str],
+    ) -> Optional[str]:
+        """买完 1 格后若另一兄弟格已扫知且确定不可买（无可用兜底），返回跳过说明以省二次重扫。"""
+        if len(slots) != 2 or chosen_pos not in slots or not isinstance(slot_observations, dict):
+            return None
+        sibling_pos = slots[1] if slots[0] == chosen_pos else slots[0]
+        obs = slot_observations.get(sibling_pos)
+        if not isinstance(obs, dict):
+            return None
+        sib_name = obs.get("name")
+        if not isinstance(sib_name, str) or not sib_name:
+            return None
+        priority_keys = {common._hif_drink_name_key(n) for n in priority_names if n}
+        disabled_keys = {common._hif_drink_name_key(n) for n in disabled_names if n}
+        held_by_key = {
+            common._hif_drink_name_key(k): int(v)
+            for k, v in (held_counts or {}).items()
+            if common._hif_drink_name_key(k) and isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+        reason = self._drink_unbuyable_reason(
+            sib_name,
+            priority_keys=priority_keys,
+            held_by_key=held_by_key,
+            drinks_view=drinks_view,
+            is_pre_battle2=is_pre_battle2,
+            fallback_buy=fallback_buy,
+            profession=profession,
+            disabled_keys=disabled_keys,
+        )
+        if reason is None:
+            return None
+        _, detail = reason
+        return f"兄弟格「{sib_name}」已确认{detail}"
 
     def buy_custom_end_drinks(self, context: Context) -> None:
         """技能卡定制后按名单比较右下两格，买不到时限次刷新。"""
@@ -593,8 +863,12 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         drink_reserve = self._drink_reserve_points(context)
         bought_floor: dict[str, int] = {}
         refresh_count = 0
+        last_refresh_points: Optional[int] = None
+        stale_refresh_count = 0
+        skip_next_scan_reason: Optional[str] = None
         while not common._hif_stopping(context):
             self._last_selection_price_unknown = False
+            self._last_points_image = None
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return
@@ -613,6 +887,25 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 if not common._hif_stopping(context):
                     logger.warning("HIF技能卡定制后购饮: 重读后仍无法确认稳定 P 点，停止购买和刷新")
                 return
+            if last_refresh_points is not None:
+                prev_refresh_points = last_refresh_points
+                last_refresh_points = None
+                if points_before < prev_refresh_points:
+                    stale_refresh_count = 0
+                else:
+                    stale_refresh_count += 1
+                    if stale_refresh_count >= self.CUSTOM_END_MAX_STALE_REFRESHES:
+                        logger.warning(
+                            f"HIF技能卡定制后购饮: 连续{stale_refresh_count}次刷新后P点未下降"
+                            f"（刷新前={prev_refresh_points}P，当前={points_before}P），停止刷新"
+                        )
+                        return
+                    logger.debug(
+                        f"HIF技能卡定制后购饮: 刷新后P点未下降"
+                        f"（刷新前={prev_refresh_points}P，当前={points_before}P，"
+                        f"连续{stale_refresh_count}/{self.CUSTOM_END_MAX_STALE_REFRESHES}次）"
+                    )
+            shelf_image = self._last_points_image if self._last_points_image is not None else image
             if drink_reserve > 0 and points_before <= drink_reserve:
                 logger.info(
                     f"HIF技能卡定制后购饮: 当前P点={points_before}P ≤ 买饮保留下限={drink_reserve}P，跳过买饮"
@@ -621,25 +914,35 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if points_before < self.CUSTOM_END_MIN_POINTS:
                 logger.info(f"HIF技能卡定制后购饮: P 点={points_before}，不足{self.CUSTOM_END_MIN_POINTS} P，停止")
                 return
-            chosen = self._invoke_select_shop_drink(
-                context,
-                self.CUSTOM_END_DRINK_SLOTS,
-                priority_names,
-                points_before,
-                drink_reserve,
-                held_counts=held_counts,
-                drinks_view=drinks_view,
-                is_pre_battle2=True,
-                fallback_buy=fallback_buy,
-                profession=profession,
-                disabled_names=disabled_names,
-            )
+            self._last_chosen_pos = None
+            self._last_slot_observations = {}
+            if skip_next_scan_reason:
+                logger.info(f"HIF技能卡定制后购饮: {skip_next_scan_reason}，免重扫当前货架直接进入刷新判定")
+                skip_next_scan_reason = None
+                chosen = None
+            else:
+                chosen = self._invoke_select_shop_drink(
+                    context,
+                    self.CUSTOM_END_DRINK_SLOTS,
+                    priority_names,
+                    points_before,
+                    drink_reserve,
+                    held_counts=held_counts,
+                    drinks_view=drinks_view,
+                    is_pre_battle2=True,
+                    fallback_buy=fallback_buy,
+                    profession=profession,
+                    disabled_names=disabled_names,
+                    prescreen_image=shelf_image,
+                )
             if common._hif_stopping(context):
                 return
             if chosen is False:
                 logger.info("HIF技能卡定制后购饮: 名单饮料当前无法确认购买，停止刷新")
                 return
             if chosen:
+                chosen_pos = getattr(self, "_last_chosen_pos", None)
+                slot_obs = dict(getattr(self, "_last_slot_observations", None) or {})
                 logger.debug(f"HIF技能卡定制后购饮: 选择「{chosen}」，准备交换")
                 image = common._hif_nonbattle_screencap(context)
                 self._click_ocr_or_fallback(
@@ -648,9 +951,24 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 )
                 if not self._confirm_custom_end_exchange(context):
                     return
+                stale_refresh_count = 0
+                last_refresh_points = None
                 chosen_key = common._hif_drink_name_key(chosen)
                 if chosen_key:
                     bought_floor[chosen_key] = held_counts.get(chosen_key, 0) + 1
+                post_buy_held = self._effective_held_counts(held_counts, bought_floor)
+                skip_next_scan_reason = self._unbuyable_sibling_skip_reason(
+                    self.CUSTOM_END_DRINK_SLOTS,
+                    chosen_pos,
+                    slot_obs,
+                    priority_names=priority_names,
+                    held_counts=post_buy_held,
+                    drinks_view=drinks_view,
+                    is_pre_battle2=True,
+                    fallback_buy=fallback_buy,
+                    profession=profession,
+                    disabled_names=disabled_names,
+                )
                 if not self._wait_after_custom_end_exchange(context):
                     return
                 continue
@@ -675,8 +993,25 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                     f"HIF技能卡定制后购饮: 已达到刷新上限{self.CUSTOM_END_MAX_REFRESHES}次，停止"
                 )
                 return
+            refresh_cost = self._read_refresh_cost(context, shelf_image)
+            if common._hif_stopping(context):
+                return
+            effective_min_points = self.CUSTOM_END_MIN_POINTS + drink_reserve
+            if refresh_cost is not None and points_before - refresh_cost < effective_min_points:
+                remaining_after_refresh = points_before - refresh_cost
+                reserve_detail = (
+                    f"（最低饮价{self.CUSTOM_END_MIN_POINTS}P + 保留{drink_reserve}P）"
+                    if drink_reserve > 0
+                    else ""
+                )
+                logger.info(
+                    f"HIF技能卡定制后购饮: 当前P点={points_before}P - 刷新费={refresh_cost}P = "
+                    f"{remaining_after_refresh}P < 最低购饮需求={effective_min_points}P{reserve_detail}，停止刷新"
+                )
+                return
             logger.debug("HIF技能卡定制后购饮: 右下两格无可购买的名单饮料 → 刷新")
             self._click(context, self.CUSTOM_END_REFRESH_POS, delay=2.0)
+            last_refresh_points = points_before
             refresh_count += 1
 
     @staticmethod
@@ -820,13 +1155,18 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         fallback_buy: bool = False,
         profession: str = "",
         disabled_names: Optional[Iterable[str]] = None,
+        prescreen_image=None,
     ):
         """读完本页饮料格并择优；遵守持有上限、余额/保留下限与可选兜底购饮；None=无可选，False=复选未确认。"""
         priority = {common._hif_drink_name_key(name): rank for rank, name in enumerate(priority_names)}
+        priority_keys = set(priority)
         candidates = []
         fallback_candidates = []
         blocked = False
         self._last_selection_price_unknown = False
+        self._last_chosen_pos = None
+        self._last_slot_observations = {}
+        last_selected: Optional[tuple[object, str]] = None
         reserve = drink_reserve if isinstance(drink_reserve, int) and not isinstance(drink_reserve, bool) and drink_reserve > 0 else 0
         if drinks_view is None and context is not None:
             loaded_prof, drinks_view = self._v2_drinks_view(context)
@@ -850,11 +1190,40 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         for index, pos in enumerate(slots):
             if common._hif_stopping(context):
                 return None
+            if prescreen_image is not None:
+                prescreened = self._prescreen_shop_drink_slot(
+                    prescreen_image,
+                    pos,
+                    priority_keys=priority_keys,
+                    held_by_key=held_by_key,
+                    drinks_view=drinks_view,
+                    is_pre_battle2=is_pre_battle2,
+                    fallback_buy=fallback_buy,
+                    profession=profession,
+                    disabled_keys=disabled_keys,
+                )
+                if prescreened is not None:
+                    matched_name, kind, detail, top_score, margin = prescreened
+                    self._last_slot_observations[pos] = {"name": matched_name, "source": "prescreen"}
+                    if kind == "at_cap":
+                        logger.info(
+                            f"HIF商店饮料: 第{index + 1}格视觉预筛跳过饮料 {matched_name}: {detail} "
+                            f"({top_score:.2f}/{margin:.2f}，0点击)"
+                        )
+                    else:
+                        logger.info(
+                            f"HIF商店饮料: 第{index + 1}格视觉预筛「{matched_name}」"
+                            f"({top_score:.2f}/{margin:.2f})，{detail}0点击跳过"
+                        )
+                    continue
             name, image = self._read_shop_drink(context, pos, index)
             if common._hif_stopping(context):
                 return None
             if not name or image is None:
+                last_selected = None
                 continue
+            last_selected = (pos, name)
+            self._last_slot_observations[pos] = {"name": name, "source": "ocr"}
             name_key = common._hif_drink_name_key(name)
             rank = priority.get(name_key)
             if rank is None:
@@ -910,13 +1279,29 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 candidates.append((rank, index, pos, name))
             else:
                 fallback_candidates.append((index, pos, name))
+
+        def _is_already_selected(slot_pos, drink_name: str) -> bool:
+            return (
+                last_selected is not None
+                and last_selected[0] == slot_pos
+                and common._hif_drink_name_key(last_selected[1]) == common._hif_drink_name_key(drink_name)
+            )
+
         for rank, index, pos, name in sorted(candidates):
             if common._hif_stopping(context):
                 return None
+            if _is_already_selected(pos, name):
+                self._last_chosen_pos = pos
+                logger.info(
+                    f"HIF商店饮料: 比较后复用已选中第{index + 1}格「{name}」(名单第{rank + 1}位，待交换确认)"
+                )
+                return name
             selected_name, image = self._read_shop_drink(context, pos, index)
             if common._hif_stopping(context):
                 return None
+            last_selected = (pos, selected_name) if (selected_name and image is not None) else None
             if image is not None and common._hif_drink_name_key(selected_name) == common._hif_drink_name_key(name):
+                self._last_chosen_pos = pos
                 logger.info(f"HIF商店饮料: 比较后选择第{index + 1}格「{name}」(名单第{rank + 1}位，待交换确认)")
                 return name
             logger.warning(f"HIF商店饮料: 第{index + 1}格复选未确认「{name}」，尝试下一个候选")
@@ -934,10 +1319,18 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 if pick is None:
                     break
                 index, pos, name = remaining_fb.pop(pick)
+                if _is_already_selected(pos, name):
+                    self._last_chosen_pos = pos
+                    logger.info(
+                        f"HIF商店饮料: 显式名单无可买项，兜底复用已选中第{index + 1}格「{name}」(待交换确认)"
+                    )
+                    return name
                 selected_name, image = self._read_shop_drink(context, pos, index)
                 if common._hif_stopping(context):
                     return None
+                last_selected = (pos, selected_name) if (selected_name and image is not None) else None
                 if image is not None and common._hif_drink_name_key(selected_name) == common._hif_drink_name_key(name):
+                    self._last_chosen_pos = pos
                     logger.info(f"HIF商店饮料: 显式名单无可买项，兜底选择第{index + 1}格「{name}」(待交换确认)")
                     return name
                 logger.warning(f"HIF商店饮料: 兜底第{index + 1}格复选未确认「{name}」，尝试下一个候选")

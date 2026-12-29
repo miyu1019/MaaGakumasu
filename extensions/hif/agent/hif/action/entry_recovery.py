@@ -448,6 +448,35 @@ def _flush_stopped_run_if_active(context, argv) -> Optional[dict[str, Any]]:
     return _flush_active_run(context, argv, default_outcome='stopped', image=None, save_screenshot=False)
 
 
+def _flush_abandoned_run(
+    run: run_history.RunRecordBuilder,
+    *,
+    root: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """跨 task_id 补录被外部/看门狗中断的旧局为 outcome='stopped'（保旧局字段、已预采终评不覆盖、绝不扣次）。"""
+    global _active_run_entered_gameplay
+    if run.finalized:
+        return None
+    if run.checkpoint_saved:
+        run.finalized = True
+        _active_run_entered_gameplay = False
+        return None
+    target_root = root if root is not None else _history_root()
+    run.set_outcome('stopped')
+    try:
+        written = run.flush(outcome='stopped', root=target_root)
+    except Exception as error:  # pylint: disable=broad-except
+        logger.warning(f'HIF战绩补录中断局失败（不影响新局启动）: {error!r}')
+        return None
+    _active_run_entered_gameplay = False
+    if written is not None:
+        logger.info(
+            f"HIF战绩已补录中断局: run_id={written['run_id']} prev_task_id={run.task_id} "
+            f"profession={written['profession']} outcome={written['outcome']} duration={written['duration_sec']}s"
+        )
+    return written
+
+
 def _clear_click_1_hit_count(context) -> None:
     """刷新兜底过场点击 ProduceHIF__Click_1 的分段命中预算，异常降级记日志不阻断主流程。"""
     clear = getattr(context, 'clear_hit_count', None)
@@ -493,26 +522,23 @@ class ProduceHIF__ProduceLoopResetAuto(CustomAction):
                 if callable(clear_fn):
                     clear_fn(task_id=task_id)
         _round_progress_state.ensure_task(task_id)
-        if (
-            task_id is not None
-            and _active_run is not None
-            and not _active_run.finalized
-            and _active_run_entered_gameplay
-            and _active_run.task_id == task_id
-        ):
-            prior_outcome = _active_run.outcome
-            _flush_active_run(context, argv, default_outcome='win', image=None, save_screenshot=False)
-            if prior_outcome == 'exam2_fail' and _read_defeat_policy(context) != 'continue':
-                override_next = getattr(context, 'override_next', None)
-                if callable(override_next):
-                    try:
-                        override_next(
-                            getattr(argv, 'node_name', None) or 'ProduceHIF__ProduceLoop',
-                            ['ProduceHIF__ProduceHIFFinalDefeatStop'],
-                        )
-                    except Exception as error:  # pylint: disable=broad-except
-                        logger.warning(f'HIF入口循环重置: 本战2败退停止覆盖失败: {error!r}')
-                return True
+        if _active_run is not None and not _active_run.finalized and _active_run_entered_gameplay:
+            if task_id is not None and _active_run.task_id == task_id:
+                prior_outcome = _active_run.outcome
+                _flush_active_run(context, argv, default_outcome='win', image=None, save_screenshot=False)
+                if prior_outcome == 'exam2_fail' and _read_defeat_policy(context) != 'continue':
+                    override_next = getattr(context, 'override_next', None)
+                    if callable(override_next):
+                        try:
+                            override_next(
+                                getattr(argv, 'node_name', None) or 'ProduceHIF__ProduceLoop',
+                                ['ProduceHIF__ProduceHIFFinalDefeatStop'],
+                            )
+                        except Exception as error:  # pylint: disable=broad-except
+                            logger.warning(f'HIF入口循环重置: 本战2败退停止覆盖失败: {error!r}')
+                    return True
+            elif _active_run.task_id is not None and task_id != _active_run.task_id:
+                _flush_abandoned_run(_active_run)
         _ensure_active_run(context, argv, force_new=True)
         return True
 
@@ -839,6 +865,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                 except Exception as error:  # pylint: disable=broad-except
                     logger.warning(f'HIF最终评价预采异常: {error!r}')
             common.check_stop(context)
+            _clear_click_1_hit_count(context)
             _click_argv_box(context, argv, delay=0.3)
             common.check_stop(context)
             return True
@@ -861,6 +888,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                     logger.warning(f'HIF本战2败退停止兜底覆盖失败: {error!r}')
 
         if _active_run is not None and _active_run.finalized:
+            _clear_click_1_hit_count(context)
             return True
 
         image = None
@@ -880,6 +908,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
             image=image,
             save_screenshot=not is_home_fallback,
         )
+        _clear_click_1_hit_count(context)
         return True
 
 

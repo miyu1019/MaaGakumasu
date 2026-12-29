@@ -69,13 +69,16 @@ class BattleRecognitionMixin:
     PROFESSION_POINTER_ROI = [0, 220, 95, 85]
     PROFESSION_POINTER_THRESHOLD = 0.8
     FULL_POWER_VALUE_ROI = [110, 238, 50, 46]  # 指针右侧灰色全力值框
-    # 移动/保留页（720x1280）：上方为浅灰空详情板时首行 y≈569、行距 147 且可滚动；否则为首行 y≈457 固定三行版式。
+    # 移动/保留页（720x1280）：两种版式均按多行可滚扫描——上方浅灰空详情板达 y≈476 时首行 y≈569，否则（详情板止于 y≈383）首行 y≈457。
     MOVE_PANEL_PROBE = (60, 440, 660, 476)
     MOVE_COLUMN_X = (139, 286, 433, 580)
     MOVE_ROW0_Y = 569
+    MOVE_HIGH_ROW0_Y = 457
     MOVE_ROW_PITCH = 147
-    MOVE_LIST_VIEW = (75, 500, 645, 1100)   # x0, y0, x1, y1；不含右侧滚动条
-    MOVE_ROW_CLICK_RANGE = (560, 1040)      # 卡中心在此范围内整张卡可见
+    MOVE_LIST_VIEW = (75, 500, 645, 1100)       # x0, y0, x1, y1；不含右侧滚动条
+    MOVE_HIGH_LIST_VIEW = (75, 395, 645, 1100)  # y0=457 版式视口（详情板止于 y≈383，右侧滚动条在 x≈680..686）
+    MOVE_ROW_CLICK_RANGE = (560, 1040)          # 卡中心在此范围内整张卡可见
+    MOVE_HIGH_ROW_CLICK_RANGE = (440, 1055)     # y0=457 5 行可见中心 y≈457/604/751/898/1045
     MOVE_MAX_ROWS = 40
     MOVE_SWIPE_X = 360
     MOVE_SWIPE_SPAN = (1000, 860)           # 慢速上滑约一行，控制惯性在可测位移内
@@ -95,6 +98,11 @@ class BattleRecognitionMixin:
     MOVE_OCR_ALL = r"[^\n]+"
     MOVE_NAME_STABLE_COUNT = 2
     MOVE_NAME_TIMEOUT = 2.5
+    MOVE_TITLE_INK_THRESHOLD = 130
+    MOVE_TITLE_INK_MIN_PIXELS = 80
+    MOVE_TITLE_INK_MAX_RATIO = 0.60
+    MOVE_TITLE_SAME_IOU = 0.985
+    MOVE_TITLE_PREV_MAX_IOU = 0.90
     HOLD_GREEN_TEA = "ほっと緑茶"
     HOLD_MULTI_SOURCE = "本領発揮+"          # 可保留两张：首点看详情、次点选中，可取消
     HOLD_CANCEL_POS = (220, 1160)
@@ -129,6 +137,9 @@ class BattleRecognitionMixin:
     HIF_USELESS_SUPPRESS_MIN_IOU = 0.65
     HIF_USELESS_SUPPRESS_MAX_DX = 25
     HIF_CLIPPED_NAME_MIN_WIDTH = 36
+    HIF_UNCLIPPED_CARD_MIN_WIDTH = 175
+    HIF_PLUS_BADGE_MIN_PIXELS = 12
+    HIF_PLUS_BADGE_FLASH_RATIO = 0.80
 
     @staticmethod
     def _battle_vision():
@@ -1407,6 +1418,7 @@ class BattleRecognitionMixin:
         if not boxes or self._hif_preview_box(boxes, index) is None:
             self._hif_log_changed("play_skip", f"HIF出牌: 当前帧手牌与已绑定卡位不一致，重新识别; "
                                   f"卡位={self._hif_hand_geometry}，当前={self._hif_geometry(boxes)}", signature="mismatch")
+            self._hif_log_reset("decide")
             self._reset_card_hand_stability()
             if boxes:
                 self._hif_bind_hand(boxes)
@@ -1945,6 +1957,36 @@ class BattleRecognitionMixin:
         blank = image[y + 2:y + h - 2, right + 2:right + 12]
         return blank.size > 0 and min(cv2.mean(blank)[:3]) > 225
 
+    @classmethod
+    def _hif_card_orange_plus_badge(cls, image, box: list) -> Optional[bool]:
+        """720p 未遮挡整宽卡右下橙红「+」徽标三态检测：有徽标 True、确定无且未泛白 False、其余 None。"""
+        if not box or len(box) < 4 or int(box[2]) < cls.HIF_UNCLIPPED_CARD_MIN_WIDTH:
+            return None
+        bv = cls._battle_vision()
+        if not bv._is_bgr_image(image) or getattr(image, "shape", ())[:2] != (1280, 720):
+            return None
+        x, y, w, h = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        bottom = min(y + h, 1134)
+        # 收紧至卡右缘 [card_right-22..+2, bottom-102..bottom-78]：覆盖体力/属性耗卡与宽光晕框全部「+」位，
+        # 同时隔离下方珊瑚红耗体心 (bottom-68..)、金橙框角 (bottom-78..70) 及卡图内红橙元素 (x_off=-34..-23)。
+        card_right = min(x + w, int(round(x + w / 2.0)) + 95) if w > 192 else (x + w)
+        x0, x1 = max(0, card_right - 22), min(720, card_right + 2)
+        y0, y1 = max(0, bottom - 102), min(1280, bottom - 78)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        patch = image[y0:y1, x0:x1, :3].astype("int16")
+        b, g, r = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+        orange_plus = (
+            (r >= 215) & (g >= 40) & (g <= 145) & (b <= 115)
+            & (r - g >= 80) & (r - b >= 115)
+        )
+        count = int(orange_plus.sum())
+        if count >= cls.HIF_PLUS_BADGE_MIN_PIXELS:
+            return True
+        if count == 0 and not bv.is_card_flashing(image, box, ratio=cls.HIF_PLUS_BADGE_FLASH_RATIO):
+            return False
+        return None
+
     def _identify_by_name(self, context: Context, image, box: list, label_right: Optional[int] = None):
         """OCR 卡名条识别卡牌；结合邻牌限宽与 489 卡安全容错匹配，直接保留命中对以防丢失 +。"""
         try:
@@ -2043,12 +2085,24 @@ class BattleRecognitionMixin:
                         ),
                     )
                     result, _, is_partial = preferred[0]
+                    raw_text = result.text or ""
                     complete = (
                         not is_partial
                         and roi is rois[0]
                         and self._hif_full_name_visible(image, box, roi, result)
                     )
-                    self._hif_last_upgraded = self._hif_title_upgraded(result.text or "", complete=complete)
+                    upgraded = self._hif_title_upgraded(raw_text, complete=complete)
+                    if roi is rois[0] and not clipped and not is_partial:
+                        if upgraded is None:
+                            badge = self._hif_card_orange_plus_badge(image, box)
+                            if badge is not None:
+                                upgraded = badge
+                        elif upgraded is True:
+                            compact_title = "".join(unicodedata.normalize("NFKC", raw_text).split())
+                            if compact_title.endswith("+") and not compact_title.endswith("++"):
+                                if self._hif_card_orange_plus_badge(image, box) is False:
+                                    upgraded = False
+                    self._hif_last_upgraded = upgraded
                     return key
                 if len(matched_keys) > 1:
                     return None
@@ -2815,6 +2869,8 @@ class BattleRecognitionMixin:
         self._move_low_layout = self._move_has_panel(image)
         self._move_offset = 0
         self._move_last_tap = None
+        self._move_prev_title = None
+        self._move_prev_title_mask = None
         found = {}  # 名单顺位 -> (位置, 标题)；同名只记首次出现
 
         def on_card(title, location) -> bool:
@@ -2837,7 +2893,7 @@ class BattleRecognitionMixin:
                 if not self._click_running(context, *self.HOLD_CANCEL_POS, delay=0.8):
                     return False
                 return True
-            first = (0, self.MOVE_GRID[0] if not self._move_low_layout else (self.MOVE_COLUMN_X[0], self.MOVE_ROW0_Y))
+            first = (0, (self.MOVE_COLUMN_X[0], self._move_row0_y()))
             logger.info(f"{label}: {'名单为空' if not keys else '名单卡都未找到'} → 选首格")
             pos = self._move_ensure_visible(context, first)
             if pos is None:
@@ -2853,12 +2909,14 @@ class BattleRecognitionMixin:
             if pos is None:
                 logger.warning(f"{label}: 无法把「{title}」滚回可点范围，不移动")
                 return False
-            if not multi or self._move_last_tap != location:
+            if self._move_last_tap != location or location[0] != self._move_offset:
+                self._move_prev_title = None
+                self._move_prev_title_mask = None
                 self._move_tap(context, pos, location)
-            read = self._read_move_title_stable(context)
-            if self._move_name(read) != self._move_name(title):
-                logger.warning(f"{label}: 再次点选后卡名不符=[{read}]，期望「{title}」，不移动")
-                return False
+                read = self._read_move_title_stable(context)
+                if self._move_name(read) != self._move_name(title):
+                    logger.warning(f"{label}: 再次点选后卡名不符=[{read}]，期望「{title}」，不移动")
+                    return False
             if multi:
                 self._move_tap(context, pos, None)
                 if not self._wait_running(context, 0.8):
@@ -3051,29 +3109,86 @@ class BattleRecognitionMixin:
         if self._click_running(context, *pos):
             self._move_last_tap = location
 
+    def _move_row0_y(self) -> int:
+        return self.MOVE_ROW0_Y if getattr(self, "_move_low_layout", True) else self.MOVE_HIGH_ROW0_Y
+
+    def _move_row_click_range(self) -> tuple[int, int]:
+        return self.MOVE_ROW_CLICK_RANGE if getattr(self, "_move_low_layout", True) else self.MOVE_HIGH_ROW_CLICK_RANGE
+
+    def _move_list_view(self) -> tuple[int, int, int, int]:
+        return self.MOVE_LIST_VIEW if getattr(self, "_move_low_layout", True) else self.MOVE_HIGH_LIST_VIEW
+
     def _move_has_panel(self, image) -> bool:
-        """首行上方探测带为浅灰空详情板时，卡组首行在 y≈569 且可滚动；无法判断时按当前版式处理。"""
+        """探测带 y=440..476 为浅灰空详情板时首行在 y≈569，否则（详情板止于 y≈383）首行在 y≈457；两者均可滚动。"""
         if getattr(image, "shape", None) != (1280, 720, 3):
             return True
         x0, y0, x1, y1 = self.MOVE_PANEL_PROBE
         band = image[y0:y1, x0:x1]
         return float(band.mean()) >= 200 and float(band.std()) <= 6
 
+    @classmethod
+    def _move_title_ink_mask(cls, image):
+        """720p 移动页标题区暗字墨水二值掩码（B,G,R<130）；非720p、纯色或像素不足时返回 None。"""
+        bv = cls._battle_vision()
+        if not bv._is_bgr_image(image) or getattr(image, "shape", ())[:2] != (1280, 720):
+            return None
+        crop = bv._crop_bgr(image, cls.HIF_MOVE_NAME_ROI)
+        if crop is None:
+            return None
+        mask = (
+            (crop[:, :, 0] < cls.MOVE_TITLE_INK_THRESHOLD)
+            & (crop[:, :, 1] < cls.MOVE_TITLE_INK_THRESHOLD)
+            & (crop[:, :, 2] < cls.MOVE_TITLE_INK_THRESHOLD)
+        )
+        ink_pixels = int(mask.sum())
+        if ink_pixels < cls.MOVE_TITLE_INK_MIN_PIXELS or ink_pixels > int(mask.size * cls.MOVE_TITLE_INK_MAX_RATIO):
+            return None
+        return mask
+
+    @staticmethod
+    def _move_title_mask_iou(mask_a, mask_b) -> float:
+        if mask_a is None or mask_b is None or getattr(mask_a, "shape", None) != getattr(mask_b, "shape", None):
+            return 0.0
+        union = int((mask_a | mask_b).sum())
+        if union <= 0:
+            return 0.0
+        return float((mask_a & mask_b).sum()) / float(union)
+
     def _read_move_title_stable(self, context: Context) -> Optional[str]:
-        """点卡后等标题连续读到相同卡名，避免读到上一张的残留详情；超时返回最后读到的值。"""
+        """点卡后等标题连续读到相同卡名；第2帧暗字墨水掩码高IoU且异于上一卡时复用首帧OCR。"""
+        prev_title = getattr(self, "_move_prev_title", None)
+        prev_norm = self._move_name(prev_title) if prev_title else ""
+        prev_mask = getattr(self, "_move_prev_title_mask", None)
         deadline = self._hif_clock_now() + self.MOVE_NAME_TIMEOUT
-        last, count = None, 0
+        last, last_mask, count = None, None, 0
         while self._hif_clock_now() < deadline and not context.tasker.stopping:
             if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
                 break
             image = self._hif_screencap(context)
-            title = self._read_hif_move_card_title(context, image)
+            cur_mask = self._move_title_ink_mask(image)
+            can_reuse = (
+                cur_mask is not None
+                and last_mask is not None
+                and bool(last)
+                and (not prev_norm or self._move_name(last) != prev_norm)
+                and self._move_title_mask_iou(cur_mask, last_mask) >= self.MOVE_TITLE_SAME_IOU
+                and (
+                    prev_mask is None
+                    or self._move_title_mask_iou(cur_mask, prev_mask) < self.MOVE_TITLE_PREV_MAX_IOU
+                )
+            )
+            title = last if can_reuse else self._read_hif_move_card_title(context, image)
             if title and title == last:
                 count += 1
+                if cur_mask is not None:
+                    last_mask = cur_mask
             else:
-                last, count = title, 1 if title else 0
+                last = title
+                last_mask = cur_mask if title else None
+                count = 1 if title else 0
             if count >= self.MOVE_NAME_STABLE_COUNT:
                 break
+        self._move_prev_title_mask = last_mask if last else None
         return last
 
     @classmethod
@@ -3161,7 +3276,7 @@ class BattleRecognitionMixin:
             self._move_tap(context, pos, location)
             title = self._read_move_title_stable(context)
             # 卡组按行排满，末行空位之后不会再有卡；不再下滑防背景动画干扰位移测算。
-            if self._move_low_layout and title and previous and title == previous[-1]:
+            if title and previous and title == previous[-1]:
                 self._move_row_confirmed = row_confirmed
                 self._move_last_cell_image = None
                 is_empty = self._move_cell_empty(context, pos)
@@ -3173,19 +3288,12 @@ class BattleRecognitionMixin:
                     logger.debug(f"{label}: 偏移{location[0]} {pos} 为空位，卡组已到底")
                     return True
             previous.append(title)
+            self._move_prev_title = title
             if title and row_confirmed is not None:
                 row_confirmed.append(pos)
             logger.debug(f"{label}: 偏移{location[0]} {pos} 卡名=[{title or '未读到'}]")
             return bool(title) and on_card(title, location)
 
-        if not self._move_low_layout:
-            for pos in self.MOVE_GRID:
-                result = scan((0, pos), pos)
-                if result is None:
-                    return False
-                if result:
-                    return True
-            return True
         scanned = set()
         self._move_row_confirmed = None
         self._move_last_cell_image = None
@@ -3211,10 +3319,11 @@ class BattleRecognitionMixin:
         return True
 
     def _move_visible_rows(self) -> list:
-        low, high = self.MOVE_ROW_CLICK_RANGE
+        low, high = self._move_row_click_range()
+        row0_y = self._move_row0_y()
         rows = []
         for row in range(self.MOVE_MAX_ROWS):
-            y = self.MOVE_ROW0_Y + row * self.MOVE_ROW_PITCH - self._move_offset
+            y = row0_y + row * self.MOVE_ROW_PITCH - self._move_offset
             if low <= y <= high:
                 rows.append((row, y))
         return rows
@@ -3225,6 +3334,7 @@ class BattleRecognitionMixin:
 
     def _move_settled_image(self, context: Context):
         deadline = self._hif_clock_now() + self.MOVE_SCROLL_SETTLE_TIMEOUT
+        list_view = self._move_list_view()
         last = None
         while self._hif_clock_now() < deadline:
             if not self._wait_running(context, self.CARD_HAND_POLL_INTERVAL):
@@ -3232,7 +3342,7 @@ class BattleRecognitionMixin:
             image = self._move_list_image(context)
             if image is None:
                 return None
-            if last is not None and common._hif_list_still(last, image, self.MOVE_LIST_VIEW):
+            if last is not None and common._hif_list_still(last, image, list_view):
                 return image
             last = image
         return last
@@ -3256,8 +3366,9 @@ class BattleRecognitionMixin:
         before = self._move_list_image(context)
         if before is None or not self._move_swipe(context, direction):
             return None
+        self._move_last_tap = None
         after = self._move_settled_image(context)
-        delta = common._hif_list_scroll_shift(before, after, direction, self.MOVE_LIST_VIEW)
+        delta = common._hif_list_scroll_shift(before, after, direction, self._move_list_view())
         if delta is None:
             logger.warning("HIF移动界面: 无法确认卡组滚动位移，回到顶部重新定位")
             self._move_recover_top(context)
@@ -3268,12 +3379,13 @@ class BattleRecognitionMixin:
 
     def _move_recover_top(self, context: Context) -> None:
         """位移无法确认时上滑到列表不再移动，以顶部为基准；仍无法确认时不再按坐标点卡。"""
+        list_view = self._move_list_view()
         for _ in range(self.MOVE_MAX_SCROLLS + 2):
             before = self._move_list_image(context)
             if before is None or context.tasker.stopping or not self._move_swipe(context, -1):
                 break
             after = self._move_settled_image(context)
-            if after is not None and common._hif_list_still(before, after, self.MOVE_LIST_VIEW):
+            if after is not None and common._hif_list_still(before, after, list_view):
                 self._move_offset = 0
                 return
         self._move_offset = None
@@ -3281,12 +3393,12 @@ class BattleRecognitionMixin:
     def _move_ensure_visible(self, context: Context, location) -> Optional[tuple]:
         """把扫描时记下的卡格滚回可点范围，返回当前坐标；无法确认时返回 None。"""
         offset, (x, y) = location
-        low, high = self.MOVE_ROW_CLICK_RANGE
+        low, high = self._move_row_click_range()
         for _ in range(self.MOVE_MAX_SCROLLS + 1):
             if self._move_offset is None:
                 return None
             current = y + offset - self._move_offset
-            if offset == self._move_offset or (self._move_low_layout and low <= current <= high):
+            if offset == self._move_offset or (low <= current <= high):
                 return x, current
             if not self._move_scroll(context, 1 if current > high else -1):
                 if self._move_offset is not None and offset == self._move_offset:
@@ -3780,11 +3892,16 @@ class BattleRecognitionMixin:
             skip_hit = bool(reco_detail and reco_detail.hit)
             if skip_hit:
                 count_playable += 1
+                battle_end_count[0] = 0
                 hud_missing_count = 0
                 if count_playable >= confirmation_count:
                     return True
-            else:
-                count_playable = 0
+                if context.tasker.stopping:
+                    return False
+                if not self._wait_running(context, 1):
+                    return False
+                continue
+            count_playable = 0
 
             if self._is_battle_end(context, image, consecutive=battle_end_count):
                 return False
@@ -3797,8 +3914,7 @@ class BattleRecognitionMixin:
                 battle_end_count[0] = 0
                 hud_missing_count = 0
             elif (
-                not skip_hit
-                and battle_end_count[0] == 0
+                battle_end_count[0] == 0
                 and not context.tasker.stopping
                 and self._last_turn_count == 1
                 and self._extra_turn_read_confirmed

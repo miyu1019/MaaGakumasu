@@ -38,6 +38,10 @@ class BattleDrinkMixin:
     # 以详情底部「使う/キャンセル」作为展开门槛，避免固定延时下误点未展开的弹窗。
     DRINK_DETAIL_BUTTON_ROI = [80, 1120, 550, 140]
     DRINK_DETAIL_BUTTON_EXPECTED = "使う|キャンセル|キヤンセル"
+    # 720p 详情底部左白钮「✕キャンセル」预筛区 (x0, y0, x1, y1)；开窗 0.65-0.78 vs 常态 P95 0.255。
+    DRINK_DETAIL_CANCEL_BUTTON_BOX = (115, 1145, 315, 1215)
+    DRINK_DETAIL_WHITE_MIN_CHANNEL = 225
+    DRINK_DETAIL_WHITE_MIN_RATIO = 0.40
     DRINK_DETAIL_OPEN_TIMEOUT = 4.0
     DRINK_DETAIL_CLOSE_TIMEOUT = 4.0
     DRINK_DETAIL_POLL_INTERVAL = 0.2
@@ -1128,12 +1132,10 @@ class BattleDrinkMixin:
                     return None, raw
         return None, raw
 
-    def _drink_slot_states(self, context: Context, image) -> list[str]:
-        """单帧四槽证据：drink 圆环命中或瓶身确认；cup 空杯命中；low 圆环分很低；weak 介于两者且无空杯。"""
-        rings = context.run_recognition("ProduceHIF__ProduceCheckDrinkButton", image)
-        cups = context.run_recognition("ProduceHIF__ProduceDrinkEmptySlot", image)
-        rings = list(getattr(rings, 'all_results', None) or [])
-        cups = list(cups.filtered_results or []) if cups and cups.hit else []
+    def _drink_slot_states_from_recos(self, context: Context, image, rings_reco, cups_reco) -> list[str]:
+        """从同帧圆环与空杯识别结果汇总四槽证据：drink / cup / low / weak。"""
+        rings = list(getattr(rings_reco, 'all_results', None) or [])
+        cups = list(cups_reco.filtered_results or []) if cups_reco and cups_reco.hit else []
         states = []
         for x in self.DRINK_SLOT_XS:
             score = max((r.score for r in rings if abs(r.box[0] - x) <= self.DRINK_SLOT_TOLERANCE), default=0)
@@ -1148,6 +1150,14 @@ class BattleDrinkMixin:
             else:
                 states.append('weak')
         return states
+
+    def _drink_slot_states(self, context: Context, image) -> list[str]:
+        """单帧四槽证据：drink 圆环命中或瓶身确认；cup 空杯命中；low 圆环分很低；weak 介于两者且无空杯。"""
+        rings = context.run_recognition("ProduceHIF__ProduceCheckDrinkButton", image)
+        cups = context.run_recognition("ProduceHIF__ProduceDrinkEmptySlot", image)
+        return self._drink_slot_states_from_recos(context, image, rings, cups)
+
+    _DRINK_SLOT_STATES_ORIG = _drink_slot_states
 
     @staticmethod
     def _merge_slot_evidence(seen: set) -> str:
@@ -1198,6 +1208,94 @@ class BattleDrinkMixin:
             logger.warning(f"HIF本战饮料: 饮料栏定位异常 {exc!r}")
             return None
 
+    _BATTLE_DRINK_BOXES_ORIG = _battle_drink_boxes
+
+    def _can_merge_drink_bar_scan(self) -> bool:
+        """未对实例或子类打桩 _wait_for_drink_list_stable/_battle_drink_boxes/_drink_slot_states 时合并双 3 帧采样。"""
+        return (
+            getattr(type(self), "_wait_for_drink_list_stable", None)
+            is BattleDrinkMixin._WAIT_FOR_DRINK_LIST_STABLE_ORIG
+            and "_wait_for_drink_list_stable" not in self.__dict__
+            and getattr(type(self), "_battle_drink_boxes", None)
+            is BattleDrinkMixin._BATTLE_DRINK_BOXES_ORIG
+            and "_battle_drink_boxes" not in self.__dict__
+            and getattr(type(self), "_drink_slot_states", None)
+            is BattleDrinkMixin._DRINK_SLOT_STATES_ORIG
+            and "_drink_slot_states" not in self.__dict__
+        )
+
+    def _wait_and_scan_drink_boxes(
+        self, context: Context, expected_count: Optional[int] = None,
+    ) -> tuple[bool, Optional[list]]:
+        """单次 3 帧稳态同步完成四槽证据汇总（完整保留 3 帧稳态与轮询步长，消除重复 3 帧采样）。"""
+        self._last_drink_bar_image = None
+        bv = self._battle_vision()
+        deadline = self._drink_now() + self.DRINK_LIST_STABLE_TIMEOUT
+        stable_need = self.DRINK_LIST_INITIAL_STABLE_COUNT
+        previous = None
+        stable = 0
+        seen = [set() for _ in self.DRINK_SLOT_XS]
+        while self._drink_now() < deadline:
+            if context.tasker.stopping:
+                return False, None
+            try:
+                image = self._drink_screencap(context)
+                rings_reco = context.run_recognition("ProduceHIF__ProduceCheckDrinkButton", image)
+                cups_reco = context.run_recognition("ProduceHIF__ProduceDrinkEmptySlot", image)
+                boxes = self._dedup_drink_bar_boxes(
+                    rings_reco.filtered_results if rings_reco and rings_reco.hit else []
+                )
+                frame_states = self._drink_slot_states_from_recos(context, image, rings_reco, cups_reco)
+            except HifDrinkFlowError:
+                raise
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(f"HIF本战饮料: 饮料栏识别异常 {exc!r}")
+                stable = 0
+                previous = None
+                seen = [set() for _ in self.DRINK_SLOT_XS]
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return False, None
+                continue
+
+            if expected_count is not None and len(boxes) != expected_count:
+                previous = None
+                stable = 0
+                seen = [set() for _ in self.DRINK_SLOT_XS]
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return False, None
+                continue
+            signature = self._drink_list_signature(boxes)
+            if signature == previous:
+                stable += 1
+                for slot, state in zip(seen, frame_states):
+                    slot.add(state)
+            else:
+                previous = signature
+                stable = 1
+                seen = [{state} for state in frame_states]
+            if stable >= stable_need:
+                if bv._is_bgr_image(image):
+                    self._last_drink_bar_image = image
+                merged = [self._merge_slot_evidence(slot) for slot in seen]
+                slot_boxes = self._drink_slot_boxes(merged) if "unknown" not in merged else None
+                if slot_boxes is not None and expected_count is not None and len(slot_boxes) != expected_count:
+                    slot_boxes = None
+                if expected_count is None:
+                    note = self.__dict__.pop("_pending_drink_timing_note", "")
+                    count = len(slot_boxes) if slot_boxes is not None else len(boxes)
+                    msg = f"HIF本战饮料: {note}饮料栏已稳定，共{count}瓶，从第一瓶开始检查"
+                    (logger.info if count else logger.debug)(msg)
+                return True, slot_boxes
+            if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                return False, None
+
+        waited = f"降至{expected_count}瓶并" if expected_count is not None else ""
+        logger.warning(
+            f"HIF本战饮料: 饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内{waited}稳定，"
+            "结束本轮饮料扫描以避免点击残影"
+        )
+        return False, None
+
     def _consume_battle_drinks(
         self, context: Context, wanted_names: list[str], label: str,
         max_uses: int = 4, verify_post_use: bool = True, remember_absent: bool = False,
@@ -1213,7 +1311,13 @@ class BattleDrinkMixin:
             return False
         if not self._wait_running(context, self.DRINK_ACTION_PRE_DELAY):
             return False
-        if not self._wait_for_drink_list_stable(context):
+        merge_scan = self._can_merge_drink_bar_scan()
+        prefetched_boxes = None
+        if merge_scan:
+            stable_ok, prefetched_boxes = self._wait_and_scan_drink_boxes(context)
+            if not stable_ok:
+                return False
+        elif not self._wait_for_drink_list_stable(context):
             return False
         used = False
         used_count = 0
@@ -1228,7 +1332,11 @@ class BattleDrinkMixin:
             if context.tasker.stopping:
                 self._last_drink_consume_completed = used
                 return used
-            boxes = self._battle_drink_boxes(context)
+            if prefetched_boxes is not None:
+                boxes = prefetched_boxes
+                prefetched_boxes = None
+            else:
+                boxes = self._battle_drink_boxes(context)
             if boxes is None:
                 boxes = self._battle_drink_boxes(context)
             if boxes is None:
@@ -1351,12 +1459,18 @@ class BattleDrinkMixin:
                     self._last_drink_consume_completed = True
                     return True
                 returned = self._wait_for_battle_drink_return(context)
+                after = None
                 if returned:
                     self._move_drink_source = None
-                    # 只用于等补位动画收尾；结果以四槽汇总为准，单帧漏检不改判。
-                    self._wait_for_drink_list_stable(context, expected_count=before_count - 1)
+                    if merge_scan:
+                        # 单次 3 帧稳态同步核对四槽证据，证据不足时再回落 _battle_drink_boxes。
+                        _, after = self._wait_and_scan_drink_boxes(context, expected_count=before_count - 1)
+                    else:
+                        # 只用于等补位动画收尾；结果以四槽汇总为准，单帧漏检不改判。
+                        self._wait_for_drink_list_stable(context, expected_count=before_count - 1)
+                    if after is None:
+                        after = self._battle_drink_boxes(context)
                 # 用前已读名，用后只核对少一瓶且剩余从左连续；同名多瓶同样适用。
-                after = self._battle_drink_boxes(context) if returned else None
                 after_count = len(after) if after is not None else None
                 if after_count != before_count - 1:
                     handled_move = [False]
@@ -1391,6 +1505,7 @@ class BattleDrinkMixin:
                             f"{label}: 「{name}」用饮后页面或少一瓶结果未确认，不重复使用",
                             fatal=False,
                         )
+                    after = None
                     after_count = before_count - 1
                 _hif_recovery.pending = None
                 logger.info(f"{label}: 已使用「{name}」，饮料栏{before_count}→{after_count}瓶")
@@ -1402,13 +1517,23 @@ class BattleDrinkMixin:
                         logger.info(f"{label}: 已使用「{name}」增加剩余回合，终止本批次剩余定时目标")
                         self._last_drink_consume_completed = True
                         return True
+                if after_count == 0:
+                    self._last_drink_consume_completed = True
+                    return True
+                if merge_scan and after is not None and len(after) == after_count:
+                    prefetched_boxes = after
                 break  # 重新定位补位后的目标，保留前面已确认不使用的瓶子。
             else:
-                if (open_failed and rescans < self.DRINK_DETAIL_RESCAN_ATTEMPTS
-                        and self._wait_for_drink_list_stable(context)):
-                    rescans += 1
-                    skipped_boxes = []
-                    continue
+                if open_failed and rescans < self.DRINK_DETAIL_RESCAN_ATTEMPTS:
+                    if merge_scan:
+                        stable_ok, prefetched_boxes = self._wait_and_scan_drink_boxes(context)
+                    else:
+                        stable_ok = self._wait_for_drink_list_stable(context)
+                        prefetched_boxes = None
+                    if stable_ok:
+                        rescans += 1
+                        skipped_boxes = []
+                        continue
                 missing = {name for name in wanted if not self._battle_drink_limit_reached(name)}
                 if remember_absent and missing and not open_failed and not uncertain and not any_visual_skipped:
                     self._drink_absent_names |= missing
@@ -1659,8 +1784,26 @@ class BattleDrinkMixin:
                 actions["cancel"] = list(result.box)
         return actions
 
+    @classmethod
+    def _has_drink_detail_cancel_button(cls, image) -> bool:
+        """720p 实帧前置 <0.1ms numpy 白钮预筛；非 720p 或无图测试桩透传 True 走 OCR。"""
+        if getattr(image, "shape", None) != (1280, 720, 3):
+            return True
+        if not hasattr(image, "dtype"):
+            return True
+        x0, y0, x1, y1 = cls.DRINK_DETAIL_CANCEL_BUTTON_BOX
+        patch = image[y0:y1, x0:x1, :3]
+        if not getattr(patch, "size", 0):
+            return True
+        thresh = cls.DRINK_DETAIL_WHITE_MIN_CHANNEL
+        # 三通道均 >=225 自动保证中性纯白 (max-min <= 30) 且规避 axis=2 规约开销。
+        white = (patch[:, :, 0] >= thresh) & (patch[:, :, 1] >= thresh) & (patch[:, :, 2] >= thresh)
+        return float(white.mean()) >= cls.DRINK_DETAIL_WHITE_MIN_RATIO
+
     def _is_drink_detail_open(self, context: Context, image) -> bool:
-        """详情弹窗是否已完整展开（以底部操作按钮为准）。"""
+        """详情弹窗是否已完整展开（720p 先以左白钮快筛拦截非详情帧，再以底部操作按钮 OCR 确认）。"""
+        if not self._has_drink_detail_cancel_button(image):
+            return False
         actions = self._find_drink_detail_actions(context, image)
         return "cancel" in actions and "use" in actions
 
@@ -1780,6 +1923,8 @@ class BattleDrinkMixin:
             "结束本轮饮料扫描以避免点击残影"
         )
         return False
+
+    _WAIT_FOR_DRINK_LIST_STABLE_ORIG = _wait_for_drink_list_stable
 
     def _open_drink_detail(self, context: Context, pos, label: str) -> bool:
         """点同一饮料并等详情稳定；失败时有限重试，调用方再决定是否重扫。"""

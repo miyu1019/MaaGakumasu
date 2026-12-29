@@ -161,13 +161,12 @@ def extra_turn_badge_state(image, roi=EXTRA_TURN_ROI) -> Optional[str]:
     if crop is None:
         return None
     patch = crop.astype(np.int16)
-    ink = _extra_turn_ink_mask(patch)
     min_ch = patch.min(axis=2)
-    white = min_ch > 235
-    ink_count = int(ink.sum())
-    white_count = int(white.sum())
-    if ink_count <= EXTRA_TURN_ABSENT_BLUE_MAX and white_count <= EXTRA_TURN_ABSENT_WHITE_MAX:
+    white_count = int((min_ch > 235).sum())
+    # 无白色胶囊底即明确无 +N 徽标，免疫纯蓝舞台光扫过 ROI；白光/半遮挡 (>199) 仍走护栏判 None。
+    if white_count <= EXTRA_TURN_ABSENT_WHITE_MAX:
         return "absent"
+    ink_count = int(_extra_turn_ink_mask(patch).sum())
     if ink_count >= EXTRA_TURN_PRESENT_BLUE_MIN and white_count >= EXTRA_TURN_PRESENT_WHITE_MIN:
         if use_default:
             outer_crop = _crop_bgr(image, EXTRA_TURN_ROI)

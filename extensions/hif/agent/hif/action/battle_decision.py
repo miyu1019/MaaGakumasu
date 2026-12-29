@@ -100,16 +100,48 @@ class BattleDecisionMixin:
             return True
         return hud_vision.evaluate_conditions(conds, self._current_hud_snapshot(), mode="all")
 
+    def _final_turn_extra_confirmed_clear(self) -> bool:
+        """确认无待兑现额外回合（与 BattleDrinkMixin 语义对齐，支持纯决策单测独立运行）。"""
+        if getattr(self, "_extra_rollover_reserve", None):
+            return False
+        if getattr(self, "_extra_rollover_seen", None):
+            return False
+        pending = getattr(self, "_pending_extra_turns", None)
+        if pending is not None and not isinstance(pending, bool) and pending > 0:
+            return False
+        if getattr(self, "_extra_turn_read_confirmed", False):
+            return pending == 0 and not isinstance(pending, bool)
+        extra_state_active = (
+            getattr(self, "_extra_turn_state_active", False)
+            or getattr(self, "_extra_turn_ever_checked", False)
+            or getattr(self, "_last_turn_count", None) is not None
+            or pending is not None
+            or self._current_rollover_epoch() > 0
+        )
+        return not extra_state_active
+
+    def _is_confirmed_final_turn(self) -> bool:
+        """剩余 1 回合且已确认无额外回合（已无下一回合）。"""
+        turn = getattr(self, "_last_turn_count", None)
+        return type(turn) is int and turn == 1 and bool(self._final_turn_extra_confirmed_clear())
+
     def _sequence_reserve_allowed(self, start_key: Optional[str]) -> bool:
-        """判断编排当前是否应锁留后续目标卡：无条件编排保持原语义，有条件编排在未满足或起始卡空打后不锁卡。"""
+        """判断编排当前是否应锁留后续目标卡：末回合无额外回合时解除 reserve_first；有条件编排在未满足或起始卡空打后不锁卡。"""
         if not start_key:
             return True
+        state = getattr(self, "_followups", None)
+        if (
+            self._is_confirmed_final_turn()
+            and state is not None
+            and isinstance(state.rules.get(start_key), dict)
+            and state.rules[start_key].get("target_policy") == "reserve_first"
+        ):
+            return False
         conds = (getattr(self, "_sequence_conditions", None) or {}).get(start_key)
         if not conds:
             return True
         if not hud_vision.evaluate_conditions(conds, self._current_hud_snapshot(), mode="all"):
             return False
-        state = getattr(self, "_followups", None)
         if state is not None:
             if start_key in getattr(state, "bypassed", ()):
                 return False
@@ -464,6 +496,7 @@ class BattleDecisionMixin:
             except (OSError, json.JSONDecodeError) as e:
                 logger.warning(f"HIF卡目录读取失败: {e}，使用当前优先级表识别")
                 catalog = {}
+            self._merge_catalog_card_types(catalog)
             self._card_id_to_key = self._load_card_id_map()
             self.card_hud_rules = {}
             self._sequence_conditions = {}
@@ -577,6 +610,7 @@ class BattleDecisionMixin:
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"HIF卡目录读取失败: {e}，使用当前优先级表识别")
             catalog = {}
+        self._merge_catalog_card_types(catalog)
         self._card_id_to_key = self._load_card_id_map()
         self.card_hud_rules = {}
         self._hud_required_metrics = None
@@ -610,6 +644,25 @@ class BattleDecisionMixin:
         title = "".join(unicodedata.normalize("NFKC", text or "").split())
         return True if title.endswith("+") else False if title and complete else None
 
+    def _merge_catalog_card_types(self, catalog) -> None:
+        """从优先级卡目录补齐目标卡目录缺失的卡种（如 眠気 的 trouble）。"""
+        if not isinstance(catalog, dict):
+            return
+        for key, meta in catalog.items():
+            if not isinstance(key, str) or not isinstance(meta, dict):
+                continue
+            card_type = meta.get("type")
+            base = self._hif_card_name(key)
+            if base and isinstance(card_type, str) and card_type:
+                self._hif_card_types.setdefault(base, card_type)
+
+    def _is_unconfigured_trouble(self, key: Optional[str]) -> bool:
+        """未显式配置在 priority_index 中的 trouble 障碍卡（如 眠気）须严格沉底。"""
+        if not key or key in self.priority_index:
+            return False
+        card_types = getattr(self, "_hif_card_types", None) or {}
+        return card_types.get(self._hif_card_name(key)) == "trouble"
+
     @staticmethod
     def _upgraded_sort_rank(upgraded) -> int:
         """强化标记三档排序：明确强化(0) < 未知/遮挡(1) < 明确未强化(2)。"""
@@ -618,6 +671,14 @@ class BattleDecisionMixin:
         if upgraded is False:
             return 2
         return 1
+
+    @staticmethod
+    def _upgraded_log_value(upgraded) -> str:
+        if upgraded is True:
+            return "True"
+        if upgraded is False:
+            return "False"
+        return "未知"
 
     def _prefer_unconfigured_card(self, best: dict, candidates: list, remaining_turns: Optional[int]) -> dict:
         """保留卡名优先级；未配置卡应用类型偏好，同名已配置卡可优先强化。"""
@@ -639,14 +700,24 @@ class BattleDecisionMixin:
         rank = self._full_power_priority(best, remaining_turns)[1]
         pool = [card for card in candidates if card["key"] not in self.priority_index
                 and self._full_power_priority(card, remaining_turns)[1] == rank]
+
         def preference(card):
             card_type = self._hif_card_types.get(self._hif_card_name(card["key"])) if card["key"] else None
-            return (0 if card["key"] else 1,
-                    0 if preferred == "none" or card_type == preferred else 1,
-                    self._upgraded_sort_rank(card.get("upgraded")) if upgraded else 0, -card["conf"])
+            return (
+                1 if self._is_unconfigured_trouble(card["key"]) else 0,
+                0 if card["key"] else 1,
+                0 if preferred == "none" or card_type == preferred else 1,
+                self._upgraded_sort_rank(card.get("upgraded")) if upgraded else 0,
+                -card["conf"],
+            )
+
         selected = min(pool, key=preference)
-        self._hif_log_changed("unconfigured", f"HIF未配置卡偏好: 类型={preferred}, 优先强化={upgraded}, 剩余回合={remaining_turns}, "
-                              f"选择={self._card_label(selected['key'])}, 强化={selected.get('upgraded')}")
+        selected_upgraded = selected.get("upgraded")
+        self._hif_log_changed(
+            "unconfigured",
+            f"HIF未配置卡偏好: 类型={preferred}, 优先强化={upgraded}, 剩余回合={remaining_turns}, "
+            f"选择={self._card_label(selected['key'], selected_upgraded)}, 强化={self._upgraded_log_value(selected_upgraded)}",
+        )
         return selected
 
     def _hif_name_key(self, text: str, *, partial: bool = False) -> Optional[str]:
@@ -659,8 +730,12 @@ class BattleDecisionMixin:
                     if base.startswith(name) for key in entries]
         return keys[0] if len(keys) == 1 else None
 
-    def _card_label(self, key: Optional[str]) -> str:
-        return key or "暂未识别"
+    def _card_label(self, key: Optional[str], upgraded: Optional[bool] = None) -> str:
+        if not key:
+            return "暂未识别"
+        if upgraded is False:
+            return key.rstrip("+")
+        return key
 
     def _hif_log_changed(self, slot: str, message: str, signature=None, level: str = "info") -> None:
         """同一来源内容不变时不重复写日志；内容变化时附上期间省略的次数。"""
@@ -688,6 +763,8 @@ class BattleDecisionMixin:
     def _hif_priority_source(self, key: Optional[str]) -> str:
         if not key:
             return "兜底（暂未识别）"
+        if self._is_unconfigured_trouble(key):
+            return "障碍卡沉底"
         return "卡牌配置" if key in self.priority_index else "兜底（未单独配置）"
 
     def _apply_card_hud_priority_boosts(
@@ -737,6 +814,8 @@ class BattleDecisionMixin:
     def _full_power_priority(self, card: dict, remaining_turns: Optional[int]) -> tuple:
         """返回基础优先级、生效优先级和条件优先级状态。"""
         key = card["key"]
+        if self._is_unconfigured_trouble(key):
+            return float("inf"), float("inf"), "未设置"
         base = self.priority_index.get(key, self.unknown_priority) if key else self.unknown_priority
         snapshot = self._current_hud_snapshot()
         if remaining_turns is not None and snapshot.remaining_turns != remaining_turns:
@@ -831,12 +910,20 @@ class BattleDecisionMixin:
         scored = [(card, *self._full_power_priority(card, remaining_turns)) for card in candidates]
         best, base, effective, reason = min(
             scored,
-            key=lambda item: (item[2], 0 if item[0]["key"] else 1, -item[0]["conf"]),
+            key=lambda item: (
+                1 if self._is_unconfigured_trouble(item[0]["key"]) else 0,
+                item[2],
+                0 if item[0]["key"] else 1,
+                -item[0]["conf"],
+            ),
         )
         best = self._prefer_unconfigured_card(best, candidates, remaining_turns)
         base, effective, reason = self._full_power_priority(best, remaining_turns)
         _, use_status = self._use_condition_status(best["key"])
+        best_upgraded = best.get("upgraded")
         details = [f"生效优先级={effective}", f"基础优先级={base}"]
+        if best["key"] and best_upgraded is None:
+            details.append("强化=未知")
         if reason != "未设置":
             details.append(f"条件={reason}")
         if use_status != "未设置":
@@ -849,8 +936,8 @@ class BattleDecisionMixin:
         ])
         self._hif_log_changed(
             "decide",
-            f"HIF出牌决策: 全力候选手牌={[(self._card_label(card['key']), actual) for card, _, actual, _ in scored]}"
-            f" → 按优先级拟出牌={self._card_label(best['key'])}({', '.join(details)})"
+            f"HIF出牌决策: 全力候选手牌={[(self._card_label(card['key'], card.get('upgraded')), actual) for card, _, actual, _ in scored]}"
+            f" → 按优先级拟出牌={self._card_label(best['key'], best_upgraded)}({', '.join(details)})"
         )
         return {"type": "play", "box": best["box"], "combo": None, "key": best["key"]}
 
@@ -901,6 +988,7 @@ class BattleDecisionMixin:
 
     def _decide_followup(self, context, identified):
         state = self._followups
+        final_turn_clear = self._is_confirmed_final_turn()
         candidates = [card for card in identified if self._allowed_by_use_conditions(card['key'])]
         if self.profession == '全力':
             keys = {card['key'] for card in candidates if card['key']}
@@ -916,7 +1004,9 @@ class BattleDecisionMixin:
                 matches = [card for card in candidates if card['key'] == key]
                 if matches:
                     card = max(matches, key=lambda c: c['conf'])
-                    logger.info(f'HIF组合: {state.active} → {key}，按候选顺序衔接')
+                    card_upgraded = card.get("upgraded")
+                    upgraded_note = "（强化=未知）" if key and card_upgraded is None else ""
+                    logger.info(f'HIF组合: {state.active} → {self._card_label(key, card_upgraded)}{upgraded_note}，按候选顺序衔接')
                     return {'type': 'play', 'key': key, 'box': card['box'], 'combo': None,
                             'followup_role': 'target', 'followup_source': state.active}
             if state.full_wait:
@@ -933,7 +1023,7 @@ class BattleDecisionMixin:
                     else:
                         card = max(matches, key=lambda c: c['conf'])
                         return {'type': 'play', 'key': state.active, 'box': card['box'], 'combo': None, 'followup_role': 'repeat'}
-                if state.skips < rule['wait_turns']:
+                if state.skips < rule['wait_turns'] and not final_turn_clear:
                     if self._followup_skip_turn is not None or self._last_turn_count is None:
                         if self._followup_skip_deadline is None:
                             self._followup_skip_deadline = _hif_recovery.now() + self.TIME_OUT
@@ -942,12 +1032,24 @@ class BattleDecisionMixin:
                         return {'type': 'retry'}
                     self._followup_skip_epoch = self._current_rollover_epoch()
                     return {'type': 'skip'}
-            logger.info(f'HIF组合: {state.active} 本次无可用候选，解除衔接')
+            if final_turn_clear and state.full_wait and state.skips < rule['wait_turns']:
+                logger.info(f'HIF组合: {state.active} 末回合无额外回合，跳过等待并解除衔接')
+                self._followup_skip_turn = None
+                self._followup_skip_deadline = None
+                self._followup_skip_epoch = None
+            else:
+                logger.info(f'HIF组合: {state.active} 本次无可用候选，解除衔接')
             state.release()
+
+        def reserve_allowed(src: str) -> bool:
+            if final_turn_clear and isinstance(state.rules.get(src), dict) and state.rules[src].get('target_policy') == 'reserve_first':
+                return False
+            return self._sequence_reserve_allowed(src)
+
         usable_candidates = candidates
         candidates = [
             card for card in candidates
-            if state.ordinary_allowed(card['key'], source_allowed=self._sequence_reserve_allowed)
+            if state.ordinary_allowed(card['key'], source_allowed=reserve_allowed)
         ]
         if not candidates:
             self._hif_skip_reason = "使用条件限制" if restricted_hand else "策略等待"
@@ -965,7 +1067,7 @@ class BattleDecisionMixin:
                 for finisher in ('羽ばたけ！+', 'わたしは、風！+'):
                     if finisher in usable_keys and finisher in self_targets and state.ordinary_allowed(
                         finisher,
-                        source_allowed=lambda src: src != 'アイドルになります+' and self._sequence_reserve_allowed(src),
+                        source_allowed=lambda src: src != 'アイドルになります+' and reserve_allowed(src),
                     ):
                         effective_keys.add(finisher)
             decision = self._decide_full_power(candidates, effective_keys)
@@ -989,17 +1091,28 @@ class BattleDecisionMixin:
 
         candidates = identified
 
-        def _pr(c) -> int:
+        def _pr(c) -> int | float:
             return self._full_power_priority(c, self._last_turn_count)[1]
 
         if candidates:
-            best = min(candidates, key=lambda c: (_pr(c), 0 if c["key"] else 1, -c["conf"]))
+            best = min(
+                candidates,
+                key=lambda c: (
+                    1 if self._is_unconfigured_trouble(c["key"]) else 0,
+                    _pr(c),
+                    0 if c["key"] else 1,
+                    -c["conf"],
+                ),
+            )
             best = self._prefer_unconfigured_card(best, candidates, self._last_turn_count)
             pr = _pr(best)
             _, use_status = self._use_condition_status(best["key"])
             _, _, reason = self._full_power_priority(best, self._last_turn_count)
+            best_upgraded = best.get("upgraded")
             pointer = f", 当前状态={self._active_pointer_state or '未识别'}" if self.profession == "強気" else ""
             details = [f"优先级={pr}"]
+            if best["key"] and best_upgraded is None:
+                details.append("强化=未知")
             if reason != "未设置":
                 details.append(f"条件={reason}")
             if use_status != "未设置":
@@ -1007,9 +1120,15 @@ class BattleDecisionMixin:
             details.append(f"优先级来源={self._hif_priority_source(best['key'])}")
             self._hif_log_changed(
                 "decide",
-                f"HIF出牌决策: 候选手牌={[(self._card_label(c['key']), _pr(c)) for c in candidates]}"
-                f" → 按优先级拟出牌={self._card_label(best['key'])}({', '.join(details)}{pointer})",
-                signature=(self._last_turn_count, [c["key"] for c in candidates], best["key"], pointer),
+                f"HIF出牌决策: 候选手牌={[(self._card_label(c['key'], c.get('upgraded')), _pr(c)) for c in candidates]}"
+                f" → 按优先级拟出牌={self._card_label(best['key'], best_upgraded)}({', '.join(details)}{pointer})",
+                signature=(
+                    self._last_turn_count,
+                    [(c["key"], c.get("upgraded")) for c in candidates],
+                    best["key"],
+                    best_upgraded,
+                    pointer,
+                ),
             )
             return {"type": "play", "box": best["box"], "combo": None, "key": best["key"]}
 

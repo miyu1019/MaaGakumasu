@@ -151,10 +151,10 @@ class PipelineContractsTest(unittest.TestCase):
             with self.subTest(node=node_name):
                 self.assertEqual(self.hif[node_name]["recognition"]["param"]["roi"], roi)
 
-        # P1-7: SPRewardFlag 仅补 pre_wait_freezes: 200，不加冷却门控
+        # 实机粒子闪烁会导致 pre_wait_freezes 空转，保持无 pre_wait_freezes
         sp_node = self.hif["ProduceHIF__ProduceHIFSPRewardFlag"]
         self.assertEqual(sp_node["recognition"]["type"], "OCR")
-        self.assertEqual(sp_node["pre_wait_freezes"], 200)
+        self.assertNotIn("pre_wait_freezes", sp_node)
 
     def test_tier2_and_batch_wrappers_and_forbidden_untouched_nodes(self):
         expected_and_nodes = {
@@ -285,8 +285,7 @@ class MidOverlayBatchOcrTest(unittest.TestCase):
             seen_rois,
             [
                 [80, 320, 560, 170],
-                [60, 900, 600, 325],
-                list(reco.DIALOGUE_SPEAKER_ROI),
+                [31, 894, 639, 331],
             ],
         )
 
@@ -564,7 +563,7 @@ class ScheduleP17FixesTest(unittest.TestCase):
 
     def test_rechallenge_count_roi_covers_live_free_and_remaining_badges(self):
         roi = SCHEDULE.ProduceHIF__ProduceHIFReChallengeAuto.RECHALLENGE_COUNT_ROI
-        self.assertEqual(roi, [15, 1050, 175, 55])
+        self.assertEqual(roi, [8, 1060, 182, 50])
         rx, ry, rw, rh = roi
         for box in ([23, 1075, 156, 25], [23, 1075, 77, 26]):
             bx, by, bw, bh = box

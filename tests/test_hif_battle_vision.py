@@ -163,6 +163,40 @@ class BattleVisionPureTest(unittest.TestCase):
         self.assertEqual(bv.extra_turn_badge(true_blue, lambda _img, r: seen_rois.append(r) or "+10"), 10)
         self.assertEqual(seen_rois, [[98, 119, 62, 39]])
 
+    def test_extra_turn_pure_blue_stage_light_without_white_pill_is_absent(self):
+        from extensions.hif import battle_vision as bv
+
+        px, py, pw, ph = bv.EXTRA_TURN_PIXEL_ROI
+        # 1) 纯蓝舞台光扫过 [103,126,46,28] 与整块像素框（white_count=0, blue_ink≈1132..1504）-> 必须判 absent / 0
+        for region in ((103, 126, 46, 28), (px, py, pw, ph)):
+            rx, ry, rw, rh = region
+            pure_blue = np.zeros((1280, 720, 3), dtype=np.uint8)
+            pure_blue[ry : ry + rh, rx : rx + rw] = (235, 165, 50)
+            self.assertEqual(bv.extra_turn_badge_state(pure_blue), "absent", region)
+            self.assertEqual(bv.extra_turn_badge(pure_blue, lambda *_: self.fail("纯蓝舞台光不应调用OCR")), 0)
+
+        # 2) 边界值：white_count == 199 且满蓝墨 -> absent；white_count == 200（白光护栏）-> None
+        def paint_white(img: np.ndarray, count: int) -> None:
+            full_rows, rem = divmod(count, pw)
+            if full_rows:
+                img[py : py + full_rows, px : px + pw] = 250
+            if rem:
+                img[py + full_rows, px : px + rem] = 250
+
+        at_max = np.zeros((1280, 720, 3), dtype=np.uint8)
+        at_max[py : py + ph, px : px + pw] = (235, 165, 50)
+        paint_white(at_max, bv.EXTRA_TURN_ABSENT_WHITE_MAX)
+        self.assertEqual(bv.extra_turn_badge_state(at_max), "absent")
+
+        over_max_blue = np.zeros((1280, 720, 3), dtype=np.uint8)
+        over_max_blue[py : py + ph, px : px + pw] = (235, 165, 50)
+        paint_white(over_max_blue, bv.EXTRA_TURN_ABSENT_WHITE_MAX + 1)
+        self.assertIsNone(bv.extra_turn_badge_state(over_max_blue))
+
+        over_max_white_only = np.zeros((1280, 720, 3), dtype=np.uint8)
+        paint_white(over_max_white_only, bv.EXTRA_TURN_ABSENT_WHITE_MAX + 1)
+        self.assertIsNone(bv.extra_turn_badge_state(over_max_white_only))
+
     def test_hand_flash_detection_threshold_and_border_immunity(self):
         from extensions.hif import battle_vision as bv
 

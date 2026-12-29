@@ -1321,10 +1321,12 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
 
     def _scroll_list(self, context: Context, direction: int) -> Optional[int]:
         """direction=1 查看下方卡、-1 回到上方；返回实测位移，0 表示已到尽头，None 表示无法确认。"""
+        prefetched = getattr(self, "_scroll_prefetched_before", None)
+        self._scroll_prefetched_before = None
         self._check_stop(context)
         if self._list_offset is None:
             return None
-        before = self._list_image(context)
+        before = prefetched if getattr(prefetched, "shape", None) == (1280, 720, 3) else self._list_image(context)
         if before is None:
             return None
         if not self._swipe_list(context, direction):
@@ -1432,6 +1434,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             "safe_rank": None,
             "safe_reason": "",
             "best": None,
+            "last_empty": False,
+            "last_before_image": None,
         }
         recorded_a = bool(
             ProduceHIF__ProduceHIFCardSwapAuto._tracked_swap_enabled(context)
@@ -1452,11 +1456,15 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         def scan_cell(label: str, pos):
             """点一格并按卡名归类；基本卡可直接替换时返回 True。"""
             self._check_stop(context)
+            state["last_empty"] = False
+            state["last_before_image"] = None
             pre_image = self._list_image(context)
             if self._empty_cell(pre_image, pos):
+                state["last_empty"] = True
                 logger.debug(f"HIF交换: {label}为空位，不点开")
                 return False
             if self._disabled_cell(pre_image, pos):
+                state["last_before_image"] = pre_image
                 logger.debug(f"HIF交换: {label}为置灰不可选卡，不点开")
                 return False
             self._scan_click_at = time.monotonic()
@@ -1466,8 +1474,12 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             image, name = self._wait_stable_name(context)
             if self._empty_cell(image, pos):
                 # 末行空位点了不换选中卡，详情仍是上一张，不能记成该位置的卡。
+                state["last_empty"] = True
                 logger.debug(f"HIF交换: {label}为空位，跳过")
                 return False
+            state["last_before_image"] = (
+                image if pre_image is not None and getattr(image, "shape", None) == (1280, 720, 3) else pre_image
+            )
             if self._disabled_cell(image, pos):
                 logger.debug(f"HIF交换: {label}为置灰不可选卡，跳过")
                 return False
@@ -1525,13 +1537,30 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                     break
                 self._reset_scan_state()
             scanned_rows = {0, 1, 2}  # CARD_GRID 即顶部三行
+            page0_last_empty = False
+            page0_before_image = None
             for i, pos in enumerate(self.CARD_GRID):
                 if scan_cell(f"第{scan_pass + 1}轮第{i + 1}格", pos):
                     return self._confirm_exchange(context, state["confirm_image"])
                 if best_found():
                     break
+                if i == 11:
+                    page0_last_empty = state["last_empty"]
+                    page0_before_image = state["last_before_image"]
+            if page0_last_empty:
+                logger.debug(f"HIF交换: 第{scan_pass + 1}轮第12格为空位（卡组≤11张），跳过下滑")
+                continue
+            scroll_before = page0_before_image
             for _ in range(self.MAX_SCROLLS):
-                if best_found() or not self._scroll_list(context, 1):
+                if best_found():
+                    break
+                self._scroll_prefetched_before = scroll_before
+                scroll_before = None
+                try:
+                    delta = self._scroll_list(context, 1)
+                finally:
+                    self._scroll_prefetched_before = None
+                if not delta:
                     break
                 for row, y in self._visible_rows():
                     if row in scanned_rows:

@@ -1054,9 +1054,11 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
     ORANGE_TEXT_ROI = [68, 640, 420, 320]
     MODAL_GUARD_ROI = [20, 800, 680, 310]
     MODAL_GUARD_EXPECTED = r"通信エラー|日付変更|廃棄確認"
-    PREFILTER_MIN_BRIGHT = 175
+    PREFILTER_MIN_BRIGHT = 160
     PREFILTER_MAX_PTP = 50
-    PREFILTER_ROW_RATIO = 0.30
+    PREFILTER_SPAN_X = (65, 655)
+    PREFILTER_END_WIDTH = 60
+    PREFILTER_ROW_RATIO = 0.70
     PREFILTER_MIN_ROWS = 12
 
     @staticmethod
@@ -1065,21 +1067,28 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
 
     @classmethod
     def _may_have_option_bars(cls, image, orange_bands: list[list[int]]) -> bool:
-        """~0.3ms numpy 宽松预筛：非真帧/单色测试帧/含橙条直接放行，否则要求 >=12 行宽亮中性水平边框。"""
+        """~0.5ms numpy 预筛：非真帧/单色测试帧/含橙条直接放行，否则要求同横行双端与通栏中性亮比达标 >=12 行。"""
         if not _np_ready(image) or orange_bands:
             return True
         x, y, w, h = cls.OPTIONS_ROI
         roi = image[y:y + h, x:x + w, :3]
         if int(roi.min()) == int(roi.max()):
             return True
-        sample = roi[:, ::4, :3]
-        b = sample[:, :, 0]
-        g = sample[:, :, 1]
-        r = sample[:, :, 2]
+        x0, x1 = cls.PREFILTER_SPAN_X
+        span = image[y:y + h, x0:x1, :3]
+        b = span[:, :, 0]
+        g = span[:, :, 1]
+        r = span[:, :, 2]
         lo = np.minimum(np.minimum(b, g), r)
         hi = np.maximum(np.maximum(b, g), r)
         neutral = (lo >= cls.PREFILTER_MIN_BRIGHT) & ((hi - lo) <= cls.PREFILTER_MAX_PTP)
-        return int((neutral.mean(axis=1) >= cls.PREFILTER_ROW_RATIO).sum()) >= cls.PREFILTER_MIN_ROWS
+        end_w = cls.PREFILTER_END_WIDTH
+        both_ends = (
+            (neutral[:, :end_w].mean(axis=1) >= cls.PREFILTER_ROW_RATIO)
+            & (neutral[:, -end_w:].mean(axis=1) >= cls.PREFILTER_ROW_RATIO)
+        )
+        full_span = neutral.mean(axis=1) >= cls.PREFILTER_ROW_RATIO
+        return int((both_ends & full_span).sum()) >= cls.PREFILTER_MIN_ROWS
 
     def _has_orange_option_layout(self, context: Context, image, orange_box: list[int]) -> bool:
         """确认已选橙框处于真实 2~3 行选项布局中（邻行白底模板或等距文本行），杜绝孤立橙色带误触。"""
@@ -1211,7 +1220,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
         ("点击继续提示", [200, 1140, 320, 85], "タップして次へ"),
         ("山札22枚说明", [60, 900, 600, 170], "山札にあるスキルカードが22枚になるよう"),
     )
-    BOTTOM_OVERLAY_ROI = [60, 900, 600, 325]
+    BOTTOM_OVERLAY_ROI = [31, 894, 639, 331]
     DIALOGUE_SPEAKER_ROI = [31, 894, 312, 91]
     DIALOGUE_LINE_ROI = [52, 950, 618, 211]
     DIALOGUE_MIN_SCORE = 0.90
@@ -1294,19 +1303,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
         cy = by + bh / 2.0
         return rx <= cx <= rx + rw and ry <= cy <= ry + rh
 
-    def _match_overlay_checks(self, context: Context, image) -> Optional[str]:
-        """顶部独立 OCR + 底部 3 条重叠/邻近浮层合批为单次 [60,900,600,325] OCR 并按精确子 ROI+正则过滤。"""
-        bottom_checks = []
-        for label, roi, expected in self.OVERLAY_CHECKS:
-            if self._roi_contains_roi(self.BOTTOM_OVERLAY_ROI, roi):
-                bottom_checks.append((label, roi, expected))
-                continue
-            if self._ocr_hit(context, image, roi, expected):
-                return label
-        if not bottom_checks:
-            return None
-        combined_expected = "|".join(pattern for _, _, pattern in bottom_checks)
-        bottom_hits = _ocr_results(context, image, self.BOTTOM_OVERLAY_ROI, combined_expected)
+    def _match_bottom_overlays(self, bottom_checks: list, bottom_hits: list) -> Optional[str]:
         if not bottom_hits:
             return None
         for label, sub_roi, pattern in bottom_checks:
@@ -1316,10 +1313,40 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
                 text = getattr(item, "text", None)
                 if not self._box_center_in_roi(box, sub_roi):
                     continue
-                if text is not None and not compiled.search(str(text)):
+                if text is None or not compiled.search(str(text)):
                     continue
                 return label
         return None
+
+    def _match_overlay_checks(self, context: Context, image) -> Optional[str]:
+        """顶部独立 OCR + 底部浮层单次合批 OCR 按精确子 ROI+正则过滤。"""
+        bottom_checks = []
+        for label, roi, expected in self.OVERLAY_CHECKS:
+            if self._roi_contains_roi(self.BOTTOM_OVERLAY_ROI, roi):
+                bottom_checks.append((label, roi, expected))
+                continue
+            if self._ocr_hit(context, image, roi, expected):
+                return label
+        if not bottom_checks:
+            return None
+        bottom_hits = _ocr_results(context, image, self.BOTTOM_OVERLAY_ROI, r"[^\n]+")
+        return self._match_bottom_overlays(bottom_checks, bottom_hits)
+
+    def _match_overlay_and_dialogue(self, context: Context, image) -> tuple[Optional[str], bool]:
+        """顶部独立 OCR + 底部浮层与支援尾句单次合批 OCR [31,894,639,331]，按子 ROI 精确区分。"""
+        bottom_checks = []
+        for label, roi, expected in self.OVERLAY_CHECKS:
+            if self._roi_contains_roi(self.BOTTOM_OVERLAY_ROI, roi):
+                bottom_checks.append((label, roi, expected))
+                continue
+            if self._ocr_hit(context, image, roi, expected):
+                return label, False
+        bottom_hits = _ocr_results(context, image, self.BOTTOM_OVERLAY_ROI, r"[^\n]+")
+        matched_overlay = self._match_bottom_overlays(bottom_checks, bottom_hits)
+        if matched_overlay is not None:
+            return matched_overlay, False
+        dialogue_label = self._match_support_dialogue(context, image, bottom_hits=bottom_hits)
+        return dialogue_label, dialogue_label is not None
 
     def _dialogue_should_yield(self, context: Context, image) -> Optional[str]:
         """支援尾句对白仅在无 SKIP / 跳过确认 / 明确功能按钮时放行，避免劫持可一键跳过的剧情。"""
@@ -1334,13 +1361,24 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
                 return node
         return None
 
-    def _match_support_dialogue(self, context: Context, image) -> Optional[str]:
+    def _match_support_dialogue(
+        self,
+        context: Context,
+        image,
+        *,
+        bottom_hits: Optional[list] = None,
+    ) -> Optional[str]:
         """识别支援事件尾句角色语音对白停顿：唯一已知说话人 + 紧邻下方含平假名对白行。"""
-        speakers = _ocr_results(context, image, self.DIALOGUE_SPEAKER_ROI, r"[^\n]+")
+        reuse_speaker = bottom_hits is not None and self._roi_contains_roi(
+            self.BOTTOM_OVERLAY_ROI, self.DIALOGUE_SPEAKER_ROI
+        )
+        speakers = bottom_hits if reuse_speaker else _ocr_results(context, image, self.DIALOGUE_SPEAKER_ROI, r"[^\n]+")
         names: list[tuple[str, int]] = []
         for row in speakers:
             box = getattr(row, "box", None)
             if box is None or len(box) != 4:
+                continue
+            if not self._box_center_in_roi(box, self.DIALOGUE_SPEAKER_ROI):
                 continue
             score = getattr(row, "score", 1.0)
             if score is not None and float(score) < self.DIALOGUE_MIN_SCORE:
@@ -1355,10 +1393,16 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
             return None
 
         speaker_name, speaker_cy = names[0]
+        reuse_line = bottom_hits is not None and self._roi_contains_roi(
+            self.BOTTOM_OVERLAY_ROI, self.DIALOGUE_LINE_ROI
+        )
+        line_rows = bottom_hits if reuse_line else _ocr_results(context, image, self.DIALOGUE_LINE_ROI, r"[^\n]+")
         lines = []
-        for row in _ocr_results(context, image, self.DIALOGUE_LINE_ROI, r"[^\n]+"):
+        for row in line_rows:
             box = getattr(row, "box", None)
             if box is None or len(box) != 4:
+                continue
+            if not self._box_center_in_roi(box, self.DIALOGUE_LINE_ROI):
                 continue
             score = getattr(row, "score", 1.0)
             if score is not None and float(score) < self.DIALOGUE_MIN_SCORE:
@@ -1413,11 +1457,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
                 box=None, detail={"detail": "最终评价页稳定确认中，礼让不点纯TAP过场"}
             )
         try:
-            matched_label = self._match_overlay_checks(context, image)
-            from_dialogue = False
-            if matched_label is None:
-                matched_label = self._match_support_dialogue(context, image)
-                from_dialogue = matched_label is not None
+            matched_label, from_dialogue = self._match_overlay_and_dialogue(context, image)
             if matched_label is None:
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到中间纯TAP浮层"})
             blocked_reason = self._has_forbidden_context(context, image)

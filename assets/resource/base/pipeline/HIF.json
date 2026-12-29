@@ -1668,7 +1668,6 @@
         "expected": "[S358]Pレッスン終了時"
       }
     },
-    "pre_wait_freezes": 200,
     "action": {
       "type": "Click",
       "param": {}
@@ -1719,9 +1718,6 @@
       "param": {
         "custom_action": "ProduceHIF__ProduceHIFRestAuto"
       }
-    },
-    "focus": {
-      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: HIF第3/6天行动页[/color]"
     },
     "next": [
       "ProduceHIF__ProduceEntryHIF"
@@ -1898,10 +1894,10 @@
       "type": "Click",
       "param": {
         "target_offset": [
-          0,
-          0,
-          0,
-          -10
+          18,
+          15,
+          -36,
+          -32
         ]
       }
     },
@@ -2947,7 +2943,7 @@
           "hif/produce/skip_chat.png",
           "hif/produce/skip_chat_1.png"
         ],
-        "threshold": 0.8
+        "threshold": 0.86
       }
     },
     "pre_delay": 0,
@@ -3176,11 +3172,12 @@
           120
         ],
         "template": [
-          "produce/skip_round.png",
-          "produce/skip_round_1.png",
-          "produce/skip_round_2.png",
-          "hif/produce/skip_round_3.png"
-        ]
+          "hif/produce/skip_round_3.png",
+          "hif/produce/skip_round_2.png",
+          "hif/produce/skip_round_1.png",
+          "produce/skip_round.png"
+        ],
+        "order_by": "Score"
       }
     },
     "action": {
@@ -3328,13 +3325,24 @@
           720,
           500
         ],
-        "template": "close_icon.png",
-        "threshold": 0.8
+        "template": [
+          "close_icon.png",
+          "produce/round_close_button.png"
+        ],
+        "threshold": 0.8,
+        "order_by": "Score"
       }
     },
     "action": {
       "type": "Click",
-      "param": {}
+      "param": {
+        "target_offset": [
+          20,
+          20,
+          -40,
+          -40
+        ]
+      }
     }
   },
   "ProduceHIF__DecideButton": {
@@ -3824,6 +3832,8 @@
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFFinalDefeatHome",
       "ProduceHIF__ProduceHIFFinalDefeat",
+      "[JumpBack]ProduceHIF__CloseRoundButton",
+      "[JumpBack]ProduceHIF__ProduceEndNext",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
       "[JumpBack]ProduceHIF__ProduceSkip",
@@ -3939,7 +3949,7 @@
               40,
               535,
               235,
-              65
+              95
             ],
             "expected": [
               "再挑戦確認"
@@ -4212,6 +4222,8 @@
       "ProduceHIF__ProduceHIFDefeatFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFFinalDefeatHome",
+      "[JumpBack]ProduceHIF__CloseRoundButton",
+      "[JumpBack]ProduceHIF__ProduceEndNext",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
       "[JumpBack]ProduceHIF__ProduceSkip",
@@ -4252,6 +4264,8 @@
       "ProduceHIF__ProduceHIFDefeatFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFFinalDefeatHome",
+      "[JumpBack]ProduceHIF__CloseRoundButton",
+      "[JumpBack]ProduceHIF__ProduceEndNext",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
       "[JumpBack]ProduceHIF__ProduceSkip",

@@ -488,6 +488,13 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         cls._recognition_blocked_task_id = None
 
     @classmethod
+    def _day_tag(cls, day: Optional[int]) -> str:
+        """将左上倒计时计数（4=第3天，1=第6天）映射为分天日志前缀。"""
+        if day in cls.REST_POS:
+            return f"HIF第{7 - day}天行动"
+        return "HIF第3/6天行动"
+
+    @classmethod
     def _click_gate_active(cls, day: Optional[int], image, task_id: Optional[int]) -> bool:
         """阻止点击支给/外出/休む后的转场动画期重复命中；若点击前画面仍存在则自动解锁重试。"""
         if cls._recognition_block_expires <= 0.0:
@@ -509,7 +516,8 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         if now < cls._recognition_block_until:
             return True
         if cls._same_screen_as_before_click(image):
-            logger.warning("HIF第3/6天行动flag: 点击后仍停留在行动选择画面，判定点击未生效，解除门控重试")
+            gate_day = day if day in cls.REST_POS else blocked_day
+            logger.warning(f"{cls._day_tag(gate_day)}: 点击后仍停留在行动选择画面，判定点击未生效，解除门控重试")
             cls._clear_recognition_gate()
             return False
         if day is None or blocked_day is None or day == blocked_day:
@@ -692,19 +700,19 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         image = self._get_screenshot(context)
         day = self._read_day_counter(context, image)
         if day not in self.REST_POS:
-            return common._hif_defer(context, argv, f'HIF休息行动日期未确认(计数={day})')
+            return common._hif_defer(context, argv, f'HIF第3/6天行动日期未确认(计数={day})')
+        day_tag = self._day_tag(day)
         if not common.wait_running(context, 0.25):
             return True
         image = self._get_screenshot(context)
         if self._read_day_counter(context, image) != day:
-            return common._hif_defer(context, argv, 'HIF休息行动日期仍在转场变化')
+            return common._hif_defer(context, argv, f'{day_tag}日期仍在转场变化')
         if not self._rest_buttons_ready(context, image):
-            return common._hif_defer(context, argv, 'HIF休息行动按钮未确认')
+            return common._hif_defer(context, argv, f'{day_tag}按钮未确认')
         if common._hif_stopping(context):
             return True
         maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
-        n = 7 - day
         # 第3天可选支给/外出/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
         schedule = self._v2_schedule(context)
         if isinstance(schedule, dict):
@@ -717,29 +725,35 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
             day3_go_out = False
             day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult")
         task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
+        fallback_from: Optional[str] = None
         if day == 4 and day3_supply:
             status, image, outcome = self._try_day3_target(context, argv, image, "supply")
             if status == "clicked" and not common._hif_stopping(context):
                 self._arm_recognition_gate(day, image, task_id)
             if status != "fallback_rest":
                 return outcome
+            fallback_from = "支给"
         if day == 4 and day3_go_out:
             status, image, outcome = self._try_day3_target(context, argv, image, "go_out")
             if status == "clicked" and not common._hif_stopping(context):
                 self._arm_recognition_gate(day, image, task_id)
             if status != "fallback_rest":
                 return outcome
+            fallback_from = "外出"
         if day == 1 and day6_consult:
             # 相谈(仅第6天, 计数1)：由专用动作从行动页进入商店并在返回管线前完成购饮/终了。
             # 若只在这里点相談后返回，入口中的 ProduceHIF__ProduceHIFEndFlag 会在商店页抢先点終了。
-            logger.info(f"HIF第6天行动: 计数={day}，选择相谈并进入商店处理流程")
+            logger.info(f"{day_tag}: 选相谈(相談, 计数={day})，进入商店处理流程")
             return ProduceHIF__ProduceHIFConsultAuto().run(context, argv)
         if self._is_rest_exhausted(context, image):
-            logger.warning(f"HIF休息: 计数={day}(第{n}天) 检测到あと0回，拒绝点击休息并交回重识别")
-            return common._hif_defer(context, argv, f"HIF休息显示あと0回(计数={day})")
+            logger.warning(f"{day_tag}: 检测到休むあと0回(计数={day})，拒绝点击休息并交回重识别")
+            return common._hif_defer(context, argv, f"{day_tag}休息显示あと0回(计数={day})")
         # 已确认的第3/6天且休息可用：按配置或回退点休む。
         x, y = self.REST_POS[day]
-        logger.info(f"HIF休息: 计数={day}(第{n}天), 点击休む @ ({x}, {y})")
+        if fallback_from:
+            logger.info(f"{day_tag}: {fallback_from}未命中，回退选休息(休む, 计数={day}) @ ({x}, {y})")
+        else:
+            logger.info(f"{day_tag}: 选休息(休む, 计数={day}) @ ({x}, {y})")
         self._click_pos(context, x, y)
         if common._hif_stopping(context):
             return True
@@ -1282,6 +1296,27 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
         "ProduceHIF__ProduceEndNext",
     })
 
+    @staticmethod
+    def _reverify_node(context: Context, node: str, image):
+        """结算节点复验时屏蔽 focus，避免重复刷出「回忆已生成」等前置焦点日志。"""
+        try:
+            return context.run_recognition(node, image, pipeline_override={node: {"focus": None}})
+        except TypeError as exc:
+            if "pipeline_override" not in str(exc):
+                raise
+            return context.run_recognition(node, image)
+
+    @staticmethod
+    def _clear_click_1_hit_count(context: Context, node: str) -> None:
+        """结算成功点击后尽力清零 ProduceHIF__Click_1 计数，防止结算长链触及 max_hit 上限。"""
+        clear = getattr(context, "clear_hit_count", None)
+        if not callable(clear):
+            return
+        try:
+            clear("ProduceHIF__Click_1")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"{node}: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}")
+
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         common.check_stop(context)
         node = getattr(argv, "node_name", None) or "?"
@@ -1289,7 +1324,7 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
         if node in self.SETTLEMENT_REVERIFY_NODES:
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
-            detail = context.run_recognition(node, image)
+            detail = self._reverify_node(context, node, image)
             if not detail or not getattr(detail, "hit", False):
                 logger.info(f"{node}: 结算等待后画面已切走，跳过点击防跨页误点")
                 return True
@@ -1305,7 +1340,8 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
             logger.warning(f"{node}: 无前序识别框，无法点击")
             return True
         logger.debug(f"{node}: 点击识别框中心 @ ({cx}, {cy})（box={list(box)}）")
-        common.click_running(context, cx, cy, delay=self.CLICK_DELAY)
+        if common.click_running(context, cx, cy, delay=self.CLICK_DELAY):
+            self._clear_click_1_hit_count(context, node)
         common.check_stop(context)
         return True
 
@@ -1320,10 +1356,10 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     NEXT_TPL         = "hif/produce/hif_result_next.png"
     NEXT_ROI         = [180, 1030, 400, 180]
     NEXT_THRESHOLD   = 0.7
-    RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 「再挑戦」按钮模板(抗坐标漂移)
-    RECHALLENGE_ROI  = [40, 1050, 280, 130]
-    # 「あとN回」徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
-    RECHALLENGE_COUNT_ROI = [15, 1050, 175, 55]
+    RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 纯白胶囊内「↺ 再挑戦」模板(156x42, 720x1280 基准)
+    RECHALLENGE_ROI  = [10, 1080, 220, 100]
+    # 「あとN回」与免费再挑战徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
+    RECHALLENGE_COUNT_ROI = [8, 1060, 182, 50]
     RECHALLENGE_COUNT_EXPECT = r"(?:あと)?\d+回"
     # 顶部「H.I.F本戦 ラウンド1結果」判定区
     # 用「ラウンド1結果」完整匹配: 不能带「本戦」(授业/训练行动屏顶部「H.I.F本戦まで N日」含「本戦」会误判,
