@@ -108,6 +108,25 @@ internal static class StrategyPageQa
             Check(!schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>().Any(t => (string?)t.Tag is "买饮兜底购买" or "支援点数道具 (support_point)" or "笔记道具 (note)"),
                 "Removed schedule ToggleSwitch still rendered");
 
+            var day3Combo = schedulePanel.GetLogicalDescendants().OfType<StackPanel>()
+                .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == "第 3 天行动"))
+                .Children.OfType<ComboBox>().Single();
+            var day3Labels = ((IEnumerable<string>)day3Combo.ItemsSource!).ToArray();
+            Check(day3Labels.SequenceEqual(new[] { "休息（回体）", "支给（领卡/道具）", "外出（おでかけ）" }),
+                "Unexpected day3_action options: " + string.Join(", ", day3Labels));
+            day3Combo.SelectedIndex = 2; // go_out
+            Run();
+            var day3RestAfterGoOut = ((JArray)Store(view).Schedule("全力")["rest_days"]!).Select(t => (int)t!).ToArray();
+            Check((string?)Store(view).Schedule("全力")["day3_action"] == "go_out"
+                  && !day3RestAfterGoOut.Contains(3) && day3RestAfterGoOut.Contains(6),
+                "Selecting go_out did not update day3_action or remove 3 from rest_days");
+            day3Combo.SelectedIndex = 0; // rest
+            Run();
+            var day3RestAfterRestore = ((JArray)Store(view).Schedule("全力")["rest_days"]!).Select(t => (int)t!).ToArray();
+            Check((string?)Store(view).Schedule("全力")["day3_action"] == "rest"
+                  && day3RestAfterRestore.SequenceEqual(new[] { 3, 6 }),
+                "Switching day3_action back to rest did not restore 3 in rest_days");
+
             var healReserve = schedulePanel.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "heal_reserve");
             var drinkReserve = schedulePanel.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "drink_reserve");
             var healTip = ToolTip.GetTip(healReserve) as string ?? "";

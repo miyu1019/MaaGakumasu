@@ -6,6 +6,13 @@ from .deck import (  # noqa: F401
     ProduceHIF__ProduceHIFCardCopyAuto,
     ProduceHIF__ProduceHIFSupplyCardAuto,
 )
+from .mid_events import (  # noqa: F401
+    ProduceHIFCardGetAuto,
+    ProduceHIFCardStrengthenAuto,
+    ProduceHIFGenericOptionsAuto,
+    ProduceHIFSupportOKAuto,
+    ProduceHIFRevertSafeConfirmAuto,
+)
 from .shop import (  # noqa: F401
     ProduceHIF__ProduceHIFConsultAuto,
     ProduceHIF__ProduceHIFCardCustomAuto,

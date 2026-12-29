@@ -25,7 +25,8 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private static readonly (string Value, string Label)[] Day3Options =
     [
         ("rest", "休息（回体）"),
-        ("supply", "支给（领卡/道具）")
+        ("supply", "支给（领卡/道具）"),
+        ("go_out", "外出（おでかけ）")
     ];
     private static readonly (string Value, string Label)[] Day6Options =
     [
@@ -220,14 +221,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         var day3 = (string?)schedule["day3_action"] ?? "rest";
         var day6 = (string?)schedule["day6_action"] ?? "rest";
 
-        void SyncRestDays()
-        {
-            var days = (schedule["rest_days"] as JArray)?.Where(t => HifStrategyV2Store.IsInt(t, out _)).Select(t => (int)t!).Where(d => d is >= 1 and <= 6 && d != 3 && d != 6).Distinct().ToList() ?? [];
-            if ((string?)schedule["day3_action"] == "rest") days.Add(3);
-            if ((string?)schedule["day6_action"] == "rest") days.Add(6);
-            days.Sort();
-            schedule["rest_days"] = new JArray(days);
-        }
+        void SyncRestDays() => HifStrategyV2Store.SyncScheduleRestDays(schedule);
         SyncRestDays();
 
         var dayRow = new WrapPanel { Orientation = Orientation.Horizontal };

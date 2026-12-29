@@ -1004,6 +1004,10 @@ _HIF_SAFE_SCENES = (
     'ProduceHIFRestFlag', 'ProduceHIFCardSwapFlag', 'ProduceHIFExchangeFlag', 'ProduceHIFDrinkFlag',
     'ProduceHIFDrinkFullFlag', 'ProduceHIFDrinkFullKeepFlag', 'ProduceHIFConsultShopFlag',
     'ProduceHIFCardCustomFlag', 'ProduceHIFCardDeleteFlag', 'ProduceHIFCardCopyFlag',
+    'ProduceHIFSupportOKFlag', 'ProduceChangeDialog', 'ProduceChangeResult',
+    'ProduceHIFSPRewardFlag', 'ProduceHIFSupplyCardFlag', 'ProduceHIFStaminaFullPopup',
+    'ProduceHIFRevertConfirmFlag', 'ProduceHIFCardStrengthenFlag', 'ProduceHIFCardGetFlag',
+    'ProduceHIFGenericOptionsFlag', 'ProduceHIFMidOverlayTap',
     'ProduceHIFReChallengeFlag', 'ProduceHIFFinalRatingFlag', 'ProduceHIFPhotoMemoryFlag', 'ProduceHIFGenerateFlag',
     'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue', 'ProduceHIFMainScreenFlag',
 )

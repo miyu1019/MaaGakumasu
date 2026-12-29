@@ -553,3 +553,193 @@ def choose_copy_candidate_v2(
         priority_card_names=resolve_card_names_from_ids(priority_card_ids, catalog=catalog),
         metadata=metadata,
     )
+
+
+def _resolve_card_metadata(catalog=None, metadata: Optional[dict[str, dict]] = None) -> dict[str, dict]:
+    """将 catalog（None / 路径 / StrategyCatalog / 列表 / 字典）或 metadata 统一解析为基础卡名索引。"""
+    if metadata is not None:
+        return metadata
+    if catalog is None:
+        return load_card_metadata()
+    if isinstance(catalog, (str, Path)):
+        return load_card_metadata(catalog)
+    card_id_to_meta = getattr(catalog, "card_id_to_meta", None)
+    if isinstance(card_id_to_meta, dict):
+        resolved: dict[str, dict] = {}
+        for entry in card_id_to_meta.values():
+            if not isinstance(entry, dict):
+                continue
+            base = canonical_card_name(str(entry.get("base_name") or entry.get("name") or ""))
+            if base:
+                resolved[base] = entry
+        return resolved
+    if isinstance(catalog, dict):
+        resolved = {}
+        for key, entry in catalog.items():
+            if not isinstance(entry, dict):
+                continue
+            base = canonical_card_name(str(entry.get("base_name") or entry.get("name") or key or ""))
+            if base:
+                resolved[base] = entry
+        return resolved
+    if isinstance(catalog, (list, tuple)):
+        resolved = {}
+        for card in catalog:
+            if not isinstance(card, dict) or not card.get("name"):
+                continue
+            base = canonical_card_name(str(card["name"]))
+            if not base:
+                continue
+            resolved[base] = {
+                "id": card.get("id"),
+                "name": str(card["name"]),
+                "base_name": base,
+                "rarity": str(card.get("rarity", "") or ""),
+                "plan": str(card.get("plan", "") or ""),
+                "type": str(card.get("type", "") or ""),
+                "sourceType": str(card.get("sourceType", "") or ""),
+            }
+        return resolved
+    return load_card_metadata()
+
+
+def _is_trouble_card(base: str, meta: Optional[dict]) -> bool:
+    return (
+        bool(meta and (meta.get("type") == "trouble" or meta.get("sourceType") == "trouble"))
+        or base == "眠気"
+        or "眠気" in base
+        or "トラブル" in base
+    )
+
+
+def _build_name_rank_map(names: Iterable[str]) -> dict[str, int]:
+    ranks: dict[str, int] = {}
+    for rank, raw in enumerate(names or ()):
+        base = canonical_card_name(str(raw or ""))
+        if base and base not in ranks:
+            ranks[base] = rank
+    return ranks
+
+
+def choose_strengthen_candidate(
+    candidates: Iterable[object],
+    *,
+    preferred_card_names: Iterable[str] = (),
+    hold_card_names: Iterable[str] = (),
+    custom_card_names: Iterable[str] = (),
+    priority_card_names: Iterable[str] = (),
+    profession: str = "",
+    catalog=None,
+    metadata: Optional[dict[str, dict]] = None,
+) -> Optional[dict]:
+    """择优选择未强化技能卡（跳过末尾 +/＋ 已强化卡及不可强化的 眠気/トラブル 卡）。
+
+    优先级：高优出牌卡 > 目标优先获取卡 > 保留卡 > 待定制卡 > 高稀有度（LR/SSR/SR/R）> 非基本卡 > 基本卡。
+    无合法候选时返回 None。
+    """
+    meta_map = _resolve_card_metadata(catalog=catalog, metadata=metadata)
+    prof_plan = PROFESSION_PLAN.get(profession, "")
+    prio_rank = _build_name_rank_map(priority_card_names)
+    pref_rank = _build_name_rank_map(preferred_card_names)
+    hold_rank = _build_name_rank_map(hold_card_names)
+    custom_rank = _build_name_rank_map(custom_card_names)
+
+    best_key = None
+    best_result: Optional[dict] = None
+    for order_idx, item in enumerate(candidates or ()):
+        if isinstance(item, dict):
+            if (
+                item.get("upgraded") is True
+                or item.get("disabled") is True
+                or item.get("type") == "trouble"
+                or item.get("sourceType") == "trouble"
+            ):
+                continue
+            raw_name = str(item.get("name") or "")
+            raw_index = item.get("index")
+            cand_index = order_idx if raw_index is None else raw_index
+            customized = bool(item.get("customized", False))
+            extra = {k: v for k, v in item.items() if k not in ("index", "name", "base_name", "score", "reason")}
+        elif isinstance(item, str):
+            raw_name = item
+            cand_index = order_idx
+            customized = False
+            extra = {}
+        else:
+            continue
+
+        raw_compact = "".join(unicodedata.normalize("NFKC", raw_name).split())
+        if not raw_compact or raw_compact.endswith(("+", "＋")) or is_upgraded_card_name(raw_name):
+            continue
+        base = canonical_card_name(raw_name)
+        if not base:
+            continue
+
+        meta = meta_map.get(base)
+        if _is_trouble_card(base, meta):
+            continue
+
+        is_basic = bool(meta and meta.get("sourceType") == "default") or ("基本" in base)
+        is_pidol = bool(meta and meta.get("sourceType") == "pIdol")
+        rarity = str(meta.get("rarity", "") or "").upper() if meta else ""
+        rarity_rank = ACQUIRE_RARITY_RANK.get(rarity, 0)
+        plan_score = 0
+        if meta:
+            plan_score = 2 if prof_plan and meta.get("plan") == prof_plan else (1 if meta.get("plan") == "free" else 0)
+
+        in_prio = base in prio_rank
+        in_pref = base in pref_rank
+        in_hold = base in hold_rank
+        in_custom = base in custom_rank
+        if in_prio:
+            strategy_tier, role_order, reason, base_score = 4, len(prio_rank) - prio_rank[base], "priority_card", 520
+        elif in_pref:
+            strategy_tier, role_order, reason, base_score = 3, len(pref_rank) - pref_rank[base], "preferred_card", 480
+        elif in_hold:
+            strategy_tier, role_order, reason, base_score = 2, len(hold_rank) - hold_rank[base], "hold_card", 440
+        elif in_custom:
+            strategy_tier, role_order, reason, base_score = 1, len(custom_rank) - custom_rank[base], "custom_card", 400
+        elif not is_basic:
+            strategy_tier, role_order = 0, 0
+            if meta is not None:
+                reason = f"catalog_{rarity or 'card'}"
+                base_score = 100 + rarity_rank * 20
+            else:
+                reason = "non_basic_card"
+                base_score = 90
+        else:
+            strategy_tier, role_order, reason, base_score = 0, 0, "basic_card", 20
+
+        extra_roles = int(in_prio) + int(in_pref) + int(in_hold) + int(in_custom)
+        numeric_score = (
+            base_score
+            + min(role_order, 30)
+            + (rarity_rank * 2 if strategy_tier else 0)
+            + int(is_pidol) * 5
+            + plan_score * 2
+            + int(customized)
+        )
+        sort_key = (
+            int(strategy_tier > 0),
+            strategy_tier,
+            role_order,
+            int(not is_basic),
+            rarity_rank,
+            int(is_pidol),
+            extra_roles,
+            plan_score,
+            int(customized),
+            -order_idx,
+        )
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            result = dict(extra)
+            result.update({
+                "index": cand_index,
+                "name": raw_name,
+                "base_name": base,
+                "score": numeric_score,
+                "reason": reason,
+            })
+            best_result = result
+    return best_result

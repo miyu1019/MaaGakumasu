@@ -93,6 +93,29 @@ static class PriorityShareQa
                   && (int)importedFull["professions"]!["集中"]!["schedule"]!["custom_shop"]!["drink_reserve"]! == 90,
                 "Full share import lost heal_reserve / drink_reserve");
 
+            // day3_action="go_out"（外出）分享摘要、校验与导入导出无损往返。
+            var goOutPkg = (JObject)fullExport.DeepClone();
+            var goOutSched = (JObject)goOutPkg["data"]!["schedule"]!;
+            goOutSched["day3_action"] = "go_out";
+            goOutSched["day6_action"] = "rest";
+            goOutSched["rest_days"] = new JArray(6);
+            var goOutSummary = HifPriorityShare.SummarizeModule(goOutPkg, "schedule", catalog);
+            Check(goOutSummary.Contains("第3/6天=外出/休息"), "go_out schedule summary mismatch: " + goOutSummary);
+            var importedGoOut = HifPriorityShare.Import(store.Document, goOutPkg, "集中", HifPriorityShare.AllModules, catalog);
+            Check((string?)importedGoOut["professions"]!["集中"]!["schedule"]!["day3_action"] == "go_out"
+                  && JToken.DeepEquals(importedGoOut["professions"]!["集中"]!["schedule"]!["rest_days"], new JArray(6)),
+                "go_out share import lost day3_action or rest_days");
+            var roundtripGoOut = HifPriorityShare.Export(importedGoOut, "集中", HifPriorityShare.AllModules, catalog);
+            Check(JToken.DeepEquals(goOutPkg, roundtripGoOut), "go_out share export/import roundtrip mismatch");
+            goOutSched["day6_action"] = "consult";
+            goOutSched["rest_days"] = new JArray();
+            Check(HifPriorityShare.SummarizeModule(goOutPkg, "schedule", catalog).Contains("第3/6天=外出/相谈"),
+                "go_out + consult schedule summary mismatch");
+            var invalidDay3Pkg = (JObject)goOutPkg.DeepClone();
+            invalidDay3Pkg["data"]!["schedule"]!["day3_action"] = "invalid_action";
+            Check(HifPriorityShare.ValidateErrors(invalidDay3Pkg, "集中", catalog).Any(e => e.Contains("day3_action")),
+                "Invalid day3_action was accepted by HifPriorityShare.ValidateErrors");
+
             foreach (var profession in HifStrategyV2Store.Professions)
                 HifPriorityShare.Validate(HifPriorityShare.Export(store.Document, profession, HifPriorityShare.AllModules, catalog), profession, catalog);
 

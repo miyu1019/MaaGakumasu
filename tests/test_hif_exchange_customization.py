@@ -121,6 +121,8 @@ class ExchangeCustomizationTest(unittest.TestCase):
                         else marks[action.CARD_GRID.index(pos)])
                     with patch.object(swap, '_delete_card_exchange_count', 1), \
                             patch.object(swap, '_delete_card_a', 'スポットライト'), \
+                            patch.object(swap, '_delete_card_swap_active', True), \
+                            patch.object(swap, '_delete_card_swap_task_id', None), \
                             patch.object(COMMON.time, 'sleep'), \
                             patch.object(action, '_confirm_exchange', return_value=True) as confirm:
                         self.assertEqual(action.run(context, None), expected)

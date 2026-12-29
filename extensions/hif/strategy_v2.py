@@ -76,7 +76,7 @@ ENUM_OPS: frozenset[str] = frozenset({"==", "!=", "in", "not_in"})
 
 VALID_ATTRS: frozenset[str] = frozenset({"Vo", "Da", "Vi"})
 VALID_CATEGORIES: frozenset[str] = frozenset({"好调", "集中", "不限"})
-VALID_DAY3_ACTIONS: frozenset[str] = frozenset({"rest", "supply"})
+VALID_DAY3_ACTIONS: frozenset[str] = frozenset({"rest", "supply", "go_out"})
 VALID_DAY6_ACTIONS: frozenset[str] = frozenset({"rest", "consult"})
 VALID_SECOND_SWAP_MODES: frozenset[str] = frozenset({"none", "prefer_first_out", "consult_delete"})
 VALID_EXAM2_FAIL_POLICIES: frozenset[str] = frozenset({"stop", "retry", "continue", "retry_then_continue", "retry_then_stop"})
@@ -545,7 +545,9 @@ def _validate_schedule(schedule: Any, *, path: str) -> list[str]:
         sp = schedule["sp_priority"]
         if not isinstance(sp, list) or len(sp) != 3 or set(sp) != VALID_ATTRS:
             errors.append(f"{path}.sp_priority: 必须是 ['Vo', 'Da', 'Vi'] 的排列")
-    if "day3_action" in schedule and schedule["day3_action"] not in VALID_DAY3_ACTIONS:
+    if "day3_action" in schedule and (
+        not isinstance(schedule["day3_action"], str) or schedule["day3_action"] not in VALID_DAY3_ACTIONS
+    ):
         errors.append(f"{path}.day3_action: 无效第3天行动 {schedule['day3_action']!r}")
     if "day6_action" in schedule and schedule["day6_action"] not in VALID_DAY6_ACTIONS:
         errors.append(f"{path}.day6_action: 无效第6天行动 {schedule['day6_action']!r}")
@@ -1399,6 +1401,19 @@ def _project_sequences_to_followups(play_sequences: list[dict[str, Any]], catalo
     return projected
 
 
+def sync_schedule_rest_days(schedule: dict[str, Any]) -> list[int]:
+    """按 day3_action/day6_action 同步 rest_days（仅对应天为 'rest' 时含 3/6）。"""
+    raw_days = schedule.get("rest_days")
+    days = [d for d in raw_days if _is_int(d) and 1 <= d <= 6 and d not in (3, 6)] if isinstance(raw_days, list) else []
+    if schedule.get("day3_action", "rest") == "rest":
+        days.append(3)
+    if schedule.get("day6_action", "rest") == "rest":
+        days.append(6)
+    synced = sorted(set(days))
+    schedule["rest_days"] = synced
+    return synced
+
+
 def project_profession_view(
     profession_cfg: dict[str, Any],
     profession: str,
@@ -1417,6 +1432,7 @@ def project_profession_view(
             schedule[key].update(val)
         else:
             schedule[key] = copy.deepcopy(val)
+    sync_schedule_rest_days(schedule)
 
     raw_battle = profession_cfg.get("battle") if isinstance(profession_cfg, dict) else {}
     raw_battle = raw_battle if isinstance(raw_battle, dict) else {}

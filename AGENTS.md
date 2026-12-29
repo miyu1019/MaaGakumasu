@@ -24,11 +24,11 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 
 ## 目录职责与测试约束
 
-- `assets/`：`interface.json` 仅暴露 `官服`/`DMM`（无 `zh_CN` 及原版更新/镜像）；`resource/base/` 含流水线、图片（`image/hif/`）、OCR 模型与 `cards.onnx`；`lang/` 下 `zh-CN.json` 与 `zh-Hant.json` 须 100% 键镜像（`tools/validate.py` 校验）。
-- `assets/tasks/`：`produce_hif.json` 与「HIF 策略」页维持**单一真源边界**——局级开关（次数/体力药/道具/跳过/本战重试与败退等）归任务设置，职业绑定配置（日程/重抽/换卡/商店与 `heal_reserve`/`drink_reserve` 等）归 `strategy_v2.json`；手牌诊断截图联动「设置 → 运行设置 → 启用保存截图 (用于调试)」（保留节点 `ProduceHIF__ProduceHIFDebug`）。
+- `assets/`：`interface.json` 仅暴露 `官服`/`DMM`（无 `zh_CN` 及原版更新/镜像）；`resource/base/` 含流水线、图片（`image/hif/`，及 `image/produce/` 下 11 张新增中间事件/外出模板，固定源自 `upstream/main@fa3d421`、`720x1280` 基准，待 MuMu 实机验证）、OCR 模型与 `cards.onnx`；`lang/` 下 `zh-CN.json` 与 `zh-Hant.json` 须 100% 键镜像（`tools/validate.py` 校验）。
+- `assets/tasks/`：`produce_hif.json` 与「HIF 策略」页维持**单一真源边界**——局级开关（次数/体力药/道具/跳过/本战重试与败退等）归任务设置，职业绑定配置（日程含第 3 天 `rest`/`supply`/`go_out` 外出、重抽/换卡/商店与 `heal_reserve`/`drink_reserve` 等）归 `strategy_v2.json`；手牌诊断截图联动「设置 → 运行设置 → 启用保存截图 (用于调试)」（保留节点 `ProduceHIF__ProduceHIFDebug`）。
 - `agent/`：日常与 `idol_road` 自定义动作/识别，同进程零回调重名。
 - `extensions/hif/`：
-  - `agent/hif/action/`：`produce.py` 注册导出；`common.py`、`battle.py`（识别/用饮/决策三 mixin）及 `drinks`/`deck`/`shop`/`schedule`/`entry_recovery` 分模块。**硬约束**：`common.py`、`battle_decision.py` 及 `extensions/hif/` 根下纯 Python 辅助模块**严禁导入 `maa`**（`tests/test_hif_decision_standalone.py` 守护）；跨模块共用调用写作 `common.X` / `drinks.X`，测试用 `hif_patch` 打补丁。`agent/hif/reco/` 放 HIF 识别。
+  - `agent/hif/action/`：`produce.py` 注册导出；`common.py`、`battle.py`（识别/用饮/决策三 mixin）及 `drinks`/`deck`/`shop`/`schedule`/`entry_recovery`/`mid_events`（通用领卡/事件强化/通用选项与满体力弹窗/防 `戻す` 确认）分模块。**硬约束**：`common.py`、`battle_decision.py` 及 `extensions/hif/` 根下纯 Python 辅助模块（含 `card_fallback.py`）**严禁导入 `maa`**（`tests/test_hif_decision_standalone.py` 守护）；跨模块共用调用写作 `common.X` / `drinks.X`，测试用 `hif_patch` 打补丁。`agent/hif/reco/` 放 HIF 识别（含纯只读中间事件与中间纯 TAP 过场识别器）。
   - `catalog/`：卡牌/定制/饮料目录与图源清单（`hif_card_icon_sources.json` 固定 gk-img 修订与 SHA-256）。
   - `defaults/strategy_v2.json`：唯一公开默认策略（Schema v2，整数 `card_id`/`drink_id` 主键，仅含集中，余 5 职业留空）。首次运行经 `tools/hif_app.py::initialize_defaults` 落盘 `config/hif/strategy_v2.json`（不覆盖）；遇旧 v1 自动原样归档至 `backup/legacy_v1_<时间戳>/` 并写 `config/hif/.legacy_v1_archived.json` 供前台提示，**不覆写 v2、不迁入旧微调**（手动迁移走 `tools/convert_legacy_config.py` / `convert_legacy_config_转换旧版配置.bat`）。
   - `first-run/`：首次启动模板（界面、无设备信息 HIF 实例、`resource/mfa_layout.json`）。

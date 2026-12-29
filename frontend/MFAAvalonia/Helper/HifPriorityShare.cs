@@ -229,6 +229,7 @@ public static class HifPriorityShare
                 var d3 = (string?)sch?["day3_action"] switch
                 {
                     "supply" => "支给",
+                    "go_out" => "外出",
                     "rest" => "休息",
                     var other => other ?? "休息"
                 };

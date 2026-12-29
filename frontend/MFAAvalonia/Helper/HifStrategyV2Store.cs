@@ -290,7 +290,7 @@ public sealed class HifStrategyV2Store
 
     public static readonly IReadOnlySet<string> ValidAttrs = new HashSet<string>(StringComparer.Ordinal) { "Vo", "Da", "Vi" };
     public static readonly IReadOnlySet<string> ValidCategories = new HashSet<string>(StringComparer.Ordinal) { "好调", "集中", "不限" };
-    public static readonly IReadOnlySet<string> ValidDay3Actions = new HashSet<string>(StringComparer.Ordinal) { "rest", "supply" };
+    public static readonly IReadOnlySet<string> ValidDay3Actions = new HashSet<string>(StringComparer.Ordinal) { "rest", "supply", "go_out" };
     public static readonly IReadOnlySet<string> ValidDay6Actions = new HashSet<string>(StringComparer.Ordinal) { "rest", "consult" };
     public static readonly IReadOnlySet<string> ValidSecondSwapModes = new HashSet<string>(StringComparer.Ordinal) { "none", "prefer_first_out", "consult_delete" };
     public static readonly IReadOnlySet<string> ValidExam2FailPolicies = new HashSet<string>(StringComparer.Ordinal) { "stop", "retry", "continue", "retry_then_continue", "retry_then_stop" };
@@ -507,6 +507,9 @@ public sealed class HifStrategyV2Store
         if (errors.Count > 0)
             throw new InvalidOperationException(string.Join("；", errors.Take(5)));
 
+        foreach (var prof in Professions)
+            SyncScheduleRestDays(Schedule(prof));
+
         AtomicWriteJson(path, Document);
         OriginalHash = Convert.ToHexString(SHA256.HashData(ReadAllBytesShared(path)));
         ClearDirty();
@@ -677,6 +680,22 @@ public sealed class HifStrategyV2Store
             ["schema_version"] = SchemaVersion,
             ["professions"] = professions
         };
+    }
+
+    public static void SyncScheduleRestDays(JObject schedule)
+    {
+        var days = (schedule["rest_days"] as JArray)
+            ?.Where(t => IsInt(t, out _))
+            .Select(t => (int)t!)
+            .Where(d => d is >= 1 and <= 6 && d != 3 && d != 6)
+            .Distinct()
+            .ToList() ?? [];
+        if (((string?)schedule["day3_action"] ?? "rest") == "rest") days.Add(3);
+        if (((string?)schedule["day6_action"] ?? "rest") == "rest") days.Add(6);
+        days.Sort();
+        var updated = new JArray(days);
+        if (schedule["rest_days"] is not JArray current || !JToken.DeepEquals(current, updated))
+            schedule["rest_days"] = updated;
     }
 
     public static void SyncFollowDefaultDrinkRules(JObject drinks)

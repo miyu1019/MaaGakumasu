@@ -49,7 +49,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 ACTION_DIR = ROOT / "extensions/hif/agent/hif/action"
 ACTION_MODULES = ("common", "battle_recognition", "battle_drink", "battle_decision", "battle",
-                  "drinks", "deck", "shop", "schedule", "entry_recovery", "produce")
+                  "drinks", "deck", "shop", "schedule", "entry_recovery", "mid_events", "produce")
 _LOADS = itertools.count()
 
 
@@ -1869,15 +1869,17 @@ class WantedCardSwapTest(unittest.TestCase):
         controller = _Controller()
         context = _Context({swap.SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE: {"enabled": True}})
         context.tasker = SimpleNamespace(controller=controller)
-        swap._delete_card_exchange_count = 1
-        swap._delete_card_a = "脚光"
         action = exchange()
         action.CARD_GRID = [(10, 10)]
         names = iter(["S脚光+D", "S脚光+D"])
         action._wait_stable_name = lambda _context: (object(), next(names))
         action._customized_card = lambda _image: False  # 本测试的详情截图代表未定制卡
         action._confirm_exchange = lambda _context, _image: True
-        with patch.object(COMMON.time, "sleep", return_value=None):
+        with patch.object(swap, "_delete_card_exchange_count", 1), \
+                patch.object(swap, "_delete_card_a", "脚光"), \
+                patch.object(swap, "_delete_card_swap_active", True), \
+                patch.object(swap, "_delete_card_swap_task_id", None), \
+                patch.object(COMMON.time, "sleep", return_value=None):
             self.assertTrue(action.run(context, None))
         self.assertEqual(controller.clicks, [(10, 10), (10, 10)])
 
@@ -1958,15 +1960,17 @@ class WantedCardSwapTest(unittest.TestCase):
             controller = _Controller()
             context = _Context({swap.SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE: {"enabled": True}})
             context.tasker = SimpleNamespace(controller=controller)
-            swap._delete_card_exchange_count = 1
-            swap._delete_card_a = "目标卡"
             action = exchange()
             action.CARD_GRID = [(10, 10), (20, 20)]
             names_iter = iter(names)
             action._wait_stable_name = lambda _context: (object(), next(names_iter))
             action._customized_card = lambda _image: False  # 本测试的详情截图代表未定制卡
             action._confirm_exchange = lambda _context, _image: True
-            with patch.object(COMMON.time, "sleep", return_value=None):
+            with patch.object(swap, "_delete_card_exchange_count", 1), \
+                    patch.object(swap, "_delete_card_a", "目标卡"), \
+                    patch.object(swap, "_delete_card_swap_active", True), \
+                    patch.object(swap, "_delete_card_swap_task_id", None), \
+                    patch.object(COMMON.time, "sleep", return_value=None):
                 self.assertTrue(action.run(context, None))
             return controller.clicks
 
@@ -2028,8 +2032,6 @@ class WantedCardSwapTest(unittest.TestCase):
             with hif_patch("CARDS_PRIORITY_CONFIG_PATH", str(path)):
                 for mode in (swap.SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE, swap.SECOND_SWAP_CONSULT_DELETE_NODE):
                     with self.subTest(mode=mode):
-                        swap._delete_card_exchange_count = 1
-                        swap._delete_card_a = "记录卡+"
                         action = PRODUCE.ProduceHIF__ProduceHIFExchangeAuto()
                         action.CARD_GRID = [(10, 10), (20, 20), (30, 30)]
                         names = {(10, 10): "パフォーマンスの基本+",
@@ -2053,7 +2055,11 @@ class WantedCardSwapTest(unittest.TestCase):
                         action._wait_stable_name = lambda _context: (object(), names[controller.clicks[-1]])
                         action._customized_card = lambda _image: False  # 本测试的详情截图代表未定制卡
                         action._confirm_exchange = lambda _context, _image: True
-                        with patch.object(COMMON.time, "sleep", return_value=None), hif_patch("logger") as logs:
+                        with patch.object(swap, "_delete_card_exchange_count", 1), \
+                                patch.object(swap, "_delete_card_a", "记录卡+"), \
+                                patch.object(swap, "_delete_card_swap_active", True), \
+                                patch.object(swap, "_delete_card_swap_task_id", None), \
+                                patch.object(COMMON.time, "sleep", return_value=None), hif_patch("logger") as logs:
                             self.assertTrue(action.run(context, None))
                         self.assertEqual(controller.clicks[-1], (30, 30))
                         self.assertTrue(any("选择首次换入卡 a" in call.args[0]
@@ -2061,8 +2067,6 @@ class WantedCardSwapTest(unittest.TestCase):
 
     def test_second_exchange_uses_panel_when_recorded_card_is_absent(self):
         swap = PRODUCE.ProduceHIF__ProduceHIFCardSwapAuto
-        swap._delete_card_exchange_count = 1
-        swap._delete_card_a = "未出现的记录卡+"
         with tempfile.TemporaryDirectory(dir=ROOT / 'temp') as directory:
             path = pathlib.Path(directory) / "cards_priority.json"
             path.write_text(json.dumps({"swap_out_priority_profiles": {"集中": ["面板卡+"]}}), encoding="utf-8")
@@ -2089,7 +2093,11 @@ class WantedCardSwapTest(unittest.TestCase):
                 action._wait_stable_name = lambda _context: (object(), names[controller.clicks[-1]])
                 action._customized_card = lambda _image: False  # 本测试的详情截图代表未定制卡
                 action._confirm_exchange = lambda _context, _image: True
-                with patch.object(COMMON.time, "sleep", return_value=None):
+                with patch.object(swap, "_delete_card_exchange_count", 1), \
+                        patch.object(swap, "_delete_card_a", "未出现的记录卡+"), \
+                        patch.object(swap, "_delete_card_swap_active", True), \
+                        patch.object(swap, "_delete_card_swap_task_id", None), \
+                        patch.object(COMMON.time, "sleep", return_value=None):
                     self.assertTrue(action.run(context, None))
                 self.assertEqual(controller.clicks, [(10, 10), (20, 20), (10, 10), (20, 20), (20, 20)])
 
@@ -4192,6 +4200,8 @@ class DeleteCardPriorityTest(unittest.TestCase):
         swap = PRODUCE.ProduceHIF__ProduceHIFCardSwapAuto
         config = {'swap_out_priority_profiles': {'集中': ['名单卡+', '次选卡']}}
         with patch.object(swap, '_delete_card_exchange_count', 1), patch.object(swap, '_delete_card_a', '旧记录卡'), \
+                patch.object(swap, '_delete_card_swap_active', True), \
+                patch.object(swap, '_delete_card_swap_task_id', None), \
                 patch.object(swap, '_tracked_swap_enabled', return_value=True), \
                 patch.object(PRODUCE.ProduceHIF__ProduceCardsAuto, '_load_hif_profession', return_value='集中'), \
                 patch('builtins.open', mock_open(read_data=json.dumps(config))):

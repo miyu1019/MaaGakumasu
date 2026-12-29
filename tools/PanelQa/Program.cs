@@ -457,7 +457,37 @@ void Panels()
             || (bool?)savedShop["drink_fallback_buy"] != true
             || (bool?)schedAgainStore.Acquisition("集中")["auto_clear_trouble"] != false)
             throw new Exception("Schedule save/reopen or legacy optional field preservation failed");
-        Snapshot(scheduleAgain);
+        ComboBox FindDay3Combo(HifSchedulePanel panel) => panel.GetLogicalDescendants().OfType<StackPanel>()
+            .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == "第 3 天行动"))
+            .Children.OfType<ComboBox>().Single();
+        var day3Box = FindDay3Combo(scheduleAgain);
+        day3Box.SelectedIndex = 2; // go_out
+        if ((string?)schedAgainStore.Schedule("集中")["day3_action"] != "go_out"
+            || !((JArray)schedAgainStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 6 }))
+            throw new Exception("Selecting go_out in HifSchedulePanel did not sync day3_action / rest_days");
+        Save(scheduleAgain);
+
+        var scheduleGoOut = new HifSchedulePanel("集中");
+        Loaded(scheduleGoOut);
+        var goOutStore = (HifStrategyV2Store)Field(scheduleGoOut, "_store");
+        var goOutBox = FindDay3Combo(scheduleGoOut);
+        if ((string?)goOutStore.Schedule("集中")["day3_action"] != "go_out"
+            || goOutBox.SelectedIndex != 2
+            || !((JArray)goOutStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 6 }))
+            throw new Exception("go_out save/reopen failed in HifSchedulePanel");
+        goOutBox.SelectedIndex = 0; // rest
+        if ((string?)goOutStore.Schedule("集中")["day3_action"] != "rest"
+            || !((JArray)goOutStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 3, 6 }))
+            throw new Exception("Restoring rest in HifSchedulePanel did not restore 3 in rest_days");
+        Save(scheduleGoOut);
+
+        var scheduleRestored = new HifSchedulePanel("集中");
+        Loaded(scheduleRestored);
+        var restoredSchedStore = (HifStrategyV2Store)Field(scheduleRestored, "_store");
+        if ((string?)restoredSchedStore.Schedule("集中")["day3_action"] != "rest"
+            || !((JArray)restoredSchedStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 3, 6 }))
+            throw new Exception("Restoring rest save/reopen failed in HifSchedulePanel");
+        Snapshot(scheduleRestored);
 
         // 2. 出牌优先级面板 (HifPriorityPanel)
         var priority = new HifPriorityPanel("集中");

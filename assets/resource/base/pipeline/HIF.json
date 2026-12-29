@@ -1113,35 +1113,41 @@
       "ProduceHIF__ProduceHIFFinalDefeat",
       "ProduceHIF__ProduceHIFFailedFlag",
       "[JumpBack]ProduceHIF__ProduceHIFCardsFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFStaminaFullPopup",
       "[JumpBack]ProduceHIF__ProduceHIFSupportOKFlag",
       "[JumpBack]ProduceHIF__ProduceChangeDialog",
       "[JumpBack]ProduceHIF__ProduceChangeResult",
       "ProduceHIF__ProduceHIFCardDeleteFlag",
       "ProduceHIF__ProduceHIFCardCopyFlag",
+      "ProduceHIF__ProduceHIFCardStrengthenFlag",
       "ProduceHIF__ProduceHIFCardCustomFlag",
       "[JumpBack]ProduceHIF__ProduceHIFConsultShopFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFEndFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFRevertConfirmFlag",
       "[JumpBack]ProduceHIF__ProduceHIFCardSwapFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullConfirmFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullKeepFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFSupplyCardFlag",
+      "ProduceHIF__ProduceHIFCardGetFlag",
       "[JumpBack]ProduceHIF__ProduceHIFExchangeFlag",
       "[JumpBack]ProduceHIF__ProduceHIFOptionFlag",
+      "ProduceHIF__ProduceHIFGenericOptionsFlag",
       "[JumpBack]ProduceHIF__ProduceHIFLessonFlag",
       "[JumpBack]ProduceHIF__ProduceHIFTrainFlag",
       "[JumpBack]ProduceHIF__ProduceHIFSPRewardFlag",
       "[JumpBack]ProduceHIF__ProduceHIFSupplyFlag",
       "[JumpBack]ProduceHIF__ProduceHIFRestFlag",
       "[JumpBack]ProduceHIF__ProduceHIFRestConfirmFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFSupplyCardFlag",
       "[JumpBack]ProduceHIF__ProduceHIFConsultFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFlag",
       "ProduceHIF__ProduceHIFReChallengeFlag",
       "ProduceHIF__ProduceHIFNextFlag",
       "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFGenerateFlag",
       "ProduceHIF__ProduceHIFFinishedFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFMidOverlayTap",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
       "[JumpBack]ProduceHIF__ProduceSkip",
@@ -1331,15 +1337,46 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "OCR",
+      "type": "And",
       "param": {
-        "roi": [
-          0,
-          1060,
-          720,
-          55
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              280,
+              1060,
+              180,
+              55
+            ],
+            "expected": "次[へヘ入]"
+          },
+          {
+            "recognition": "Or",
+            "any_of": [
+              {
+                "recognition": "OCR",
+                "roi": [
+                  500,
+                  1060,
+                  210,
+                  55
+                ],
+                "expected": "再抽選"
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  20,
+                  1060,
+                  220,
+                  55
+                ],
+                "expected": "カード除去"
+              }
+            ]
+          }
         ],
-        "expected": "次[へヘ入]"
+        "box_index": 0
       }
     },
     "pre_wait_freezes": 200,
@@ -1378,17 +1415,32 @@
             ]
           },
           {
-            "recognition": "TemplateMatch",
-            "roi": [
-              0,
-              90,
-              720,
-              400
-            ],
-            "template": [
-              "produce/choose_move_cards.png"
-            ],
-            "threshold": 0.8
+            "recognition": "Or",
+            "any_of": [
+              {
+                "recognition": "TemplateMatch",
+                "roi": [
+                  0,
+                  90,
+                  720,
+                  400
+                ],
+                "template": [
+                  "produce/choose_move_cards.png"
+                ],
+                "threshold": 0.8
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  180,
+                  1080,
+                  520,
+                  170
+                ],
+                "expected": "チェンジ"
+              }
+            ]
           }
         ],
         "box_index": 1
@@ -1581,12 +1633,12 @@
       "type": "OCR",
       "param": {
         "roi": [
-          140,
+          100,
           440,
-          440,
+          520,
           110
         ],
-        "expected": "SPレッスン終了時"
+        "expected": "[S358]Pレッスン終了時"
       }
     },
     "action": {
@@ -1705,15 +1757,46 @@
   },
   "ProduceHIF__ProduceHIFEndFlag": {
     "recognition": {
-      "type": "OCR",
+      "type": "And",
       "param": {
-        "roi": [
-          0,
-          1000,
-          720,
-          150
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              540,
+              1040,
+              180,
+              90
+            ],
+            "expected": "終了|X終"
+          },
+          {
+            "recognition": "Or",
+            "any_of": [
+              {
+                "recognition": "OCR",
+                "roi": [
+                  20,
+                  20,
+                  220,
+                  60
+                ],
+                "expected": "インターバル|相談"
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  90,
+                  285,
+                  540,
+                  55
+                ],
+                "expected": "P[ポボ]イントで利用"
+              }
+            ]
+          }
         ],
-        "expected": "終了"
+        "box_index": 0
       }
     },
     "pre_wait_freezes": 200,
@@ -1785,16 +1868,46 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "TemplateMatch",
+      "type": "Or",
       "param": {
-        "roi": [
-          0,
-          20,
-          200,
-          80
-        ],
-        "template": [
-          "hif/produce/delete_icon.png"
+        "any_of": [
+          {
+            "recognition": "TemplateMatch",
+            "roi": [
+              0,
+              20,
+              200,
+              80
+            ],
+            "template": [
+              "hif/produce/delete_icon.png"
+            ]
+          },
+          {
+            "recognition": "And",
+            "all_of": [
+              {
+                "recognition": "OCR",
+                "roi": [
+                  0,
+                  20,
+                  220,
+                  80
+                ],
+                "expected": "削除"
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  120,
+                  240,
+                  480,
+                  140
+                ],
+                "expected": "スキルカード"
+              }
+            ]
+          }
         ]
       }
     },
@@ -2100,29 +2213,34 @@
       "[JumpBack]ProduceHIF__ProduceHIFShow",
       "[JumpBack]ProduceHIF__ProduceHIFRetryConfirm",
       "ProduceHIF__ProduceHIFRetryBattleReady",
-      "ProduceHIF__ProduceHIFSupportOKFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFStaminaFullPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFSupportOKFlag",
       "[JumpBack]ProduceHIF__ProduceChangeDialog",
       "[JumpBack]ProduceHIF__ProduceChangeResult",
       "ProduceHIF__ProduceHIFCardDeleteFlag",
       "ProduceHIF__ProduceHIFCardCopyFlag",
+      "ProduceHIF__ProduceHIFCardStrengthenFlag",
       "ProduceHIF__ProduceHIFCardCustomFlag",
       "ProduceHIF__ProduceHIFConsultShopFlag",
-      "ProduceHIF__ProduceHIFEndFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFRevertConfirmFlag",
       "ProduceHIF__ProduceHIFCardSwapFlag",
       "ProduceHIF__ProduceHIFDrinkFlag",
       "ProduceHIF__ProduceHIFDrinkFullFlag",
       "ProduceHIF__ProduceHIFDrinkFullConfirmFlag",
       "ProduceHIF__ProduceHIFDrinkFullKeepFlag",
+      "ProduceHIF__ProduceHIFSupplyCardFlag",
+      "ProduceHIF__ProduceHIFCardGetFlag",
       "ProduceHIF__ProduceHIFExchangeFlag",
       "ProduceHIF__ProduceHIFOptionFlag",
+      "ProduceHIF__ProduceHIFGenericOptionsFlag",
       "ProduceHIF__ProduceHIFLessonFlag",
       "ProduceHIF__ProduceHIFTrainFlag",
       "ProduceHIF__ProduceHIFSPRewardFlag",
       "ProduceHIF__ProduceHIFSupplyFlag",
       "ProduceHIF__ProduceHIFRestFlag",
       "ProduceHIF__ProduceHIFRestConfirmFlag",
-      "ProduceHIF__ProduceHIFSupplyCardFlag",
       "ProduceHIF__ProduceHIFConsultFlag",
+      "ProduceHIF__ProduceHIFEndFlag",
       "ProduceHIF__ProduceHIFReChallengeFlag",
       "ProduceHIF__ProduceHIFNextFlag",
       "ProduceHIF__ProduceHIFFinalRatingFlag",
@@ -2132,6 +2250,7 @@
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFMainScreenRecord",
       "ProduceHIF__ProduceHIFMainScreenFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFMidOverlayTap",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
       "[JumpBack]ProduceHIF__ProduceSkip",
@@ -2298,16 +2417,264 @@
     ]
   },
   "ProduceHIF__ProduceHIFSupportOKFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "OCR",
       "param": {
         "roi": [
-          10,
-          960,
-          620,
-          60
+          20,
+          780,
+          640,
+          260
         ],
-        "expected": "サポートイベント効果"
+        "expected": "サ[ポボ]ートイベント効果"
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIFSupportOKAuto"
+      }
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 支援事件效果页-OK按钮[/color]"
+    }
+  },
+  "ProduceHIF__ProduceHIFStaminaFullPopup": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              35,
+              980,
+              645,
+              125
+            ],
+            "expected": "体力.{0,5}最大.{0,14}(しません|しない|無効)"
+          },
+          {
+            "recognition": "Or",
+            "any_of": [
+              {
+                "recognition": "TemplateMatch",
+                "roi": [
+                  350,
+                  1100,
+                  330,
+                  110
+                ],
+                "template": "produce/choose.png",
+                "threshold": 0.8
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  350,
+                  1100,
+                  330,
+                  110
+                ],
+                "expected": "^(選択する|OK|決定)$"
+              }
+            ]
+          }
+        ],
+        "box_index": 1
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Click",
+      "param": {}
+    },
+    "post_delay": 300,
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 体力已满提示弹窗-确认继续[/color]"
+    }
+  },
+  "ProduceHIF__ProduceHIFRevertConfirmFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              40,
+              1040,
+              340,
+              180
+            ],
+            "expected": "戻す"
+          },
+          {
+            "recognition": "Or",
+            "any_of": [
+              {
+                "recognition": "OCR",
+                "roi": [
+                  320,
+                  1040,
+                  380,
+                  180
+                ],
+                "expected": "OK|決定|閉じる|次[へヘ入]"
+              },
+              {
+                "recognition": "TemplateMatch",
+                "roi": [
+                  280,
+                  1040,
+                  420,
+                  180
+                ],
+                "template": [
+                  "produce/ok.png",
+                  "hif/produce/ok_1.png",
+                  "hif/produce/decide.png"
+                ]
+              }
+            ]
+          }
+        ],
+        "box_index": 1
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIFRevertSafeConfirmAuto"
+      }
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 含戻す确认页-安全确认[/color]"
+    }
+  },
+  "ProduceHIF__ProduceHIFCardStrengthenFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "Or",
+      "param": {
+        "any_of": [
+          {
+            "recognition": "TemplateMatch",
+            "roi": [
+              0,
+              28,
+              182,
+              58
+            ],
+            "template": [
+              "produce/strengthen_icon.png"
+            ]
+          },
+          {
+            "recognition": "And",
+            "all_of": [
+              {
+                "recognition": "OCR",
+                "roi": [
+                  0,
+                  20,
+                  220,
+                  80
+                ],
+                "expected": "強化"
+              },
+              {
+                "recognition": "OCR",
+                "roi": [
+                  80,
+                  220,
+                  560,
+                  160
+                ],
+                "expected": "強化するスキルカード|スキルカード強化"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIFCardStrengthenAuto"
+      }
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 技能卡强化页[/color]"
+    },
+    "next": [
+      "ProduceHIF__ProduceEntryHIF"
+    ]
+  },
+  "ProduceHIF__ProduceHIFCardGetFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFCardGetFlagAuto"
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIFCardGetAuto"
+      }
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 通用技能卡领取页[/color]"
+    },
+    "next": [
+      "ProduceHIF__ProduceEntryHIF"
+    ]
+  },
+  "ProduceHIF__ProduceHIFGenericOptionsFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFGenericOptionsFlagAuto"
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIFGenericOptionsAuto"
+      }
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 通用事件选项页[/color]"
+    },
+    "next": [
+      "ProduceHIF__ProduceEntryHIF"
+    ]
+  },
+  "ProduceHIF__ProduceHIFMidOverlayTap": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFMidOverlayTapAuto"
       }
     },
     "pre_wait_freezes": 200,
@@ -2315,19 +2682,17 @@
       "type": "Click",
       "param": {
         "target": [
-          385,
-          1150,
-          60,
-          60
+          360,
+          640,
+          1,
+          1
         ]
       }
     },
+    "post_delay": 300,
     "focus": {
-      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 支援事件效果页-OK按钮[/color]"
-    },
-    "next": [
-      "ProduceHIF__ProduceEntryHIF"
-    ]
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 中间纯TAP结果浮层-安全继续[/color]"
+    }
   },
   "ProduceHIF__ProduceHIFRestConfirmFlag": {
     "recognition": {

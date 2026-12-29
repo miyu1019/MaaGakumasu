@@ -322,6 +322,54 @@ class TestStrategyV2ValidationAndFailSafe(unittest.TestCase):
         aligned["professions"]["集中"]["schedule"]["recall_swap_mode"] = "always"
         self.assertEqual(strategy_v2.validate_strategy_v2(aligned, catalog=cat), [])
 
+    def test_day3_go_out_validation_sync_rest_days_and_invalid_rejection(self):
+        self.assertEqual(strategy_v2.VALID_DAY3_ACTIONS, frozenset({"rest", "supply", "go_out"}))
+
+        cfg = strategy_v2.blank_strategy_v2()
+        self.assertEqual(cfg["professions"]["集中"]["schedule"]["day3_action"], "rest")
+        cfg["professions"]["集中"]["schedule"]["day3_action"] = "go_out"
+        cfg["professions"]["集中"]["schedule"]["rest_days"] = [2, 3, 5, 6]
+        self.assertEqual(strategy_v2.validate_strategy_v2(cfg), [])
+
+        # sync_schedule_rest_days：选 go_out 剔除第 3 天并保留自定义休息日与第 6 天
+        sched = {"day3_action": "go_out", "day6_action": "rest", "rest_days": [2, 3, 5, 6]}
+        self.assertEqual(strategy_v2.sync_schedule_rest_days(sched), [2, 5, 6])
+        self.assertEqual(sched["rest_days"], [2, 5, 6])
+
+        # 切回 rest 恢复第 3 天并保持其余自定义休息日
+        sched["day3_action"] = "rest"
+        self.assertEqual(strategy_v2.sync_schedule_rest_days(sched), [2, 3, 5, 6])
+        self.assertEqual(sched["rest_days"], [2, 3, 5, 6])
+
+        # 第 3 天外出且第 6 天相谈时，3 与 6 均剔除，仅保留其余自定义休息日且过滤非法元素
+        sched_both = {"day3_action": "go_out", "day6_action": "consult", "rest_days": [True, 0, 7, "2", 2, 3, 4, 6]}
+        self.assertEqual(strategy_v2.sync_schedule_rest_days(sched_both), [2, 4])
+        self.assertEqual(sched_both["rest_days"], [2, 4])
+
+        # project_profession_view 同步投影 rest_days
+        view_go_out = strategy_v2.project_profession_view(cfg["professions"]["集中"], "集中")
+        self.assertEqual(view_go_out["schedule"]["day3_action"], "go_out")
+        self.assertEqual(view_go_out["schedule"]["rest_days"], [2, 5, 6])
+
+        cfg["professions"]["集中"]["schedule"]["day3_action"] = "rest"
+        view_rest = strategy_v2.project_profession_view(cfg["professions"]["集中"], "集中")
+        self.assertEqual(view_rest["schedule"]["day3_action"], "rest")
+        self.assertEqual(view_rest["schedule"]["rest_days"], [2, 3, 5, 6])
+
+        # 分享包携带 schedule 模块往返无损保留 day3_action="go_out"
+        cfg["professions"]["集中"]["schedule"]["day3_action"] = "go_out"
+        pkg = strategy_v2.export_share_package(cfg, "集中", modules=("battle", "sequences", "schedule"))
+        self.assertEqual(strategy_v2.validate_share_package(pkg, expected_profession="集中"), [])
+        imported = strategy_v2.import_share_package(strategy_v2.blank_strategy_v2(), pkg, target_profession="集中")
+        self.assertEqual(imported["professions"]["集中"]["schedule"]["day3_action"], "go_out")
+
+        # 非法 day3_action（含非字符串与未定义枚举）一律拒收
+        for bad_action in ("consult", "train", "", 123, None, True, ["go_out"]):
+            bad_cfg = strategy_v2.blank_strategy_v2()
+            bad_cfg["professions"]["集中"]["schedule"]["day3_action"] = bad_action
+            errs = strategy_v2.validate_strategy_v2(bad_cfg)
+            self.assertTrue(any("day3_action" in e for e in errs), msg=f"应拒绝非法 day3_action={bad_action!r}: {errs}")
+
 
 class TestLegacyV1AutoArchive(unittest.TestCase):
     def test_fresh_root_initializes_without_archive(self):

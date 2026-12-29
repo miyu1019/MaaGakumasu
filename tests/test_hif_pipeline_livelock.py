@@ -680,6 +680,131 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
             self.assertNotIn("/assets/resource/mfa_layout.json", vscode)
             self.assertIn("/extensions/hif/first-run/resource/mfa_layout.json", vscode)
 
+    def test_mid_events_pipeline_invariants_safe_scenes_and_new_templates(self):
+        entry_next = self.hif["ProduceHIF__ProduceEntryHIF"]["next"]
+        r1_next = self.hif["ProduceHIF__ProduceHIFRound1Transition"]["next"]
+        entry_bare = [edge.split("]", 1)[-1] for edge in entry_next]
+        r1_bare = [edge.split("]", 1)[-1] for edge in r1_next]
+
+        # 1) 新增/收紧的 [JumpBack] 节点在入口与本战1过渡链均带 [JumpBack] 且为无 next 纯叶子
+        new_jumpback_nodes = (
+            "ProduceHIF__ProduceHIFStaminaFullPopup",
+            "ProduceHIF__ProduceHIFSupportOKFlag",
+            "ProduceHIF__ProduceHIFRevertConfirmFlag",
+            "ProduceHIF__ProduceHIFMidOverlayTap",
+        )
+        for node_name in new_jumpback_nodes:
+            self.assertIn(f"[JumpBack]{node_name}", entry_next, node_name)
+            self.assertIn(f"[JumpBack]{node_name}", r1_next, node_name)
+            self.assertNotIn("next", self.hif[node_name], f"[JumpBack] 节点不得含 next: {node_name}")
+
+        # 2) MidOverlayTap 必须排在所有交互节点与 RevertConfirmFlag 之后、ProduceHIFButton 之前
+        interactive_before_overlay = (
+            "ProduceHIF__ProduceHIFCardsFlag",
+            "ProduceHIF__ProduceHIFStaminaFullPopup",
+            "ProduceHIF__ProduceHIFSupportOKFlag",
+            "ProduceHIF__ProduceHIFCardDeleteFlag",
+            "ProduceHIF__ProduceHIFCardCopyFlag",
+            "ProduceHIF__ProduceHIFCardStrengthenFlag",
+            "ProduceHIF__ProduceHIFCardCustomFlag",
+            "ProduceHIF__ProduceHIFConsultShopFlag",
+            "ProduceHIF__ProduceHIFRevertConfirmFlag",
+            "ProduceHIF__ProduceHIFCardSwapFlag",
+            "ProduceHIF__ProduceHIFDrinkFlag",
+            "ProduceHIF__ProduceHIFSupplyCardFlag",
+            "ProduceHIF__ProduceHIFCardGetFlag",
+            "ProduceHIF__ProduceHIFExchangeFlag",
+            "ProduceHIF__ProduceHIFOptionFlag",
+            "ProduceHIF__ProduceHIFGenericOptionsFlag",
+            "ProduceHIF__ProduceHIFLessonFlag",
+            "ProduceHIF__ProduceHIFTrainFlag",
+            "ProduceHIF__ProduceHIFSPRewardFlag",
+            "ProduceHIF__ProduceHIFRestFlag",
+            "ProduceHIF__ProduceHIFConsultFlag",
+            "ProduceHIF__ProduceHIFEndFlag",
+            "ProduceHIF__ProduceHIFFinalRatingFlag",
+        )
+        for chain_name, bare in (("ProduceEntryHIF", entry_bare), ("ProduceHIFRound1Transition", r1_bare)):
+            overlay_idx = bare.index("ProduceHIF__ProduceHIFMidOverlayTap")
+            button_idx = bare.index("ProduceHIF__ProduceHIFButton")
+            self.assertLess(overlay_idx, button_idx, chain_name)
+            for node_name in interactive_before_overlay:
+                if node_name in bare:
+                    self.assertLess(bare.index(node_name), overlay_idx, f"{chain_name}: {node_name} 须在 MidOverlayTap 之前")
+
+            # CardGetFlag 在 DrinkFlag 与 SupplyCardFlag 之后；GenericOptionsFlag 在 OptionFlag 之后
+            self.assertLess(bare.index("ProduceHIF__ProduceHIFDrinkFlag"), bare.index("ProduceHIF__ProduceHIFCardGetFlag"), chain_name)
+            self.assertLess(bare.index("ProduceHIF__ProduceHIFSupplyCardFlag"), bare.index("ProduceHIF__ProduceHIFCardGetFlag"), chain_name)
+            self.assertLess(bare.index("ProduceHIF__ProduceHIFOptionFlag"), bare.index("ProduceHIF__ProduceHIFGenericOptionsFlag"), chain_name)
+
+            # EndFlag 位于所有商店节点（CardCustomFlag / ConsultShopFlag / ConsultFlag）之后
+            end_idx = bare.index("ProduceHIF__ProduceHIFEndFlag")
+            for shop_node in (
+                "ProduceHIF__ProduceHIFCardCustomFlag",
+                "ProduceHIF__ProduceHIFConsultShopFlag",
+                "ProduceHIF__ProduceHIFConsultFlag",
+            ):
+                self.assertLess(bare.index(shop_node), end_idx, f"{chain_name}: {shop_node} 须在 EndFlag 之前")
+
+        # 3) CardSwapFlag 与 EndFlag 均具备 And 双条件锚点
+        swap_rec = self.hif["ProduceHIF__ProduceHIFCardSwapFlag"]["recognition"]
+        self.assertEqual(swap_rec["type"], "And")
+        self.assertEqual(len(swap_rec["param"]["all_of"]), 2)
+        self.assertEqual(swap_rec["param"]["box_index"], 0)
+        self.assertEqual(swap_rec["param"]["all_of"][0]["expected"], "次[へヘ入]")
+        swap_anchors = {item["expected"] for item in swap_rec["param"]["all_of"][1]["any_of"]}
+        self.assertEqual(swap_anchors, {"再抽選", "カード除去"})
+
+        end_rec = self.hif["ProduceHIF__ProduceHIFEndFlag"]["recognition"]
+        self.assertEqual(end_rec["type"], "And")
+        self.assertEqual(len(end_rec["param"]["all_of"]), 2)
+        self.assertEqual(end_rec["param"]["box_index"], 0)
+        self.assertEqual(end_rec["param"]["all_of"][0]["expected"], "終了|X終")
+        end_anchors = {item["expected"] for item in end_rec["param"]["all_of"][1]["any_of"]}
+        self.assertEqual(end_anchors, {"インターバル|相談", "P[ポボ]イントで利用"})
+
+        # 4) _HIF_SAFE_SCENES 全量对应 HIF.json 有效节点，且绝不含 ProduceHIFButton / Click_1
+        safe_scenes = COMMON._HIF_SAFE_SCENES
+        self.assertGreaterEqual(len(safe_scenes), 33)
+        for suffix in safe_scenes:
+            full_name = suffix if suffix.startswith("ProduceHIF__") else f"ProduceHIF__{suffix}"
+            self.assertIn(full_name, self.hif, f"_HIF_SAFE_SCENES 包含不存在节点: {full_name}")
+        for forbidden in ("ProduceHIFButton", "ProduceHIF__ProduceHIFButton", "Click_1", "ProduceHIF__Click_1"):
+            self.assertNotIn(forbidden, safe_scenes)
+        for added_safe in (
+            "ProduceHIFSupportOKFlag",
+            "ProduceHIFStaminaFullPopup",
+            "ProduceHIFRevertConfirmFlag",
+            "ProduceHIFCardStrengthenFlag",
+            "ProduceHIFCardGetFlag",
+            "ProduceHIFGenericOptionsFlag",
+            "ProduceHIFMidOverlayTap",
+        ):
+            self.assertIn(added_safe, safe_scenes)
+
+        # 5) 11 张新模板文件全部存在且可正常解码
+        new_templates = (
+            "resource/base/image/produce/strengthen_icon.png",
+            "resource/base/image/produce/strengthen.png",
+            "resource/base/image/produce/strengthen_paid_confirm.png",
+            "resource/base/image/produce/cards_get.png",
+            "resource/base/image/produce/delete.png",
+            "resource/base/image/produce/choose_null.png",
+            "resource/base/image/produce/choose_Vo.png",
+            "resource/base/image/produce/choose_Da.png",
+            "resource/base/image/produce/choose_Vi.png",
+            "resource/base/image/produce/choose.png",
+            "resource/base/image/produce/NIA/go_out.png",
+        )
+        self.assertEqual(len(new_templates), 11)
+        for rel in new_templates:
+            tpl_path = CONTENT_ROOT / rel
+            self.assertTrue(tpl_path.is_file(), f"缺少新增模板文件: {rel}")
+            decoded = cv2.imdecode(np.frombuffer(tpl_path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+            self.assertIsNotNone(decoded, f"模板图像损坏无法解码: {rel}")
+            self.assertGreater(decoded.shape[0], 0, rel)
+            self.assertGreater(decoded.shape[1], 0, rel)
+
 
 if __name__ == "__main__":
     unittest.main()

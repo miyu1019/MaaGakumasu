@@ -637,3 +637,193 @@ class ProduceHIF__ProduceHIFFinalRatingFlagAuto(CustomRecognition):
             return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "最终评价命中但未达稳定帧"})
         self._stable = 0
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "非最终评价界面"})
+
+
+@AgentServer.custom_recognition("ProduceHIF__ProduceHIFCardGetFlagAuto")
+class ProduceHIF__ProduceHIFCardGetFlagAuto(CustomRecognition):
+    """通用技能卡领取页识别：匹配「受け取る.+を選」且排除「差し入れ」、饮料与道具领取页。"""
+
+    PROMPT_ROI = [60, 480, 600, 260]
+    PROMPT_EXPECTED = "受け取る.+を選"
+    SUPPLY_HEADER_ROI = [0, 0, 220, 100]
+    SUPPLY_HEADER_EXPECTED = "差し入れ"
+    EXCLUDED_PROMPT_EXPECTED = "ドリン[クグ]|アイテム"
+
+    @staticmethod
+    def _ocr_hit(context: Context, image, roi: list, expected: str):
+        reco = context.run_recognition(
+            "ProduceHIF__ProduceRecognitionScore",
+            image,
+            pipeline_override={
+                "ProduceHIF__ProduceRecognitionScore": {
+                    "recognition": "OCR",
+                    "roi": list(roi),
+                    "expected": expected,
+                }
+            },
+        )
+        if not (reco and getattr(reco, "hit", False)):
+            return None
+        results = getattr(reco, "filtered_results", None) or ()
+        if results:
+            return results[0]
+        return getattr(reco, "best_result", None) or reco
+
+    def analyze(
+        self,
+        context: Context,
+        argv: CustomRecognition.AnalyzeArg,
+    ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        image = getattr(argv, "image", None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+        try:
+            prompt = self._ocr_hit(context, image, self.PROMPT_ROI, self.PROMPT_EXPECTED)
+            if not prompt:
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到通用领卡提示"})
+            text = re.sub(r"\s+", "", getattr(prompt, "text", "") or "")
+            if re.search(self.EXCLUDED_PROMPT_EXPECTED, text) or self._ocr_hit(
+                context, image, self.PROMPT_ROI, self.EXCLUDED_PROMPT_EXPECTED
+            ):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "饮料或道具领取页，交由对应节点处理"})
+            if self._ocr_hit(context, image, self.SUPPLY_HEADER_ROI, self.SUPPLY_HEADER_EXPECTED):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "差し入れ领取页，交由支给节点处理"})
+            box = getattr(prompt, "box", None) or self.PROMPT_ROI
+            return CustomRecognition.AnalyzeResult(box=list(box), detail={"detail": "识别到通用技能卡领取页"})
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF通用领卡flag: OCR异常 {e!r}")
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "识别异常"})
+
+
+@AgentServer.custom_recognition("ProduceHIF__ProduceHIFGenericOptionsFlagAuto")
+class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
+    """非授业通用事件选项页识别：遵守授业选项 8s 门控并仅按左上「授業」排除授业页（保留含 3200 栏的「おでかけ」等）。"""
+
+    OPTIONS_ROI = [0, 640, 720, 320]
+    OPTIONS_TEMPLATES = (
+        "produce/choose_null.png",
+        "produce/choose_Vo.png",
+        "produce/choose_Da.png",
+        "produce/choose_Vi.png",
+    )
+    OPTIONS_THRESHOLD = 0.9
+    LESSON_TITLE_ROI = [30, 35, 150, 115]
+    LESSON_TITLE_EXPECTED = "授業"
+
+    @staticmethod
+    def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:
+        reco = context.run_recognition(
+            "ProduceHIF__ProduceRecognitionScore",
+            image,
+            pipeline_override={
+                "ProduceHIF__ProduceRecognitionScore": {
+                    "recognition": "OCR",
+                    "roi": list(roi),
+                    "expected": expected,
+                }
+            },
+        )
+        return bool(reco and getattr(reco, "hit", False))
+
+    def analyze(
+        self,
+        context: Context,
+        argv: CustomRecognition.AnalyzeArg,
+    ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        image = getattr(argv, "image", None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+        option_cls = globals().get("ProduceHIF__ProduceHIFOptionAuto")
+        if option_cls is not None and option_cls._recognition_gate_active(image):
+            return CustomRecognition.AnalyzeResult(
+                box=None, detail={"detail": "授业选项点击后的门控期，不触发通用选项"}
+            )
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "roi": list(self.OPTIONS_ROI),
+                        "template": list(self.OPTIONS_TEMPLATES),
+                        "green_mask": True,
+                        "threshold": self.OPTIONS_THRESHOLD,
+                    }
+                },
+            )
+            if not (reco and getattr(reco, "hit", False)):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到通用选项条模板"})
+            if self._ocr_hit(context, image, self.LESSON_TITLE_ROI, self.LESSON_TITLE_EXPECTED):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "授业标识可见，交由授业选项处理"})
+            results = getattr(reco, "filtered_results", None) or ()
+            if results and getattr(results[0], "box", None):
+                box = results[0].box
+            else:
+                best = getattr(reco, "best_result", None)
+                box = getattr(best, "box", None) or getattr(reco, "box", None) or self.OPTIONS_ROI
+            return CustomRecognition.AnalyzeResult(box=list(box), detail={"detail": "识别到非授业通用事件选项页"})
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF通用选项flag: 识别异常 {e!r}")
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "识别异常"})
+
+
+@AgentServer.custom_recognition("ProduceHIF__ProduceHIFMidOverlayTapAuto")
+class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
+    """中间纯TAP结果/提示浮层识别：命中实机过场文案且排除「戻す」及最终评价稳定期，返回安全中性区点击框。"""
+
+    OVERLAY_CHECKS = (
+        ("スター性獲得", [80, 320, 560, 170], "スター性獲得"),
+        ("卡片结果浮层", [65, 920, 585, 140], "を(?:強化|削除|獲得)(?:しました|されました)"),
+        ("点击继续提示", [200, 1140, 320, 85], "タップして次へ"),
+        ("山札22枚说明", [60, 900, 600, 170], "山札にあるスキルカードが22枚になるよう"),
+    )
+    REVERT_ROI = [40, 1040, 340, 180]
+    REVERT_EXPECTED = "戻す"
+    SAFE_TAP_BOX = [360, 640, 1, 1]
+
+    @staticmethod
+    def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:
+        reco = context.run_recognition(
+            "ProduceHIF__ProduceRecognitionScore",
+            image,
+            pipeline_override={
+                "ProduceHIF__ProduceRecognitionScore": {
+                    "recognition": "OCR",
+                    "roi": list(roi),
+                    "expected": expected,
+                }
+            },
+        )
+        return bool(reco and getattr(reco, "hit", False))
+
+    def analyze(
+        self,
+        context: Context,
+        argv: CustomRecognition.AnalyzeArg,
+    ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        image = getattr(argv, "image", None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+        final_rating_cls = globals().get("ProduceHIF__ProduceHIFFinalRatingFlagAuto")
+        if final_rating_cls is not None and getattr(final_rating_cls, "_stable", 0) > 0:
+            return CustomRecognition.AnalyzeResult(
+                box=None, detail={"detail": "最终评价页稳定确认中，礼让不点纯TAP过场"}
+            )
+        try:
+            matched_label = None
+            for label, roi, expected in self.OVERLAY_CHECKS:
+                if self._ocr_hit(context, image, roi, expected):
+                    matched_label = label
+                    break
+            if matched_label is None:
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到中间纯TAP浮层"})
+            if self._ocr_hit(context, image, self.REVERT_ROI, self.REVERT_EXPECTED):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "含戻す按钮，不走纯TAP过场"})
+            return CustomRecognition.AnalyzeResult(
+                box=list(self.SAFE_TAP_BOX),
+                detail={"detail": f"识别到中间纯TAP浮层({matched_label})"},
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF中间浮层flag: OCR异常 {e!r}")
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "识别异常"})

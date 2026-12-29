@@ -377,13 +377,19 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFRestAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """HIF 第3/6天行动：按策略选择支给/相谈或休息（第3天=计数4，第6天=计数1）。"""
+    """HIF 第3/6天行动：按策略选择支给/外出/相谈或休息（第3天=计数4，第6天=计数1）。"""
 
     # 各天「休む」按钮中心（按左上计数区分；实测：第3天=计数4在 (638,861)，第6天=计数1在 (643,840)）
     REST_POS = {4: (638, 861), 1: (643, 840)}
     # 第3天「差し入れ」文字按钮搜索区；点击其识别框中心，与原 SupplyFlag 的识别范围一致。
     DAY3_SUPPLY_ROI = [0, 1000, 720, 150]
     DAY3_SUPPLY_EXPECT = "差し入れ"
+    # 第3天「おでかけ」外出图标与文字搜索区；文字命中时上偏 60px 落入图标中心。
+    DAY3_GO_OUT_TPL = "produce/NIA/go_out.png"
+    DAY3_GO_OUT_TPL_ROI = [0, 880, 720, 230]
+    DAY3_GO_OUT_OCR_ROI = [160, 1020, 240, 90]
+    DAY3_GO_OUT_EXPECT = "おでかけ"
+    DAY3_GO_OUT_OCR_Y_OFFSET = -60
     # 行动屏左上「N日」计数文字区（与授业屏一致）
     DAY_COUNTER_ROI = [72, 80, 78, 50]
     # 休み確認门控：点击休む后此时间戳之前才允许 RestConfirm 确认。
@@ -426,6 +432,54 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         logger.warning("HIF第3天行动: 未识别支给按钮，回退休息")
         return False
 
+    def _click_day3_go_out(self, context: Context, image) -> bool:
+        """优先用图标模板识别第3天「おでかけ」外出，兜底 OCR 上偏 60px 点图标中心；未命中回退休息。"""
+        try:
+            tpl_reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": self.DAY3_GO_OUT_TPL,
+                        "roi": self.DAY3_GO_OUT_TPL_ROI,
+                    }
+                },
+            )
+            if tpl_reco and tpl_reco.hit:
+                results = getattr(tpl_reco, "filtered_results", None) or ()
+                box = results[0].box if results else getattr(tpl_reco, "box", None)
+                if box:
+                    x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
+                    logger.info(f"HIF第3天行动: 选外出(おでかけ, 模板) @ ({x}, {y})")
+                    self._click_pos(context, x, y)
+                    return True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF第3天行动: 模板识别外出按钮异常 {e!r}")
+        try:
+            ocr_reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "expected": self.DAY3_GO_OUT_EXPECT,
+                        "roi": self.DAY3_GO_OUT_OCR_ROI,
+                    }
+                },
+            )
+            if ocr_reco and ocr_reco.hit and ocr_reco.filtered_results:
+                box = ocr_reco.filtered_results[0].box
+                x = box[0] + box[2] // 2
+                y = max(0, box[1] + box[3] // 2 + self.DAY3_GO_OUT_OCR_Y_OFFSET)
+                logger.info(f"HIF第3天行动: 选外出(おでかけ, OCR) @ ({x}, {y})")
+                self._click_pos(context, x, y)
+                return True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF第3天行动: OCR识别外出按钮异常 {e!r}")
+        logger.warning("HIF第3天行动: 未识别外出按钮，回退休息")
+        return False
+
     @staticmethod
     def _rest_buttons_ready(context, image) -> bool:
         result = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
@@ -453,16 +507,22 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
         n = 7 - day
-        # 第3天仅可支给/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
+        # 第3天可选支给/外出/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
         schedule = self._v2_schedule(context)
         if isinstance(schedule, dict):
-            day3_supply = schedule.get("day3_action") == "supply"
+            day3_action = schedule.get("day3_action")
+            day3_supply = day3_action == "supply"
+            day3_go_out = day3_action == "go_out"
             day6_consult = schedule.get("day6_action") == "consult"
         else:
             day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply")
+            day3_go_out = False
             day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult")
         if day == 4 and day3_supply:
             if self._click_day3_supply(context, image):
+                return True
+        if day == 4 and day3_go_out:
+            if self._click_day3_go_out(context, image):
                 return True
         if day == 1 and day6_consult:
             # 相谈(仅第6天, 计数1)：由专用动作从行动页进入商店并在返回管线前完成购饮/终了。
