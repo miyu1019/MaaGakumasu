@@ -755,6 +755,32 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     SHIFT_OVERLAP_SCORE = 0.85         # 整个重叠区的相关度下限，排除错一行的匹配
     EMPTY_CELL_STD = 8                 # 卡组末行空位只有暗色背景（实机灰度标准差≤3，灰色眠気≈20）
     MAX_SCROLLS = 14
+    EXCHANGE_ICON_TEMPLATE = "produce/exchange_icon.png"
+    EXCHANGE_ICON_ROI = [0, 28, 182, 58]
+    EXCHANGE_ICON_THRESHOLD = 0.7
+
+    @classmethod
+    def _has_exchange_icon(cls, context: Context, image) -> Optional[bool]:
+        """检验顶部 produce/exchange_icon.png 锚点，防止误入战斗内移动/保留选牌页；无法检测时返回 None。"""
+        if image is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": cls.EXCHANGE_ICON_TEMPLATE,
+                        "roi": list(cls.EXCHANGE_ICON_ROI),
+                        "threshold": cls.EXCHANGE_ICON_THRESHOLD,
+                    }
+                },
+            )
+            return bool(reco and reco.hit)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF交换: 检查顶部交换图标异常 {exc!r}")
+            return None
 
     @staticmethod
     def _customized_card(image) -> Optional[bool]:
@@ -1098,6 +1124,10 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             return False
 
     def _run_exchange(self, context: Context) -> bool:
+        entry_image = self._list_image(context)
+        if self._has_exchange_icon(context, entry_image) is False:
+            logger.warning("HIF交换: 未检测到顶部交换图标(produce/exchange_icon.png)，跳过以防误操作战斗移动页")
+            return True
         swap = ProduceHIF__ProduceHIFCardSwapAuto
         options = self._swap_out_options(context)
         self._list_offset = 0  # 交换页打开时卡组列表在顶部

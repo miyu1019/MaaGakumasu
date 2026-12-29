@@ -472,6 +472,32 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
     def test_drink_detail_close_timeout_relaxed_for_long_draw_animations(self):
         self.assertEqual(PRODUCE.ProduceHIF__ProduceCardsAuto.DRINK_DETAIL_CLOSE_TIMEOUT, 4.0)
 
+    def test_low_ring_score_without_empty_cup_confirms_body_before_marking_low(self):
+        # P1-6：slot0 暗环分数 < 0.6 且无空杯时，须先走瓶身直查核验，封堵 boxes=[] 误写 _drink_absent_names 漏口
+        bar = _make_bar_image({27: (15, 25, 35)})
+        action, context, _ = _build_battle_drink_harness([(27, 0.45)], (111, 197, 282), bar)
+        action._drink_vision = NS(
+            load_drink_templates=lambda *_a: {"ok": True},
+            classify_battle_slot_drink=lambda *_a, **_k: {
+                "matched_name": "ジンジャーエール", "score": 0.88, "margin": 0.20, "can_skip": False,
+                "is_aojiru_candidate": False, "reason": "bottle_match",
+            },
+        )
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+            boxes = action._battle_drink_boxes(context, bar)
+        self.assertEqual([b[0] for b in boxes], [27])
+
+        # 瓶身直查未通过高分+分差时仍保守回落 low（单帧为 empty）
+        action._drink_vision = NS(
+            load_drink_templates=lambda *_a: {"ok": True},
+            classify_battle_slot_drink=lambda *_a, **_k: {
+                "matched_name": "ジンジャーエール", "score": 0.40, "margin": 0.01, "can_skip": False,
+                "is_aojiru_candidate": False, "reason": "low_score",
+            },
+        )
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+            self.assertEqual(action._battle_drink_boxes(context, bar), [])
+
 
 if __name__ == "__main__":
     unittest.main()

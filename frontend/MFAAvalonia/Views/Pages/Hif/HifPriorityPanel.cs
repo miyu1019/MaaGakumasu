@@ -29,7 +29,6 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     private static readonly (string Policy, string Label)[] UnconfiguredPolicies =
     [
         ("default", "默认（不偏好类型）"),
-        ("smart", "智能（自动按局面评估）"),
         ("mental", "优先 M 卡"),
         ("active", "优先 A 卡"),
         ("remaining_turns", "按剩余回合切换")
@@ -437,8 +436,8 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         ? "换出顺序\n按卡片顺序优先换出，数字越小越优先；空名单沿用基本卡规则。\n\n" +
           "定制版选项\n可按卡控制是否优先换出未定制版，及是否允许换出定制版。\n\n"
         : "基础优先级\n列表自上而下依次优先，数字越小越先打出；拖动 ⋮⋮ 或点 ↑/↓ 排序。\n\n" +
-          "未配置卡策略\n未在卡表中的卡牌按兜底优先级排序，可设智能评估、类型偏好、回合切换与优先强化卡。\n\n" +
-          "条件规则\n单卡可设多条规则，条内条件全满足时生效；不调优先级时为放行限制，也可覆写/增减优先级或限用次数。\n\n" +
+          "未配置卡策略\n未在卡表中的卡牌按兜底优先级排序，可设类型偏好、按剩余回合切换与优先强化卡。\n\n" +
+          "条件规则\n单卡可设多条规则，条内条件全满足时生效；「使用限制」为条件放行门控，也可覆写/增减优先级或限用次数。\n\n" +
           "额外回合与保留\n可设定有待兑现 +N 额外回合时不出牌；全力/強気可勾选保留页优先保留。\n\n") +
         "职业与保存\n各职业独立配置；修改后请点击顶部「保存」。";
 
@@ -746,6 +745,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             allRules.Add(new JObject
             {
                 ["card_id"] = cardId,
+                ["gate"] = true,
                 ["priority_boost"] = 0,
                 ["priority_override"] = JValue.CreateNull(),
                 ["max_uses_per_battle"] = JValue.CreateNull(),
@@ -811,11 +811,18 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             rulePanel.Children.Add(ruleHead);
 
             var effectRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            var explicitGate = rule["gate"]?.Type == JTokenType.Boolean ? (bool?)rule["gate"] : null;
             var hasOverride = rule["priority_override"] is { Type: JTokenType.Integer or JTokenType.Float };
             var boostVal = HifStrategyV2Store.IsFiniteNumber(rule["priority_boost"], out var bv) ? bv : 0.0;
             var hasBoost = Math.Abs(boostVal) > 1e-9;
 
-            var modeIndex = hasOverride && hasBoost ? 3 : hasOverride ? 1 : hasBoost ? 2 : 0;
+            var modeIndex = hasOverride && hasBoost
+                ? 3
+                : hasOverride
+                    ? 1
+                    : (hasBoost || explicitGate == false)
+                        ? 2
+                        : 0;
             var modeChoices = modeIndex == 3
                 ? new[] { "使用限制（仅条件放行）", "覆写优先级", "优先级提权/降权", "覆写 + 提权/降权" }
                 : new[] { "使用限制（仅条件放行）", "覆写优先级", "优先级提权/降权" };
@@ -830,7 +837,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             };
             effectRow.Children.Add(modeBox);
 
-            var overridePanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 0, 12, 4), IsVisible = hasOverride };
+            var overridePanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 0, 12, 4), IsVisible = modeIndex is 1 or 3 };
             overridePanel.Children.Add(new TextBlock { Text = "覆写为", VerticalAlignment = VerticalAlignment.Center });
             var overrideNum = new NumericUpDown
             {
@@ -843,6 +850,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             overrideNum.ValueChanged += (_, _) =>
             {
                 if (!overridePanel.IsVisible || overrideNum.Value is not { } v) return;
+                if (rule["gate"] == null) rule["gate"] = false;
                 rule["priority_override"] = v % 1 == 0 ? new JValue((int)v) : new JValue((double)v);
                 summary.Text = $"规则 {ruleNum} · {DescribeCardRule(rule)}";
                 MarkChanged("battle");
@@ -850,7 +858,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             overridePanel.Children.Add(overrideNum);
             effectRow.Children.Add(overridePanel);
 
-            var boostPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 0, 12, 4), IsVisible = hasBoost };
+            var boostPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 0, 12, 4), IsVisible = modeIndex is 2 or 3 };
             boostPanel.Children.Add(new TextBlock { Text = "提权值", VerticalAlignment = VerticalAlignment.Center });
             var boostNum = new NumericUpDown
             {
@@ -864,6 +872,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             boostNum.ValueChanged += (_, _) =>
             {
                 if (!boostPanel.IsVisible || boostNum.Value is not { } v) return;
+                rule["gate"] = false;
                 rule["priority_boost"] = v % 1 == 0 ? new JValue((int)v) : new JValue((double)v);
                 summary.Text = $"规则 {ruleNum} · {DescribeCardRule(rule)}";
                 MarkChanged("battle");
@@ -876,18 +885,21 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 switch (modeBox.SelectedIndex)
                 {
                     case 0:
+                        rule["gate"] = true;
                         rule["priority_override"] = JValue.CreateNull();
                         rule["priority_boost"] = 0;
                         overridePanel.IsVisible = false;
                         boostPanel.IsVisible = false;
                         break;
                     case 1:
+                        rule["gate"] = false;
                         rule["priority_override"] = (overrideNum.Value ?? 0) % 1 == 0 ? new JValue((int)(overrideNum.Value ?? 0)) : new JValue((double)(overrideNum.Value ?? 0));
                         rule["priority_boost"] = 0;
                         overridePanel.IsVisible = true;
                         boostPanel.IsVisible = false;
                         break;
                     case 2:
+                        rule["gate"] = false;
                         rule["priority_override"] = JValue.CreateNull();
                         if ((boostNum.Value ?? 0) == 0) boostNum.Value = 5;
                         rule["priority_boost"] = (boostNum.Value ?? 5) % 1 == 0 ? new JValue((int)(boostNum.Value ?? 5)) : new JValue((double)(boostNum.Value ?? 5));
@@ -895,6 +907,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                         boostPanel.IsVisible = true;
                         break;
                     case 3:
+                        rule["gate"] = false;
                         rule["priority_override"] = (overrideNum.Value ?? 0) % 1 == 0 ? new JValue((int)(overrideNum.Value ?? 0)) : new JValue((double)(overrideNum.Value ?? 0));
                         rule["priority_boost"] = (boostNum.Value ?? 0) % 1 == 0 ? new JValue((int)(boostNum.Value ?? 0)) : new JValue((double)(boostNum.Value ?? 0));
                         overridePanel.IsVisible = true;
@@ -982,14 +995,19 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     private static string DescribeCardRule(JObject rule)
     {
         var parts = new List<string>();
-        if (rule["priority_override"] is { Type: JTokenType.Integer or JTokenType.Float } ov)
-            parts.Add($"覆写优先级={ov}");
-        if (HifStrategyV2Store.IsFiniteNumber(rule["priority_boost"], out var bv) && Math.Abs(bv) > 1e-9)
+        var explicitGate = rule["gate"]?.Type == JTokenType.Boolean ? (bool?)rule["gate"] : null;
+        var hasOverride = rule["priority_override"] is { Type: JTokenType.Integer or JTokenType.Float };
+        var hasBoost = HifStrategyV2Store.IsFiniteNumber(rule["priority_boost"], out var bv) && Math.Abs(bv) > 1e-9;
+        if (explicitGate == true || (explicitGate == null && !hasOverride && !hasBoost))
+            parts.Add("使用限制");
+        if (hasOverride)
+            parts.Add($"覆写优先级={rule["priority_override"]}");
+        if (hasBoost)
             parts.Add(bv > 0 ? $"提权 +{bv:0.#}" : $"降权 {bv:0.#}");
+        else if (explicitGate == false && !hasOverride)
+            parts.Add("提权 +0（无变化）");
         if (HifStrategyV2Store.IsInt(rule["max_uses_per_battle"], out var mu) && mu >= 1)
             parts.Add($"限用 {mu} 次");
-        if (parts.Count == 0)
-            parts.Add("使用限制");
         var condText = HifHudConditionEditor.Summarize(rule["conditions"]);
         if (condText != "无条件") parts.Add(condText);
         return string.Join(" · ", parts);
@@ -1043,6 +1061,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         _settings.Children.Add(unknownRow);
 
         var curPolicy = (string?)battle["unconfigured_card_policy"] ?? "default";
+        if (curPolicy == "smart") curPolicy = "default";
         var curPrefMode = (string?)pref["mode"] ?? "none";
         if (curPolicy == "default" && curPrefMode is "mental" or "active" or "remaining_turns")
             curPolicy = curPrefMode;

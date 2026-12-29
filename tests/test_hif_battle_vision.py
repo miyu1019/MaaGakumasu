@@ -260,6 +260,135 @@ class BattleVisionPureTest(unittest.TestCase):
         self.assertIsNone(bv.exam_turn_ring(normal, 7, "Da"))
         self.assertIsNone(bv.exam_turn_ring(np.zeros((100, 100, 3), dtype=np.uint8), 7, "Vo"))
 
+    def test_exam_turn_ring_allowed_totals_and_last_turn_disambiguation(self):
+        from extensions.hif import battle_vision as bv
+
+        # 1) 本战1 (9回合) vs 本战2 第4回合 (12回合剩9) 精准区分
+        rem9_types = [1, 2, 3, 1, 2, 3, 1, 2, 3]
+        ring9 = _make_exam_ring_image(9, 9, rem9_types, panel_attr="Vo")
+        ring12_rem9 = _make_exam_ring_image(12, 9, rem9_types, panel_attr="Vo")
+        self.assertEqual(
+            bv.exam_turn_ring(ring9, 9, "Vo", allowed_totals=(9, 12)),
+            {"turn": 1, "limit": 9, "remaining_types": rem9_types},
+        )
+        self.assertEqual(
+            bv.exam_turn_ring(ring9, 9, "Vo", allowed_totals=(9,)),
+            {"turn": 1, "limit": 9, "remaining_types": rem9_types},
+        )
+        self.assertIsNone(bv.exam_turn_ring(ring9, 9, "Vo", allowed_totals=(12,)))
+
+        self.assertEqual(
+            bv.exam_turn_ring(ring12_rem9, 9, "Vo", allowed_totals=(9, 12)),
+            {"turn": 4, "limit": 12, "remaining_types": rem9_types},
+        )
+        self.assertEqual(
+            bv.exam_turn_ring(ring12_rem9, 9, "Vo", allowed_totals=(12,)),
+            {"turn": 4, "limit": 12, "remaining_types": rem9_types},
+        )
+        self.assertIsNone(bv.exam_turn_ring(ring12_rem9, 9, "Vo", allowed_totals=(9,)))
+
+        # 2) remaining > allowed_totals 最大值或空集合直接返回 None
+        rem12_types = [2, 1, 3] * 4
+        ring12_start = _make_exam_ring_image(12, 12, rem12_types, panel_attr="Da")
+        self.assertIsNone(bv.exam_turn_ring(ring12_start, 12, "Da", allowed_totals=(9,)))
+        self.assertIsNone(bv.exam_turn_ring(ring12_start, 12, "Da", allowed_totals=()))
+        self.assertEqual(
+            bv.exam_turn_ring(ring12_start, 12, allow_color_attribute=True, allowed_totals=(9, 12)),
+            {"turn": 1, "limit": 12, "remaining_types": rem12_types},
+        )
+
+        # 3) 非 9/12 回合色环：allowed_totals=None 保留原 range(remaining, 31) 行为，限制 (9, 12) 则拒判
+        rem7_types = [1, 2, 3, 1, 2, 3, 1]
+        ring15 = _make_exam_ring_image(15, 7, rem7_types, panel_attr="Vo")
+        self.assertEqual(
+            bv.exam_turn_ring(ring15, 7, "Vo"),
+            {"turn": 9, "limit": 15, "remaining_types": rem7_types},
+        )
+        self.assertIsNone(bv.exam_turn_ring(ring15, 7, "Vo", allowed_totals=(9, 12)))
+
+        # 4) 末回合 (remaining=1) 单扇区属性消歧（含外环白光扫过走双内环兜底）
+        ring9_last = _make_exam_ring_image(9, 1, [1], outer_flash=False, panel_attr="Vo")
+        ring12_last = _make_exam_ring_image(12, 1, [2], outer_flash=True, panel_attr="Da")
+        self.assertEqual(
+            bv.exam_turn_ring(ring9_last, 1, allow_color_attribute=True, allowed_totals=(9, 12)),
+            {"turn": 9, "limit": 9, "remaining_types": [1]},
+        )
+        self.assertEqual(
+            bv.exam_turn_ring(ring9_last, 1, "Vo", allowed_totals=(9,)),
+            {"turn": 9, "limit": 9, "remaining_types": [1]},
+        )
+        self.assertEqual(
+            bv.exam_turn_ring(ring12_last, 1, allow_color_attribute=True, allowed_totals=(9, 12)),
+            {"turn": 12, "limit": 12, "remaining_types": [2]},
+        )
+        self.assertEqual(
+            bv.exam_turn_ring(ring12_last, 1, "Da", allowed_totals=(12,)),
+            {"turn": 12, "limit": 12, "remaining_types": [2]},
+        )
+
+    def test_hand_titles_unchanged_multi_slot_and_missing_frames(self):
+        from extensions.hif import battle_vision as bv
+
+        rois = [
+            bv.title_strip_roi([40, 900, 180, 230]),
+            bv.title_strip_roi([260, 900, 180, 230]),
+            bv.title_strip_roi([480, 900, 180, 230]),
+        ]
+        before = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        after_same = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        for roi, pat in zip(rois, ("alpha", "beta", "gamma")):
+            _draw_card_title(before, roi, pat, bg=225, fg=30)
+            _draw_card_title(after_same, roi, pat, bg=240, fg=45)
+
+        after_one_swapped = after_same.copy()
+        _draw_card_title(after_one_swapped, rois[1], "alpha", bg=240, fg=45)
+
+        with patch.object(bv, "cv2", None):
+            self.assertTrue(bv.hand_titles_unchanged(before, after_same, rois))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_same, [rois[0], None, rois[2]]))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_same, [rois[0], [], rois[2]]))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_one_swapped, rois))
+            self.assertFalse(bv.hand_titles_unchanged(None, after_same, rois))
+            self.assertFalse(bv.hand_titles_unchanged(before, None, rois))
+            self.assertFalse(bv.hand_titles_unchanged(before, object(), rois))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_same, None))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_same, [None]))
+            self.assertFalse(bv.hand_titles_unchanged(before, after_same, (r for r in ())))
+
+    def test_title_ncc_aligned_handles_1px_jitter_and_rejects_card_swap(self):
+        from extensions.hif import battle_vision as bv
+
+        roi = bv.title_strip_roi([80, 900, 180, 230])
+        inner = bv.title_inner_roi(roi)
+        ix, iy, iw, ih = inner
+        before = np.full((1280, 720, 3), 235, dtype=np.uint8)
+        _draw_card_title(before, roi, "alpha", bg=235, fg=30)
+
+        with patch.object(bv, "cv2", None):
+            # ±1px 微偏移抖动：未对齐 NCC 会掉出 0.99，微偏移对齐须恢复至 >= 0.99
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, -1), (-1, 1)):
+                shifted = np.full((1280, 720, 3), 235, dtype=np.uint8)
+                shifted[iy + dy : iy + dy + ih, ix + dx : ix + dx + iw] = before[iy : iy + ih, ix : ix + iw]
+                score = bv.title_ncc_aligned(before, shifted, roi)
+                self.assertIsNotNone(score)
+                self.assertGreaterEqual(score, 0.99, f"shift={(dx, dy)} score={score}")
+                if dx != 0:
+                    self.assertFalse(bv.title_glyph_unchanged(before, shifted, roi))
+
+            # 换卡字形完全变化：即使允许 ±1px 对齐，最高 NCC 也必须远低于 0.90
+            swapped = np.full((1280, 720, 3), 235, dtype=np.uint8)
+            _draw_card_title(swapped, roi, "beta", bg=235, fg=30)
+            swap_score = bv.title_ncc_aligned(before, swapped, roi)
+            self.assertIsNotNone(swap_score)
+            self.assertLess(swap_score, 0.90)
+
+            # 无效输入安全返回 None
+            self.assertIsNone(bv.title_ncc_aligned(None, before, roi))
+            self.assertIsNone(bv.title_ncc_aligned(before, object(), roi))
+            self.assertIsNone(bv.title_ncc_aligned(before, before, None))
+            self.assertIsNone(bv.title_ncc_aligned(before, before, roi, shifts=()))
+            self.assertIsNone(bv.title_ncc_aligned(before, np.zeros((100, 100, 3), dtype=np.uint8), roi))
+
 
 class BattleRecognitionIntegrationTest(unittest.TestCase):
     def test_get_card_info_filters_out_of_range_and_picks_highest_score(self):
@@ -323,13 +452,24 @@ class BattleRecognitionIntegrationTest(unittest.TestCase):
         self.assertIsNone(action._read_turn_count(SimpleNamespace(run_recognition=bad_jump_reco), image))
         self.assertEqual(action._last_turn_count, 8)
 
-        # 3) 全力值主读 miss -> 3× 放大补读成功
+        # 3) 全力值主读 miss -> 3× 放大补读（对齐 FULL_POWER_VALUE_FALLBACK_ROI 宽框 65×46）成功，多数字冲突拒判
         def fp_reco(_node, img, pipeline_override=None):
-            if img.shape == (46 * 3, 50 * 3, 3):
+            if img.shape == (46 * 3, 65 * 3, 3):
                 return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text="10", box=[5, 5, 30, 30])])
             return SimpleNamespace(hit=False, filtered_results=[])
 
         self.assertEqual(action._read_full_power_value(SimpleNamespace(run_recognition=fp_reco), image), 10)
+
+        def fp_multi_digit_reco(_node, _img, pipeline_override=None):
+            return SimpleNamespace(
+                hit=True,
+                filtered_results=[
+                    SimpleNamespace(text="8", box=[112, 244, 18, 28], score=0.95),
+                    SimpleNamespace(text="12", box=[142, 244, 24, 28], score=0.95),
+                ],
+            )
+
+        self.assertIsNone(action._read_full_power_value(SimpleNamespace(run_recognition=fp_multi_digit_reco), image))
 
     def test_turn_count_wide_roi_fallback_recovers_edge_digit_before_3x(self):
         action = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -509,16 +649,15 @@ class BattleRecognitionIntegrationTest(unittest.TestCase):
             run_recognition=reco,
         )
         with patch.object(COMMON.time, "sleep"):
-            # 开场 allow_health_exit=False：不会因连续 2 帧 miss HealthFlag 早退，等到 SKIP 稳定 3 帧返回 True
+            # P0-1 已废除脆弱的 HealthFlag 2 帧早退：无论 allow_health_exit 为 False 还是 True，均等待 SKIP 连稳 3 帧。
             self.assertTrue(action._wait_until_playable(ctx, confirmation_count=3, allow_health_exit=False))
 
-        # 对照：战斗中 allow_health_exit=True 保持连丢 2 帧 HealthFlag 早退
         idx["n"] = -1
         with patch.object(COMMON.time, "sleep"):
-            self.assertFalse(action._wait_until_playable(ctx, confirmation_count=3, allow_health_exit=True))
-        self.assertEqual(idx["n"], 1)
+            self.assertTrue(action._wait_until_playable(ctx, confirmation_count=3, allow_health_exit=True))
+        self.assertEqual(idx["n"], 5)
 
-        # 开场 allow_health_exit=False 下若已进入结算页（次へ连续 2 帧命中），应安全返回 False
+        # 若已进入结算页（次へ连续 2 帧命中），应安全返回 False
         end_ctx = SimpleNamespace(
             tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
                 post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: object())),
@@ -557,6 +696,107 @@ class BattleRecognitionIntegrationTest(unittest.TestCase):
             self.assertTrue(action._wait_running(run_ctx, 0.5))
             self.assertTrue(action._click_running(run_ctx, 12, 34, delay=0.2))
         self.assertEqual(delegated, [("wait", 0.5, 0.1), ("click", 12, 34, 0.2)])
+
+    def test_detect_battle_number_uses_exam_turn_ring_for_battle2_rem9_and_resume(self):
+        # 本战 2 剩 9 回合（12 扇区剩 9）经 exam_turn_ring 解算不得误判为本战 1。
+        rem9_types = [1, 2, 3, 1, 2, 3, 1, 2, 3]
+        ring12_rem9 = _make_exam_ring_image(12, 9, rem9_types, panel_attr="Vo")
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._read_turn_count = lambda *_a: 9
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        self.assertEqual(action._detect_battle_number(ctx, ring12_rem9), 2)
+        self.assertTrue(action._battle_number_from_ring)
+        self.assertEqual(action._ring_final_attribute, "visual")
+
+        # 本战 1 开场（9 扇区剩 9）仍精准判本战 1。
+        ring9_start = _make_exam_ring_image(9, 9, [2, 1, 3, 1, 2, 3, 1, 2, 1], panel_attr="Da")
+        action1 = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action1._read_turn_count = lambda *_a: 9
+        self.assertEqual(action1._detect_battle_number(ctx, ring9_start), 1)
+        self.assertTrue(action1._battle_number_from_ring)
+        self.assertEqual(action1._ring_final_attribute, "vocal")
+
+        # 本战 2 中途剩 5 回合续跑：回合数不在初始表，仍可由色环准确识别为本战 2。
+        ring12_rem5 = _make_exam_ring_image(12, 5, [3, 1, 2, 1, 2], panel_attr="Vi")
+        action_mid = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action_mid._read_turn_count = lambda *_a: 5
+        self.assertEqual(action_mid._detect_battle_number(ctx, ring12_rem5), 2)
+        self.assertTrue(action_mid._battle_number_from_ring)
+        self.assertEqual(action_mid._ring_final_attribute, "dance")
+
+    def test_rollover_epoch_blocks_ring_detection_and_cross_verifies_extra_turn_attribute(self):
+        from extensions.hif import battle_vision as bv
+
+        # 1) rollover_epoch > 0 时禁止用色环推导场次。
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._rollover_epoch = 1
+        action._read_turn_count = lambda *_a: 2
+        ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            run_recognition=lambda *_a, **_k: SimpleNamespace(hit=False, filtered_results=[]),
+        )
+        img_vo = _make_exam_ring_image(9, 2, [1, 1], panel_attr="Vo")
+        with patch.object(bv, "exam_turn_ring", side_effect=AssertionError("rollover_epoch>0 禁止调用色环")), \
+                patch.object(COMMON, "_hif_nonbattle_screencap", return_value=img_vo), \
+                patch.object(COMMON.time, "sleep"):
+            self.assertIsNone(action._detect_battle_number(ctx, img_vo))
+        self.assertFalse(action._battle_number_from_ring)
+
+        # 2) 额外回合底色双向印证属性：底色 == 缓存末回合属性才放行，不一致或无缓存均保守返 None。
+        action._last_turn_count = 2
+        action._ring_final_attribute = "vocal"
+        with patch.object(bv, "exam_turn_ring", side_effect=AssertionError("额外回合不应调色环解属性")):
+            _, attr_match = action._read_hud_multiplier_and_attribute(
+                ctx, img_vo, need_multiplier=False, need_attribute=True,
+            )
+            self.assertEqual(attr_match, "vocal")
+            img_da = _make_exam_ring_image(9, 2, [2, 2], panel_attr="Da")
+            _, attr_mismatch = action._read_hud_multiplier_and_attribute(
+                ctx, img_da, need_multiplier=False, need_attribute=True,
+            )
+            self.assertIsNone(attr_mismatch)
+            action._ring_final_attribute = None
+            _, attr_uncached = action._read_hud_multiplier_and_attribute(
+                ctx, img_vo, need_multiplier=False, need_attribute=True,
+            )
+            self.assertIsNone(attr_uncached)
+
+    def test_turn_count_third_balanced_roi_fallback_and_monotonic_guard(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._read_extra_turn_count = lambda *_: 0
+        action._looks_like_turn_seven = lambda *_: False
+        image = np.full((1280, 720, 3), 50, dtype=np.uint8)
+        seen = []
+
+        def balanced_reco(node, img, pipeline_override=None):
+            ov = pipeline_override[node]
+            roi = list(ov["roi"])
+            seen.append((img.shape, roi, bool(ov.get("only_rec", False)), ov.get("threshold")))
+            if roi == [24, 61, 76, 60]:
+                return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text="7", box=[32, 68, 44, 42])])
+            return SimpleNamespace(hit=False, filtered_results=[])
+
+        ctx = SimpleNamespace(run_recognition=balanced_reco)
+        self.assertEqual(action._read_turn_count(ctx, image), 7)
+        self.assertEqual(
+            seen,
+            [
+                ((1280, 720, 3), [34, 68, 56, 44], True, 0.9),
+                ((1280, 720, 3), [34, 68, 56, 44], False, 0.3),
+                ((1280, 720, 3), [14, 64, 88, 64], False, 0.3),
+                ((1280, 720, 3), [24, 61, 76, 60], False, 0.3),
+            ],
+        )
+
+        # 第三平衡框命中仍受单调/步长约束：7→8（向上误读）与 7→4（跨步）均拒收。
+        for bad_digit in ("8", "4"):
+            def bad_balanced(node, _img, pipeline_override=None, d=bad_digit):
+                if list(pipeline_override[node]["roi"]) == [24, 61, 76, 60]:
+                    return SimpleNamespace(hit=True, filtered_results=[SimpleNamespace(text=d, box=[32, 68, 44, 42])])
+                return SimpleNamespace(hit=False, filtered_results=[])
+
+            self.assertIsNone(action._read_turn_count(SimpleNamespace(run_recognition=bad_balanced), image))
+            self.assertEqual(action._last_turn_count, 7)
 
 
 if __name__ == "__main__":

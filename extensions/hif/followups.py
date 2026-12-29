@@ -76,26 +76,38 @@ def validate_sequences(rules, known_cards, known_drinks):
 class Followups:
     """本战组合衔接状态；只接收有后续候选的编排。"""
 
-    def __init__(self, rules):
+    def __init__(self, rules, *, source_allowed=None):
         self.rules = copy.deepcopy(rules)
+        self.source_allowed = source_allowed
         self.active = None
         self.successful = set()
         self.released = set()
+        self.bypassed = set()
         self.skips = 0
         self.waiting_attempted = False
         self.full_wait = False
 
-    def ordinary_allowed(self, key):
+    def ordinary_allowed(self, key, *, source_allowed=None):
+        check = source_allowed if source_allowed is not None else self.source_allowed
         # Unknown cards cannot bypass an exclusive/reserved target restriction.
         if key is None:
-            return not any(self._reserved(source, rule) for source, rule in self.rules.items())
-        return not any(key in rule['targets'] and self._reserved(source, rule)
+            return not any(self._reserved(source, rule, source_allowed=check) for source, rule in self.rules.items())
+        return not any(key in rule['targets'] and self._reserved(source, rule, source_allowed=check)
                        for source, rule in self.rules.items())
 
-    def _reserved(self, source, rule):
-        return rule['target_policy'] == 'combo_only' or (
-            rule['target_policy'] == 'reserve_first'
-            and source not in self.successful and source not in self.released)
+    def _reserved(self, source, rule, *, source_allowed=None):
+        check = source_allowed if source_allowed is not None else self.source_allowed
+        if callable(check) and not check(source):
+            return False
+        policy = rule.get('target_policy')
+        if policy == 'combo_only':
+            return source not in self.bypassed
+        return (
+            policy == 'reserve_first'
+            and source not in self.successful
+            and source not in self.released
+            and source not in self.bypassed
+        )
 
     def committed(self, key, role):
         if role == 'target':
@@ -106,9 +118,13 @@ class Followups:
             if role == 'start':
                 self.active = key
                 self.waiting_attempted = False
+            self.bypassed.discard(key)
             self.skips = 0
             rule = self.rules[key]
             self.full_wait = key not in self.successful or rule['wait_after_success']
+        elif role is None and key in self.rules:
+            self.released.add(key)
+            self.bypassed.add(key)
 
     def release(self):
         if self.active:

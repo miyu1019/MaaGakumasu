@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import copy
 import json
+import math
 import time
 import hashlib
 import contextlib
@@ -49,6 +50,8 @@ _TASK_SNAPSHOT_MAX_ENTRIES = 8
 _SNAPSHOT_READ_RETRIES = 3
 _SNAPSHOT_READ_RETRY_DELAY = 0.03
 _TASK_STRATEGY_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
+_TASK_STAMINA_MAX_CACHE: "OrderedDict[tuple[int, str], int]" = OrderedDict()
+_TASK_BATTLE_SESSION_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
 _CURRENT_TASK_ID: ContextVar[Optional[int]] = ContextVar("hif_current_task_id", default=None)
 
 
@@ -159,13 +162,146 @@ def _parse_and_validate_strategy_v2_bytes(raw_bytes: bytes, *, catalog=None) -> 
     return data
 
 
-def clear_task_strategy_snapshot(task_id: Optional[int] = None) -> None:
-    """清空任务级策略快照缓存；传入 task_id 仅清该任务，省略时清空全部（供单测隔离使用）。"""
+def _resolve_task_scope_key(
+    *,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> Optional[tuple[int, str]]:
+    resolved_tid = _CURRENT_TASK_ID.get() if task_id is None else task_id
+    if not _is_valid_task_id(resolved_tid):
+        return None
+    target_root = BASE_DIR if base_dir is None else base_dir
+    return (resolved_tid, _norm_path(target_root))
+
+
+def _clear_task_cache(
+    cache: "OrderedDict[tuple[int, str], object]",
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> None:
     if task_id is None:
-        _TASK_STRATEGY_CACHE.clear()
+        if base_dir is None:
+            cache.clear()
+            return
+        norm_root = _norm_path(base_dir)
+        for key in [k for k in cache if k[1] == norm_root]:
+            cache.pop(key, None)
         return
-    for key in [k for k in _TASK_STRATEGY_CACHE if k[0] == task_id]:
-        _TASK_STRATEGY_CACHE.pop(key, None)
+    if not _is_valid_task_id(task_id):
+        return
+    if base_dir is not None:
+        cache.pop((task_id, _norm_path(base_dir)), None)
+        return
+    for key in [k for k in cache if k[0] == task_id]:
+        cache.pop(key, None)
+
+
+def clear_task_strategy_snapshot(task_id: Optional[int] = None) -> None:
+    """清空任务级策略快照及同作用域状态缓存；传入 task_id 仅清该任务，省略时清空全部（供单测隔离使用）。"""
+    _clear_task_cache(_TASK_STRATEGY_CACHE, task_id=task_id)
+    _clear_task_cache(_TASK_STAMINA_MAX_CACHE, task_id=task_id)
+    _clear_task_cache(_TASK_BATTLE_SESSION_CACHE, task_id=task_id)
+
+
+def record_task_stamina_max(
+    value: int,
+    *,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> bool:
+    """按 (task_id, BASE_DIR) 记录战前采集的最大体力（1..999）；无有效 task_id 或越界时返回 False。"""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return False
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not 0 < parsed <= 999:
+        return False
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return False
+    _TASK_STAMINA_MAX_CACHE[key] = parsed
+    _TASK_STAMINA_MAX_CACHE.move_to_end(key)
+    while len(_TASK_STAMINA_MAX_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
+        _TASK_STAMINA_MAX_CACHE.popitem(last=False)
+    return True
+
+
+def get_task_stamina_max(
+    *,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> Optional[int]:
+    """读取当前作用域缓存的最大体力；无有效 task_id 或未记录时返回 None。"""
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return None
+    value = _TASK_STAMINA_MAX_CACHE.get(key)
+    if value is not None:
+        _TASK_STAMINA_MAX_CACHE.move_to_end(key)
+    return value
+
+
+def clear_task_stamina_max(
+    task_id: Optional[int] = None,
+    *,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """清理最大体力缓存；支持位置/关键字传 task_id，task_id=None 时清空全部（可按 base_dir 限定）。"""
+    _clear_task_cache(_TASK_STAMINA_MAX_CACHE, task_id=task_id, base_dir=base_dir)
+
+
+def _copy_session_dict(state: dict) -> dict:
+    try:
+        return copy.deepcopy(dict(state))
+    except (TypeError, copy.Error):
+        return dict(state)
+
+
+def save_task_battle_session(
+    state: dict,
+    *,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """按 (task_id, BASE_DIR) 持久化本场战斗会话状态，供可恢复宽限/跨日重入保持场次与用饮防重。"""
+    if not isinstance(state, dict):
+        return
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return
+    _TASK_BATTLE_SESSION_CACHE[key] = _copy_session_dict(state)
+    _TASK_BATTLE_SESSION_CACHE.move_to_end(key)
+    while len(_TASK_BATTLE_SESSION_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
+        _TASK_BATTLE_SESSION_CACHE.popitem(last=False)
+
+
+def get_task_battle_session(
+    *,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> Optional[dict]:
+    """读取当前作用域战斗会话状态副本，防止调用方原地修改污染缓存。"""
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return None
+    entry = _TASK_BATTLE_SESSION_CACHE.get(key)
+    if entry is None:
+        return None
+    _TASK_BATTLE_SESSION_CACHE.move_to_end(key)
+    return _copy_session_dict(entry)
+
+
+def clear_task_battle_session(
+    task_id: Optional[int] = None,
+    *,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """清理战斗会话状态缓存；支持位置/关键字传 task_id，task_id=None 时清空全部（可按 base_dir 限定）。"""
+    _clear_task_cache(_TASK_BATTLE_SESSION_CACHE, task_id=task_id, base_dir=base_dir)
 
 
 def has_task_strategy_snapshot(task_id: Optional[int]) -> bool:
@@ -513,6 +649,10 @@ class HifConfigError(HifDrinkFlowError):
     """策略或配置无效：不做超时宽限，直接安全停止。"""
 
 
+class HifBattleFatalError(HifDrinkFlowError):
+    """不可恢复的战斗致命故障：不做超时宽限重入，直接安全停止。"""
+
+
 # 等待超时后的只读宽限观察时长；同一步骤内最多交回入口的次数，防止无进展循环。
 HIF_GRACE_SECONDS = 90.0
 HIF_GRACE_MAX = 3
@@ -725,16 +865,55 @@ def poll_stable(
     return None
 
 
+def save_debug_png(path, image, *, max_files: int = 200) -> bool:
+    """用 cv2.imencode + Path.write_bytes 落盘调试 PNG（兼容 Windows 中文路径），并按 mtime 做目录 FIFO 裁剪。"""
+    if cv2 is None or not hasattr(cv2, "imencode") or image is None:
+        return False
+    try:
+        ok, encoded = cv2.imencode(".png", image)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    if not ok or encoded is None:
+        return False
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(encoded.tobytes())
+    except (OSError, TypeError, ValueError):
+        return False
+    if isinstance(max_files, int) and not isinstance(max_files, bool) and max_files > 0:
+        try:
+            target_norm = _norm_path(target)
+            existing = []
+            for entry in target.parent.iterdir():
+                if entry.suffix.lower() != ".png" or _norm_path(entry) == target_norm:
+                    continue
+                try:
+                    if entry.is_file():
+                        existing.append((entry.stat().st_mtime_ns, entry.name, entry))
+                except OSError:
+                    continue
+            limit_others = max_files - 1
+            if len(existing) > limit_others:
+                existing.sort(key=lambda item: (item[0], item[1]))
+                for _, _, stale in existing[:len(existing) - limit_others]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    return True
+
+
 def _hif_failure(context, node, stage, reason) -> bool:
     if _hif_stopping(context):
         return False
     logger.error(f'HIF安全停止: 节点={node} 阶段={stage} 原因={reason}；保留当前育成现场')
     try:
         image = context.tasker.controller.post_screencap().wait().get()
-        folder = os.path.join(BASE_DIR, 'debug', 'custom', 'hif_recovery_failures')
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, f'{time.time_ns()}.png')
-        if cv2 is not None and image is not None and cv2.imwrite(path, image):
+        path = os.path.join(BASE_DIR, 'debug', 'custom', 'hif_recovery_failures', f'{time.time_ns()}.png')
+        if save_debug_png(path, image):
             logger.error(f'HIF恢复现场截图: {path}')
     except Exception as error:
         logger.warning(f'HIF恢复截图保存失败: {error!r}')
@@ -903,16 +1082,31 @@ def _hif_retry_network(context: Context, image) -> bool:
     return True
 
 
-def _hif_nonbattle_screencap(context: Context, *, retry_limit=None):
-    """非战斗动作在原步骤内恢复通信，不重放购买、删卡或定制操作。"""
+def _hif_nonbattle_screencap(
+    context: Context,
+    *,
+    retry_limit=None,
+    max_retry_seconds: Optional[float] = None,
+):
+    """非战斗动作在原步骤内恢复通信，不重放购买、删卡或定制操作；设 max_retry_seconds 时超墙钟上限抛 HifBattleFatalError。"""
     started, paused_before = time.monotonic(), _hif_recovery.paused
     image = context.tasker.controller.post_screencap().wait().get()
     retrying = False
     retries = 0
     try:
-        while (retry_limit is None or retries < retry_limit) and _hif_retry_network(context, image):
+        while retry_limit is None or retries < retry_limit:
+            over_budget = (
+                max_retry_seconds is not None
+                and (time.monotonic() - started) >= max_retry_seconds
+            )
+            if not _hif_retry_network(context, image):
+                break
             retrying = True
             retries += 1
+            if _hif_stopping(context):
+                break
+            if over_budget:
+                raise HifBattleFatalError(f"HIF通信错误持续超过{max_retry_seconds:.0f}秒未恢复，安全停止")
             image = context.tasker.controller.post_screencap().wait().get()
     finally:
         if retrying:

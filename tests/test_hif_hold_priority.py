@@ -59,7 +59,8 @@ class HoldPageTest(unittest.TestCase):
 
         context = SimpleNamespace(tasker=tasker, run_recognition=recognize, run_task=tasks.append)
         clock = iter(range(1000))
-        with patch.object(COMMON.time, "sleep", return_value=None),                 patch.object(COMMON.time, "time", side_effect=lambda: next(clock) * 0.5):
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(PRODUCE._hif_recovery, "now", side_effect=lambda: next(clock) * 0.5):
             return action._submit_move(context, "测试"), tasks
 
     def test_submit_move_retries_when_click_ignored(self):

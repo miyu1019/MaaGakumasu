@@ -1,16 +1,23 @@
 """Vision and selection rules for the HIF checkbox drink-cap page."""
 import time
-from functools import lru_cache
 from pathlib import Path
 
-import cv2
 import numpy as np
+
+try:
+    import cv2
+except Exception:  # pragma: no cover - 依赖缺失时的降级分支
+    cv2 = None
 
 from extensions.hif import drink_policy, drink_vision
 
 VIEW = (53, 273, 667, 1067)
 _EXT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _EXT_DIR.parent.parent
+
+
+def _has_cv2() -> bool:
+    return cv2 is not None and hasattr(cv2, 'matchTemplate') and hasattr(cv2, 'connectedComponentsWithStats')
 
 
 def _resolve_resource_root() -> Path:
@@ -48,6 +55,8 @@ INFO_GLYPH = _load_info_glyph()
 
 def page_rows(image):
     """Read only complete rows; a white tick inside a gray box is unselected."""
+    if not _has_cv2() or image is None:
+        return []
     image = _normalize_frame(image)
     x0, y0, x1, y1 = VIEW
     strip = image[y0:y1, 608:650].astype(np.int16)
@@ -103,6 +112,8 @@ def page_rows(image):
 
 
 def scrollbar(image):
+    if not _has_cv2() or image is None:
+        return None
     image = _normalize_frame(image)
     strip = image[VIEW[1]:VIEW[3], 676:684].astype(np.int16)
     mask = ((strip.max(axis=2) - strip.min(axis=2) < 40)
@@ -127,6 +138,8 @@ def view_stable(first, second):
 
 def scroll_delta(first, second, direction):
     """Measure content displacement from overlapping edges, rejecting ambiguous matches."""
+    if not _has_cv2() or first is None or second is None:
+        return None
     first = _normalize_frame(first)
     second = _normalize_frame(second)
     _, y0, _, y1 = VIEW
@@ -167,47 +180,30 @@ def keep_indices(entries, capacity, priority, disabled=(), profession=''):
     return drink_policy.rank_keep_drinks(entries, capacity, priority, disabled=disabled, profession=profession)
 
 
-@lru_cache(maxsize=128)
-def _icon_templates(path):
-    """Cache packaged artwork by absolute path for this Agent's lifetime."""
-    template = cv2.imread(path)
-    if template is None:
-        return ()
-    template = cv2.resize(template, (96, 96))[20:80, 25:71]
-    return tuple(cv2.resize(template, None, fx=scale, fy=scale)
-                 for scale in np.arange(0.65, 1.06, 0.05))
+_icon_templates = drink_vision._cached_square_templates
 
 
 def icon_scores(icon, catalog, image_root):
-    """按得分从高到低返回 (score, name)；图标缺失时为空。"""
-    if icon is None or min(icon.shape[:2]) < 40:
+    """按得分从高到低返回 (score, name)；统一委托 drink_vision，缺失 cv2 或图标时为空。"""
+    if not _has_cv2():
         return []
-    crop = cv2.resize(icon, (96, 96))[10:88, 10:83]
-    image_root = image_root.resolve()
-    scores = []
-    for drink in catalog:
-        templates = _icon_templates(str(image_root / (str(drink['id']) + '.webp')))
-        if not templates:
-            continue
-        score = max(float(cv2.minMaxLoc(cv2.matchTemplate(crop,
-            template, cv2.TM_CCOEFF_NORMED))[1]) for template in templates)
-        scores.append((score, drink['name']))
-    scores.sort(reverse=True)
-    return scores
+    return drink_vision.square_icon_scores(icon, catalog=catalog, image_root=image_root)
+
+
+_DEFAULT_ICON_SCORES = icon_scores
 
 
 def icon_name(icon, catalog, image_root):
-    scores = icon_scores(icon, catalog, image_root)
-    if len(scores) < 2:
-        return None
-    (top, name), (second, second_name) = scores[0], scores[1]
-    # 5 组高相似瓶身必须拉开安全分差，否则回退至白色 i 详情页确认，不误判。
-    if drink_vision._in_collision_pair(name, second_name) and (top - second < 0.14 or second >= 0.75):
-        return None
-    # 白色 i 角标压住右上角会拉低最高分，较低分须大幅领先第二名防模板误配。
-    if (top >= 0.82 and top - second >= 0.04) or (top >= 0.72 and top - second >= 0.20):
+    """统一委托 drink_vision.match_square_drink_icon 判定方形图标，消除重复视觉匹配漂移。"""
+    if icon_scores is _DEFAULT_ICON_SCORES:
+        if not _has_cv2():
+            return None
+        name, _ = drink_vision.match_square_drink_icon(icon, catalog=catalog, image_root=image_root)
         return name
-    return None
+    name, _ = drink_vision.match_square_drink_icon(
+        icon, catalog=catalog, image_root=image_root, scores=icon_scores(icon, catalog, image_root),
+    )
+    return name
 
 
 class KeepPageError(RuntimeError):
@@ -404,9 +400,16 @@ class KeepDrinkFlow:
             for entry in [e for e in self.entries if not e['name']]:
                 _, row = self.locate(entry)
                 entry['name'] = self.action._keep_icon_name(row)
-                if not entry['name'] and row.get('info') is not None:
-                    entry['name'] = self.action._resolve_keep_name(self.context, row)
-                    self.top()  # 详情关闭后可能重置列表位置，重新建立坐标起点。
+                if not entry['name']:
+                    target_row = (
+                        row
+                        if row.get('icon') is not None or entry.get('icon') is None
+                        else {**row, 'icon': entry['icon']}
+                    )
+                    if target_row.get('info') is not None or target_row.get('icon') is not None:
+                        entry['name'] = self.action._resolve_keep_name(self.context, target_row)
+                        if target_row.get('info') is not None:
+                            self.top()  # 详情关闭后可能重置列表位置，重新建立坐标起点。
                 if not entry['name']:
                     self.log('身份未全部确认，保留初始选择并转基础补选')
                     return False

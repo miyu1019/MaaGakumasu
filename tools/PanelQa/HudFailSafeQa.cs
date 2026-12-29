@@ -78,7 +78,7 @@ internal static class HudFailSafeQa
             foreach (var prof in HifStrategyV2Store.Professions)
             {
                 var keys = HifHudConditionEditor.MetricsForProfession(prof).Select(m => m.Key).ToHashSet(StringComparer.Ordinal);
-                Check(keys.Contains("full_power") == (prof == "全力"), $"{prof}: full_power visibility mismatch");
+                Check(keys.Contains("full_power") == (prof is "全力" or "強気"), $"{prof}: full_power visibility mismatch");
                 Check(keys.Contains("pointer_state") == (prof is "全力" or "強気"), $"{prof}: pointer_state visibility mismatch");
                 Check(keys.Contains("multiplier_pct") && keys.Contains("attribute"), $"{prof}: multiplier_pct/attribute missing");
             }

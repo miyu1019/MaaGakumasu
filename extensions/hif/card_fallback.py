@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 
 _EXT_DIR = Path(__file__).resolve().parent
 
@@ -21,6 +22,192 @@ PROFESSION_PLAN: dict[str, str] = {
 
 ACQUIRE_RARITY_RANK: dict[str, int] = {"L": 5, "LR": 5, "SSR": 4, "SR": 3, "R": 2, "N": 1}
 REMOVE_RARITY_RANK: dict[str, int] = {"N": 40, "R": 30, "SR": 20, "SSR": 10, "L": 5, "LR": 5}
+
+_OCR_CONFUSABLE_TABLE = str.maketrans({"夕": "タ", "一": "ー"})
+_OCR_PRESERVED_SYMBOLS = frozenset("♡()")
+OCR_FUZZY_MIN_CONFIDENCE = 0.65
+OCR_FUZZY_MIN_LENGTH = 5
+OCR_FUZZY_1SUB_MIN_SIM = 0.80
+OCR_FUZZY_GENERAL_MIN_SIM = 0.90
+OCR_FUZZY_MIN_MARGIN = 0.08
+_OCR_FLOAT_EPS = 1e-12
+
+
+def normalize_card_ocr_exact(text: str) -> str:
+    """NFKC 归一化、去空白并去掉末尾 +，保留全部标点与符号用于原名精确查表。"""
+    return "".join(unicodedata.normalize("NFKC", str(text or "")).split()).rstrip("+")
+
+
+def fold_card_ocr_confusables(text: str) -> str:
+    """折叠日文 OCR 常见形近字（夕→タ、一→ー），保留标点与符号。"""
+    return normalize_card_ocr_exact(text).translate(_OCR_CONFUSABLE_TABLE)
+
+
+def _strip_non_preserved_punct(folded: str) -> str:
+    return "".join(ch for ch in folded if ch.isalnum() or ch in _OCR_PRESERVED_SYMBOLS)
+
+
+def _strip_all_punct(folded: str) -> str:
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+def normalize_card_ocr_punctuation(text: str) -> str:
+    """形近字折叠并剥离一般标点，但强制保留 ♡ 与括号 () 防姐妹卡碰撞。"""
+    return _strip_non_preserved_punct(fold_card_ocr_confusables(text))
+
+
+@lru_cache(maxsize=16)
+def _build_ocr_match_index(scope_keys: tuple[str, ...]) -> dict:
+    exact_map: dict[str, list[str]] = {}
+    fold_map: dict[str, list[str]] = {}
+    punct_map: dict[str, list[str]] = {}
+    alnum_map: dict[str, list[str]] = {}
+    entries: list[tuple[str, str]] = []
+    for key in scope_keys:
+        exact = normalize_card_ocr_exact(key)
+        if not exact:
+            continue
+        exact_map.setdefault(exact, []).append(key)
+        folded = exact.translate(_OCR_CONFUSABLE_TABLE)
+        fold_map.setdefault(folded, []).append(key)
+        punct = _strip_non_preserved_punct(folded)
+        if punct:
+            punct_map.setdefault(punct, []).append(key)
+            entries.append((key, punct))
+        alnum = _strip_all_punct(folded)
+        if alnum:
+            alnum_map.setdefault(alnum, []).append(key)
+    return {
+        "exact_map": exact_map,
+        "fold_map": fold_map,
+        "punct_map": punct_map,
+        "alnum_map": alnum_map,
+        "entries": tuple(entries),
+    }
+
+
+def _has_longer_prefix_match(query: str, bucket_map: dict[str, list[str]]) -> bool:
+    return any(other != query and other.startswith(query) for other in bucket_map)
+
+
+@lru_cache(maxsize=16)
+def _prepare_ocr_match_context(
+    catalog_keys: tuple[str, ...],
+    full_catalog_keys: Optional[tuple[str, ...]] = None,
+) -> Optional[tuple[frozenset[str], dict]]:
+    cat_list = tuple(dict.fromkeys(k for k in catalog_keys if normalize_card_ocr_exact(k)))
+    if not cat_list:
+        return None
+    cat_set = frozenset(cat_list)
+    if full_catalog_keys is not None:
+        cat_exacts = {normalize_card_ocr_exact(k) for k in cat_list}
+        scope_list = list(cat_list)
+        seen_scope = set(cat_list)
+        for key in full_catalog_keys:
+            if key not in seen_scope:
+                ex = normalize_card_ocr_exact(key)
+                if ex and ex not in cat_exacts:
+                    scope_list.append(key)
+                    seen_scope.add(key)
+        scope_keys = tuple(scope_list)
+    else:
+        scope_keys = cat_list
+    return cat_set, _build_ocr_match_index(scope_keys)
+
+
+def match_card_name_tolerant(
+    text: str,
+    catalog_keys: Sequence[str],
+    *,
+    clipped: bool = False,
+    confidence: Optional[float] = None,
+    full_catalog_keys: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """489 卡实证安全 OCR 纯文本容错匹配：原名精确 → 形近字折叠 → 保 ♡/() 去标点 → 全表分差模糊匹配。"""
+    raw_compact = "".join(unicodedata.normalize("NFKC", str(text or "")).split())
+    query_exact = raw_compact.rstrip("+")
+    if not query_exact or not catalog_keys:
+        return None
+    has_trailing_plus = raw_compact.endswith("+")
+
+    cat_tuple = tuple(k for k in catalog_keys if isinstance(k, str))
+    if not cat_tuple:
+        return None
+    full_tuple = (
+        tuple(k for k in full_catalog_keys if isinstance(k, str))
+        if full_catalog_keys is not None
+        else None
+    )
+    prepared = _prepare_ocr_match_context(cat_tuple, full_tuple)
+    if prepared is None:
+        return None
+    cat_set, index = prepared
+    allow_prefix_ambiguity = not (clipped and not has_trailing_plus)
+
+    # Layer 1: 带标点原名精确查表优先
+    exact_hits = index["exact_map"].get(query_exact, ())
+    if exact_hits:
+        if len(exact_hits) != 1 or (not allow_prefix_ambiguity and _has_longer_prefix_match(query_exact, index["exact_map"])):
+            return None
+        return exact_hits[0] if exact_hits[0] in cat_set else None
+
+    # Layer 2: 形近字折叠（夕→タ、一→ー）
+    query_fold = query_exact.translate(_OCR_CONFUSABLE_TABLE)
+    fold_hits = index["fold_map"].get(query_fold, ())
+    if fold_hits:
+        if len(fold_hits) != 1 or (not allow_prefix_ambiguity and _has_longer_prefix_match(query_fold, index["fold_map"])):
+            return None
+        return fold_hits[0] if fold_hits[0] in cat_set else None
+
+    # Layer 3: 保 ♡ 与 () 去标点归一化（多对一或被剥离符号撞 ♡ 姐妹卡一律拒判）
+    query_punct = _strip_non_preserved_punct(query_fold)
+    if not query_punct:
+        return None
+    punct_hits = index["punct_map"].get(query_punct, ())
+    if punct_hits:
+        if len(punct_hits) != 1 or (not allow_prefix_ambiguity and _has_longer_prefix_match(query_punct, index["punct_map"])):
+            return None
+        query_alnum = _strip_all_punct(query_punct)
+        if query_punct != query_fold and query_punct == query_alnum and len(index["alnum_map"].get(query_alnum, ())) > 1:
+            return None
+        return punct_hits[0] if punct_hits[0] in cat_set else None
+
+    # Layer 4: 全量卡表相似度 + margin>=0.08 模糊容错（仅未截断、达置信度且长度 >= 5）
+    if clipped or len(query_punct) < OCR_FUZZY_MIN_LENGTH:
+        return None
+    if confidence is not None and (isinstance(confidence, bool) or not (float(confidence) >= OCR_FUZZY_MIN_CONFIDENCE)):
+        return None
+
+    best_sim = -1.0
+    second_sim = 0.0
+    best_key: Optional[str] = None
+    best_norm = ""
+    q_len = len(query_punct)
+    for key, cand_norm in index["entries"]:
+        c_len = len(cand_norm)
+        # 任意候选上界 < 0.70 时既不可能达 0.80 也不可能将分差压到 0.08 以下
+        if 2 * min(q_len, c_len) < 0.70 * (q_len + c_len):
+            continue
+        sim = SequenceMatcher(None, query_punct, cand_norm).ratio()
+        if sim > best_sim:
+            if best_sim >= 0.0:
+                second_sim = best_sim
+            best_sim = sim
+            best_key = key
+            best_norm = cand_norm
+        elif sim > second_sim:
+            second_sim = sim
+
+    if best_key is None or best_key not in cat_set:
+        return None
+    same_len_1sub = len(query_punct) == len(best_norm) and sum(a != b for a, b in zip(query_punct, best_norm)) == 1
+    passes_threshold = (
+        (same_len_1sub and best_sim + _OCR_FLOAT_EPS >= OCR_FUZZY_1SUB_MIN_SIM)
+        or best_sim + _OCR_FLOAT_EPS >= OCR_FUZZY_GENERAL_MIN_SIM
+    )
+    if not passes_threshold or (best_sim - second_sim) + _OCR_FLOAT_EPS < OCR_FUZZY_MIN_MARGIN:
+        return None
+    return best_key
 
 
 def canonical_card_name(name_text: str) -> str:

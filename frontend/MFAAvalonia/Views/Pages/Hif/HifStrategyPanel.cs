@@ -188,6 +188,14 @@ public sealed class HifHudConditionEditor : UserControl
         TextWrapping = TextWrapping.Wrap,
         IsVisible = false
     };
+    private readonly TextBlock _staminaMaxNote = new()
+    {
+        Text = "提示：最大体力在战前自动采集；中途续跑直进战斗无上限记录时，体力上限/百分比条件保守判为不满足。",
+        FontSize = 11,
+        Opacity = HifTheme.SecondaryOpacity,
+        TextWrapping = TextWrapping.Wrap,
+        IsVisible = false
+    };
 
     public HifHudConditionEditor(
         JArray conditions,
@@ -224,6 +232,7 @@ public sealed class HifHudConditionEditor : UserControl
         };
         root.Children.Add(add);
         root.Children.Add(_failSafeNote);
+        root.Children.Add(_staminaMaxNote);
         Content = root;
         Render();
     }
@@ -261,7 +270,7 @@ public sealed class HifHudConditionEditor : UserControl
                 keys.AddRange(["full_power", "pointer_state", "buff:enthusiastic", "buff:concentration", "buff:good_condition"]);
                 break;
             case "強気":
-                keys.AddRange(["pointer_state", "buff:enthusiastic", "buff:concentration", "buff:good_condition"]);
+                keys.AddRange(["full_power", "pointer_state", "buff:enthusiastic", "buff:concentration", "buff:good_condition"]);
                 break;
         }
         if (!string.IsNullOrEmpty(includeKey) && MetricByKey.ContainsKey(includeKey) && !keys.Contains(includeKey))
@@ -388,6 +397,8 @@ public sealed class HifHudConditionEditor : UserControl
         _rows.Children.Clear();
         var profession = _professionProvider();
         var hasBuff = false;
+        var hasLowBuffOp = false;
+        var hasStaminaMax = false;
 
         if (_conditions.Count == 0)
         {
@@ -399,6 +410,7 @@ public sealed class HifHudConditionEditor : UserControl
                 TextWrapping = TextWrapping.Wrap
             });
             _failSafeNote.IsVisible = false;
+            _staminaMaxNote.IsVisible = false;
             return;
         }
 
@@ -411,6 +423,7 @@ public sealed class HifHudConditionEditor : UserControl
             SanitizeCondition(cond, metricKey);
             var spec = MetricByKey[metricKey];
             if (spec.Kind == "buff") hasBuff = true;
+            if (metricKey is "stamina_max" or "stamina_pct") hasStaminaMax = true;
 
             var line = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
@@ -423,6 +436,8 @@ public sealed class HifHudConditionEditor : UserControl
                 Margin = new Thickness(0, 0, 6, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            if (metricKey is "stamina_max" or "stamina_pct")
+                ToolTip.SetTip(metricBox, "最大体力在战前自动采集；中途续跑直进战斗无上限记录时保守判假。");
             metricBox.SelectionChanged += (_, _) =>
             {
                 if (metricBox.SelectedIndex < 0 || metricBox.SelectedIndex >= metrics.Count) return;
@@ -453,6 +468,10 @@ public sealed class HifHudConditionEditor : UserControl
                 _ => FixedNumericOps.ToList()
             };
             var currentOp = (string?)cond["op"] ?? opChoices[0].Op;
+            if (spec.Kind == "buff"
+                && (currentOp is "<=" or "<" or "!="
+                    || (currentOp == ">" && HifStrategyV2Store.IsInt(cond["value"], out var buffValCheck) && buffValCheck == 0)))
+                hasLowBuffOp = true;
             var opIndex = opChoices.FindIndex(x => x.Op == currentOp);
             if (opIndex < 0) opIndex = 0;
 
@@ -624,7 +643,11 @@ public sealed class HifHudConditionEditor : UserControl
             _rows.Children.Add(rowBorder);
         }
 
+        _failSafeNote.Text = hasLowBuffOp
+            ? "Fail-Safe 保护：左侧 Buff 严禁判定为 0/不存在；导入的低值比较（≤ / < / ≠ / > 0）仅在左侧栏未截断且确认时生效，未识别时保守视为不满足。"
+            : "Fail-Safe 保护：左侧 Buff 仅支持正向检出（≥ 1），未识别时保守视为不满足。";
         _failSafeNote.IsVisible = hasBuff;
+        _staminaMaxNote.IsVisible = hasStaminaMax;
     }
 
     private static List<(string Op, string Label)> BuildBuffOpsForRow(string currentOp)

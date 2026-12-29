@@ -197,6 +197,17 @@ def title_inner_roi(roi) -> Optional[list[int]]:
     return [ix, iy, iw, ih]
 
 
+def _patch_ncc(old_crop: np.ndarray, new_crop: np.ndarray) -> float:
+    old = old_crop.astype(np.float32).mean(axis=2)
+    current = new_crop.astype(np.float32).mean(axis=2)
+    left = old - old.mean()
+    right = current - current.mean()
+    norm = math.sqrt(float(np.sum(left * left)) * float(np.sum(right * right)))
+    if norm == 0.0:
+        return 1.0 if float(np.max(np.abs(old - current))) <= 8.0 else 0.0
+    return max(-1.0, min(1.0, float(np.sum(left * right)) / norm))
+
+
 def title_glyph_unchanged(
     before,
     after,
@@ -215,28 +226,62 @@ def title_glyph_unchanged(
     new_crop = _crop_bgr(after, target_roi)
     if old_crop is None or new_crop is None:
         return False
-    old = old_crop.astype(np.float32).mean(axis=2)
-    current = new_crop.astype(np.float32).mean(axis=2)
-    left = old - old.mean()
-    right = current - current.mean()
-    norm = math.sqrt(float(np.sum(left * left)) * float(np.sum(right * right)))
-    if norm == 0.0:
-        return bool(float(np.max(np.abs(old - current))) <= 8.0)
-    return bool(float(np.sum(left * right)) / norm >= threshold)
+    return _patch_ncc(old_crop, new_crop) >= threshold
+
+
+def title_ncc_aligned(
+    before_image,
+    after_image,
+    roi,
+    *,
+    shifts: tuple[int, ...] = (-1, 0, 1),
+    use_inner: bool = True,
+) -> Optional[float]:
+    """对标题内区做微偏移对齐并返回最高 NCC，抑制 1px 抖动误拒。"""
+    if not (_is_bgr_image(before_image) and _is_bgr_image(after_image)):
+        return None
+    if before_image.shape != after_image.shape or not shifts:
+        return None
+    shift_values = tuple(int(s) for s in shifts)
+    if not shift_values:
+        return None
+    target_roi = title_inner_roi(roi) if use_inner else roi
+    old_crop = _crop_bgr(before_image, target_roi)
+    if old_crop is None:
+        return None
+    tx, ty, tw, th = (int(target_roi[0]), int(target_roi[1]), int(target_roi[2]), int(target_roi[3]))
+    best: Optional[float] = None
+    for dy in shift_values:
+        for dx in shift_values:
+            shifted = _crop_bgr(after_image, [tx + dx, ty + dy, tw, th])
+            if shifted is None:
+                continue
+            score = _patch_ncc(old_crop, shifted)
+            if best is None or score > best:
+                best = score
+    return best
 
 
 def hand_titles_unchanged(
-    before,
-    after,
+    before_image,
+    after_image,
     rois,
     *,
     threshold: float = TITLE_NCC_THRESHOLD,
     use_inner: bool = True,
 ) -> bool:
-    """确认整手所有卡名区域字形均未变化。"""
-    if not rois:
+    """确认整手所有卡名区域字形均未变化；任一有效 BGR 帧缺失、rois 为空或含 None/空项均返 False。"""
+    if not (_is_bgr_image(before_image) and _is_bgr_image(after_image)):
         return False
-    return all(title_glyph_unchanged(before, after, roi, threshold=threshold, use_inner=use_inner) for roi in rois)
+    if before_image.shape != after_image.shape or rois is None:
+        return False
+    roi_list = list(rois)
+    if not roi_list or any(not roi for roi in roi_list):
+        return False
+    return all(
+        title_glyph_unchanged(before_image, after_image, roi, threshold=threshold, use_inner=use_inner)
+        for roi in roi_list
+    )
 
 
 def enlarge_roi_crop(image, roi, *, scale: int = 3) -> Optional[tuple[np.ndarray, list[int]]]:
@@ -314,13 +359,36 @@ def exam_attribute_color(image, roi=ATTRIBUTE_COLOR_ROI) -> Optional[str]:
     return None
 
 
-def _ring_schedule(colors: np.ndarray, remaining: int, attribute: str) -> Optional[dict]:
+def _resolve_ring_totals(
+    remaining: int,
+    allowed_totals: Optional[tuple[int, ...]] = None,
+) -> list[int]:
+    if allowed_totals is None:
+        return list(range(remaining, RING_MAX_TOTAL_TURNS + 1))
+    return sorted(
+        {
+            total
+            for total in allowed_totals
+            if type(total) is int and remaining <= total <= RING_MAX_TOTAL_TURNS
+        }
+    )
+
+
+def _ring_schedule(
+    colors: np.ndarray,
+    remaining: int,
+    attribute: str,
+    allowed_totals: Optional[tuple[int, ...]] = None,
+) -> Optional[dict]:
     attr_code = {"Vo": 1, "Da": 2, "Vi": 3}.get(attribute)
     if attr_code is None:
         return None
+    totals = _resolve_ring_totals(remaining, allowed_totals)
+    if not totals:
+        return None
     matches = []
     angles_deg = np.arange(360)
-    for total in range(remaining, RING_MAX_TOTAL_TURNS + 1):
+    for total in totals:
         width = 360.0 / total
         starts = np.arange(total) * width
         sample_angles = np.rint(starts[:, None] + width * np.array([0.25, 0.4, 0.5, 0.6, 0.75])).astype(np.int32) % 360
@@ -352,11 +420,14 @@ def exam_turn_ring(
     attribute: Optional[str] = None,
     *,
     allow_color_attribute: bool = False,
+    allowed_totals: Optional[tuple[int, ...]] = None,
 ) -> Optional[dict]:
     """从 12 点顺时针采样 720×1280 试镜回合色环，解算当前回合、总上限与剩余属性日程。"""
     if not _is_bgr_image(image) or image.shape[:2] != (FRAME_HEIGHT, FRAME_WIDTH):
         return None
     if type(remaining) is not int or remaining < 1 or remaining > RING_MAX_TOTAL_TURNS:
+        return None
+    if not _resolve_ring_totals(remaining, allowed_totals):
         return None
     resolved_attr = attribute
     if resolved_attr is None and allow_color_attribute:
@@ -373,11 +444,13 @@ def exam_turn_ring(
         ys = np.rint(cy - radius * np.cos(angles)).astype(np.int32)
         return rgb[ys, xs, :3]
 
-    ring = _ring_schedule(_exam_colors(sample(RING_OUTER_RADIUS)), remaining, resolved_attr)
+    ring = _ring_schedule(_exam_colors(sample(RING_OUTER_RADIUS)), remaining, resolved_attr, allowed_totals=allowed_totals)
     if ring is not None:
         return ring
     r1, r2 = RING_INNER_RADII
-    inner = _ring_schedule(_ring_colors(sample(r1)), remaining, resolved_attr)
-    if inner is not None and inner == _ring_schedule(_ring_colors(sample(r2)), remaining, resolved_attr):
+    inner = _ring_schedule(_ring_colors(sample(r1)), remaining, resolved_attr, allowed_totals=allowed_totals)
+    if inner is not None and inner == _ring_schedule(
+        _ring_colors(sample(r2)), remaining, resolved_attr, allowed_totals=allowed_totals
+    ):
         return inner
     return None

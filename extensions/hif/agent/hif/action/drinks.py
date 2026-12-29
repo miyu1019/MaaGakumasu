@@ -18,6 +18,44 @@ from .battle import ProduceHIF__ProduceCardsAuto
 from .common import HifDrinkFlowError, _hif_date_interrupt
 
 
+def _v2_effective_disabled_drink_names(drinks_cfg: dict) -> list[str]:
+    """合并显式禁用与 battle_rules 中双战全关的饮料名（同一饮料任一规则开启一/二战则不禁用）。"""
+    disabled_names = [
+        name for name in drinks_cfg.get("disabled_drink_names", [])
+        if isinstance(name, str) and name
+    ]
+    rules = drinks_cfg.get("battle_rules")
+    if not isinstance(rules, list) or not rules:
+        return list(dict.fromkeys(disabled_names))
+    by_drink: dict[object, list[tuple[str, bool]]] = {}
+    catalog = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        name = rule.get("drink_name")
+        did = rule.get("drink_id")
+        if (not isinstance(name, str) or not name) and isinstance(did, int) and not isinstance(did, bool):
+            if catalog is None:
+                try:
+                    catalog = common.load_strategy_catalog()
+                except Exception:  # pylint: disable=broad-except
+                    catalog = False
+            if catalog:
+                name = catalog.drink_name(did)
+        if not isinstance(name, str) or not name:
+            continue
+        group_key = did if isinstance(did, int) and not isinstance(did, bool) else common._hif_drink_name_key(name)
+        both_off = (
+            rule.get("first_battle_enabled", True) is False
+            and rule.get("second_battle_enabled", True) is False
+        )
+        by_drink.setdefault(group_key, []).append((name, both_off))
+    for entries in by_drink.values():
+        if entries and all(both_off for _, both_off in entries):
+            disabled_names.append(entries[0][0])
+    return list(dict.fromkeys(disabled_names))
+
+
 def _hif_drink_priority_names(
     context: Context, purchase_only: bool = False, disabled_only: bool = False, include_disabled: bool = False,
 ) -> list[str]:
@@ -30,7 +68,7 @@ def _hif_drink_priority_names(
     )
     if view is not None:
         drinks_cfg = view["drinks"]
-        disabled_names = list(drinks_cfg.get("disabled_drink_names", []))
+        disabled_names = _v2_effective_disabled_drink_names(drinks_cfg)
         disabled_set = set(disabled_names)
         if disabled_only:
             if purchase_only:
@@ -146,18 +184,16 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
 
     @staticmethod
     def _keep_button_enabled(image) -> bool:
-        if image is None or not hasattr(image, "shape"):
+        frame = common.normalized_image(image)
+        if frame is None:
             return False
-        crop = image[1125:1185, 260:345]
+        crop = frame[1125:1185, 260:345]
         if crop.size == 0:
             return False
-        orange = total = 0
-        for row in crop[::2]:
-            for b, g, r in row[::2]:
-                total += 1
-                if r > 220 and r - b > 160:
-                    orange += 1
-        return total > 0 and orange / total > 0.2
+        # 用有符号 int16 避免 uint8 下溢将冷白/浅灰禁用按钮误判为橙色可用。
+        r = crop[:, :, 2].astype("int16")
+        b = crop[:, :, 0].astype("int16")
+        return bool(float(((r > 220) & (r - b > 160)).mean()) > 0.2)
 
 
 
@@ -229,7 +265,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
             folder.mkdir(parents=True, exist_ok=True)
             drink_id = next((d['id'] for d in catalog if d['name'] == name), 'unknown')
             path = folder / f'{time.time_ns()}-{drink_id}.png'
-            if cv2.imwrite(str(path), row['icon']):
+            ok, encoded = cv2.imencode('.png', row['icon'])
+            if ok and encoded is not None:
+                path.write_bytes(encoded.tobytes())
                 logger.info(f'HIF饮料所持上限页: 未匹配图标裁图 {path}')
         except Exception as error:  # pylint: disable=broad-except
             # 诊断失败不能影响勾选流程。
@@ -263,9 +301,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
         if not common.click_running(context, row['info'][0], row['info'][1]):
             raise KeepPageError('任务停止，取消读取信息详情')
         by_key = {common._hif_drink_name_key(d['name']): d['name'] for d in catalog}
-        deadline, stable, previous = time.monotonic() + 8, 0, None
+        deadline, stable, previous = _hif_recovery.now() + 8, 0, None
         name, close = None, None
-        while time.monotonic() < deadline:
+        while _hif_recovery.now() < deadline:
             if common._hif_stopping(context):
                 raise KeepPageError('任务停止，取消读取信息详情')
             image = self._screencap(context)
@@ -287,9 +325,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
             if not title and self._window_open(context, image) and self._selection_remaining(context, image) == before:
                 return None
             raise KeepPageError('信息详情名称区域或关闭按钮未稳定确认')
-        deadline, returned, attempts, last_click = time.monotonic() + 8, 0, 0, -10
+        deadline, returned, attempts, last_click = _hif_recovery.now() + 8, 0, 0, None
         stable, previous = 0, None
-        while time.monotonic() < deadline:
+        while _hif_recovery.now() < deadline:
             if common._hif_stopping(context):
                 raise KeepPageError('任务停止，取消关闭信息详情')
             image = self._screencap(context)
@@ -306,10 +344,10 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
             close = next((list(r.box) for r in results if '閉じる' in r.text and r.box[1] > 1050), None)
             stable = stable + 1 if close and previous and all(abs(a-b) <= 6 for a,b in zip(close, previous)) else (1 if close else 0)
             previous = close
-            if stable >= 3 and attempts < 2 and time.monotonic() - last_click >= 1:
+            if stable >= 3 and attempts < 2 and (last_click is None or _hif_recovery.now() - last_click >= 1):
                 if not common.click_running(context, close[0] + close[2] // 2, close[1] + close[3] // 2):
                     raise KeepPageError('任务停止，取消关闭信息详情')
-                attempts, last_click, stable = attempts + 1, time.monotonic(), 0
+                attempts, last_click, stable = attempts + 1, _hif_recovery.now(), 0
             if not common.wait_running(context, 0.2):
                 raise KeepPageError('任务停止，取消关闭信息详情')
         raise KeepPageError('信息详情未确认关闭，不检查下一瓶')
@@ -381,8 +419,10 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
             )
             if view is not None:
                 drinks_cfg = view["drinks"]
-                priority = list(drinks_cfg.get("keep_drink_names") or drinks_cfg.get("preferred_drink_names") or [])
-                disabled = list(drinks_cfg.get("disabled_drink_names", []))
+                disabled = _v2_effective_disabled_drink_names(drinks_cfg)
+                disabled_set = set(disabled)
+                raw_priority = list(drinks_cfg.get("keep_drink_names") or drinks_cfg.get("preferred_drink_names") or [])
+                priority = [name for name in raw_priority if name not in disabled_set]
             else:
                 priority = _hif_drink_priority_names(context)
                 disabled = _hif_drink_priority_names(context, disabled_only=True)
@@ -420,6 +460,8 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
     SUPPLY_DRINK_NAME_ROI = [110, 480, 500, 70]
     RECEIVE_PROMPT_ROI = [80, 530, 560, 200]
     RECEIVE_PROMPT_EXPECTED = "受け取るPドリンク"
+    RECEIVE_CAP_BANNER_ROI = [200, 1090, 320, 100]
+    RECEIVE_CAP_BANNER_EXPECTED = "Pドリンク所持上限"
     OCR_ALL = r"[^\n]+"
     CARD_FIRST_POS = (221, 885)       # 无名单命中时选待领取第1瓶
     BUTTON_ROI = [200, 1030, 320, 140]  # 底部「受け取る」按钮 OCR 定位区
@@ -452,11 +494,11 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
 
     def _wait_for_bar_stable(self, context: Context, image):
         """领取页动画会压暗/补位饮料栏；连续两帧槽数相同后才判断是否满栏。"""
-        deadline = time.time() + self.BAR_STABLE_TIMEOUT
+        deadline = _hif_recovery.now() + self.BAR_STABLE_TIMEOUT
         previous = None
         stable = 0
         filled = 0
-        while time.time() < deadline:
+        while _hif_recovery.now() < deadline:
             common.check_stop(context)
             filled = self._bar_filled_count(image)
             if filled == previous:
@@ -583,8 +625,31 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         logger.info("HIF饮料领取页: 三瓶均未命中当前职业名单，改选首个未禁用候选")
         return None
 
+    def _has_receive_cap_banner(self, context: Context, image) -> bool:
+        """识别满栏领取页底部的红色「Pドリンク所持上限」标签（勾选式上限弹窗标题不在此区域）。"""
+        run_reco = getattr(context, "run_recognition", None)
+        if not callable(run_reco):
+            return False
+        try:
+            full = run_reco(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": self.RECEIVE_CAP_BANNER_ROI,
+                        "expected": self.RECEIVE_CAP_BANNER_EXPECTED,
+                    }
+                },
+            )
+            return bool(full and full.hit)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF饮料领取页: 所持上限标签 OCR 异常 {e!r}")
+            return False
+
     def _is_receive_drink_screen(self, context: Context, image) -> bool:
         """确认当前为普通的「受け取るPドリンク」选择页。"""
+        self._receive_cap_banner_hit = False
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -599,11 +664,10 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             )
             if reco and reco.hit:
                 return True
-            # 满栏领取页的红色标签；勾选式上限弹窗的标题不在此区域。
-            full = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
-                pipeline_override={'ProduceHIF__ProduceRecognitionScore': {
-                    'recognition': 'OCR', 'roi': [200, 1090, 320, 100], 'expected': 'Pドリンク所持上限'}})
-            return bool(full and full.hit)
+            if self._has_receive_cap_banner(context, image):
+                self._receive_cap_banner_hit = True
+                return True
+            return False
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF饮料领取页: 领取页 OCR 异常 {e!r}")
             return False
@@ -624,13 +688,17 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         common.check_stop(context)
         first_image = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
+        self._receive_cap_banner_hit = False
         if not self._is_receive_drink_screen(context, first_image):
             logger.warning("HIF饮料领取页: 未识别到受け取るPドリンク，不执行领取逻辑")
             return False
         first_image, filled = self._wait_for_bar_stable(context, first_image)
         common.check_stop(context)
-        bar_full = filled >= 4
-        logger.info(f"HIF饮料领取页: 饮料栏稳定，已识别{filled}瓶")
+        cap_banner = bool(getattr(self, "_receive_cap_banner_hit", False))
+        if filled < 4 and not cap_banner:
+            cap_banner = self._has_receive_cap_banner(context, first_image)
+        bar_full = filled >= 4 or cap_banner
+        logger.info(f"HIF饮料领取页: 饮料栏稳定，已识别{filled}瓶{'（含上限标签）' if cap_banner else ''}")
         profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
         priority_names = _hif_drink_priority_names(context)
         disabled_names = _hif_drink_priority_names(context, disabled_only=True)
@@ -729,18 +797,18 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         with open(common.HIF_DRINK_CATALOG_PATH, encoding='utf-8') as file:
             catalog = {common._hif_drink_name_key(d['name']): d['name'] for d in json.load(file)['drinks']}
         self._click(context, pos, delay=0.2)
-        reader = ProduceHIF__ProduceCardsAuto()
         previous_name, previous_actions, stable = None, None, 0
-        deadline = time.monotonic() + self.INVENTORY_ACTION_TIMEOUT
-        while time.monotonic() < deadline:
+        deadline = _hif_recovery.now() + self.INVENTORY_ACTION_TIMEOUT
+        while _hif_recovery.now() < deadline:
             if getattr(context.tasker, 'stopping', False):
                 return None
             image = common._hif_nonbattle_screencap(context)
             results = self._inventory_popup_results(context, image)
-            name, _ = reader._battle_drink_identity_from_results(results, catalog)
+            name, _ = ProduceHIF__ProduceCardsAuto._battle_drink_identity_from_results(results, catalog)
             actions = self._inventory_actions(results)
             ready = bool(name and 'cancel' in actions and 'discard' in actions)
-            stable = stable + 1 if ready and name == previous_name and self._inventory_boxes_stable(actions, previous_actions) else (1 if ready else 0)
+            same = ready and name == previous_name and self._inventory_boxes_stable(actions, previous_actions)
+            stable = stable + 1 if same else (1 if ready else 0)
             previous_name, previous_actions = name, actions
             if stable >= 3:
                 logger.debug(f'HIF满栏换饮料: 详情名称及按钮位置已稳定「{name}」')
@@ -750,10 +818,10 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         return None
 
     def _cancel_inventory_detail(self, context: Context) -> bool:
-        deadline, stable = time.monotonic() + self.INVENTORY_ACTION_TIMEOUT, 0
-        previous, button_stable, attempts, last_click = None, 0, 0, 0
+        deadline, stable = _hif_recovery.now() + self.INVENTORY_ACTION_TIMEOUT, 0
+        previous, button_stable, attempts, last_click = None, 0, 0, None
         identity = None
-        while time.monotonic() < deadline:
+        while _hif_recovery.now() < deadline:
             if getattr(context.tasker, 'stopping', False):
                 return False
             image = common._hif_nonbattle_screencap(context)
@@ -768,7 +836,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             button_stable = button_stable + 1 if self._inventory_boxes_stable(current, previous) else (1 if current else 0)
             previous = current
             retry_delay = 10.0 if attempts == 2 else 1.0
-            if button_stable >= 3 and attempts < 3 and time.monotonic() - last_click >= retry_delay:
+            if button_stable >= 3 and attempts < 3 and (last_click is None or _hif_recovery.now() - last_click >= retry_delay):
                 with open(common.HIF_DRINK_CATALOG_PATH, encoding='utf-8') as file:
                     catalog = {common._hif_drink_name_key(d['name']): d['name'] for d in json.load(file)['drinks']}
                 name, _ = ProduceHIF__ProduceCardsAuto._battle_drink_identity_from_results(results, catalog)
@@ -779,7 +847,7 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
                 box = current['cancel']
                 logger.debug(f'HIF满栏换饮料: 点击キャンセル，尝试{attempts + 1}/3 @ {box}')
                 self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
-                attempts, last_click, button_stable = attempts + 1, time.monotonic(), 0
+                attempts, last_click, button_stable = attempts + 1, _hif_recovery.now(), 0
                 # 按钮稳定识别与点击后的关闭确认分别计时。
                 deadline = last_click + self.INVENTORY_ACTION_TIMEOUT
                 if attempts == 2:
@@ -809,28 +877,31 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             return None
         return max(candidates, key=lambda i: (rank(held[i]), i))
 
-    def _stop_inventory_flow(self, context: Context, message: str):
+    def _stop_inventory_flow(self, context: Context, message: str, *, still_there=None):
         if getattr(context.tasker, 'stopping', False):
             raise HifDrinkFlowError('任务已停止，取消后续饮料操作')
         # 舍弃待确认时 _hif_timeout 直接停止，避免重复舍弃；其余情况宽限观察后交回入口。
-        if common._hif_timeout(context, 'ProduceHIFDrinkFullFlag', '满栏饮料操作', message):
+        if common._hif_timeout(
+            context, 'ProduceHIFDrinkFullFlag', '满栏饮料操作', message, still_there=still_there,
+        ):
             raise _InventoryHandedBack(message)
-        stop = getattr(context.tasker, 'post_stop', None)
-        if stop:
-            stop()  # 不等待当前自定义动作自身退出
         raise HifDrinkFlowError(message)
 
     def _discard_inventory_drink(self, context: Context, pos, expected_name: str) -> bool:
         detail = self._inventory_detail(context, pos)
         if not detail or detail['name'] != expected_name or not detail['discard']:
-            self._stop_inventory_flow(context, 'HIF满栏换饮料: 无法复核待舍弃饮料及捨てる按钮，停止')
+            self._stop_inventory_flow(
+                context,
+                'HIF满栏换饮料: 无法复核待舍弃饮料及捨てる按钮，停止',
+                still_there=lambda img: bool(self._inventory_actions(self._inventory_popup_results(context, img))),
+            )
         box = detail['discard']
         _hif_recovery.pending = f'舍弃饮料:{expected_name}'
         logger.info(f'HIF满栏换饮料: 确认舍弃「{expected_name}」@ {pos}')
         self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
-        deadline, stable = time.monotonic() + self.INVENTORY_ACTION_TIMEOUT, 0
-        previous, button_stable, attempts, last_click = None, 0, 0, 0
-        while time.monotonic() < deadline:
+        deadline, stable = _hif_recovery.now() + self.INVENTORY_ACTION_TIMEOUT, 0
+        previous, button_stable, attempts, last_click = None, 0, 0, None
+        while _hif_recovery.now() < deadline:
             if getattr(context.tasker, 'stopping', False):
                 return False
             image = common._hif_nonbattle_screencap(context)
@@ -850,12 +921,12 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             current = {'question': questions[0].box, **buttons} if questions and 'はい' in buttons and 'いいえ' in buttons else {}
             button_stable = button_stable + 1 if self._inventory_boxes_stable(current, previous) else (1 if current else 0)
             previous = current
-            if button_stable >= 3 and time.monotonic() - last_click >= 1:
+            if button_stable >= 3 and (last_click is None or _hif_recovery.now() - last_click >= 1):
                 if attempts < 2:
                     box = buttons['はい']
                     logger.debug(f'HIF满栏换饮料: 同名废弃确认及按钮位置已稳定，点击はい，尝试{attempts + 1}/2')
                     self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
-                    attempts, last_click, button_stable = attempts + 1, time.monotonic(), 0
+                    attempts, last_click, button_stable = attempts + 1, _hif_recovery.now(), 0
                 else:
                     # 同一确认窗仍存在，明确没有执行舍弃；取消并拒领即可继续培育。
                     box = buttons['いいえ']
@@ -884,12 +955,16 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             common.check_stop(context)
             if not self._cancel_inventory_detail(context):
                 common.check_stop(context)
-                self._stop_inventory_flow(context, 'HIF满栏换饮料: 持有饮料详情未关闭，停止')
+                self._stop_inventory_flow(
+                    context,
+                    'HIF满栏换饮料: 持有饮料详情未关闭，停止',
+                    still_there=lambda img: bool(self._inventory_actions(self._inventory_popup_results(context, img))),
+                )
             if not detail:
                 logger.warning(f'HIF满栏换饮料: 第{i + 1}瓶名称未确认，保留全部手持饮料')
                 return False
             held.append(detail['name'])
-        protected_names = _hif_drink_priority_names(context, purchase_only=True, include_disabled=True)
+        protected_names = _hif_drink_priority_names(context, purchase_only=True, include_disabled=False)
         index = self._replacement_slot(held, incoming, priority_names, disabled_names, protected_names)
         logger.info(f'HIF满栏换饮料: 持有={held}，新饮料={incoming}，待舍弃槽={index + 1 if index is not None else "无"}')
         if index is None:
@@ -925,8 +1000,8 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
                 return False
             box = option.filtered_results[0].box
             self._click(context, (box[0] + box[2] // 2, box[1] + box[3] // 2), delay=0.2)
-            deadline = time.monotonic() + self.RECEIVE_BUTTON_TIMEOUT
-            while time.monotonic() < deadline:
+            deadline = _hif_recovery.now() + self.RECEIVE_BUTTON_TIMEOUT
+            while _hif_recovery.now() < deadline:
                 common.check_stop(context)
                 image = common._hif_nonbattle_screencap(context)
                 common.check_stop(context)
@@ -971,10 +1046,10 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         return None
 
     def _wait_for_receive_button(self, context):
-        deadline = time.time() + self.RECEIVE_BUTTON_TIMEOUT
+        deadline = _hif_recovery.now() + self.RECEIVE_BUTTON_TIMEOUT
         stable = 0
         box = None
-        while time.time() < deadline:
+        while _hif_recovery.now() < deadline:
             common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)

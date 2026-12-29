@@ -177,10 +177,10 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
     public override string HelpText =>
         "领取顺位\n单独设置的饮料按从上到下顺序优先领取，可独立配置本战用饮规则。\n\n" +
-        "一战上限与默认时机\n限制本战一合计使用瓶数；默认时机作用于未配置或设为「跟随默认」的饮料。\n\n" +
+        "一战上限与默认时机\n限制本战一合计使用瓶数；默认时机作用于未配置或设为「跟随默认」的饮料。定时「剩 1 回合」会等待至无待兑现 +N 额外回合时触发；若需在带 +N 的伪剩 1 回合使用，请改用 HUD 条件（剩余回合 = 1 且待兑现额外回合 ≥ 1）。\n\n" +
         "保留与购买\n「保留」在饮料栏满时优先留下；「购买」在相谈或定制后优先买入。\n\n" +
-        "HUD 条件触发\n选为「HUD 条件触发」后可内联配置条件，全部满足时自动饮用。\n\n" +
-        "禁用与单独设置\n「禁用」会跳过自动饮用；打开「单独设置」会自动取消禁用并加入领取顺位。";
+        "HUD 条件触发\n选为「HUD 条件触发」后可内联配置条件（至少保留 1 条），全部满足时自动饮用。\n\n" +
+        "禁用与单独设置\n「禁用」或双战均关会暂停领取、购买与自动饮用；打开「单独设置」会自动取消禁用并加入领取顺位。";
 
     private static Bitmap? DrinkBitmap(int id)
     {
@@ -215,10 +215,37 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         if (ContainsIntId(DisabledIds(profession), drinkId))
             return "已禁用，不会喝";
         var policy = FirstBattlePolicy(profession);
-        var rule = FindPrimaryRule(drinkId, profession);
-        var first = rule != null ? (bool?)rule["first_battle_enabled"] ?? true : (bool?)policy["enabled"] ?? true;
-        var second = rule == null || ((bool?)rule["second_battle_enabled"] ?? true);
-        var limit = rule != null ? (int?)rule["first_battle_max_uses"] ?? -1 : (int?)policy["unconfigured_max_uses"] ?? -1;
+        var drinkRules = BattleRules(profession).OfType<JObject>()
+            .Where(r => HifStrategyV2Store.IsInt(r["drink_id"], out var did) && did == drinkId)
+            .ToList();
+        var isPreferred = ContainsIntId(PreferredIds(profession), drinkId);
+        bool first;
+        bool second;
+        int limit;
+        if (drinkRules.Count > 0)
+        {
+            first = drinkRules.Any(r => (bool?)r["first_battle_enabled"] ?? true);
+            second = drinkRules.Any(r => (bool?)r["second_battle_enabled"] ?? true);
+            var activeLimits = drinkRules
+                .Where(r => ((bool?)r["first_battle_enabled"] ?? true) || ((bool?)r["second_battle_enabled"] ?? true))
+                .Select(r => (int?)r["first_battle_max_uses"] ?? -1)
+                .Where(v => v >= 0)
+                .ToList();
+            limit = activeLimits.Count > 0 ? activeLimits.Min() : -1;
+        }
+        else if (isPreferred)
+        {
+            // 纯默认单独设置饮料会被 PruneRuleIfPureDefault 剪枝，仍视为已配置（一/二战全开、不限量）。
+            first = true;
+            second = true;
+            limit = -1;
+        }
+        else
+        {
+            first = (bool?)policy["enabled"] ?? true;
+            second = true;
+            limit = (int?)policy["unconfigured_max_uses"] ?? -1;
+        }
         var total = (int?)policy["max_uses"] ?? -1;
         var firstReason = !first ? "一战关闭" : limit == 0 ? "一战上限 0 瓶" : total == 0 ? "一战总上限 0 瓶" : null;
         if (firstReason != null && !second) return $"{firstReason}、二战关闭，不会喝";
@@ -273,13 +300,14 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                 1 => new JObject { ["mode"] = "first_turn" },
                 _ => new JObject { ["mode"] = "remaining_turn", ["turn"] = turn }
             };
+            HifStrategyV2Store.SyncFollowDefaultDrinkRules(Drinks(profession));
             MarkChanged();
         }
         defaultSelector.SelectionChanged += (_, _) => UpdateDefault();
         defaultTurns.ValueChanged += (_, _) => UpdateDefault();
         defaultRow.Children.Add(defaultSelector);
         defaultRow.Children.Add(defaultTurns);
-        ToolTip.SetTip(defaultRow, "作用于未配置或「跟随默认」的饮料；单项规则优先。");
+        ToolTip.SetTip(defaultRow, "作用于未配置或「跟随默认」的饮料；单项规则优先。定时「剩 1 回合」会等待至无待兑现 +N 额外回合时触发。");
         commonRules.Children.Add(defaultRow);
         common.Children.Add(commonRules);
         _rows.Children.Add(new Border { Name = "general", Child = common, BorderBrush = HifTheme.LineBrush, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8) });
@@ -398,7 +426,8 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         var firstOn = rule == null || ((bool?)rule["first_battle_enabled"] ?? true);
         var secondOn = rule == null || ((bool?)rule["second_battle_enabled"] ?? true);
         buySwitch.IsEnabled = firstOn || secondOn;
-        var currentMode = rule == null ? "default" : ((string?)rule["trigger"] ?? "remaining_turn");
+        var isFollowDefault = rule == null || (rule["follow_default"]?.Type == JTokenType.Boolean && (bool)rule["follow_default"]!);
+        var currentMode = isFollowDefault ? "default" : ((string?)rule!["trigger"] ?? "remaining_turn");
         var modeIndex = Math.Max(0, Array.FindIndex(TimingModes, m => m.Mode == currentMode));
 
         var (firstRow, firstSwitch) = LabeledSwitch("一战使用", firstOn);
@@ -433,6 +462,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             IsEnabled = firstOn || secondOn,
             VerticalAlignment = VerticalAlignment.Center
         };
+        ToolTip.SetTip(turnNum, "剩余回合精确相等时饮用；设为 1 时会等待至无待兑现 +N 额外回合时触发。");
 
         void UpdateReserveText()
         {
@@ -441,7 +471,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             var lim = bottleLimit.SelectedIndex - 1;
             reserve.Text = s
                 ? (!f || lim == 0 ? "为二战保留" : "")
-                : (!f ? "两战均关闭" : "仅一战使用");
+                : (!f ? "两战均关闭（暂停领取与购买）" : "仅一战使用");
             reserve.IsVisible = !string.IsNullOrEmpty(reserve.Text);
         }
         UpdateReserveText();
@@ -467,7 +497,9 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                     conds,
                     () => _profession,
                     MarkChanged,
-                    "请至少添加 1 条条件，否则不会触发。"));
+                    trig == "hud_condition"
+                        ? "HUD 条件触发至少需要 1 条条件才能保存（若不自动使用请改为「不自动使用」）。"
+                        : "无额外 HUD 条件。"));
                 condHost.Content = panel;
                 condHost.IsVisible = true;
             }
@@ -500,13 +532,14 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                 {
                     var def = DefaultTiming(profession);
                     var defMode = (string?)def["mode"] ?? "remaining_turn";
+                    existing["follow_default"] = true;
                     existing["trigger"] = defMode;
                     if (defMode == "remaining_turn") existing["turn"] = Math.Clamp((int?)def["turn"] ?? 4, 1, 99);
                     else existing.Remove("turn");
                     existing["first_battle_enabled"] = true;
                     existing["second_battle_enabled"] = true;
                     existing["first_battle_max_uses"] = -1;
-                    existing["conditions"] = new JArray();
+                    if (rebuildConditions) existing["conditions"] = new JArray();
                     PruneRuleIfPureDefault(id, profession);
                 }
             }
@@ -517,13 +550,15 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                 {
                     var def = DefaultTiming(profession);
                     var defMode = (string?)def["mode"] ?? "remaining_turn";
+                    r["follow_default"] = true;
                     r["trigger"] = defMode;
                     if (defMode == "remaining_turn") r["turn"] = Math.Clamp((int?)def["turn"] ?? 4, 1, 99);
                     else r.Remove("turn");
-                    r["conditions"] = new JArray();
+                    if (rebuildConditions) r["conditions"] = new JArray();
                 }
                 else
                 {
+                    r.Remove("follow_default");
                     r["trigger"] = chosenMode;
                     if (chosenMode == "remaining_turn")
                     {
@@ -538,10 +573,10 @@ public sealed class HifDrinkPanel : HifStrategyPanel
                     if (chosenMode == "hud_condition")
                     {
                         var conds = r["conditions"] as JArray ?? (JArray)(r["conditions"] = new JArray());
-                        if (conds.Count == 0)
+                        if (rebuildConditions && conds.Count == 0)
                             conds.Add(new JObject { ["metric"] = "remaining_turns", ["op"] = "<=", ["value"] = 4 });
                     }
-                    else if (rebuildConditions || chosenMode is "first_turn" or "never" or "combo_only")
+                    else if (rebuildConditions)
                     {
                         r["conditions"] = new JArray();
                     }

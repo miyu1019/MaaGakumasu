@@ -29,6 +29,73 @@ from .battle import ProduceHIF__ProduceCardsAuto
 from .common import _hif_date_interrupt
 from .drinks import ProduceHIF__ProduceHIFDrinkAuto
 
+# 战前最大体力按需被动采样：仅策略引用 stamina_max/stamina_pct 时触发 1 次 OCR，未引用时零开销。
+_STAMINA_MAX_METRICS = frozenset({"stamina_max", "stamina_pct"})
+_STAMINA_RATIO_RE = re.compile(r"(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)")
+STAMINA_DAY_ROI = [276, 56, 170, 50]
+STAMINA_SHOP_ROI = [276, 56, 170, 50]
+STAMINA_INTERVAL_SHOP_ROI = [276, 36, 170, 70]
+STAMINA_MIN_OCR_SCORE = 0.80
+
+
+def _strategy_needs_stamina_max(context: Context) -> bool:
+    try:
+        profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    view = common._safe_profession_view(profession)
+    if not isinstance(view, dict):
+        return False
+    battle = view.get("battle")
+    metrics = battle.get("required_hud_metrics") if isinstance(battle, dict) else None
+    if not isinstance(metrics, (set, frozenset, list, tuple)):
+        return False
+    return bool(_STAMINA_MAX_METRICS.intersection(metrics))
+
+
+def maybe_sample_stamina_max(context: Context, image, roi: list[int]) -> Optional[int]:
+    """仅当当前策略需要 stamina_max/stamina_pct 时做 1 次只读 OCR 并透传最大体力；失败静默返回 None。"""
+    if image is None or common._hif_stopping(context) or not callable(getattr(context, "run_recognition", None)):
+        return None
+    if not _strategy_needs_stamina_max(context):
+        return None
+    try:
+        reco = context.run_recognition(
+            "ProduceHIF__ProduceRecognitionScore",
+            image,
+            pipeline_override={
+                "ProduceHIF__ProduceRecognitionScore": {
+                    "recognition": "OCR",
+                    "roi": list(roi),
+                    "expected": r"\d{1,3}\s*/\s*\d{1,3}",
+                }
+            },
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"HIF最大体力采样: OCR异常 roi={list(roi)} {exc!r}")
+        return None
+    if not (reco and getattr(reco, "hit", False)):
+        return None
+    items = list(getattr(reco, "filtered_results", None) or ())
+    if not items and getattr(reco, "best_result", None) is not None:
+        items = [reco.best_result]
+    for item in items:
+        score = getattr(item, "score", None)
+        if score is not None and float(score) < STAMINA_MIN_OCR_SCORE:
+            continue
+        text = unicodedata.normalize("NFKC", getattr(item, "text", "") or "")
+        match = _STAMINA_RATIO_RE.search(text)
+        if not match:
+            continue
+        cur_val, max_val = int(match.group(1)), int(match.group(2))
+        if 0 <= cur_val <= max_val <= 999 and max_val > 0:
+            recorder = getattr(common, "record_task_stamina_max", None)
+            if callable(recorder):
+                recorder(max_val)
+            logger.debug(f"HIF最大体力采样: {cur_val}/{max_val} (roi={list(roi)})")
+            return max_val
+    return None
+
 
 @AgentServer.custom_action("ProduceHIF__ProduceHIFConsultAuto")
 @_hif_date_interrupt
@@ -781,8 +848,14 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                         shelf_stable, prev_shelf_image = 0, None
                     if stable >= 3 and shelf_stable >= 3 and elapsed >= self.SHOP_READY_MIN_DELAY:
                         logger.debug(f"HIF相谈: 商店货架与P点余额已展开稳定（{elapsed:.1f}s），提前结束等待")
+                        maybe_sample_stamina_max(
+                            context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
+                        )
                         return True
                 if stable >= 3 and elapsed >= ready_delay:
+                    maybe_sample_stamina_max(
+                        context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
+                    )
                     return True
             else:
                 shop_since, stable, shelf_stable, prev_shelf_image = None, 0, 0, None
@@ -842,6 +915,9 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             logger.warning('HIF安全降级: 相谈商店已恢复，跳过本次购买及删卡')
             self._finish_consult(context)
             return True
+        if not wait_for_ready and _strategy_needs_stamina_max(context):
+            sample_img = common._hif_nonbattle_screencap(context)
+            maybe_sample_stamina_max(context, sample_img, STAMINA_SHOP_ROI)
         if finish_only:
             logger.info("HIF相谈: 策略未开启购买饮料或删卡 → 直接终了")
             self._finish_consult(context)
@@ -1412,6 +1488,9 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             shop = context.run_recognition("ProduceHIF__ProduceHIFCardCustomFlag", image)
             if not (shop and shop.hit):
                 return "unknown"
+            if not getattr(self, "_stamina_max_sampled", False):
+                self._stamina_max_sampled = True
+                maybe_sample_stamina_max(context, image, STAMINA_INTERVAL_SHOP_ROI)
             consult = ProduceHIF__ProduceHIFConsultAuto()
             if not getattr(self, "_shop_consumption_stopped", False):
                 consult.buy_custom_end_drinks(context)
@@ -1437,6 +1516,9 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             if not (shop and shop.hit) and self._read_left(context, image, self.SELECT_LEFT_ROI) is not None:
                 return "enter"
             return "unknown"
+        if not getattr(self, "_stamina_max_sampled", False):
+            self._stamina_max_sampled = True
+            maybe_sample_stamina_max(context, image, STAMINA_INTERVAL_SHOP_ROI)
         if left >= 0:
             logger.debug(f"HIF技能卡定制: 主界面 可选{left}张")
         if left > 0:
@@ -2129,6 +2211,7 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
 
     def _run_inner(self, context: Context, argv: CustomAction.RunArg) -> bool:
         self._shop_consumption_stopped = False
+        self._stamina_max_sampled = False
         if time.monotonic() < type(self)._skip_heal_until:
             type(self)._skip_heal_until = 0.0
             logger.info("HIF中场回血: 超时宽限后重新进入商店，本次跳过定制前回血，避免重复消耗P点")

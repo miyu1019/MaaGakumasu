@@ -32,9 +32,13 @@ static class PriorityShareQa
             var settings = (WrapPanel)Field(panel, "_settings");
             var controls = settings.Children.OfType<StackPanel>().SelectMany(row => row.Children).ToArray();
             var policyBox = controls.OfType<ComboBox>().First(c => ((IList<string>)c.ItemsSource!)[0].StartsWith("默认"));
+            var policyItems = (IList<string>)policyBox.ItemsSource!;
+            Check(policyItems.Count == 4 && policyItems.All(item => !item.Contains("智能")), "Removed smart policy still exposed in policyBox");
+            var remainingTurnsIndex = policyItems.IndexOf("按剩余回合切换");
+            Check(remainingTurnsIndex == 3, "Unexpected remaining_turns policy index: " + remainingTurnsIndex);
             var phaseRow = settings.Children.OfType<StackPanel>().First(row => row.Children.OfType<TextBlock>().Any(t => t.Text == "收尾：剩余回合 ≤"));
             Check(!phaseRow.IsVisible, "Default policy shows phase controls");
-            policyBox.SelectedIndex = 4; // remaining_turns
+            policyBox.SelectedIndex = remainingTurnsIndex; // remaining_turns
             Check(phaseRow.IsVisible, "Phase controls did not appear for remaining_turns");
             phaseRow.Children.OfType<NumericUpDown>().Single().Value = 4;
             phaseRow.Children.OfType<ComboBox>().First().SelectedIndex = 2; // active

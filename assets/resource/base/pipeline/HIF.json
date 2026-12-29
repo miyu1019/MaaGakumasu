@@ -869,6 +869,7 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
       "ProduceHIF__ProduceGeneration",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
@@ -876,13 +877,67 @@
       "ProduceHIF__ProduceBackHome",
       "[JumpBack]ProduceHIF__ProduceSkipED",
       "[JumpBack]ProduceHIF__ProduceSkipShowConfirm",
-      "[JumpBack]ProduceHIF__ProduceNext",
+      "[JumpBack]ProduceHIF__ProduceEndNext",
       "[JumpBack]ProduceHIF__ProduceSkip",
       "[JumpBack]ProduceHIF__ProduceDecide",
       "[JumpBack]ProduceHIF__CloseRoundButton",
       "[JumpBack]ProduceHIF__ProduceError",
       "[JumpBack]ProduceHIF__Click_1"
     ]
+  },
+  "ProduceHIF__ProduceHIFEndFinalRatingFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto"
+      }
+    },
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": [
+        165,
+        310,
+        390,
+        650
+      ],
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIF__ProduceHIFRecordHistoryAuto"
+      }
+    }
+  },
+  "ProduceHIF__ProduceEndNext": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "next.png",
+        "threshold": 0.85
+      }
+    },
+    "pre_wait_freezes": {
+      "time": 400,
+      "target": true,
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2500
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIF__ProduceHIFClickRecoBoxAuto"
+      }
+    }
   },
   "ProduceHIF__ProduceSkipED": {
     "on_error": [
@@ -942,7 +997,7 @@
       "ProduceHIF__ProduceGeneration",
       "[JumpBack]ProduceHIF__ProduceSkipED",
       "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
-      "[JumpBack]ProduceHIF__ProduceNext",
+      "[JumpBack]ProduceHIF__ProduceEndNext",
       "[JumpBack]ProduceHIF__CloseRoundButton",
       "[JumpBack]ProduceHIF__DecideButton",
       "[JumpBack]ProduceHIF__ProduceEventResultButton",
@@ -1054,6 +1109,7 @@
       "[JumpBack]ProduceHIF__ProduceGuideHide",
       "ProduceHIF__ProduceHIFNormalStartPrompt",
       "ProduceHIF__ProduceExit",
+      "ProduceHIF__ProduceHIFFinalVictory",
       "ProduceHIF__ProduceHIFFinalDefeat",
       "ProduceHIF__ProduceHIFFailedFlag",
       "[JumpBack]ProduceHIF__ProduceHIFCardsFlag",
@@ -1080,9 +1136,8 @@
       "[JumpBack]ProduceHIF__ProduceHIFRestConfirmFlag",
       "[JumpBack]ProduceHIF__ProduceHIFSupplyCardFlag",
       "[JumpBack]ProduceHIF__ProduceHIFConsultFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFReChallengeFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFNextFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFStarBonusTap",
+      "ProduceHIF__ProduceHIFReChallengeFlag",
+      "ProduceHIF__ProduceHIFNextFlag",
       "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFGenerateFlag",
@@ -1221,11 +1276,10 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
-      "[JumpBack]ProduceHIF__ProduceHIFFailedBonus",
-      "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
       "ProduceHIF__ProduceGeneration",
-      "ProduceHIF__ProduceHIFGenerateFlag",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
@@ -1233,38 +1287,6 @@
       "ProduceHIF__ProduceExit",
       "[JumpBack]ProduceHIF__Click_1"
     ]
-  },
-  "ProduceHIF__ProduceHIFFailedBonus": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          120,
-          310,
-          485,
-          155
-        ],
-        "expected": [
-          "スター性獲得"
-        ]
-      }
-    },
-    "pre_wait_freezes": 200,
-    "action": {
-      "type": "Click",
-      "param": {
-        "target": [
-          360,
-          1120,
-          40,
-          30
-        ]
-      }
-    },
-    "post_delay": 500,
-    "focus": {
-      "Node.Recognition.Succeeded": "[color:orange]考试失败-点击スター性獲得结算[/color]"
-    }
   },
   "ProduceHIF__ProduceHIFFailedStop": {
     "recognition": {
@@ -1292,11 +1314,10 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
-      "[JumpBack]ProduceHIF__ProduceHIFFailedBonus",
-      "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
       "ProduceHIF__ProduceGeneration",
-      "ProduceHIF__ProduceHIFGenerateFlag",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
@@ -1343,18 +1364,34 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "TemplateMatch",
+      "type": "And",
       "param": {
-        "roi": [
-          0,
-          90,
-          720,
-          400
+        "all_of": [
+          {
+            "recognition": "TemplateMatch",
+            "template": "produce/exchange_icon.png",
+            "roi": [
+              0,
+              28,
+              182,
+              58
+            ]
+          },
+          {
+            "recognition": "TemplateMatch",
+            "roi": [
+              0,
+              90,
+              720,
+              400
+            ],
+            "template": [
+              "produce/choose_move_cards.png"
+            ],
+            "threshold": 0.8
+          }
         ],
-        "template": [
-          "produce/choose_move_cards.png"
-        ],
-        "threshold": 0.8
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -2004,6 +2041,9 @@
     }
   },
   "ProduceHIF__ProduceHIFNextFlag": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "TemplateMatch",
       "param": {
@@ -2021,21 +2061,81 @@
     },
     "pre_wait_freezes": 200,
     "action": {
-      "type": "Click",
+      "type": "Custom",
       "param": {
-        "target_offset": [
-          0,
-          0,
-          0,
-          0
-        ]
+        "custom_action": "ProduceHIF__ProduceHIFRecordHistoryAuto"
       }
     },
     "focus": {
       "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 结果页-次へ按钮[/color]"
     },
     "next": [
-      "ProduceHIF__ProduceEntryHIF"
+      "ProduceHIF__ProduceHIFRound1Transition"
+    ]
+  },
+  "ProduceHIF__ProduceHIFRound1Transition": {
+    "timeout": 60000,
+    "recognition": {
+      "type": "DirectHit",
+      "param": {}
+    },
+    "action": {
+      "type": "DoNothing",
+      "param": {}
+    },
+    "on_error": [
+      "ProduceHIF__DateRequested",
+      "ProduceHIF__ProduceHIFEntryRecovery"
+    ],
+    "next": [
+      "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+      "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHIFRecoveryExpired",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
+      "[JumpBack]ProduceHIF__ProduceGuideHide",
+      "ProduceHIF__ProduceExit",
+      "ProduceHIF__ProduceHIFFinalVictory",
+      "ProduceHIF__ProduceHIFFinalDefeat",
+      "ProduceHIF__ProduceHIFFailedFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFShow",
+      "[JumpBack]ProduceHIF__ProduceHIFRetryConfirm",
+      "ProduceHIF__ProduceHIFRetryBattleReady",
+      "ProduceHIF__ProduceHIFSupportOKFlag",
+      "[JumpBack]ProduceHIF__ProduceChangeDialog",
+      "[JumpBack]ProduceHIF__ProduceChangeResult",
+      "ProduceHIF__ProduceHIFCardDeleteFlag",
+      "ProduceHIF__ProduceHIFCardCopyFlag",
+      "ProduceHIF__ProduceHIFCardCustomFlag",
+      "ProduceHIF__ProduceHIFConsultShopFlag",
+      "ProduceHIF__ProduceHIFEndFlag",
+      "ProduceHIF__ProduceHIFCardSwapFlag",
+      "ProduceHIF__ProduceHIFDrinkFlag",
+      "ProduceHIF__ProduceHIFDrinkFullFlag",
+      "ProduceHIF__ProduceHIFDrinkFullConfirmFlag",
+      "ProduceHIF__ProduceHIFDrinkFullKeepFlag",
+      "ProduceHIF__ProduceHIFExchangeFlag",
+      "ProduceHIF__ProduceHIFOptionFlag",
+      "ProduceHIF__ProduceHIFLessonFlag",
+      "ProduceHIF__ProduceHIFTrainFlag",
+      "ProduceHIF__ProduceHIFSPRewardFlag",
+      "ProduceHIF__ProduceHIFSupplyFlag",
+      "ProduceHIF__ProduceHIFRestFlag",
+      "ProduceHIF__ProduceHIFRestConfirmFlag",
+      "ProduceHIF__ProduceHIFSupplyCardFlag",
+      "ProduceHIF__ProduceHIFConsultFlag",
+      "ProduceHIF__ProduceHIFReChallengeFlag",
+      "ProduceHIF__ProduceHIFNextFlag",
+      "ProduceHIF__ProduceHIFFinalRatingFlag",
+      "ProduceHIF__ProduceHIFPhotoMemoryFlag",
+      "ProduceHIF__ProduceHIFGenerateFlag",
+      "ProduceHIF__ProduceHIFFinishedFlag",
+      "ProduceHIF__ProduceContinue",
+      "ProduceHIF__ProduceHIFMainScreenRecord",
+      "ProduceHIF__ProduceHIFMainScreenFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFButton",
+      "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
+      "[JumpBack]ProduceHIF__ProduceSkip",
+      "[JumpBack]ProduceHIF__Click_1"
     ]
   },
   "ProduceHIF__ProduceHIFFinalRatingFlag": {
@@ -2259,6 +2359,7 @@
     "on_error": [
       "ProduceHIF__DateRequested"
     ],
+    "timeout": 60000,
     "recognition": {
       "type": "OCR",
       "param": {
@@ -2282,7 +2383,7 @@
       "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 本战1再挑战判定[/color]"
     },
     "next": [
-      "ProduceHIF__ProduceEntryHIF"
+      "ProduceHIF__ProduceHIFRound1Transition"
     ],
     "enabled": false
   },
@@ -2560,7 +2661,8 @@
         ],
         "template": [
           "produce/move_1.png",
-          "produce/move_2.png"
+          "produce/move_2.png",
+          "produce/copy.png"
         ]
       }
     },
@@ -2621,10 +2723,10 @@
       "type": "TemplateMatch",
       "param": {
         "roi": [
-          500,
-          180,
-          150,
-          90
+          512,
+          125,
+          168,
+          130
         ],
         "template": "produce/health.png",
         "green_mask": true,
@@ -3114,6 +3216,77 @@
       "param": {}
     }
   },
+  "ProduceHIF__ProduceHIFShow": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "produce/HIF/show.png",
+        "roi": [
+          183,
+          310,
+          355,
+          90
+        ],
+        "threshold": 0.88
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          325,
+          898,
+          70,
+          35
+        ]
+      }
+    },
+    "post_delay": 1000,
+    "focus": {
+      "Node.Action.Succeeded": "[color:LimeGreen]事件: 本战优胜-点击进入演出[/color]"
+    }
+  },
+  "ProduceHIF__ProduceHIFFinalVictory": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalVictoryAuto"
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ProduceHIF__ProduceHIFRecordHistoryAuto"
+      }
+    },
+    "post_delay": 1000,
+    "timeout": 60000,
+    "focus": {
+      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 本战2优胜，进入演出与结算[/color]"
+    },
+    "next": [
+      "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+      "ProduceHIF__DateRecover",
+      "[JumpBack]ProduceHIF__ProduceHideNotice",
+      "ProduceHIF__ProduceExit",
+      "[JumpBack]ProduceHIF__ProduceHIFShow",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
+      "ProduceHIF__ProduceGeneration",
+      "ProduceHIF__ProduceHIFFinishedFlag",
+      "ProduceHIF__ProduceFinished",
+      "ProduceHIF__ProduceContinue",
+      "ProduceHIF__ProduceBackHome",
+      "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
+      "[JumpBack]ProduceHIF__ProduceSkip",
+      "[JumpBack]ProduceHIF__ProduceHIFButton",
+      "[JumpBack]ProduceHIF__Click_1"
+    ]
+  },
   "ProduceHIF__ProduceHIFFinalDefeat": {
     "on_error": [
       "ProduceHIF__DateRequested"
@@ -3147,7 +3320,6 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceHIFRetryPrompt",
-      "ProduceHIF__ProduceHIFFinalBonus",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -3204,7 +3376,7 @@
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "ProduceHIF__ProduceHIFDefeatRetry",
       "ProduceHIF__ProduceHIFDefeatEnd",
-      "ProduceHIF__ProduceHIFFailedStop"
+      "ProduceHIF__ProduceHIFDefeatStop"
     ]
   },
   "ProduceHIF__ProduceHIFDefeatRetry": {
@@ -3247,12 +3419,9 @@
   },
   "ProduceHIF__ProduceHIFRetryBattleReady": {
     "recognition": {
-      "type": "And",
+      "type": "Custom",
       "param": {
-        "all_of": [
-          "ProduceHIF__ProduceRecognitionHealthFlag",
-          "ProduceHIF__ProduceRecognitionCards"
-        ]
+        "custom_recognition": "ProduceHIF__ProduceHIFCardsFlagAuto"
       }
     },
     "action": {
@@ -3537,7 +3706,6 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
-      "ProduceHIF__ProduceHIFFinalBonus",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -3551,43 +3719,33 @@
       "[JumpBack]ProduceHIF__Click_1"
     ]
   },
-  "ProduceHIF__ProduceHIFFinalBonus": {
+  "ProduceHIF__ProduceHIFDefeatStop": {
     "recognition": {
-      "type": "OCR",
+      "type": "TemplateMatch",
       "param": {
         "roi": [
-          120,
-          310,
-          485,
-          155
+          16,
+          1040,
+          688,
+          220
         ],
-        "expected": [
-          "スター性獲得"
+        "template": [
+          "hif/produce/end.png"
         ]
       }
     },
-    "pre_wait_freezes": 200,
     "action": {
       "type": "Click",
-      "param": {
-        "target": [
-          360,
-          1120,
-          40,
-          30
-        ]
-      }
+      "param": {}
     },
-    "post_delay": 500,
+    "post_delay": 1000,
     "focus": {
-      "Node.Recognition.Succeeded": "[color:orange]本战败退-进入スター性獲得结算[/color]"
+      "Node.Recognition.Succeeded": "[color:orange]本战败退-终止按钮[/color]"
     },
     "next": [
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
-      "ProduceHIF__ProduceHIFRetryPrompt",
-      "ProduceHIF__ProduceHIFFinalBonus",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -3600,38 +3758,6 @@
       "[JumpBack]ProduceHIF__ProduceSkip",
       "[JumpBack]ProduceHIF__Click_1"
     ]
-  },
-  "ProduceHIF__ProduceHIFStarBonusTap": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          120,
-          310,
-          485,
-          155
-        ],
-        "expected": [
-          "スター性獲得"
-        ]
-      }
-    },
-    "pre_wait_freezes": 200,
-    "action": {
-      "type": "Click",
-      "param": {
-        "target": [
-          360,
-          1120,
-          40,
-          30
-        ]
-      }
-    },
-    "post_delay": 500,
-    "focus": {
-      "Node.Recognition.Succeeded": "[color:LimeGreen]事件: スター性獲得页-点击继续[/color]"
-    }
   },
   "ProduceHIF__ProduceRoundProgress": {
     "recognition": "DirectHit",

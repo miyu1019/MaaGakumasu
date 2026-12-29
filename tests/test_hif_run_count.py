@@ -504,16 +504,32 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
             "ProduceHIF__ProduceHIFClickRecoBoxAuto",
         )
 
+        self.assertNotIn("ProduceHIF__ProduceHIFFinalBonus", hif)
+        self.assertNotIn("スター性獲得", json.dumps(hif, ensure_ascii=False))
+        retry_prompt_next = hif["ProduceHIF__ProduceHIFRetryPrompt"]["next"]
+        self.assertIn("ProduceHIF__ProduceHIFDefeatRetry", retry_prompt_next)
+        self.assertIn("ProduceHIF__ProduceHIFDefeatEnd", retry_prompt_next)
+        self.assertIn("ProduceHIF__ProduceHIFDefeatStop", retry_prompt_next)
+        self.assertNotIn("ProduceHIF__ProduceHIFFailedStop", retry_prompt_next)
+
         for parent in (
             "ProduceHIF__ProduceHIFFinalDefeat",
             "ProduceHIF__ProduceHIFDefeatEnd",
-            "ProduceHIF__ProduceHIFFinalBonus",
+            "ProduceHIF__ProduceHIFDefeatStop",
         ):
             nxt = hif[parent]["next"]
             self.assertIn("[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag", nxt, parent)
             self.assertIn("[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag", nxt, parent)
+            self.assertIn("[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate", nxt, parent)
+            self.assertIn("ProduceHIF__ProduceHIFDefeatFinishedFlag", nxt, parent)
+            self.assertIn("ProduceHIF__ProduceHIFDefeatFinished", nxt, parent)
+            self.assertIn("ProduceHIF__ProduceHIFFinalDefeatHome", nxt, parent)
+            self.assertNotIn("ProduceHIF__ProduceHIFFinalBonus", nxt, parent)
             self.assertNotIn("[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag", nxt, parent)
             self.assertNotIn("[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag", nxt, parent)
+            self.assertNotIn("ProduceHIF__ProduceEntryHIF", nxt, parent)
+            self.assertNotIn("ProduceHIF__ProduceBackHome", nxt, parent)
+            self.assertNotIn("ProduceHIF__ProduceLoop", nxt, parent)
 
             for edge in nxt:
                 if not isinstance(edge, str) or not edge.startswith("[JumpBack]"):
@@ -521,6 +537,15 @@ class HifRunCountProgressAndUpsertTests(unittest.TestCase):
                 target_name = edge[len("[JumpBack]"):]
                 target_next = hif[target_name].get("next") or []
                 self.assertNotIn("ProduceHIF__ProduceEntryHIF", target_next, f"{parent} -> {edge}")
+
+        self.assertIn("ProduceHIF__ProduceHIFDefeatFinished", hif["ProduceHIF__ProduceHIFDefeatFinishedFlag"]["next"])
+        defeat_finished_next = hif["ProduceHIF__ProduceHIFDefeatFinished"]["next"]
+        self.assertIn("ProduceHIF__ProduceHIFFinalDefeatHome", defeat_finished_next)
+        self.assertNotIn("ProduceHIF__ProduceEntryHIF", defeat_finished_next)
+        self.assertNotIn("ProduceHIF__ProduceBackHome", defeat_finished_next)
+        self.assertNotIn("ProduceHIF__ProduceLoop", defeat_finished_next)
+        self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatHome"]["next"], ["ProduceHIF__ProduceHIFFinalDefeatStop"])
+        self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatStop"]["action"]["type"], "StopTask")
 
     def test_count_schema_regex_sentinel_and_standalone_run_history_upsert(self):
         produce_hif = _read_content_json("tasks/produce_hif.json")

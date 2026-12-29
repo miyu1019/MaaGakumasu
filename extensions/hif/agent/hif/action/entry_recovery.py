@@ -30,9 +30,15 @@ from extensions.hif import run_history
 from extensions.hif.recovery import state as _hif_recovery
 
 from . import common
+from .battle import ProduceHIF__ProduceCardsAuto
 from .shop import ProduceHIF__ProduceHIFConsultAuto
 from .common import _hif_date_interrupt
-from .schedule import ProduceHIF__ProduceHIFTrainAuto, ProduceHIF__ProduceHIFLessonAuto, ProduceHIF__ProduceHIFOptionAuto
+from .schedule import (
+    ProduceHIF__ProduceHIFTrainAuto,
+    ProduceHIF__ProduceHIFLessonAuto,
+    ProduceHIF__ProduceHIFOptionAuto,
+    ProduceHIF__ProduceHIFReChallengeAuto,
+)
 
 _PROFESSION_NODE = 'ProduceHIF__ProduceHIFProfessionFlag'
 _PROFESSION_BY_MAX_HIT = {
@@ -65,6 +71,7 @@ _active_run_entered_gameplay: bool = False
 _recall_swap_state = run_history.RecallSwapState()
 _round_progress_state = run_history.RoundProgressTracker()
 _HISTORY_ROOT_OVERRIDE: Optional[Path] = None
+_DIRTY_DEFEAT_RETRY_NEXT: set[tuple[Optional[int], str]] = set()
 
 
 def _history_root() -> Path:
@@ -73,6 +80,9 @@ def _history_root() -> Path:
 
 def get_active_run() -> Optional[run_history.RunRecordBuilder]:
     return _active_run
+
+
+ProduceHIF__ProduceHIFReChallengeAuto._active_run_getter = staticmethod(get_active_run)
 
 
 def get_recall_swap_state() -> run_history.RecallSwapState:
@@ -87,6 +97,7 @@ def reset_history_session(*, reset_recall: bool = True, reset_progress: bool = T
     global _active_run, _active_run_entered_gameplay
     _active_run = None
     _active_run_entered_gameplay = False
+    _DIRTY_DEFEAT_RETRY_NEXT.clear()
     if reset_recall:
         _recall_swap_state.reset()
     if reset_progress:
@@ -455,6 +466,11 @@ class ProduceHIF__ProduceLoopResetAuto(CustomAction):
         # 防御性兜底：若同任务的上一局绕过完结/主页记录节点直接经 ProduceHIFMainScreenFlag 回到 ProduceLoop，
         # 先落盘上一局战绩并在本战2败退非继续策略下拦截新开局。
         task_id = _extract_task_id(argv)
+        if task_id is not None:
+            for clear_name in ('clear_task_stamina_max', 'clear_task_battle_session'):
+                clear_fn = getattr(common, clear_name, None)
+                if callable(clear_fn):
+                    clear_fn(task_id=task_id)
         _round_progress_state.ensure_task(task_id)
         if (
             task_id is not None
@@ -533,9 +549,18 @@ class ProduceHIF__ProduceHIFDefeatObserveAuto(CustomAction):
 class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
     """本战2败退自动再挑战：严格隔离本战1失败并校验按钮非置灰/有剩余次数，通过后再累计 exam2_retries 并点击。"""
 
+    _DEFAULT_RETRY_NEXT = [
+        '[JumpBack]ProduceHIF__ProduceNetworkRetry',
+        'ProduceHIF__DateRecover',
+        '[JumpBack]ProduceHIF__ProduceHideNotice',
+        '[JumpBack]ProduceHIF__ProduceHIFRetryConfirm',
+        'ProduceHIF__ProduceHIFRetryBattleReady',
+    ]
+
     def run(self, context, argv):
         common.check_stop(context)
         node_name = getattr(argv, 'node_name', None) or 'ProduceHIF__ProduceHIFDefeatRetry'
+        dirty_key = (_extract_task_id(argv), node_name)
         run = _ensure_active_run(context, argv, force_new=False)
         override_next = getattr(context, 'override_next', None)
 
@@ -553,8 +578,31 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                             'ProduceHIF__ProduceHIFFailedStop',
                         ],
                     )
+                    _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
                 except Exception as error:  # pylint: disable=broad-except
                     logger.warning(f'HIF本战1失败隔离覆盖失败: {error!r}')
+            return True
+
+        # SKIP本战2 优先级高于本战2自动再挑战，避免循环烧光全部再挑战次数。
+        if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 2):
+            logger.info('HIF本战2再挑战: SKIP本战2已开启，忽略再挑战并转入終了结算')
+            run.set_outcome('exam2_fail')
+            run.record_event('exam2_retry_skipped_by_battle2_skip')
+            if callable(override_next):
+                try:
+                    override_next(
+                        node_name,
+                        [
+                            '[JumpBack]ProduceHIF__ProduceNetworkRetry',
+                            'ProduceHIF__DateRecover',
+                            '[JumpBack]ProduceHIF__ProduceHideNotice',
+                            'ProduceHIF__ProduceHIFDefeatEnd',
+                            'ProduceHIF__ProduceHIFDefeatStop',
+                        ],
+                    )
+                    _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.warning(f'HIF本战2再挑战SKIP覆盖失败: {error!r}')
             return True
 
         image = None
@@ -583,12 +631,33 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                             'ProduceHIF__DateRecover',
                             '[JumpBack]ProduceHIF__ProduceHideNotice',
                             'ProduceHIF__ProduceHIFDefeatEnd',
-                            'ProduceHIF__ProduceHIFFailedStop',
+                            'ProduceHIF__ProduceHIFDefeatStop',
                         ],
                     )
+                    _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
                 except Exception as error:  # pylint: disable=broad-except
                     logger.warning(f'HIF本战2再挑战降级转終了覆盖失败: {error!r}')
             return True
+
+        # 多局同任务中若前序局曾覆写过本节点 next（如 exam1_fail/降级），正常重试前必须显式还原默认重战等待链。
+        live_next = None
+        getter = getattr(context, 'get_node_data', None)
+        if callable(getter):
+            try:
+                node_data = getter(node_name)
+                if isinstance(node_data, dict) and isinstance(node_data.get('next'), list):
+                    live_next = node_data['next']
+            except Exception:  # pylint: disable=broad-except
+                live_next = None
+        if callable(override_next) and (
+            dirty_key in _DIRTY_DEFEAT_RETRY_NEXT
+            or (live_next is not None and live_next != self._DEFAULT_RETRY_NEXT)
+        ):
+            try:
+                override_next(node_name, list(self._DEFAULT_RETRY_NEXT))
+                _DIRTY_DEFEAT_RETRY_NEXT.discard(dirty_key)
+            except Exception as error:  # pylint: disable=broad-except
+                logger.warning(f'HIF本战2再挑战恢复默认等待链覆盖失败: {error!r}')
 
         run.increment_exam2_retries(1)
         run.set_outcome(None)
@@ -622,6 +691,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
     _PRECAPTURE_RATING_NODES = frozenset({
         'ProduceHIF__ProduceHIFFinalRatingFlag',
         'ProduceHIF__ProduceHIFDefeatFinalRatingFlag',
+        'ProduceHIF__ProduceHIFEndFinalRatingFlag',
     })
     _HOME_FALLBACK_NODES = frozenset({
         'ProduceHIF__ProduceBackHome',
@@ -640,6 +710,49 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
             _flush_stopped_run_if_active(context, argv)
             common.check_stop(context)
         node_name = getattr(argv, 'node_name', '') or ''
+
+        # 普通结果页点次へ：若为本战1结果页且尚未记录 exam1_score，零点击顺手采集后再点次へ。
+        if node_name == 'ProduceHIF__ProduceHIFNextFlag':
+            run = _ensure_active_run(context, argv, force_new=False)
+            if not run.finalized and run.exam1_score is None:
+                try:
+                    image = common._hif_nonbattle_screencap(context)
+                    if common._hif_stopping(context):
+                        _flush_stopped_run_if_active(context, argv)
+                        common.check_stop(context)
+                    rechallenge = ProduceHIF__ProduceHIFReChallengeAuto()
+                    top = rechallenge._ocr(context, image, rechallenge.ROUND1_ROI, rechallenge.ROUND1_EXPECT)
+                    if top:
+                        score = rechallenge._read_my_score(context, image)
+                        if score is not None:
+                            run.record_exam1_score(score)
+                            run.record_event('exam1_result', score=score)
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.warning(f'HIF本战1结果采集异常（继续点击次へ）: {error!r}')
+            common.check_stop(context)
+            _click_argv_box(context, argv, delay=0.5)
+            common.check_stop(context)
+            return True
+
+        # 本战2优胜结果页：零点击采集本战2分数并记录事件，再点击识别到的次へ按钮推进演出/结算。
+        if node_name == 'ProduceHIF__ProduceHIFFinalVictory':
+            run = _ensure_active_run(context, argv, force_new=False)
+            score = None
+            try:
+                image = common._hif_nonbattle_screencap(context)
+                if common._hif_stopping(context):
+                    _flush_stopped_run_if_active(context, argv)
+                    common.check_stop(context)
+                score = _capture_defeat_exam2_score(context, image, exam1_score=run.exam1_score)
+            except Exception as error:  # pylint: disable=broad-except
+                logger.warning(f'HIF本战2优胜采集异常（继续正常点击推进）: {error!r}')
+            if score is not None:
+                run.record_exam2_score(score)
+            run.record_event('exam2_victory', score=score)
+            common.check_stop(context)
+            _click_argv_box(context, argv, delay=0.5)
+            common.check_stop(context)
+            return True
 
         # 预采成功即落盘并截最终评价图，保持 finalized=False 不扣次
         if node_name in self._PRECAPTURE_RATING_NODES:
@@ -944,6 +1057,84 @@ class ProduceHIF__ProduceChangeResultAuto(CustomRecognition):
         return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '非换牌完成浮层', 'text': joined})
 
 
+def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
+    """本战2优胜/败退结果页交叉校验：次へ按钮 + 左上「現在順位」与胜负标题 + 本人行「ログ」名次。"""
+    image = getattr(argv, 'image', None)
+    if image is None:
+        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '截图不可用'})
+    runner = getattr(context, 'run_recognition', None)
+    if not callable(runner):
+        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无识别器'})
+
+    next_box = None
+    for next_node in ('ProduceHIF__ProduceHIFNextFlag', 'ProduceHIF__ProduceNext'):
+        try:
+            hit_next = runner(next_node, image)
+        except Exception:  # pylint: disable=broad-except
+            hit_next = None
+        if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
+            next_box = list(hit_next.box)
+            break
+    if next_box is None:
+        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到次へ按钮'})
+
+    min_score = 0.8
+    heading_items = _zero_click_ocr_results(context, image, list(_DEFEAT_HEADING_ROI), r'[^\n]+')
+    eligible_heading = [
+        item for item in heading_items
+        if getattr(item, 'score', 1.0) >= min_score
+    ]
+    eligible_heading.sort(
+        key=lambda item: (item.box[1], item.box[0]) if getattr(item, 'box', None) else (0, 0)
+    )
+    heading_texts = [
+        re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or ''))
+        for item in eligible_heading
+    ]
+    heading_joined = ''.join(heading_texts)
+    has_rank_header = '現在順位' in heading_joined
+    target_word = '優勝' if expect_victory else '敗退'
+    conflict_word = '敗退' if expect_victory else '優勝'
+    has_target = target_word in heading_joined
+    has_conflict = conflict_word in heading_joined or 'ラウンド1結果' in heading_joined
+    if not (has_rank_header and has_target) or has_conflict:
+        return CustomRecognition.AnalyzeResult(
+            box=None,
+            detail={'detail': f'标题未通过{target_word}+現在順位交叉校验', 'heading': heading_texts},
+        )
+
+    log_items = _zero_click_ocr_results(context, image, list(_DEFEAT_SCORE_ROI), r'ロ\s*グ|日\s*志|日\s*誌')
+    log_boxes = [
+        item.box
+        for item in log_items
+        if getattr(item, 'box', None)
+        and getattr(item, 'score', 1.0) >= min_score
+        and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
+        and item.box[0] >= _DEFEAT_LOG_MIN_X
+        and 250 < item.box[1] < 1080
+    ]
+    if len(log_boxes) != 1:
+        return CustomRecognition.AnalyzeResult(
+            box=None,
+            detail={'detail': f'未能唯一定位本人ログ行（count={len(log_boxes)}）'},
+        )
+    log_y = log_boxes[0][1] + log_boxes[0][3] / 2.0
+    place = next(
+        (idx for idx, center in enumerate(_DEFEAT_ROW_CENTERS, 1) if abs(log_y - center) <= _DEFEAT_ROW_TOLERANCE),
+        None,
+    )
+    if place is None or (expect_victory and place != 1) or (not expect_victory and place == 1):
+        return CustomRecognition.AnalyzeResult(
+            box=None,
+            detail={'detail': f'本人名次校验未通过（place={place}, y={log_y:.1f}）'},
+        )
+    label = '本战2优胜' if expect_victory else '本战2败退'
+    return CustomRecognition.AnalyzeResult(
+        box=next_box,
+        detail={'detail': f'确认{label}（place={place}）', 'place': place, 'log_y': log_y},
+    )
+
+
 @_RecoServer.custom_recognition('ProduceHIF__ProduceHIFFinalDefeatAuto')
 class ProduceHIF__ProduceHIFFinalDefeatAuto(CustomRecognition):
     """本战2败退结果页交叉校验：次へ按钮 + 左上「現在順位」与「敗退」+ 本人行「ログ」名次 place != 1。"""
@@ -953,73 +1144,16 @@ class ProduceHIF__ProduceHIFFinalDefeatAuto(CustomRecognition):
     MIN_OCR_SCORE = 0.8
 
     def analyze(self, context, argv):
-        image = getattr(argv, 'image', None)
-        if image is None:
-            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '截图不可用'})
-        runner = getattr(context, 'run_recognition', None)
-        if not callable(runner):
-            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无识别器'})
+        return _analyze_hif_final_result(context, argv, expect_victory=False)
 
-        next_box = None
-        for next_node in ('ProduceHIF__ProduceHIFNextFlag', 'ProduceHIF__ProduceNext'):
-            try:
-                hit_next = runner(next_node, image)
-            except Exception:  # pylint: disable=broad-except
-                hit_next = None
-            if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
-                next_box = list(hit_next.box)
-                break
-        if next_box is None:
-            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到次へ按钮'})
 
-        heading_items = _zero_click_ocr_results(context, image, list(self.HEADING_ROI), r'[^\n]+')
-        eligible_heading = [
-            item for item in heading_items
-            if getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE
-        ]
-        eligible_heading.sort(
-            key=lambda item: (item.box[1], item.box[0]) if getattr(item, 'box', None) else (0, 0)
-        )
-        heading_texts = [
-            re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or ''))
-            for item in eligible_heading
-        ]
-        heading_joined = ''.join(heading_texts)
-        has_rank_header = '現在順位' in heading_joined
-        has_defeat = '敗退' in heading_joined
-        has_conflict = '優勝' in heading_joined or 'ラウンド1結果' in heading_joined
-        if not (has_rank_header and has_defeat) or has_conflict:
-            return CustomRecognition.AnalyzeResult(
-                box=None,
-                detail={'detail': '标题未通过敗退+現在順位交叉校验', 'heading': heading_texts},
-            )
+@_RecoServer.custom_recognition('ProduceHIF__ProduceHIFFinalVictoryAuto')
+class ProduceHIF__ProduceHIFFinalVictoryAuto(CustomRecognition):
+    """本战2优胜结果页交叉校验：次へ按钮 + 左上「現在順位」与「優勝」+ 本人行「ログ」名次 place == 1。"""
 
-        log_items = _zero_click_ocr_results(context, image, list(self.LOG_ROI), r'ロ\s*グ|日\s*志|日\s*誌')
-        log_boxes = [
-            item.box
-            for item in log_items
-            if getattr(item, 'box', None)
-            and getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE
-            and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
-            and item.box[0] >= _DEFEAT_LOG_MIN_X
-            and 250 < item.box[1] < 1080
-        ]
-        if len(log_boxes) != 1:
-            return CustomRecognition.AnalyzeResult(
-                box=None,
-                detail={'detail': f'未能唯一定位本人ログ行（count={len(log_boxes)}）'},
-            )
-        log_y = log_boxes[0][1] + log_boxes[0][3] / 2.0
-        place = next(
-            (idx for idx, center in enumerate(_DEFEAT_ROW_CENTERS, 1) if abs(log_y - center) <= _DEFEAT_ROW_TOLERANCE),
-            None,
-        )
-        if place is None or place == 1:
-            return CustomRecognition.AnalyzeResult(
-                box=None,
-                detail={'detail': f'本人名次校验未通过（place={place}, y={log_y:.1f}）'},
-            )
-        return CustomRecognition.AnalyzeResult(
-            box=next_box,
-            detail={'detail': f'确认本战2败退（place={place}）', 'place': place, 'log_y': log_y},
-        )
+    HEADING_ROI = list(_DEFEAT_HEADING_ROI)
+    LOG_ROI = list(_DEFEAT_SCORE_ROI)
+    MIN_OCR_SCORE = 0.8
+
+    def analyze(self, context, argv):
+        return _analyze_hif_final_result(context, argv, expect_victory=True)

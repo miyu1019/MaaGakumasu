@@ -21,7 +21,7 @@ from extensions.hif.show_screen import unrotated_show
 
 from . import common
 from .deck import ProduceHIF__ProduceHIFCardSwapAuto
-from .shop import ProduceHIF__ProduceHIFConsultAuto
+from .shop import ProduceHIF__ProduceHIFConsultAuto, STAMINA_DAY_ROI, maybe_sample_stamina_max
 from .battle import ProduceHIF__ProduceCardsAuto
 from .common import _hif_date_interrupt
 
@@ -236,6 +236,7 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
             return common._hif_defer(context, argv, 'HIF授业三列按钮未确认')
         if common._hif_stopping(context):
             return True
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
         ProduceHIF__ProduceHIFOptionAuto._lesson_index = 2 if day == 3 else 1
         if day == 6:
@@ -346,6 +347,7 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
         if self._read_day_counter(context, image) != day or not self._training_buttons_ready(context, image):
             logger.info('HIF训练: 日期变化或三个训练按钮未齐全，不点击，交回入口重新识别')
             return True
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         pref = self._get_preference(context)
         order = [pref["first"], pref["second"]] + [
             a for a in self.ATTRS if a != pref["first"] and a != pref["second"]
@@ -448,6 +450,7 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
             return common._hif_defer(context, argv, 'HIF休息行动按钮未确认')
         if common._hif_stopping(context):
             return True
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
         n = 7 - day
         # 第3天仅可支给/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
@@ -632,6 +635,7 @@ class ProduceHIF__ProduceUsePtClickAuto(ProduceHIF__ProduceUseItemClickAuto):
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceSkipShowAuto")
+@_hif_date_interrupt
 class ProduceHIF__ProduceSkipShowAuto(CustomAction):
     """跳过演出：横屏时点右上两次、左上一次（限坐标在画面内），异常直接交还流水线。"""
 
@@ -658,6 +662,8 @@ class ProduceHIF__ProduceSkipShowAuto(CustomAction):
                 if unrotated_show(image):
                     # 模拟器未转横屏：不点跳过，稍等后交还流水线，等演出自然放完。
                     common.wait_running(context, self.UNROTATED_WAIT, step=self.UNROTATED_WAIT)
+                elif callable(getattr(context, "run_recognition", None)):
+                    common._hif_retry_network(context, image)
                 # 演出已结束或尚在切屏，交还流水线判断，避免误点结算页面。
                 return True
             if common._hif_stopping(context):
@@ -682,6 +688,7 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
         "ProduceHIF__ProduceGeneration",
         "ProduceHIF__ProduceHIFGenerateFlag",
         "ProduceHIF__ProduceHIFDefeatGenerate",
+        "ProduceHIF__ProduceEndNext",
     })
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
@@ -718,7 +725,10 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     """本战1结果页按玩家分数决定再挑战；用玩家行独有的「ログ」按钮定位。"""
 
     RE_CHALLENGE_POS = (134, 1131)   # 底部「再挑戦」按钮中心(230319实测,仅确认仍有次数时回退)
-    NEXT_POS         = (360, 1095)   # 「次へ」按钮中心(不处理时交NextFlag,此仅兜底)
+    NEXT_POS         = (360, 1095)   # 「次へ」按钮中心(模板未命中时回退)
+    NEXT_TPL         = "hif/produce/hif_result_next.png"
+    NEXT_ROI         = [180, 1030, 400, 180]
+    NEXT_THRESHOLD   = 0.7
     RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 「再挑戦」按钮模板(抗坐标漂移)
     RECHALLENGE_ROI  = [40, 1050, 280, 130]
     # 「あとN回」徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
@@ -734,6 +744,43 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     SCORE_ROI = [0, 240, 720, 710]
     THRESHOLD = 700000   # 用户分数低于此分才再挑戦(70万)
     CLICK_DELAY = 0.5
+
+    def _find_next(self, context, image) -> Optional[tuple]:
+        """优先模板匹配「次へ」按钮，返回中心坐标；未命中返回 None。"""
+        if image is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": self.NEXT_TPL,
+                        "roi": list(self.NEXT_ROI),
+                        "threshold": self.NEXT_THRESHOLD,
+                    }
+                },
+            )
+        except Exception:  # pylint: disable=broad-except
+            return None
+        if reco and reco.hit and reco.filtered_results:
+            b = reco.filtered_results[0].box
+            return (b[0] + b[2] // 2, b[1] + b[3] // 2)
+        return None
+
+    _active_run_getter = None
+
+    @classmethod
+    def _active_run(cls):
+        getter = cls._active_run_getter
+        if callable(getter):
+            return getter()
+        try:
+            from . import entry_recovery
+            return entry_recovery.get_active_run()
+        except Exception:  # pylint: disable=broad-except
+            return None
 
     def _find_rechallenge(self, context, image) -> Optional[tuple]:
         """模板匹配「再挑戦」按钮，返回中心坐标；匹配不到返回 None。"""
@@ -824,52 +871,97 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
                 return thr
         return self.THRESHOLD
 
+    RECHALLENGE_NEXT_NODES = (
+        "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+        "ProduceHIF__DateRecover",
+        "[JumpBack]ProduceHIF__ProduceHideNotice",
+        "[JumpBack]ProduceHIF__ProduceHIFRetryConfirm",
+        "ProduceHIF__ProduceHIFRetryBattleReady",
+    )
+    ROUND1_TRANSITION_NEXT_NODES = ("ProduceHIF__ProduceHIFRound1Transition",)
+
+    @staticmethod
+    def _set_next(context, node_name: str, targets: list[str], label: str) -> None:
+        override_next = getattr(context, "override_next", None)
+        if not callable(override_next):
+            return
+        try:
+            override_next(node_name, list(targets))
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战1再挑战: {label}覆写失败 {error!r}")
+
     def run(self, context, argv) -> bool:
         common.check_stop(context)
+        node_name = getattr(argv, "node_name", None) or "ProduceHIF__ProduceHIFReChallengeFlag"
         image = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
-        # SKIP本战1 优先级高于本战1再挑战：即使该 action 因旧配置或管线覆盖顺序被调用，也直接推进结果页。
+        top = self._ocr(context, image, self.ROUND1_ROI, self.ROUND1_EXPECT)
+        # SKIP本战1 优先级高于本战1再挑战：若在结果页仍顺手记录本战1分数，直接推进结果页。
         if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 1):
-            logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {self.NEXT_POS}")
-            common.click_running(context, self.NEXT_POS[0], self.NEXT_POS[1], delay=self.CLICK_DELAY)
+            if top:
+                my_score = self._read_my_score(context, image)
+                run = self._active_run()
+                if run is not None and not run.finalized and my_score is not None:
+                    run.record_exam1_score(my_score)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {next_pos}")
+            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             return True
-        top = self._ocr(context, image, self.ROUND1_ROI, self.ROUND1_EXPECT)
         if not top:
             logger.info("HIF本战1再挑战: 非本战1结果界面,跳过")
+            self._set_next(context, node_name, ["ProduceHIF__ProduceEntryHIF"], "非结果页回退入口")
             return True
         my_score = self._read_my_score(context, image)
+        run = self._active_run()
+        if run is not None and not run.finalized and my_score is not None:
+            run.record_exam1_score(my_score)
         threshold = self._read_threshold(context)
         logger.info(f"HIF本战1再挑战: 顶部判定=[{top}] 用户分数={my_score} 阈值={threshold}")
         common.check_stop(context)
-        # 分数 < 配置分数线才再挑战；达标/读不到 → 点「次へ」推进(否则 ReChallengeFlag 在 NextFlag 之前会死循环)
-        # 达标(读到且≥线)与读不到(None)分开记日志,便于排查分数识别
+        # 分数 < 配置分数线才再挑战；达标/读不到 → 优先模板点「次へ」推进，并显式还原次へ过渡链防持久污染。
+        did_rechallenge = False
         if my_score is not None and my_score < threshold:
             pos = self._find_rechallenge(context, image)
             remaining = self._read_rechallenge_count(context, image)
             # 模板可能因「あとN回」数字变化而不命中；有正数次数时仍允许安全地按坐标点击。
             if remaining == 0:
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战剩余0次 → 点次へ推进 @ {self.NEXT_POS}")
-                target = self.NEXT_POS
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战剩余0次 → 点次へ推进 @ {target}")
             elif remaining is not None and remaining > 0:
                 target = pos or self.RE_CHALLENGE_POS
+                did_rechallenge = True
                 logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，剩余{remaining}次 → 点再挑戦 @ {target}")
             elif pos is not None and not self._rechallenge_enabled(image, pos):
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战按钮已置灰(次数用完) → 点次へ推进 @ {self.NEXT_POS}")
-                target = self.NEXT_POS
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战按钮已置灰(次数用完) → 点次へ推进 @ {target}")
             elif pos is not None:
                 # OCR 可能漏读徽章；若已可靠识别到可点击的再挑战按钮，仍执行重开。
+                did_rechallenge = True
                 logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，次数OCR未读到但按钮可见 → 点再挑戦 @ {pos}")
                 target = pos
             else:
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战次数已用完或按钮不存在 → 点次へ推进 @ {self.NEXT_POS}")
-                target = self.NEXT_POS
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战次数已用完或按钮不存在 → 点次へ推进 @ {target}")
+            if did_rechallenge and run is not None and not run.finalized:
+                run.increment_exam1_retries(1)
+                run.record_event("exam1_retry", score=my_score, attempt=run.exam1_retries)
+            if did_rechallenge:
+                # 点「再挑戦」后显式接入再挑戦確認复核与进战就绪等待，不走本战1后过渡盲点。
+                self._set_next(context, node_name, list(self.RECHALLENGE_NEXT_NODES), "再挑戦確認链路")
+            else:
+                self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
             common.click_running(context, target[0], target[1], delay=self.CLICK_DELAY)
         elif my_score is not None:
-            logger.info(f"HIF本战1再挑战: 分数{my_score}≥{threshold} 达标 → 点次へ推进 @ {self.NEXT_POS}")
-            common.click_running(context, self.NEXT_POS[0], self.NEXT_POS[1], delay=self.CLICK_DELAY)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: 分数{my_score}≥{threshold} 达标 → 点次へ推进 @ {next_pos}")
+            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
         else:
-            logger.info(f"HIF本战1再挑战: 分数读不到(None) → 点次へ推进 @ {self.NEXT_POS}")
-            common.click_running(context, self.NEXT_POS[0], self.NEXT_POS[1], delay=self.CLICK_DELAY)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: 分数读不到(None) → 点次へ推进 @ {next_pos}")
+            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
         return True

@@ -66,6 +66,14 @@ class NetworkRetryTests(unittest.TestCase):
         )
         clock = [100.0]
         with hif_patch('_hif_retry_network', return_value=False), patch.object(COMMON.time, 'monotonic', lambda: clock[0]):
+            # 未确认无待兑现额外回合前，严禁点击跳过过场。
+            for _ in range(6):
+                clock[0] += 1
+                action._skip_battle_end_animation(context, object())
+            self.assertEqual(clicks, [])
+            action._extra_turn_read_confirmed = True
+            action._pending_extra_turns = 0
+            action._extra_rollover_reserve = None
             for _ in range(3 * (action.BATTLE_TRANSITION_MAX_TAPS + 2)):
                 clock[0] += 1
                 action._skip_battle_end_animation(context, object())

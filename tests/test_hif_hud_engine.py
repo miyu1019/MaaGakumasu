@@ -25,7 +25,11 @@ from unittest.mock import patch
 
 import numpy as np
 
-from test_hif_behavior import COMMON, PRODUCE
+from test_hif_behavior import COMMON, MODULES, PRODUCE
+
+SHOP = MODULES["shop"]
+ENTRY = MODULES["entry_recovery"]
+SCHEDULE = MODULES["schedule"]
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / "extensions/hif/agent/hif/action"
@@ -353,48 +357,55 @@ class HudVisionPureAndFailSafeTest(unittest.TestCase):
             self.assertFalse(hv.is_buff_sidebar_complete(None, top_boxes))
             self.assertFalse(hv.is_buff_sidebar_complete(np.zeros((100, 100, 3), dtype=np.uint8), top_boxes))
 
-            # 满 7 格或底部框贴近滚出区 -> truncated
-            many_boxes = [[14, 233 + i * 61, 56, 56] for i in range(7)]
-            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, many_boxes))
-            self.assertFalse(hv.is_buff_sidebar_complete(clean_frame, many_boxes))
-            bottom_box = [[14, 650, 56, 56]]
-            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, bottom_box))
+            # 满 6 格（safe_limit=6）或匹配框底边 y+h>=680 -> truncated；槽 5 内框不截断
+            six_boxes = [[14, 233 + i * 61, 56, 56] for i in range(6)]
+            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, six_boxes))
+            self.assertFalse(hv.is_buff_sidebar_complete(clean_frame, six_boxes))
+            self.assertFalse(hv.detect_buff_sidebar_truncated(clean_frame, [[14, 542, 56, 56]]))
+            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, [[14, 601, 56, 56]]))
+            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, [[14, 650, 56, 56]]))
+            self.assertTrue(hv.detect_buff_sidebar_truncated(clean_frame, [[14, 730, 56, 56]]))
 
-            # 底部第 8 槽有未注册的高对比图标 -> 即使 matched_boxes 只有 2 个也必须判为不完整
-            occupied_frame = clean_frame.copy()
-            _draw_fake_buff_badge(occupied_frame, (14, 663, 60, 60))
-            self.assertTrue(hv.detect_buff_sidebar_truncated(occupied_frame, top_boxes))
-            self.assertFalse(hv.is_buff_sidebar_complete(occupied_frame, top_boxes))
+            # slot 6 / slot 7 有未注册高对比图标 -> 即使 matched_boxes 只有 2 个也判截断
+            for slot_roi in ((14, 601, 60, 60), (14, 663, 60, 60)):
+                occupied_frame = clean_frame.copy()
+                _draw_fake_buff_badge(occupied_frame, slot_roi)
+                self.assertTrue(hv.detect_buff_sidebar_truncated(occupied_frame, top_boxes))
+                self.assertFalse(hv.is_buff_sidebar_complete(occupied_frame, top_boxes))
 
-            # 漏洞 B 回归：底部两槽为空，但前 6 槽（slot 2）存在淡色/闪白漏检或未注册图标且未被 matched_boxes 覆盖 -> 必须判为不完整
+            # 方案 C：底两槽为空且前 6 槽非忽略占槽 < 6 时，非目标/未注册图标共存不误判截断
             unmatched_mid = clean_frame.copy()
             _draw_fake_buff_badge(unmatched_mid, (14, 233, 60, 60))   # slot 0：已匹配覆盖
-            _draw_fake_buff_badge(unmatched_mid, (14, 356, 60, 60))   # slot 2：未被匹配覆盖
-            self.assertTrue(hv.detect_buff_sidebar_truncated(unmatched_mid, [[14, 233, 56, 56]]))
-            self.assertFalse(hv.is_buff_sidebar_complete(unmatched_mid, [[14, 233, 56, 56]]))
-            # 当 slot 0 与 slot 2 均被 matched_boxes 覆盖且其余槽干净时才允许判定完整
-            self.assertFalse(hv.detect_buff_sidebar_truncated(unmatched_mid, [[14, 233, 56, 56], [14, 356, 56, 56]]))
-            self.assertTrue(hv.is_buff_sidebar_complete(unmatched_mid, [[14, 233, 56, 56], [14, 356, 56, 56]]))
+            _draw_fake_buff_badge(unmatched_mid, (14, 356, 60, 60))   # slot 2：非目标 Buff
+            self.assertFalse(hv.detect_buff_sidebar_truncated(unmatched_mid, [[14, 233, 56, 56]]))
+            self.assertTrue(hv.is_buff_sidebar_complete(unmatched_mid, [[14, 233, 56, 56]]))
 
-            # P1 回归：全力/強気已识别指针槽 [0, 220, 95, 85] 仅排除槽 0 假占用，绝不掩盖槽 2 未解释图标
-            pointer_slot0 = clean_frame.copy()
-            _draw_fake_buff_badge(pointer_slot0, (14, 233, 60, 60))   # slot 0：指针图标
-            _draw_fake_buff_badge(pointer_slot0, (14, 294, 60, 60))   # slot 1：真实 Buff
-            self.assertFalse(hv.is_buff_sidebar_complete(pointer_slot0, [[14, 294, 56, 56]]))
-            self.assertTrue(
-                hv.is_buff_sidebar_complete(
-                    pointer_slot0,
-                    [[14, 294, 56, 56]],
-                    ignored_boxes=(hv.POINTER_SLOT_ROI,),
+            # 方案 C：前 6 槽全满（6 格）判截断；扣除 ignored_boxes 指针槽 0 后仅余 5 格则完整；slot 6 占槽仍截断
+            six_slots = clean_frame.copy()
+            for slot in range(6):
+                cy = round(hv.BUFF_SLOT_BASE_Y + slot * hv.BUFF_SLOT_PITCH_Y)
+                _draw_fake_buff_badge(six_slots, (14, cy - 30, 60, 60))
+            self.assertTrue(hv.detect_buff_sidebar_truncated(six_slots, [[14, 294, 56, 56]]))
+            self.assertFalse(hv.is_buff_sidebar_complete(six_slots, [[14, 294, 56, 56]]))
+            self.assertFalse(
+                hv.detect_buff_sidebar_truncated(
+                    six_slots, [[14, 294, 56, 56]], ignored_boxes=(hv.POINTER_SLOT_ROI,),
                 )
             )
-            # 若槽 2 也有未解释图标，即使排除了指针槽 0 仍必须判为不完整
-            _draw_fake_buff_badge(pointer_slot0, (14, 356, 60, 60))
+            self.assertTrue(
+                hv.is_buff_sidebar_complete(
+                    six_slots, [[14, 294, 56, 56]], ignored_boxes=(hv.POINTER_SLOT_ROI,),
+                )
+            )
+            _draw_fake_buff_badge(six_slots, (14, 601, 60, 60))       # slot 6：溢入底两槽
+            self.assertTrue(
+                hv.detect_buff_sidebar_truncated(
+                    six_slots, [[14, 294, 56, 56]], ignored_boxes=(hv.POINTER_SLOT_ROI,),
+                )
+            )
             self.assertFalse(
                 hv.is_buff_sidebar_complete(
-                    pointer_slot0,
-                    [[14, 294, 56, 56]],
-                    ignored_boxes=(hv.POINTER_SLOT_ROI,),
+                    six_slots, [[14, 294, 56, 56]], ignored_boxes=(hv.POINTER_SLOT_ROI,),
                 )
             )
 
@@ -1298,11 +1309,11 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
         action._consume_battle_drinks = fake_consume
         ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
 
-        # 1) Turn 5 体力 60% 未满足：不触发，且不写入 (5, 'dr_low_stamina')
+        # 1) Turn 5 体力 60% 未满足：不触发，且不写入 (0, 5, 'dr_low_stamina')
         high_snap = hv.BattleHudSnapshot(remaining_turns=5, stamina=30, stamina_max=50)
         self.assertFalse(action._process_hud_drink_rules(ctx, high_snap))
         self.assertEqual(consumed, [])
-        self.assertNotIn((5, "dr_low_stamina"), action._drink_hud_attempted)
+        self.assertNotIn((0, 5, "dr_low_stamina"), action._drink_hud_attempted)
 
         # 2) Turn 5 体力 30% 满足：触发一次，传递检索目标 ['脚光+'] 并清理 _followup_move_targets
         low_snap_t5 = hv.BattleHudSnapshot(remaining_turns=5, stamina=15, stamina_max=50)
@@ -1312,9 +1323,9 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
         self.assertEqual(consumed[0][2], ["脚光+"])
         self.assertTrue(consumed[0][3])
         self.assertIsNone(action._followup_move_targets)
-        self.assertIn((5, "dr_low_stamina"), action._drink_hud_attempted)
+        self.assertIn((0, 5, "dr_low_stamina"), action._drink_hud_attempted)
 
-        # 3) 同回合（Turn 5）再次求值：被 (5, 'dr_low_stamina') 严格去重，不重复触发
+        # 3) 同回合（Turn 5）再次求值：被 (0, 5, 'dr_low_stamina') 严格去重，不重复触发
         self.assertFalse(action._process_hud_drink_rules(ctx, low_snap_t5))
         self.assertEqual(len(consumed), 1)
 
@@ -1322,7 +1333,7 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
         low_snap_t4 = hv.BattleHudSnapshot(remaining_turns=4, stamina=15, stamina_max=50)
         self.assertTrue(action._process_hud_drink_rules(ctx, low_snap_t4))
         self.assertEqual(len(consumed), 2)
-        self.assertIn((4, "dr_low_stamina"), action._drink_hud_attempted)
+        self.assertIn((0, 4, "dr_low_stamina"), action._drink_hud_attempted)
 
     def test_hud_drink_preserves_absent_names_safety_when_prescreen_skips_slot(self):
         from extensions.hif import hud_vision as hv
@@ -1352,7 +1363,7 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
         self.assertFalse(action._process_hud_drink_rules(ctx, snap))
         # 凡有视觉预筛跳过槽位，严禁写入 _drink_absent_names
         self.assertEqual(action._drink_absent_names, set())
-        self.assertIn((5, "dr_prescreen"), action._drink_hud_attempted)
+        self.assertIn((0, 5, "dr_prescreen"), action._drink_hud_attempted)
 
     def test_first_turn_hud_drink_does_not_misfire_on_battle2_turn9_or_after_plays(self):
         from extensions.hif import hud_vision as hv
@@ -1479,6 +1490,1086 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
         self.assertLess(events.index("hand:wait"), stable_idx)
         self.assertLess(stable_idx, sample_idx)
         self.assertLess(sample_idx, drink_idx)
+
+
+class PreBattleStaminaMaxEndToEndTest(unittest.TestCase):
+    def setUp(self):
+        COMMON.clear_task_strategy_snapshot()
+        PRODUCE._hif_recovery.reset(None)
+        ENTRY.reset_history_session()
+        SCHEDULE.ProduceHIF__ProduceHIFLessonAuto._recognition_gate_until = 0.0
+        SCHEDULE.ProduceHIF__ProduceHIFLessonAuto._recognition_screen_snapshot = None
+
+    def tearDown(self):
+        COMMON.clear_task_strategy_snapshot()
+        PRODUCE._hif_recovery.reset(None)
+        ENTRY.reset_history_session()
+        SCHEDULE.ProduceHIF__ProduceHIFLessonAuto._recognition_gate_until = 0.0
+        SCHEDULE.ProduceHIF__ProduceHIFLessonAuto._recognition_screen_snapshot = None
+
+    @staticmethod
+    def _v2_view(metrics):
+        return {
+            "profession": "集中",
+            "schedule": {
+                "lesson1_attr": "Vo",
+                "lesson2_attr": "Da",
+                "custom_shop": {
+                    "enabled": False,
+                    "interval_heal": False,
+                    "consult_buy_drink": False,
+                    "custom_end_buy_drink": False,
+                },
+            },
+            "battle": {"required_hud_metrics": set(metrics)},
+            "drinks": {"preferred_drink_names": [], "disabled_drink_names": [], "battle_rules": []},
+        }
+
+    def test_maybe_sample_stamina_max_zero_overhead_and_validation(self):
+        from extensions.hif import hud_vision as hv
+
+        # 纯解析边界：拒绝纯数字、低置信与 cur > max，接受合法 cur/max 与拆框。
+        self.assertIsNone(hv.parse_prebattle_stamina_max([{"text": "35", "confidence": 0.99}]))
+        self.assertIsNone(hv.parse_prebattle_stamina_max([{"text": "24/48", "confidence": 0.79}]))
+        self.assertIsNone(hv.parse_prebattle_stamina_max([{"text": "50/40", "confidence": 0.96}]))
+        self.assertEqual(hv.parse_prebattle_stamina_max([{"text": "24/48", "confidence": 0.80}]), 48)
+        self.assertEqual(
+            hv.parse_prebattle_stamina_max([
+                {"text": "24", "confidence": 0.92, "box": [0, 0, 20, 20]},
+                {"text": "/", "confidence": 0.91, "box": [22, 0, 10, 20]},
+                {"text": "48", "confidence": 0.93, "box": [34, 0, 20, 20]},
+            ]),
+            48,
+        )
+
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        calls = []
+
+        def make_ctx(ocr_items):
+            return SimpleNamespace(
+                tasker=SimpleNamespace(stopping=False),
+                get_node_data=lambda _n: {"max_hit": 2},
+                run_recognition=lambda node, _img, pipeline_override=None: (
+                    calls.append((node, (pipeline_override or {}).get(node, {}))) or _make_reco(ocr_items)
+                ),
+            )
+
+        # 未引用 stamina_max / stamina_pct -> 0 次 OCR 调用
+        with COMMON.task_strategy_scope(4100), patch.object(COMMON, "_safe_profession_view", return_value=self._v2_view({"genki"})):
+            self.assertIsNone(SHOP.maybe_sample_stamina_max(make_ctx([]), frame, SHOP.STAMINA_DAY_ROI))
+        self.assertEqual(calls, [])
+        self.assertIsNone(COMMON.get_task_stamina_max(task_id=4100))
+
+        # 引用 stamina_pct -> 过滤低置信/倒挂/纯整数，仅采信合法 cur/max
+        with COMMON.task_strategy_scope(4100), patch.object(COMMON, "_safe_profession_view", return_value=self._v2_view({"stamina_pct"})):
+            for bad in (
+                [SimpleNamespace(text="24/48", score=0.79)],
+                [SimpleNamespace(text="50/40", score=0.95)],
+                [SimpleNamespace(text="35", score=0.98)],
+            ):
+                self.assertIsNone(SHOP.maybe_sample_stamina_max(make_ctx(bad), frame, SHOP.STAMINA_DAY_ROI))
+                self.assertIsNone(COMMON.get_task_stamina_max(task_id=4100))
+
+            ok = [SimpleNamespace(text="24/48", score=0.85)]
+            self.assertEqual(SHOP.maybe_sample_stamina_max(make_ctx(ok), frame, SHOP.STAMINA_DAY_ROI), 48)
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=4100), 48)
+
+    def test_prebattle_sites_day_consult_and_interval_shop_sample_stamina_max(self):
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        sampled_rois = []
+
+        def make_ctx(stamina_text):
+            def fake_reco(node, _img, pipeline_override=None):
+                spec = (pipeline_override or {}).get(node, {})
+                roi = list(spec.get("roi", ()))
+                expected = spec.get("expected", "")
+                if expected == r"\d{1,3}\s*/\s*\d{1,3}":
+                    sampled_rois.append(roi)
+                    return _make_reco([SimpleNamespace(text=stamina_text, score=0.93, box=[280, 60, 80, 24])])
+                if expected == "\\d+日":
+                    return _make_reco([SimpleNamespace(text="6日", score=0.96, box=[80, 85, 40, 30])])
+                if expected == "授業":
+                    return _make_reco([
+                        SimpleNamespace(text="授業", score=0.95, box=[180, 1030, 50, 30]),
+                        SimpleNamespace(text="授業", score=0.95, box=[355, 1030, 50, 30]),
+                        SimpleNamespace(text="授業", score=0.95, box=[510, 1030, 50, 30]),
+                    ])
+                if node == "ProduceHIF__ProduceHIFCardCustomFlag":
+                    return _make_reco([SimpleNamespace(box=[400, 900, 100, 40], score=0.95)])
+                return _make_reco([])
+
+            return SimpleNamespace(
+                tasker=SimpleNamespace(
+                    stopping=False,
+                    controller=SimpleNamespace(
+                        post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame)),
+                        post_click=lambda *_a: SimpleNamespace(wait=lambda: SimpleNamespace(succeeded=True)),
+                    ),
+                ),
+                get_node_data=lambda _n: {"max_hit": 2},
+                run_recognition=fake_reco,
+            )
+
+        view = self._v2_view({"stamina_pct"})
+        with patch.object(COMMON, "_safe_profession_view", return_value=view), \
+                patch.object(SCHEDULE, "cv2", None), \
+                patch.object(COMMON, "wait_running", return_value=True), \
+                patch.object(COMMON, "click_running", return_value=True):
+            # 1) 日程（授业）采样 STAMINA_DAY_ROI -> 42
+            lesson = SCHEDULE.ProduceHIF__ProduceHIFLessonAuto()
+            argv = SimpleNamespace(node_name="ProduceHIF__ProduceHIFLessonFlag", task_detail=SimpleNamespace(task_id=4101))
+            self.assertTrue(lesson.run(make_ctx("20/42"), argv))
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=4101), 42)
+            self.assertEqual(sampled_rois[-1], SHOP.STAMINA_DAY_ROI)
+
+            # 2) 通常商店（相谈直入）采样 STAMINA_SHOP_ROI -> 44
+            with COMMON.task_strategy_scope(4101):
+                consult = SHOP.ProduceHIF__ProduceHIFConsultAuto()
+                consult._shop_finish_guard_active = lambda: False
+                consult._delete_card_enabled = lambda _c: False
+                consult._finish_consult = lambda _c: None
+                self.assertTrue(consult.run_shop(make_ctx("30/44"), wait_for_ready=False))
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=4101), 44)
+            self.assertEqual(sampled_rois[-1], SHOP.STAMINA_SHOP_ROI)
+
+            # 3) 中场商店（定制主界面）采样 STAMINA_INTERVAL_SHOP_ROI -> 50
+            with COMMON.task_strategy_scope(4101):
+                custom = SHOP.ProduceHIF__ProduceHIFCardCustomAuto()
+                custom._done_all = True
+                custom._stamina_max_sampled = False
+                custom._shop_consumption_stopped = True
+                custom._click = lambda *_a, **_k: None
+                self.assertEqual(custom._handle_main(make_ctx("35/50"), frame), "exit")
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=4101), 50)
+            self.assertEqual(sampled_rois[-1], SHOP.STAMINA_INTERVAL_SHOP_ROI)
+
+    def test_p0_11_battle_stamina_pct_b1_to_b2_override_cold_reentry_isolation_and_loop_reset(self):
+        from extensions.hif import hud_vision as hv
+
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+
+        def run_single_battle_snapshot(task_id: int, battle_num: int, turn_num: int, plain_stamina: str):
+            captured = {}
+            action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+
+            class FakeCtx:
+                def __init__(self):
+                    self.tasker = SimpleNamespace(
+                        stopping=False,
+                        controller=SimpleNamespace(
+                            post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame)),
+                        ),
+                    )
+
+                def get_node_data(self, _name):
+                    return {"max_hit": 2}
+
+                def run_recognition(self, node, _img, pipeline_override=None):
+                    if node == "ProduceHIF__ProduceRecognitionSkipRound":
+                        return _make_reco([SimpleNamespace(box=[600, 1180, 90, 60], score=0.95)])
+                    if node == "ProduceHIF__ProduceRecognitionCards":
+                        return _make_reco([SimpleNamespace(label="cards", box=[100, 884, 180, 250], score=0.95)])
+                    roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+                    if roi == hv.STAMINA_ROI:
+                        return _make_reco([SimpleNamespace(text=plain_stamina, score=0.97, box=[0, 0, 30, 20])])
+                    return _make_reco([])
+
+            ctx = FakeCtx()
+            action._load_hif_debug = lambda _c: False
+            action._load_hif_profession = lambda _c: "集中"
+            action._load_config = lambda *_a, **_k: setattr(
+                action,
+                "card_hud_rules",
+                {"脚光+": [{"priority_boost": 2, "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}]}]},
+            )
+            action._load_hif_battle_drink_policy = lambda: None
+            action._load_hif_sequences = lambda: None
+            action._wait_until_playable = lambda *_a, **_k: True
+            action._wait_running = lambda *_a, **_k: True
+            action._detect_battle_number = lambda *_a, **_k: (setattr(action, "_last_turn_count", turn_num) or battle_num)
+            action._load_hif_battle_skip = lambda *_a, **_k: False
+            action._is_battle_end = lambda *_a, **_k: False
+            action._check_battle_progress = lambda *_a, **_k: False
+            action._handle_move_cards = lambda *_a, **_k: False
+            action._is_drink_detail_open = lambda *_a, **_k: False
+            action._read_turn_count = lambda *_a, **_k: turn_num
+            action._process_sequence_after = lambda *_a, **_k: False
+            action._process_battle_drink_timing = lambda *_a, **_k: False
+            action._is_hand_flashing = lambda *_a, **_k: False
+            action._identify_card_cached = lambda *_a, **_k: ("脚光+", 0.0)
+            action._confirm_card_hand = lambda *_a, **_k: "stable"
+            action._hif_probe_unknowns = lambda *_a, **_k: False
+            action._process_hud_drink_rules = lambda *_a, **_k: False
+
+            def capture_decide(_c, _hand):
+                captured["stamina_max_attr"] = action._battle_stamina_max
+                captured["snapshot"] = action._hud_snapshot
+                ctx.tasker.stopping = True
+                return {"type": "retry"}
+
+            action._decide = capture_decide
+            argv = SimpleNamespace(node_name="ProduceHIF__ProduceHIFCardsFlag", task_detail=SimpleNamespace(task_id=task_id))
+            with patch.object(COMMON, "_hif_nonbattle_screencap", lambda _c, **_k: frame):
+                self.assertTrue(action.run(ctx, argv))
+            return captured
+
+        # 1) 本战 1：战前采到 40 -> 战斗内纯数字 "16" 算出 40.0%
+        self.assertTrue(COMMON.record_task_stamina_max(40, task_id=4201))
+        b1 = run_single_battle_snapshot(4201, battle_num=1, turn_num=9, plain_stamina="16")
+        self.assertEqual(b1["stamina_max_attr"], 40)
+        self.assertEqual(b1["snapshot"].stamina, 16)
+        self.assertEqual(b1["snapshot"].stamina_max, 40)
+        self.assertEqual(b1["snapshot"].stamina_pct, 40.0)
+
+        # 2) 本战 1 -> 本战 2：中场覆写最大体力 40 -> 50 -> 本战 2 纯数字 "25" 按 50 算出 50.0%
+        self.assertTrue(COMMON.record_task_stamina_max(50, task_id=4201))
+        b2 = run_single_battle_snapshot(4201, battle_num=2, turn_num=12, plain_stamina="25")
+        self.assertEqual(b2["stamina_max_attr"], 50)
+        self.assertEqual(b2["snapshot"].stamina, 25)
+        self.assertEqual(b2["snapshot"].stamina_max, 50)
+        self.assertEqual(b2["snapshot"].stamina_pct, 50.0)
+
+        # 3) 崩溃冷重入（新 task_id 无战前缓存）：保守 None，不虚报百分比
+        cold = run_single_battle_snapshot(4202, battle_num=2, turn_num=8, plain_stamina="18")
+        self.assertIsNone(cold["stamina_max_attr"])
+        self.assertEqual(cold["snapshot"].stamina, 18)
+        self.assertIsNone(cold["snapshot"].stamina_max)
+        self.assertIsNone(cold["snapshot"].stamina_pct)
+        self.assertFalse(hv.evaluate_condition({"metric": "stamina_pct", "op": "<=", "value": 50}, cold["snapshot"]))
+
+        # 4) 跨 task_id 隔离 + ProduceLoopResetAuto 仅清理本 task_id 体力与战斗会话缓存
+        self.assertTrue(COMMON.record_task_stamina_max(64, task_id=4203))
+        COMMON.save_task_battle_session({"battle_number": 1}, task_id=4201)
+        COMMON.save_task_battle_session({"battle_number": 2}, task_id=4203)
+        self.assertEqual(COMMON.get_task_stamina_max(task_id=4201), 50)
+        self.assertIsNone(COMMON.get_task_stamina_max(task_id=4202))
+        self.assertEqual(COMMON.get_task_stamina_max(task_id=4203), 64)
+
+        reset_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            get_node_data=lambda _n: {"max_hit": 2},
+            clear_hit_count=lambda _n: None,
+        )
+        reset_argv = SimpleNamespace(node_name="ProduceHIF__ProduceLoop", task_detail=SimpleNamespace(task_id=4201))
+        self.assertTrue(ENTRY.ProduceHIF__ProduceLoopResetAuto().run(reset_ctx, reset_argv))
+        self.assertIsNone(COMMON.get_task_stamina_max(task_id=4201))
+        self.assertIsNone(COMMON.get_task_battle_session(task_id=4201))
+        self.assertEqual(COMMON.get_task_stamina_max(task_id=4203), 64)
+        self.assertEqual(COMMON.get_task_battle_session(task_id=4203), {"battle_number": 2})
+
+
+class GreenMaskPointerAndFullPowerTest(unittest.TestCase):
+    def _new_action(self, profession="全力"):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action.profession = profession
+        action._last_turn_count = 6
+        action._pending_extra_turns = 0
+        action._extra_turn_read_confirmed = True
+        action._active_pointer_state = None
+        action._active_pointer_box = None
+        action._active_pointer_score = None
+        action._active_pointer_neutral = False
+        action._active_pointer_result = None
+        action._active_pointer_candidates = None
+        action._full_power_value = None
+        action.conditional_priority_rules = {}
+        action.use_conditions = {}
+        action.card_hud_rules = {}
+        action._sequence_conditions = {}
+        action._drink_hud_rules = []
+        action._hud_required_metrics = None
+        return action
+
+    def test_upstream_pointer_and_internal_templates_exist_with_pinned_sha256(self):
+        from extensions.hif import hud_vision as hv
+
+        self.assertEqual(hv.HUD_UPSTREAM_STANCE_SOURCE_COMMIT, "f23ef94465370294e12396abdffaab99e7788744")
+        self.assertEqual(len(hv.POINTER_TEMPLATES), 4)
+        self.assertEqual(len(hv.HUD_FIXED_BADGE_TEMPLATES), 1)
+        self.assertEqual(len(hv.HUD_INTERNAL_BUFF_TEMPLATES), 1)
+        for entry in (*hv.POINTER_TEMPLATES, *hv.HUD_FIXED_BADGE_TEMPLATES, *hv.HUD_INTERNAL_BUFF_TEMPLATES):
+            rel = entry["template"]
+            path = RESOURCE_ROOT / "base/image" / rel
+            self.assertTrue(path.is_file(), f"缺少上游绿幕模板: {path}")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), entry["template_sha256"], rel)
+            self.assertTrue(entry["green_mask"])
+            self.assertEqual(entry["method"], 10001)
+        readme = (HUD_BUFFS_DIR / "README.md").read_text(encoding="utf-8")
+        for token in (
+            "f23ef94465370294e12396abdffaab99e7788744",
+            "stance_neutral.png",
+            "additional_card_uses.png",
+            "double_card_effect_inactive.png",
+        ):
+            self.assertIn(token, readme)
+
+    def test_four_green_mask_pointer_competition_and_ambiguity_margin(self):
+        action = self._new_action("全力")
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        scanned = []
+
+        def run_scan(scores_by_tpl):
+            scanned.clear()
+
+            def fake_reco(node, _img, pipeline_override=None):
+                spec = (pipeline_override or {}).get(node, {})
+                tpl = spec.get("template")
+                scanned.append((tpl, spec.get("green_mask"), spec.get("method")))
+                if tpl in scores_by_tpl:
+                    box, score = scores_by_tpl[tpl]
+                    return _make_reco([SimpleNamespace(box=box, score=score)])
+                return _make_reco([])
+
+            return action._read_active_pointer_state(SimpleNamespace(run_recognition=fake_reco), frame)
+
+        # 1) 全量扫描 4 张绿幕指针模板，不按首命中短路；最高分 stance_full_power 胜过 stance_strength
+        state = run_scan({
+            "hif/hud_buffs/stance_strength.png": ([14, 232, 56, 56], 0.945),
+            "hif/hud_buffs/stance_full_power.png": ([14, 232, 56, 56], 0.985),
+        })
+        self.assertEqual(state, "全力")
+        self.assertEqual(len(scanned), 4)
+        self.assertTrue(all(gm is True and method == 10001 for _, gm, method in scanned))
+        self.assertEqual(action._active_pointer_box, [14, 232, 56, 56])
+        self.assertFalse(action._active_pointer_neutral)
+
+        # 2) stance_preservation 阈值为 0.98，0.97 未达标返回 None
+        self.assertIsNone(run_scan({"hif/hud_buffs/stance_preservation.png": ([14, 232, 56, 56], 0.97)}))
+        self.assertFalse(action._active_pointer_result["ambiguous"])
+
+        # 3) 竞争分差 0.015 < POINTER_AMBIGUITY_MARGIN(0.025) -> 歧义拒判
+        self.assertIsNone(
+            run_scan({
+                "hif/hud_buffs/stance_preservation.png": ([14, 232, 56, 56], 0.985),
+                "hif/hud_buffs/stance_strength.png": ([14, 232, 56, 56], 0.970),
+            })
+        )
+        self.assertTrue(action._active_pointer_result["ambiguous"])
+        self.assertIsNone(action._active_pointer_box)
+
+        # 4) stance_neutral 净胜 -> 对外返回 None，但内部记录 _active_pointer_neutral 与实测 box
+        self.assertIsNone(run_scan({"hif/hud_buffs/stance_neutral.png": ([14, 232, 56, 56], 0.965)}))
+        self.assertTrue(action._active_pointer_neutral)
+        self.assertEqual(action._active_pointer_box, [14, 232, 56, 56])
+        self.assertFalse(action._active_pointer_result["ambiguous"])
+
+    def test_stance_neutral_secondary_charge_confirmation_ignores_only_matched_box(self):
+        from extensions.hif import hud_vision as hv
+
+        # 构造 6 个可见占槽（slot 0 = stance_neutral，slot 1..5 = 5 个 Buff，slot 6..7 空）
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        for slot in range(6):
+            cy = round(hv.BUFF_SLOT_BASE_Y + slot * hv.BUFF_SLOT_PITCH_Y)
+            _draw_fake_buff_badge(frame, (14, cy - 30, 60, 60))
+
+        neutral_box = [14, 232, 56, 56]
+        neutral_def = next(t for t in hv.POINTER_TEMPLATES if t["id"] == "stance_neutral")
+
+        def run_case(charge_text):
+            action = self._new_action("全力")
+            action._active_pointer_state = None
+            action._active_pointer_neutral = True
+            action._active_pointer_box = list(neutral_box)
+            action._active_pointer_candidates = [
+                {
+                    "id": "stance_neutral",
+                    "state": None,
+                    "canonical_state": None,
+                    "neutral": True,
+                    "box": list(neutral_box),
+                    "score": 0.97,
+                    "threshold": 0.93,
+                    "ambiguity_margin": hv.POINTER_AMBIGUITY_MARGIN,
+                    "definition": neutral_def,
+                }
+            ]
+            seen_ignored = []
+            orig_complete = hv.is_buff_sidebar_complete
+
+            def spy_complete(*args, **kwargs):
+                seen_ignored.append(kwargs.get("ignored_boxes"))
+                return orig_complete(*args, **kwargs)
+
+            def fake_reco(node, _img, pipeline_override=None):
+                spec = (pipeline_override or {}).get(node, {})
+                if spec.get("recognition") == "TemplateMatch":
+                    if spec.get("template") == "hif/hud_buffs/good_condition.png":
+                        return _make_reco([SimpleNamespace(box=[14, 294, 56, 56], score=0.97)])
+                    return _make_reco([])
+                roi = tuple(spec.get("roi", ()))
+                if roi[0] >= 100 and roi[1] < 290:
+                    return _make_reco([SimpleNamespace(text=charge_text, score=0.95, box=[0, 0, 24, 24])]) if charge_text else _make_reco([])
+                return _make_reco([SimpleNamespace(text="3ターン", score=0.96, box=[0, 0, 50, 20])])
+
+            with patch.object(hv, "is_buff_sidebar_complete", side_effect=spy_complete):
+                snap = action._sample_hud_snapshot(
+                    SimpleNamespace(run_recognition=fake_reco),
+                    frame,
+                    required_metrics={"buff:good_condition"},
+                    pointer_checked=True,
+                    full_power_checked=False,
+                )
+            return snap, seen_ignored
+
+        # 蓄力二次确认读出 "4"：仅将实测 neutral_box 入 ignored_boxes -> 余 5 槽 < 6 -> buffs_complete=True
+        snap_ok, ignored_ok = run_case("4")
+        self.assertEqual(snap_ok.full_power, 4)
+        self.assertEqual(snap_ok.buffs, {"good_condition": 3})
+        self.assertTrue(snap_ok.buffs_complete)
+        self.assertEqual(ignored_ok, [(neutral_box,)])
+        self.assertNotEqual(ignored_ok[0][0], hv.POINTER_SLOT_ROI)
+
+        # 蓄力二次确认未读出 -> ignored_boxes 为空 -> 6 槽判截断 buffs_complete=False
+        snap_no, ignored_no = run_case(None)
+        self.assertIsNone(snap_no.full_power)
+        self.assertEqual(snap_no.buffs, {"good_condition": 3})
+        self.assertFalse(snap_no.buffs_complete)
+        self.assertEqual(ignored_no, [()])
+
+    def test_slot0_buff_iou_arbitration_clears_pointer_and_full_power_on_ambiguity(self):
+        from extensions.hif import hud_vision as hv
+
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        ptr_box = [14, 233, 56, 56]
+        overlap_buff_box = [16, 235, 56, 56]  # IoU ≈ 0.87 >= 0.45
+        slot1_buff_box = [14, 294, 56, 56]    # IoU = 0.0
+        self.assertGreaterEqual(hv.box_iou(ptr_box, overlap_buff_box), hv.POINTER_BUFF_OVERLAP_IOU)
+        self.assertEqual(hv.box_iou(ptr_box, slot1_buff_box), 0.0)
+
+        strength_def = next(t for t in hv.POINTER_TEMPLATES if t["id"] == "stance_strength")
+
+        def setup_action():
+            action = self._new_action("強気")
+            action._active_pointer_state = "強気"
+            action._active_pointer_box = list(ptr_box)
+            action._active_pointer_score = 0.95
+            action._active_pointer_neutral = False
+            action._active_pointer_candidates = [
+                {
+                    "id": "stance_strength",
+                    "state": "強気",
+                    "canonical_state": "strong",
+                    "neutral": False,
+                    "box": list(ptr_box),
+                    "score": 0.95,
+                    "threshold": 0.94,
+                    "ambiguity_margin": hv.POINTER_AMBIGUITY_MARGIN,
+                    "definition": strength_def,
+                }
+            ]
+            action._full_power_value = 7
+            return action
+
+        # 1) 槽 0 Buff IoU >= 0.45 且得分 0.94 >= 0.95 - 0.025 -> 仲裁 ambiguous，清空 pointer 与 full_power
+        action_conflict = setup_action()
+
+        def conflict_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/concentration.png":
+                    return _make_reco([SimpleNamespace(box=overlap_buff_box, score=0.94)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="12", score=0.96, box=[0, 0, 30, 20])])
+
+        snap_conflict = action_conflict._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=conflict_reco),
+            frame,
+            required_metrics={"pointer_state", "full_power", "buff:concentration"},
+            pointer_checked=True,
+            full_power_checked=True,
+        )
+        self.assertIsNone(snap_conflict.pointer_state)
+        self.assertIsNone(snap_conflict.full_power)
+        self.assertFalse(snap_conflict.buffs_complete)
+        self.assertIsNone(action_conflict._active_pointer_state)
+        self.assertIsNone(action_conflict._active_pointer_box)
+        self.assertIsNone(action_conflict._full_power_value)
+        self.assertTrue(action_conflict._active_pointer_result["ambiguous"])
+        self.assertEqual(action_conflict._active_pointer_result["reason"], "conflicts_with_buff_icon")
+
+        # 2) Buff 在槽 1（无重叠）-> 指针与 full_power 均保留，buffs_complete=True
+        action_clean = setup_action()
+
+        def clean_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/concentration.png":
+                    return _make_reco([SimpleNamespace(box=slot1_buff_box, score=0.97)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="12", score=0.96, box=[0, 0, 30, 20])])
+
+        snap_clean = action_clean._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=clean_reco),
+            frame,
+            required_metrics={"pointer_state", "full_power", "buff:concentration"},
+            pointer_checked=True,
+            full_power_checked=True,
+        )
+        self.assertEqual(snap_clean.pointer_state, "strong")
+        self.assertEqual(snap_clean.full_power, 7)
+        self.assertEqual(snap_clean.buffs, {"concentration": 12})
+        self.assertTrue(snap_clean.buffs_complete)
+
+    def test_full_power_fallback_wide_roi_anti_bare_max_and_strength_profession_sampling(self):
+        from extensions.hif import hud_vision as hv
+
+        self.assertEqual(hv.FULL_POWER_VALUE_FALLBACK_ROI, (108, 238, 65, 46))
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+
+        # 1) 宽回退框内多数字歧义（"8" 与 "12"）拒绝裸 max，保守返回 None
+        action_amb = self._new_action("強気")
+        seen_rois = []
+
+        def amb_reco(node, _img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            seen_rois.append(roi)
+            if roi == hv.FULL_POWER_VALUE_FALLBACK_ROI:
+                return _make_reco([
+                    SimpleNamespace(text="8", score=0.91, box=[0, 0, 20, 20]),
+                    SimpleNamespace(text="12", score=0.93, box=[24, 0, 24, 20]),
+                ])
+            return _make_reco([])
+
+        self.assertIsNone(action_amb._read_full_power_value(SimpleNamespace(run_recognition=amb_reco), frame))
+        self.assertIn(hv.FULL_POWER_VALUE_FALLBACK_ROI, seen_rois)
+
+        # 2) 双相对偏移框数值分歧（"5" vs "15"）-> 拒绝并返回 None
+        action_div = self._new_action("強気")
+        action_div._active_pointer_box = [14, 232, 56, 56]
+
+        def div_reco(node, _img, pipeline_override=None):
+            roi = tuple((pipeline_override or {}).get(node, {}).get("roi", ()))
+            if roi == (106, 238, 65, 40):
+                return _make_reco([SimpleNamespace(text="5", score=0.92, box=[0, 0, 20, 20])])
+            if roi == (111, 240, 60, 38):
+                return _make_reco([SimpleNamespace(text="15", score=0.93, box=[0, 0, 24, 20])])
+            return _make_reco([])
+
+        self.assertIsNone(action_div._read_full_power_value(SimpleNamespace(run_recognition=div_reco), frame))
+
+        # 3) 偏移框均空 -> 回退宽框 + 3× 放大读出两位数 "12"
+        action_fb = self._new_action("強気")
+        action_fb._active_pointer_box = [14, 232, 56, 56]
+        fb_shapes = []
+
+        def fb_reco(node, img, pipeline_override=None):
+            if img.shape != (1280, 720, 3):
+                fb_shapes.append(img.shape)
+                return _make_reco([SimpleNamespace(text="12", score=0.96, box=[0, 0, 60, 40])])
+            return _make_reco([])
+
+        self.assertEqual(action_fb._read_full_power_value(SimpleNamespace(run_recognition=fb_reco), frame), 12)
+        self.assertEqual(fb_shapes, [(46 * 3, 65 * 3, 3)])
+
+        # 4) 強気职业惰性采样 full_power 与条件优先级联动
+        action_str = self._new_action("強気")
+        action_str.priority_index = {"A+": 5, "B+": 2}
+        action_str.conditional_priority_rules = {"A+": {"priority": 0, "full_power_lt": 10}}
+
+        def strength_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/stance_strength.png":
+                    return _make_reco([SimpleNamespace(box=[14, 232, 56, 56], score=0.97)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="8", score=0.96, box=[0, 0, 24, 24])])
+
+        snap_str = action_str._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=strength_reco),
+            frame,
+            required_metrics={"pointer_state", "full_power"},
+        )
+        self.assertEqual(snap_str.pointer_state, "strong")
+        self.assertEqual(snap_str.full_power, 8)
+        self.assertEqual(action_str._full_power_value, 8)
+        action_str._hud_snapshot = snap_str
+        hand = [
+            {"key": "A+", "box": [0, 884, 180, 250], "conf": 0.90},
+            {"key": "B+", "box": [200, 884, 180, 250], "conf": 0.95},
+        ]
+        self.assertEqual(action_str._decide(None, hand)["key"], "A+")
+
+        # 5) _run_battle 主循环对 強気 同样执行指针与 full_power 采样
+        battle_action = self._new_action("強気")
+        sampled_flags = {}
+
+        class FakeBattleCtx:
+            def __init__(self):
+                self.tasker = SimpleNamespace(
+                    stopping=False,
+                    controller=SimpleNamespace(
+                        post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame)),
+                    ),
+                )
+
+            def get_node_data(self, _n):
+                return {"max_hit": 6}
+
+            def run_recognition(self, node, _img, pipeline_override=None):
+                if node == "ProduceHIF__ProduceRecognitionSkipRound":
+                    return _make_reco([SimpleNamespace(box=[600, 1180, 90, 60], score=0.95)])
+                if node == "ProduceHIF__ProduceRecognitionCards":
+                    return _make_reco([SimpleNamespace(label="cards", box=[100, 884, 180, 250], score=0.95)])
+                return _make_reco([])
+
+        bctx = FakeBattleCtx()
+        battle_action._load_hif_debug = lambda _c: False
+        battle_action._load_hif_profession = lambda _c: "強気"
+        battle_action._load_config = lambda *_a, **_k: setattr(battle_action, "profession", "強気")
+        battle_action._load_hif_battle_drink_policy = lambda: None
+        battle_action._load_hif_sequences = lambda: None
+        battle_action._wait_until_playable = lambda *_a, **_k: True
+        battle_action._wait_running = lambda *_a, **_k: True
+        battle_action._detect_battle_number = lambda *_a, **_k: (setattr(battle_action, "_last_turn_count", 12) or 2)
+        battle_action._load_hif_battle_skip = lambda *_a, **_k: False
+        battle_action._is_battle_end = lambda *_a, **_k: False
+        battle_action._check_battle_progress = lambda *_a, **_k: False
+        battle_action._handle_move_cards = lambda *_a, **_k: False
+        battle_action._is_drink_detail_open = lambda *_a, **_k: False
+        battle_action._read_turn_count = lambda *_a, **_k: 12
+        battle_action._process_sequence_after = lambda *_a, **_k: False
+        battle_action._process_battle_drink_timing = lambda *_a, **_k: False
+        battle_action._is_hand_flashing = lambda *_a, **_k: False
+        battle_action._identify_card_cached = lambda *_a, **_k: ("脚光+", 0.0)
+        battle_action._confirm_card_hand = lambda *_a, **_k: "stable"
+        battle_action._hif_probe_unknowns = lambda *_a, **_k: False
+        battle_action._read_active_pointer_state = lambda *_a, **_k: "強気"
+        battle_action._read_full_power_value = lambda *_a, **_k: 9
+        battle_action._process_hud_drink_rules = lambda *_a, **_k: False
+
+        orig_sample = battle_action._sample_hud_snapshot
+
+        def capture_sample(_c, _img, **kwargs):
+            sampled_flags.update(kwargs)
+            snap = orig_sample(_c, _img, **kwargs)
+            sampled_flags["full_power"] = snap.full_power
+            sampled_flags["pointer_state"] = snap.pointer_state
+            bctx.tasker.stopping = True
+            return snap
+
+        battle_action._sample_hud_snapshot = capture_sample
+        battle_action._decide = lambda *_a, **_k: {"type": "retry"}
+        with patch.object(COMMON, "_hif_nonbattle_screencap", lambda _c, **_k: frame):
+            self.assertTrue(battle_action._run_battle(bctx, SimpleNamespace(node_name="Test")))
+        self.assertTrue(sampled_flags.get("pointer_checked"))
+        self.assertTrue(sampled_flags.get("full_power_checked"))
+        self.assertEqual(sampled_flags.get("pointer_state"), "strong")
+        self.assertEqual(sampled_flags.get("full_power"), 9)
+
+
+class PlanCAndInternalTemplatesTest(unittest.TestCase):
+    def _new_action(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action.profession = "集中"
+        action._last_turn_count = 6
+        action._pending_extra_turns = 0
+        action._extra_turn_read_confirmed = True
+        action._active_pointer_state = None
+        action._full_power_value = None
+        action.conditional_priority_rules = {}
+        action.use_conditions = {}
+        action.card_hud_rules = {}
+        action._sequence_conditions = {}
+        action._drink_hud_rules = []
+        action._hud_required_metrics = None
+        return action
+
+    def test_plan_c_non_target_buffs_coexist_and_target_gray_zone_rejection(self):
+        from extensions.hif import hud_vision as hv
+
+        # 灰区边界 [0.85, threshold)
+        self.assertFalse(hv.buff_absence_ambiguous(None, 0.94))
+        self.assertFalse(hv.buff_absence_ambiguous(0.849, 0.94))
+        self.assertTrue(hv.buff_absence_ambiguous(0.85, 0.94))
+        self.assertTrue(hv.buff_absence_ambiguous(0.939, 0.94))
+        self.assertFalse(hv.buff_absence_ambiguous(0.94, 0.94))
+
+        # 4 个占槽（slot 0 = 集中，slot 1..3 = 3 个非目标 Buff，slot 6..7 空）不误判截断
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        for slot in range(4):
+            cy = round(hv.BUFF_SLOT_BASE_Y + slot * hv.BUFF_SLOT_PITCH_Y)
+            _draw_fake_buff_badge(frame, (14, cy - 30, 60, 60))
+
+        action = self._new_action()
+
+        def coexist_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/concentration.png":
+                    return _make_reco([SimpleNamespace(box=[14, 233, 56, 56], score=0.97)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="11", score=0.96, box=[0, 0, 30, 20])])
+
+        snap_coexist = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=coexist_reco), frame, required_metrics={"buff:concentration"},
+        )
+        self.assertEqual(snap_coexist.buffs, {"concentration": 11})
+        self.assertTrue(snap_coexist.buffs_complete)
+
+        # 未命中的目标 Buff 在未认领槽位落入灰区 [0.85, 0.94) -> 拒判 buffs_complete=False
+        clean_frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        action_gray = self._new_action()
+
+        def gray_zone_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/good_condition.png":
+                    return _make_reco([SimpleNamespace(box=[14, 294, 56, 56], score=0.89)])
+            return _make_reco([])
+
+        snap_gray = action_gray._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=gray_zone_reco), clean_frame, required_metrics={"buff:good_condition"},
+        )
+        self.assertEqual(snap_gray.buffs, {})
+        self.assertFalse(snap_gray.buffs_complete)
+        self.assertFalse(hv.evaluate_condition({"metric": "buff:good_condition", "op": "<=", "value": 3}, snap_gray))
+
+        # 灰区原始分仅落在已认领槽 0（与 concentration 重叠 IoU >= 0.45）-> 不误报缺失歧义
+        action_claimed = self._new_action()
+
+        def claimed_overlap_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                tpl = spec.get("template")
+                if tpl == "hif/hud_buffs/concentration.png":
+                    return _make_reco([SimpleNamespace(box=[14, 233, 56, 56], score=0.97)])
+                if tpl == "hif/hud_buffs/good_condition.png":
+                    return _make_reco([SimpleNamespace(box=[14, 233, 56, 56], score=0.89)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="11", score=0.96, box=[0, 0, 30, 20])])
+
+        snap_claimed = action_claimed._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=claimed_overlap_reco),
+            clean_frame,
+            required_metrics={"buff:concentration", "buff:good_condition"},
+        )
+        self.assertEqual(snap_claimed.buffs, {"concentration": 11})
+        self.assertTrue(snap_claimed.buffs_complete)
+
+    def test_additional_card_uses_y_ge_680_sidebar_false_never_triggers_truncation(self):
+        from extensions.hif import hud_vision as hv
+
+        fixed_def = hv.HUD_FIXED_BADGE_TEMPLATES[0]
+        self.assertEqual(fixed_def["id"], "additional_card_uses")
+        self.assertFalse(fixed_def["sidebar"])
+        self.assertEqual(fixed_def["roi"], hv.ADDITIONAL_CARD_USES_ROI)
+        self.assertNotIn("additional_card_uses", hv.ALL_HUD_METRICS)
+        self.assertNotIn("double_card_effect", hv.ALL_HUD_METRICS)
+        self.assertNotIn("buff:double_card_effect", hv.ALL_HUD_METRICS)
+
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        _draw_fake_buff_badge(frame, (14, 233, 60, 60))   # slot 0：集中
+        _draw_fake_buff_badge(frame, (14, 740, 60, 60))   # 固定区 y=740 >= 680：追加使用数
+
+        action = self._new_action()
+
+        def fixed_badge_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                tpl = spec.get("template")
+                if tpl == "hif/hud_buffs/concentration.png":
+                    return _make_reco([SimpleNamespace(box=[14, 233, 56, 56], score=0.97)])
+                if tpl == "hif/hud_buffs/additional_card_uses.png":
+                    return _make_reco([SimpleNamespace(box=[14, 740, 56, 56], score=0.96)])
+                return _make_reco([])
+            roi = tuple(spec.get("roi", ()))
+            if roi[1] >= 700:
+                return _make_reco([SimpleNamespace(text="1", score=0.97, box=[0, 0, 20, 20])])
+            return _make_reco([SimpleNamespace(text="10", score=0.97, box=[0, 0, 30, 20])])
+
+        snap = action._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=fixed_badge_reco),
+            frame,
+            required_metrics={"buff:concentration"},
+            sample_additional_card_uses=True,
+        )
+        self.assertEqual(snap.additional_card_uses, 1)
+        self.assertEqual(snap.buffs, {"concentration": 10})
+        self.assertTrue(snap.buffs_complete)
+
+    def test_double_card_effect_times_parser_suppresses_repeat_and_miss_preserves_default_followup(self):
+        from extensions.hif import hud_vision as hv
+        from extensions.hif.followups import Followups
+
+        # 1) times 解析：支持 回/次，严格排斥 % / ターン / ターノ / 夕ーン / 回合 与裸数字
+        self.assertEqual(hv.parse_buff_value_tokens([{"text": "1回", "confidence": 0.95}], "times")["value"], 1)
+        self.assertEqual(hv.parse_buff_value_tokens([{"text": "2次", "confidence": 0.94}], "times")["value"], 2)
+        self.assertIsNone(hv.parse_buff_value_tokens([{"text": "1", "confidence": 0.99}], "times")["value"])
+        for bad_text in ("20%", "2ターン", "2ターノ", "2夕ーン", "2回合"):
+            res = hv.resolve_buff_number_views([[{"text": bad_text, "confidence": 0.96}]], "times")
+            self.assertIsNone(res["value"], bad_text)
+            self.assertEqual(res["reason"], "value_unit_conflict", bad_text)
+
+        # 2) 默认集中 followups（国民的アイドル+ -> 脚光+，wait_turns=3）：正向检出抑制 repeat，未命中绝不释放
+        rule = {
+            "targets": ["脚光+"],
+            "wait_turns": 3,
+            "wait_after_success": False,
+            "target_policy": "reserve_first",
+            "drinks": {"before": [], "after": [], "waiting": [], "targets": {}},
+        }
+        frame = np.full((1280, 720, 3), 130, dtype=np.uint8)
+        hand_repeat = [{"key": "国民的アイドル+", "box": [0, 884, 180, 250], "conf": 0.95}]
+        hand_other = [{"key": "魅惑の視線+", "box": [0, 884, 180, 250], "conf": 0.95}]
+
+        def make_followup_action():
+            act = self._new_action()
+            act.priority_index = {"国民的アイドル+": 0, "脚光+": 1, "魅惑の視線+": 2}
+            act._sequences = {"国民的アイドル+": rule}
+            act._followups = Followups({"国民的アイドル+": rule})
+            act._followups.committed("国民的アイドル+", "start")
+            act._followups.waiting_attempted = True
+            return act
+
+        # 2a) 正向检出 double_card_effect=1（OCR "1回"）-> 抑制 repeat 改空过，保持 active 不释放
+        act_hit = make_followup_action()
+
+        def hit_double_reco(node, _img, pipeline_override=None):
+            spec = (pipeline_override or {}).get(node, {})
+            if spec.get("recognition") == "TemplateMatch":
+                if spec.get("template") == "hif/hud_buffs/double_card_effect_inactive.png":
+                    return _make_reco([SimpleNamespace(box=[14, 233, 56, 56], score=0.97)])
+                return _make_reco([])
+            return _make_reco([SimpleNamespace(text="1回", score=0.96, box=[0, 0, 40, 20])])
+
+        snap_hit = act_hit._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=hit_double_reco),
+            frame,
+            required_metrics=set(),
+            sample_double_card_effect=True,
+        )
+        self.assertEqual(snap_hit.double_card_effect, 1)
+        act_hit._hud_snapshot = snap_hit
+        dec_hit = act_hit._decide(None, hand_repeat)
+        self.assertEqual(dec_hit["type"], "skip")
+        self.assertEqual(act_hit._followups.active, "国民的アイドル+")
+
+        # 2b) 未命中（double_card_effect=None）-> 不释放默认集中 followups：手牌有起点卡走 repeat，无起点卡正常等待空过
+        act_miss = make_followup_action()
+        snap_miss = act_miss._sample_hud_snapshot(
+            SimpleNamespace(run_recognition=lambda *_a, **_k: _make_reco([])),
+            frame,
+            required_metrics=set(),
+            sample_double_card_effect=True,
+        )
+        self.assertIsNone(snap_miss.double_card_effect)
+        act_miss._hud_snapshot = snap_miss
+        dec_repeat = act_miss._decide(None, hand_repeat)
+        self.assertEqual(dec_repeat["type"], "play")
+        self.assertEqual(dec_repeat["key"], "国民的アイドル+")
+        self.assertEqual(dec_repeat.get("followup_role"), "repeat")
+        self.assertEqual(act_miss._followups.active, "国民的アイドル+")
+
+        dec_wait = act_miss._decide(None, hand_other)
+        self.assertEqual(dec_wait["type"], "skip")
+        self.assertEqual(act_miss._followups.active, "国民的アイドル+")
+
+        # 3) _run_battle 仅当 followups.active 现身手牌时才开启 sample_double_card_effect，否则保持 False
+        for card_in_hand, expect_sample in (("国民的アイドル+", True), ("魅惑の視線+", False)):
+            b_act = self._new_action()
+            flags = {}
+
+            class FakeCtx:
+                def __init__(self):
+                    self.tasker = SimpleNamespace(
+                        stopping=False,
+                        controller=SimpleNamespace(
+                            post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame)),
+                        ),
+                    )
+
+                def get_node_data(self, _n):
+                    return {"max_hit": 2}
+
+                def run_recognition(self, node, _img, pipeline_override=None):
+                    if node == "ProduceHIF__ProduceRecognitionSkipRound":
+                        return _make_reco([SimpleNamespace(box=[600, 1180, 90, 60], score=0.95)])
+                    if node == "ProduceHIF__ProduceRecognitionCards":
+                        return _make_reco([SimpleNamespace(label="cards", box=[100, 884, 180, 250], score=0.95)])
+                    return _make_reco([])
+
+            fctx = FakeCtx()
+            b_act._load_hif_debug = lambda _c: False
+            b_act._load_hif_profession = lambda _c: "集中"
+            b_act._load_config = lambda *_a, **_k: None
+            b_act._load_hif_battle_drink_policy = lambda: None
+
+            def load_seqs(act=b_act):
+                act._sequences = {"国民的アイドル+": rule}
+                act._followups = Followups({"国民的アイドル+": rule})
+                act._followups.committed("国民的アイドル+", "start")
+                act._followups.waiting_attempted = True
+
+            b_act._load_hif_sequences = load_seqs
+            b_act._wait_until_playable = lambda *_a, **_k: True
+            b_act._wait_running = lambda *_a, **_k: True
+            b_act._detect_battle_number = lambda *_a, **_k: (setattr(b_act, "_last_turn_count", 6) or 2)
+            b_act._load_hif_battle_skip = lambda *_a, **_k: False
+            b_act._is_battle_end = lambda *_a, **_k: False
+            b_act._check_battle_progress = lambda *_a, **_k: False
+            b_act._handle_move_cards = lambda *_a, **_k: False
+            b_act._is_drink_detail_open = lambda *_a, **_k: False
+            b_act._read_turn_count = lambda *_a, **_k: 6
+            b_act._process_sequence_after = lambda *_a, **_k: False
+            b_act._process_battle_drink_timing = lambda *_a, **_k: False
+            b_act._is_hand_flashing = lambda *_a, **_k: False
+            b_act._identify_card_cached = lambda *_a, c=card_in_hand, **_k: (c, 0.0)
+            b_act._confirm_card_hand = lambda *_a, **_k: "stable"
+            b_act._hif_probe_unknowns = lambda *_a, **_k: False
+            b_act._process_hud_drink_rules = lambda *_a, **_k: False
+
+            def cap_sample(_c, _img, f=flags, ctx=fctx, **kwargs):
+                f.update(kwargs)
+                ctx.tasker.stopping = True
+                return hv.BattleHudSnapshot(remaining_turns=6)
+
+            b_act._sample_hud_snapshot = cap_sample
+            b_act._decide = lambda *_a, **_k: {"type": "retry"}
+            with patch.object(COMMON, "_hif_nonbattle_screencap", lambda _c, **_k: frame):
+                self.assertTrue(b_act._run_battle(fctx, SimpleNamespace(node_name="Test")))
+            self.assertIs(flags.get("sample_double_card_effect"), expect_sample, card_in_hand)
+
+
+class ExtraTurnAndHudDrinkIntegrationTest(unittest.TestCase):
+    def _new_action(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action.profession = "集中"
+        action.hif_battle_number = 2
+        action._drinks_unavailable = False
+        action._drink_disabled_names = set()
+        action._drink_second_battle_disabled = set()
+        action._drink_used_counts = {}
+        action._drink_absent_names = set()
+        action._drink_attempted_triggers = set()
+        action._drink_hud_rules = []
+        action._drink_hud_attempted = set()
+        action._last_turn_count = None
+        action._rollover_epoch = 0
+        action._turn_epoch = 0
+        return action
+
+    @staticmethod
+    def _turn_ctx(turn_text: str, extra_text: str = ""):
+        def fake_reco(node, _img, pipeline_override=None):
+            if node == "ProduceHIF__ProduceExtraTurnNumber":
+                if extra_text:
+                    return _make_reco([SimpleNamespace(text=extra_text, score=0.96, box=[100, 120, 40, 24])])
+                return _make_reco([])
+            if node == "ProduceHIF__ProduceRecognitionScore" and turn_text:
+                return _make_reco([SimpleNamespace(text=turn_text, score=0.97, box=[40, 72, 30, 30])])
+            return _make_reco([])
+
+        return SimpleNamespace(tasker=SimpleNamespace(stopping=False), run_recognition=fake_reco)
+
+    def test_rollover_epoch_advance_avoids_hud_drink_dedup_collision_on_turns_2_and_1(self):
+        from extensions.hif import battle_vision as bv, hud_vision as hv
+
+        action = self._new_action()
+        action._register_hud_drink_rule({
+            "id": "dr_rem2",
+            "name": "初星黒酢",
+            "trigger": "remaining_turn",
+            "turn": 2,
+            "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+        })
+        action._register_hud_drink_rule({
+            "id": "dr_rem1",
+            "name": "烏龍茶",
+            "trigger": "remaining_turn",
+            "turn": 1,
+            "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+        })
+        consumed = []
+        action._consume_battle_drinks = lambda _c, wanted, *_a, **_k: consumed.append(list(wanted)) or True
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        badge_state = {"val": "absent"}
+
+        with patch.object(MODULES["battle_recognition"], "cv2", None), \
+                patch.object(bv, "extra_turn_badge_state", side_effect=lambda *_a, **_k: badge_state["val"]):
+            # 1) 常规段 epoch=0，剩余 2 回合 -> 触发 dr_rem2 并写入 (0, 2, 'dr_rem2')
+            self.assertEqual(action._read_turn_count(self._turn_ctx("2"), frame), 2)
+            snap_e0_t2 = hv.BattleHudSnapshot(remaining_turns=2, stamina=15, stamina_max=40)
+            self.assertTrue(action._process_hud_drink_rules(self._turn_ctx("2"), snap_e0_t2))
+            self.assertFalse(action._process_hud_drink_rules(self._turn_ctx("2"), snap_e0_t2))
+            self.assertIn((0, 2, "dr_rem2"), action._drink_hud_attempted)
+
+            # 2) 常规段 epoch=0，剩余 1 回合（带 +2 徽标）-> 触发 dr_rem1 并写入 (0, 1, 'dr_rem1')
+            badge_state["val"] = "present"
+            self.assertEqual(action._read_turn_count(self._turn_ctx("1", "+2"), frame), 1)
+            snap_e0_t1 = hv.BattleHudSnapshot(remaining_turns=1, stamina=15, stamina_max=40)
+            self.assertTrue(action._process_hud_drink_rules(self._turn_ctx("1", "+2"), snap_e0_t1))
+            self.assertFalse(action._process_hud_drink_rules(self._turn_ctx("1", "+2"), snap_e0_t1))
+            self.assertIn((0, 1, "dr_rem1"), action._drink_hud_attempted)
+
+            # 3) 额外回合转入（+2 消失，连续两帧读出 2）-> rollover_epoch=1, turn_epoch=1
+            badge_state["val"] = "absent"
+            self.assertIsNone(action._read_turn_count(self._turn_ctx("2"), frame))
+            self.assertEqual(action._read_turn_count(self._turn_ctx("2"), frame), 2)
+            self.assertEqual(action._rollover_epoch, 1)
+            self.assertEqual(action._turn_epoch, 1)
+
+            # 4) 额外回合段 epoch=1，相同剩余回合数 2 与 1 均不撞键，各自正常触发一次
+            snap_e1_t2 = hv.BattleHudSnapshot(remaining_turns=2, stamina=15, stamina_max=40)
+            self.assertTrue(action._process_hud_drink_rules(self._turn_ctx("2"), snap_e1_t2))
+            self.assertFalse(action._process_hud_drink_rules(self._turn_ctx("2"), snap_e1_t2))
+            self.assertIn((1, 2, "dr_rem2"), action._drink_hud_attempted)
+
+            self.assertEqual(action._read_turn_count(self._turn_ctx("1"), frame), 1)
+            snap_e1_t1 = hv.BattleHudSnapshot(remaining_turns=1, stamina=15, stamina_max=40)
+            self.assertTrue(action._process_hud_drink_rules(self._turn_ctx("1"), snap_e1_t1))
+            self.assertFalse(action._process_hud_drink_rules(self._turn_ctx("1"), snap_e1_t1))
+            self.assertIn((1, 1, "dr_rem1"), action._drink_hud_attempted)
+
+        self.assertEqual(consumed, [["初星黒酢"], ["烏龍茶"], ["初星黒酢"], ["烏龍茶"]])
+
+    def test_timed_remaining_turn_1_drink_waits_when_extra_turn_reserve_present(self):
+        from extensions.hif import battle_vision as bv
+
+        action = self._new_action()
+        action._drink_imported_names = ["烏龍茶"]
+        action._drink_specific_timings = {"烏龍茶": {"mode": "remaining_turn", "turn": 1}}
+        consumed = []
+        action._consume_battle_drinks = lambda _c, wanted, *_a, **_k: consumed.append(list(wanted)) or True
+        frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
+        badge_state = {"val": "present"}
+
+        with patch.object(MODULES["battle_recognition"], "cv2", None), \
+                patch.object(bv, "extra_turn_badge_state", side_effect=lambda *_a, **_k: badge_state["val"]):
+            # 1) 常规剩余 1 回合但有 +2 储备：不提前喝，也不烧掉去重键
+            self.assertEqual(action._read_turn_count(self._turn_ctx("1", "+2"), frame), 1)
+            self.assertEqual(action._extra_rollover_reserve, 2)
+            self.assertFalse(action._process_battle_drink_timing(self._turn_ctx("1", "+2"), 1))
+            self.assertEqual(consumed, [])
+            self.assertEqual(action._drink_attempted_triggers, set())
+
+            # 2) +2 徽标闪白未确认（ambiguous -> extra=None）：保留储备，仍不提前喝
+            badge_state["val"] = "ambiguous"
+            self.assertIsNone(action._read_turn_count(self._turn_ctx("1"), frame))
+            self.assertEqual(action._extra_rollover_reserve, 2)
+            self.assertFalse(action._process_battle_drink_timing(self._turn_ctx("1"), 1))
+            self.assertEqual(consumed, [])
+            self.assertEqual(action._drink_attempted_triggers, set())
+
+            # 3) 转入额外回合（1 -> 2, epoch=1），再递减至真正末回合（2 -> 1, 无储备）才喝
+            badge_state["val"] = "absent"
+            self.assertIsNone(action._read_turn_count(self._turn_ctx("2"), frame))
+            self.assertEqual(action._read_turn_count(self._turn_ctx("2"), frame), 2)
+            self.assertEqual(action._rollover_epoch, 1)
+            self.assertEqual(action._read_turn_count(self._turn_ctx("1"), frame), 1)
+            self.assertTrue(action._process_battle_drink_timing(self._turn_ctx("1"), 1))
+            self.assertEqual(consumed, [["烏龍茶"]])
+            self.assertIn((1, "remaining_turn", 1), action._drink_attempted_triggers)
+
+            # 4) 常规无额外回合储备的末回合（epoch=0, extra=0）照常立即触发
+            plain_action = self._new_action()
+            plain_action._drink_imported_names = ["烏龍茶"]
+            plain_action._drink_specific_timings = {"烏龍茶": {"mode": "remaining_turn", "turn": 1}}
+            plain_consumed = []
+            plain_action._consume_battle_drinks = lambda _c, wanted, *_a, **_k: plain_consumed.append(list(wanted)) or True
+            self.assertEqual(plain_action._read_turn_count(self._turn_ctx("1"), frame), 1)
+            self.assertTrue(plain_action._process_battle_drink_timing(self._turn_ctx("1"), 1))
+            self.assertEqual(plain_consumed, [["烏龍茶"]])
+            self.assertIn((0, "remaining_turn", 1), plain_action._drink_attempted_triggers)
 
 
 if __name__ == "__main__":

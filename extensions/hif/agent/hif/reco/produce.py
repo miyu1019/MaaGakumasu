@@ -25,7 +25,7 @@ from ..action.produce import (
 class ProduceHIF__DateRequestedAuto(CustomRecognition):
     def analyze(self, context, argv):
         return CustomRecognition.AnalyzeResult(
-            box=[0, 0, 1, 1] if _hif_recovery.date_requested else None, detail='日期中断恢复')
+            box=[0, 0, 1, 1] if _hif_recovery.date_requested else None, detail={'detail': '日期中断恢复'})
 
 
 @AgentServer.custom_recognition('ProduceHIF__ProduceHIFRecoveryExpiredAuto')
@@ -33,7 +33,7 @@ class ProduceHIF__ProduceHIFRecoveryExpiredAuto(CustomRecognition):
     def analyze(self, context, argv):
         state = _hif_recovery.bind(argv)
         expired = state.deadline is not None and state.now() >= state.deadline
-        return CustomRecognition.AnalyzeResult(box=[0, 0, 1, 1] if expired else None, detail='恢复预算检查')
+        return CustomRecognition.AnalyzeResult(box=[0, 0, 1, 1] if expired else None, detail={'detail': '恢复预算检查'})
 
 
 @AgentServer.custom_recognition('ProduceHIF__ProduceExtraTurns')
@@ -48,7 +48,7 @@ class ProduceHIF__ProduceExtraTurns(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceShowStart")
 class ProduceHIF__ProduceShowStart(CustomRecognition):
-    """通过屏幕旋转或竖屏演出画面判断演出开始。"""
+    """只读判断演出开始（横屏旋转或竖屏演出画面）；不执行任何点击副作用。"""
 
     def analyze(
         self,
@@ -56,8 +56,6 @@ class ProduceHIF__ProduceShowStart(CustomRecognition):
         argv: CustomRecognition.AnalyzeArg,
     ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
         image = argv.image
-        # 审计保留：ProduceEntryHIF 尚未在 ProduceExit 前置显式演出前点按节点，保留该点击待 MuMu 实机核验。
-        context.run_action("ProduceHIF__Click_1")
         height, width = image.shape[0], image.shape[1]
         if height < width:
             return CustomRecognition.AnalyzeResult(box=[0, 0, 1, 1], detail={"detail": "屏幕旋转"})
@@ -175,6 +173,39 @@ class ProduceHIF__ProduceHIFCardsFlagAuto(CustomRecognition):
     TURN_TITLE_EXPECTED = "残りターン"
     RANKING_ROI = [200, 0, 380, 175]
     RANKING_EXPECTED = r"(?:1st|2nd|3rd|4th)"
+    TURN_COUNT_ROI = [34, 68, 56, 44]
+    TURN_COUNT_WIDE_ROI = [14, 64, 88, 64]
+    TURN_COUNT_ONLY_REC_EXPECTED = r"^[1-9]\d?$"
+
+    @classmethod
+    def _has_turn_count(cls, context: Context, image) -> bool:
+        """优先 only_rec 读回合数，漏检时依次回退常规窄框与宽框 [14,64,88,64] 防贴边漏读。"""
+        narrow_roi = getattr(ProduceHIF__ProduceCardsAuto, "TURN_COUNT_ROI", cls.TURN_COUNT_ROI)
+        if not isinstance(narrow_roi, (list, tuple)):
+            narrow_roi = cls.TURN_COUNT_ROI
+        wide_roi = getattr(ProduceHIF__ProduceCardsAuto, "TURN_COUNT_WIDE_ROI", cls.TURN_COUNT_WIDE_ROI)
+        if not isinstance(wide_roi, (list, tuple)):
+            wide_roi = cls.TURN_COUNT_WIDE_ROI
+        expected = getattr(ProduceHIF__ProduceCardsAuto, "TURN_COUNT_EXPECTED", cls.TURN_COUNT_ONLY_REC_EXPECTED)
+        if not isinstance(expected, str):
+            expected = cls.TURN_COUNT_ONLY_REC_EXPECTED
+        attempts = (
+            {"recognition": "OCR", "expected": cls.TURN_COUNT_ONLY_REC_EXPECTED, "roi": list(narrow_roi),
+             "only_rec": True, "threshold": 0.9},
+            {"recognition": "OCR", "expected": expected, "roi": list(narrow_roi),
+             "only_rec": False, "threshold": 0.3},
+            {"recognition": "OCR", "expected": expected, "roi": list(wide_roi),
+             "only_rec": False, "threshold": 0.3},
+        )
+        for param in attempts:
+            turn = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={"ProduceHIF__ProduceRecognitionScore": param},
+            )
+            if turn and turn.hit and (turn.filtered_results or getattr(turn, "best_result", None)):
+                return True
+        return False
 
     def analyze(
         self,
@@ -209,18 +240,7 @@ class ProduceHIF__ProduceHIFCardsFlagAuto(CustomRecognition):
                     box=None, detail={"detail": "未识别到HIF本战场景"}
                 )
 
-        turn = context.run_recognition(
-            "ProduceHIF__ProduceRecognitionScore",
-            argv.image,
-            pipeline_override={
-                "ProduceHIF__ProduceRecognitionScore": {
-                    "recognition": "OCR",
-                    "expected": ProduceHIF__ProduceCardsAuto.TURN_COUNT_EXPECTED,
-                    "roi": ProduceHIF__ProduceCardsAuto.TURN_COUNT_ROI,
-                }
-            },
-        )
-        if not (turn and turn.hit and turn.filtered_results):
+        if not self._has_turn_count(context, argv.image):
             return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到HIF本战场景"})
 
         skip = context.run_recognition("ProduceHIF__ProduceRecognitionSkipRound", argv.image)

@@ -83,6 +83,119 @@ class DrinkVisionAndPolicyTest(unittest.TestCase):
         self.assertFalse(hit["can_skip"])
         self.assertEqual(hit["reason"], "target_matched")
 
+    def test_cross_rarity_higher_target_score_forbids_skip(self):
+        # P1-6 回归：即便圆环稀有度误判为 R，若全库中 SR/SSR 目标得分 >= 桶内冠军，严禁判 can_skip=True
+        for bottle_name in ("ほっと緑茶", "初星黒酢"):
+            with self.subTest(bottle=bottle_name):
+                crop = self._icon_crop(bottle_name)
+                res = drink_vision.classify_battle_slot_drink(
+                    crop, target_names={bottle_name}, templates=self.templates, rarity_hint="R",
+                )
+                self.assertFalse(res["can_skip"], res)
+                self.assertTrue(
+                    res["reason"].startswith("cross_rarity_target_higher:")
+                    or res["reason"] in ("low_confidence_or_margin", "target_matched"),
+                    res,
+                )
+
+        # 精确边界：异稀有度目标全库得分 == top_score 时禁跳，严格 < top_score 时才允许跳过
+        query = np.zeros((64, 64, 3), dtype=np.uint8)
+        query[:, :32] = (20, 120, 220)
+        query[:, 32:] = (220, 120, 20)
+        qvec = drink_vision._circle_feature(query)
+        self.assertIsNotNone(qvec)
+        ortho = np.zeros_like(qvec)
+        ortho[0] = 1.0
+        ortho = ortho - float(np.dot(ortho, qvec)) * qvec
+        ortho /= float(np.linalg.norm(ortho))
+
+        def make_vec(cos_val: float) -> np.ndarray:
+            return (cos_val * qvec + float(np.sqrt(max(0.0, 1.0 - cos_val * cos_val))) * ortho).astype(np.float32)
+
+        synth_templates = {
+            "R瓶A": {"id": 1, "name": "R瓶A", "rarity": "R", "battle_vec": make_vec(0.90), "battle_full_vec": make_vec(0.90)},
+            "R瓶B": {"id": 2, "name": "R瓶B", "rarity": "R", "battle_vec": make_vec(0.60), "battle_full_vec": make_vec(0.60)},
+            "SR目标同分": {"id": 3, "name": "SR目标同分", "rarity": "SR", "battle_vec": make_vec(0.90), "battle_full_vec": make_vec(0.90)},
+            "SR目标低分": {"id": 4, "name": "SR目标低分", "rarity": "SR", "battle_vec": make_vec(0.89), "battle_full_vec": make_vec(0.89)},
+        }
+        tied = drink_vision.classify_battle_slot_drink(
+            query, target_names={"SR目标同分"}, templates=synth_templates, rarity_hint="R",
+        )
+        self.assertFalse(tied["can_skip"], tied)
+        self.assertEqual(tied["reason"], "cross_rarity_target_higher:SR目标同分")
+
+        lower = drink_vision.classify_battle_slot_drink(
+            query, target_names={"SR目标低分"}, templates=synth_templates, rarity_hint="R",
+        )
+        self.assertTrue(lower["can_skip"], lower)
+
+    def test_drink_keep_info_none_still_runs_zero_click_aojiru_ocr(self):
+        # L398 回归：i 角标漏检（info is None）时仍须调用 _resolve_keep_name 走无点击青汁 OCR
+        aojiru_icon = self._icon_crop(drink_vision.AOJIRU_NAME)
+        action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+        clicks = []
+        ocr_calls = []
+        context = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_click=lambda x, y: clicks.append((x, y)) or NS(wait=lambda: NS(succeeded=True))),
+            ),
+            run_recognition=lambda _node, img, pipeline_override=None: (
+                ocr_calls.append(img.shape)
+                or NS(hit=True, filtered_results=[NS(text="青汁", score=0.96, box=[0, 0, 20, 20])])
+            ),
+        )
+        action._keep_icon_name = lambda row: "初星水" if row.get("tag") == "water" else None
+        flow = drink_keep.KeepDrinkFlow(action, context, priority=[drink_vision.AOJIRU_NAME], disabled=(), profession="集中")
+        flow.capacity = 1
+        flow.entries = [
+            {"position": 350, "group": "received", "selected": False, "icon": aojiru_icon, "info": None, "tag": "aojiru"},
+            {"position": 500, "group": "held", "selected": True, "icon": None, "info": None, "tag": "water"},
+        ]
+        toggled = []
+        tops = []
+        flow.locate = lambda entry: (None, {"y": entry["position"], "icon": entry["icon"], "info": None, "tag": entry["tag"]})
+        flow.top = lambda: tops.append(1)
+        flow.toggle = lambda entry, desired: toggled.append((entry["name"], desired)) or entry.__setitem__("selected", desired)
+
+        self.assertTrue(flow.optimize())
+        self.assertEqual(flow.entries[0]["name"], drink_vision.AOJIRU_NAME)
+        self.assertEqual(clicks, [])
+        self.assertEqual(tops, [])
+        self.assertEqual(ocr_calls, [(126, 126, 3)])
+        self.assertEqual(toggled, [("初星水", False), (drink_vision.AOJIRU_NAME, True)])
+
+        # 非青汁且 info is None：无点击 OCR 返空后安全返回 False 退回基础补选
+        ctx_miss = NS(
+            tasker=NS(stopping=False, controller=NS(post_click=lambda *_a: self.fail("info=None 不应点击"))),
+            run_recognition=lambda *_a, **_k: NS(hit=False, filtered_results=[]),
+        )
+        flow_miss = drink_keep.KeepDrinkFlow(action, ctx_miss, priority=[drink_vision.AOJIRU_NAME], disabled=(), profession="集中")
+        flow_miss.capacity = 1
+        flow_miss.entries = [
+            {"position": 350, "group": "received", "selected": False, "icon": aojiru_icon, "info": None, "tag": "aojiru"},
+        ]
+        flow_miss.locate = lambda entry: (None, {"y": entry["position"], "icon": entry["icon"], "info": None, "tag": entry["tag"]})
+        flow_miss.top = lambda: self.fail("info=None 不应触发 top 重置")
+        self.assertFalse(flow_miss.optimize())
+
+    def test_drink_keep_delegates_to_drink_vision_and_degrades_when_cv2_is_none(self):
+        crop = self._icon_crop("ビタミンドリンク")
+        expected_name, expected_scores = drink_vision.match_square_drink_icon(
+            crop, catalog=self.catalog, image_root=self.image_root,
+        )
+        self.assertEqual(drink_keep.icon_name(crop, self.catalog, self.image_root), expected_name)
+        self.assertEqual(drink_keep.icon_scores(crop, self.catalog, self.image_root), expected_scores)
+        self.assertIs(drink_keep._icon_templates, drink_vision._cached_square_templates)
+
+        frame = np.full((1280, 720, 3), 240, dtype=np.uint8)
+        with patch.object(drink_keep, "cv2", None):
+            self.assertEqual(drink_keep.page_rows(frame), [])
+            self.assertIsNone(drink_keep.scrollbar(frame))
+            self.assertIsNone(drink_keep.scroll_delta(frame, frame, 1))
+            self.assertEqual(drink_keep.icon_scores(crop, self.catalog, self.image_root), [])
+            self.assertIsNone(drink_keep.icon_name(crop, self.catalog, self.image_root))
+
     def test_aojiru_dark_can_protection_and_juice_label_ocr(self):
         aojiru_crop = self._icon_crop(drink_vision.AOJIRU_NAME)
         res = drink_vision.classify_battle_slot_drink(

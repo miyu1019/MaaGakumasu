@@ -126,6 +126,7 @@ def default_v1_cards_config():
 
 
 # Regression fixtures must not depend on private runtime strategies or removed v1 default templates.
+(ROOT / "temp").mkdir(exist_ok=True)
 _DEFAULT_V1_TMPDIR = tempfile.TemporaryDirectory()
 atexit.register(_DEFAULT_V1_TMPDIR.cleanup)
 _DEFAULT_V1_CARDS_PATH = pathlib.Path(_DEFAULT_V1_TMPDIR.name) / "cards_priority.json"
@@ -1133,35 +1134,41 @@ class WantedCardSwapTest(unittest.TestCase):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
         cards.profession = "強気"
         overrides = []
+
         def recognize(*_args, **kwargs):
             override = kwargs["pipeline_override"]["ProduceHIF__ProduceIdentityMatch"]
             overrides.append(override)
-            return SimpleNamespace(hit=override["template"] == "hif/produce/hif_strong_pointer.png")
+            if override["template"] == "hif/hud_buffs/stance_strength.png":
+                return SimpleNamespace(hit=True, best_result=SimpleNamespace(box=[10, 238, 56, 56], score=0.97))
+            return SimpleNamespace(hit=False)
 
-        context = SimpleNamespace(
-            run_recognition=recognize
-        )
-
+        context = SimpleNamespace(run_recognition=recognize)
         self.assertEqual(cards._read_active_pointer_state(context, object()), "強気")
-        self.assertEqual(
-            overrides[-1]["template"],
-            "hif/produce/hif_strong_pointer.png",
-        )
-        self.assertTrue(
-            (COMMON.hif_resource_root() / "image/hif/produce/hif_strong_pointer.png").exists()
-        )
+        matched = [ov for ov in overrides if ov["template"] == "hif/hud_buffs/stance_strength.png"]
+        self.assertEqual(len(matched), 1)
+        self.assertTrue(matched[0]["green_mask"])
+        self.assertEqual(matched[0]["method"], 10001)
+        self.assertEqual(matched[0]["roi"], [0, 232, 84, 68])
+        self.assertEqual(cards._active_pointer_box, [10, 238, 56, 56])
+        self.assertTrue((COMMON.hif_resource_root() / "image/hif/hud_buffs/stance_strength.png").exists())
 
     def test_conserve_pointer_uses_current_state_icon(self):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
-        templates = []
+        overrides = []
+
         def recognize(*_args, **kwargs):
             override = kwargs["pipeline_override"]["ProduceHIF__ProduceIdentityMatch"]
-            templates.append(override["template"])
-            self.assertEqual(override["roi"], [0, 220, 95, 85])
-            return SimpleNamespace(hit=override["template"] == "hif/produce/hif_conserve_pointer.png")
+            overrides.append(override)
+            self.assertEqual(override["roi"], [0, 232, 84, 68])
+            self.assertTrue(override["green_mask"])
+            self.assertEqual(override["method"], 10001)
+            if override["template"] == "hif/hud_buffs/stance_preservation.png":
+                return SimpleNamespace(hit=True, best_result=SimpleNamespace(box=[10, 238, 56, 56], score=0.99))
+            return SimpleNamespace(hit=False)
+
         self.assertEqual(cards._read_active_pointer_state(SimpleNamespace(run_recognition=recognize), object()), "温存")
-        self.assertEqual(templates[-1], "hif/produce/hif_conserve_pointer.png")
-        self.assertTrue((COMMON.hif_resource_root() / "image/hif/produce/hif_conserve_pointer.png").exists())
+        self.assertIn("hif/hud_buffs/stance_preservation.png", [ov["template"] for ov in overrides])
+        self.assertTrue((COMMON.hif_resource_root() / "image/hif/hud_buffs/stance_preservation.png").exists())
 
     def test_wind_card_is_allowed_on_strong_pointer_only_in_last_turn(self):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -1302,7 +1309,7 @@ class WantedCardSwapTest(unittest.TestCase):
         first_hand = [{"key": "存在感+", "box": [100, 884, 180, 248]}]
         last_hand = [{"key": "達成感+", "box": [320, 884, 180, 248]}]
 
-        with patch.object(COMMON.time, "time", side_effect=[100.0, 115.0]):
+        with patch.object(PRODUCE._hif_recovery, "now", side_effect=[100.0, 115.0]):
             self.assertEqual(cards._confirm_card_hand(first_hand), "wait")
             self.assertEqual(cards._confirm_card_hand(last_hand), "stable")
 
@@ -3072,16 +3079,29 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         self.assertFalse(action._wait_until_playable(context))
 
     def test_debug_selection_pair_shares_prefix_and_saves_correct_images(self):
-        action=self.action();action._hif_debug_enabled=True
-        before,after=object(),object();writes=[]
-        cv=SimpleNamespace(imwrite=lambda path,image:writes.append((path,image)) or True)
-        with hif_patch("cv2",cv),patch.object(COMMON.os,"makedirs"), \
-                patch.object(COMMON.time,"time_ns",return_value=123):
-            action._hif_log_selection_pair(before,after,1)
-            action._hif_log_selection_pair(before,after,1)
-        self.assertEqual([pathlib.Path(path).name for path,_ in writes],
-                         ["123-select-2-before.png","123-select-2-after.png"])
-        self.assertEqual([image for _,image in writes],[before,after])
+        action = self.action()
+        action._hif_debug_enabled = True
+        before, after = object(), object()
+        encoded = []
+
+        def imencode(ext, image):
+            self.assertEqual(ext, ".png")
+            encoded.append(image)
+            payload = b"before" if image is before else b"after"
+            return True, SimpleNamespace(tobytes=lambda p=payload: p)
+
+        cv = SimpleNamespace(imencode=imencode)
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                hif_patch("BASE_DIR", tmpdir), hif_patch("cv2", cv), \
+                patch.object(COMMON.time, "time_ns", return_value=123):
+            action._hif_log_selection_pair(before, after, 1)
+            action._hif_log_selection_pair(before, after, 1)
+            folder = pathlib.Path(tmpdir) / "debug" / "custom" / "hif_cards"
+            self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                             ["123-select-2-after.png", "123-select-2-before.png"])
+            self.assertEqual((folder / "123-select-2-before.png").read_bytes(), b"before")
+            self.assertEqual((folder / "123-select-2-after.png").read_bytes(), b"after")
+        self.assertEqual(encoded, [before, after])
 
 
     def test_debug_missing_or_unreadable_switch_does_not_enable_saving(self):
@@ -3098,25 +3118,35 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 action = self.action()
                 action._hif_debug_enabled = enabled
-                writes, logs = [], []
+                encoded, logs = [], []
                 image = object()
-                cv2 = SimpleNamespace(imwrite=lambda path, value: writes.append((path, value)) or True)
+
+                def imencode(ext, value):
+                    encoded.append((ext, value))
+                    return True, SimpleNamespace(tobytes=lambda: b"png")
+
+                cv2_stub = SimpleNamespace(imencode=imencode)
                 logger = SimpleNamespace(
                     warning=lambda message: self.fail(f"普通手牌诊断不应输出警告: {message}"),
                     info=lambda message: logs.append(message) if message.startswith("HIF手牌诊断:") else None)
-                with hif_patch("cv2", cv2), hif_patch("logger", logger), \
-                        patch.object(COMMON.os, "makedirs") as mkdir:
+                ticks = iter([1001, 1002])
+                with tempfile.TemporaryDirectory() as tmpdir, \
+                        hif_patch("BASE_DIR", tmpdir), hif_patch("cv2", cv2_stub), hif_patch("logger", logger), \
+                        patch.object(COMMON.time, "time_ns", side_effect=lambda: next(ticks)):
                     action._hif_log_detection(image, [], "unknown")
                     action._hif_log_detection(image, [], "unknown")
+                    folder = pathlib.Path(tmpdir) / "debug" / "custom" / "hif_cards"
                     self.assertEqual(len(logs), 1)
-                    self.assertEqual(len(writes), int(enabled))
-                    self.assertEqual(mkdir.call_count, int(enabled))
+                    self.assertEqual(len(encoded), int(enabled))
+                    self.assertEqual(folder.exists(), enabled)
                     if enabled:
-                        self.assertEqual(pathlib.Path(writes[0][0]).parent, ROOT / "debug/custom/hif_cards")
-                        self.assertIs(writes[0][1], image)
+                        self.assertEqual(len(list(folder.glob("*.png"))), 1)
+                        self.assertEqual(encoded[0], (".png", image))
                     action._reset_hif_recognition()
                     action._hif_log_detection(image, [], "new hand")
-                    self.assertEqual(len(writes), 2 * int(enabled))
+                    self.assertEqual(len(encoded), 2 * int(enabled))
+                    if enabled:
+                        self.assertEqual(len(list(folder.glob("*.png"))), 2)
 
     @staticmethod
     def controller_context(image=None):
@@ -3480,7 +3510,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         self.assertEqual(action._hif_detail_keys, {0: "存在感+"})
         action._reset_hif_recognition()
         self.assertEqual(action._hif_detail_keys, {})
-        with patch.object(COMMON.time, "time", side_effect=[100.0, 116.0]):
+        with patch.object(PRODUCE._hif_recovery, "now", side_effect=[100.0, 116.0]):
             self.assertEqual(action._confirm_card_hand(first), "wait")
             self.assertEqual(action._confirm_card_hand(changed), "stable")
         self.assertEqual(action._hif_detail_keys, {})  # 超时的最后一帧不计为两帧确认。
@@ -3533,7 +3563,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action._hif_bind_hand(boxes)
         action._hif_probe_started_at = 100.0
         cards = [{"key": None, "box": boxes[0][0], "conf": 0.9}]
-        with patch.object(COMMON.time, "time", return_value=116.0):
+        with patch.object(PRODUCE._hif_recovery, "now", return_value=116.0):
             self.assertFalse(action._hif_probe_unknowns(None, None, cards, detection_results=[]))
         self.assertTrue(action._hif_probe_expired)
         action._hif_bind_hand(boxes + [([320, 884, 100, 250], 0.8)])
@@ -3576,12 +3606,12 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action = self.action()
         action._hif_log_detection = lambda *_args: None
         context = SimpleNamespace(run_recognition=lambda *_a: SimpleNamespace(hit=True))
-        with patch.object(COMMON.time, "time", side_effect=[100, 101]):
+        with patch.object(PRODUCE._hif_recovery, "now", side_effect=[100, 101]):
             self.assertFalse(action._hif_no_playable_hand(context, None, []))
             self.assertTrue(action._hif_no_playable_hand(context, None, []))
         action._reset_hif_recognition()
         context.run_recognition = lambda *_a: SimpleNamespace(hit=False)
-        with patch.object(COMMON.time, "time", side_effect=[100, 115]):
+        with patch.object(PRODUCE._hif_recovery, "now", side_effect=[100, 115]):
             self.assertFalse(action._hif_no_playable_hand(context, None, []))
             self.assertFalse(action._hif_no_playable_hand(context, None, []))
         self.assertTrue(action._hif_empty_timeout_reported)
@@ -3591,7 +3621,8 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action = self.action()
         action._hif_log_detection = lambda *_args: None
         action._is_drink_detail_open = lambda *_args: False
-        action._read_turn_count = lambda *_args: 9
+        action._last_turn_count = 9
+        action._read_turn_count = lambda *_args: self.fail("_hif_no_playable_hand 不应二次调用 _read_turn_count")
         calls = []
         def read(name, _image):
             calls.append(name)
@@ -3616,13 +3647,13 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action = self.action()
         action._hif_log_detection = lambda *_args: None
         action._is_drink_detail_open = lambda *_args: False
-        action._read_turn_count = lambda *_args: 9
+        action._read_turn_count = lambda *_args: self.fail("_hif_no_playable_hand 不应二次调用 _read_turn_count")
         context = SimpleNamespace(run_recognition=lambda *_a: SimpleNamespace(hit=True))
         result = SimpleNamespace(label="useless", score=0.95, box=[100, 884, 180, 250])
-        self.assertFalse(action._hif_no_playable_hand(context, None, [result]))
-        self.assertFalse(action._hif_no_playable_hand(context, None, []))
-        self.assertFalse(action._hif_no_playable_hand(context, None, [result]))
-        self.assertTrue(action._hif_no_playable_hand(context, None, [result]))
+        self.assertFalse(action._hif_no_playable_hand(context, None, [result], current_turn=9))
+        self.assertFalse(action._hif_no_playable_hand(context, None, [], current_turn=9))
+        self.assertFalse(action._hif_no_playable_hand(context, None, [result], current_turn=9))
+        self.assertTrue(action._hif_no_playable_hand(context, None, [result], current_turn=9))
         self.assertEqual(action._hif_skip_reason, "游戏内不可用")
 
     def test_skip_reason_survives_recognition_reset_and_is_cleared_after_skip(self):
@@ -3725,7 +3756,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action._hif_has_select = lambda *_a: True
         action._hif_panel_top = lambda *_a: 584
         clock = iter(range(0, 1000))
-        with patch.object(COMMON.time, "sleep"), patch.object(COMMON.time, "time", side_effect=lambda: next(clock)):
+        with patch.object(COMMON.time, "sleep"), patch.object(PRODUCE._hif_recovery, "now", side_effect=lambda: next(clock)):
             self.assertFalse(action._hif_clear_selection(context))
         self.assertEqual(clicks, [action.HIF_DESELECT_POS] * action.HIF_CARD_CLICK_ATTEMPTS)
 
@@ -3806,6 +3837,10 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
                 selected = lambda: len(clicks) == (0 if already_selected else 1)
                 action._hif_has_select = lambda *_a: selected()
                 action._hif_panel_top = lambda *_a: 584 if selected() else None
+                # 确认出牌点击后模拟真实过场 SKIP 隐去，通过 P0-8 三级仲裁确认出牌。
+                context.run_recognition = lambda name, *_a, **_k: SimpleNamespace(
+                    hit=not (name == "ProduceHIF__ProduceRecognitionSkipRound" and len(clicks) >= expected_clicks),
+                )
                 action._wait_until_playable = lambda *_a, **_k: True
                 with patch.object(COMMON.time, "sleep", return_value=None):
                     self.assertTrue(action._play_hif_card(context, boxes[0][0]))
@@ -3870,7 +3905,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         def clock():
             tick[0] += 0.25
             return tick[0]
-        with patch.object(COMMON.time, "sleep", return_value=None), patch.object(COMMON.time, "time", clock), \
+        with patch.object(COMMON.time, "sleep", return_value=None), patch.object(PRODUCE._hif_recovery, "now", clock), \
                 hif_patch("logger", SimpleNamespace(debug=lambda _line: None, info=info.append, warning=warnings.append)):
             self.assertIsNone(action._hif_select_card(context, image, 0))
         self.assertEqual(clicks, [])
@@ -3928,7 +3963,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
             def clock():
                 tick[0] += 0.25
                 return tick[0]
-            with patch.object(COMMON.time, "sleep", return_value=None), patch.object(COMMON.time, "time", clock):
+            with patch.object(COMMON.time, "sleep", return_value=None), patch.object(PRODUCE._hif_recovery, "now", clock):
                 self.assertIsNotNone(action._hif_select_card(context, image, 0))
             self.assertEqual(len(clicks), 2)
             self.assertEqual(len(diagnostics), int(enabled))
@@ -3940,7 +3975,8 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
                 context, clicks, _ = self.controller_context()
                 boxes = [([100, 858, 180, 250], 0.9)]
                 action._hif_bind_hand(boxes)
-                action._hif_frame_boxes = lambda *_a: boxes
+                # 确认出牌点击后模拟牌已打出移出手牌，通过 P0-8 几何变化确认。
+                action._hif_frame_boxes = lambda *_a: boxes if len(clicks) < expected_clicks else []
                 if missed_phase == "select":
                     selected = lambda: len(clicks) == 2
                     action._hif_selected_index = lambda *_a, **_k: -1
@@ -3954,7 +3990,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
                 def clock():
                     tick[0] += 0.25
                     return tick[0]
-                with patch.object(COMMON.time, "sleep", return_value=None), patch.object(COMMON.time, "time", clock):
+                with patch.object(COMMON.time, "sleep", return_value=None), patch.object(PRODUCE._hif_recovery, "now", clock):
                     self.assertTrue(action._play_hif_card(context, boxes[0][0]))
                 self.assertEqual(len(clicks), expected_clicks)
 
@@ -3971,7 +4007,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         def clock():
             tick[0] += 0.25
             return tick[0]
-        with patch.object(COMMON.time, "sleep", return_value=None), patch.object(COMMON.time, "time", clock):
+        with patch.object(COMMON.time, "sleep", return_value=None), patch.object(PRODUCE._hif_recovery, "now", clock):
             self.assertFalse(action._play_hif_card(context, boxes[0][0]))
         self.assertEqual(len(clicks), 1)
 
@@ -4716,6 +4752,450 @@ class CustomReturnPageTest(unittest.TestCase):
             self.assertEqual(action._handle_main(context, object()), "unknown")
         buy.assert_not_called()
         click.assert_not_called()
+
+
+class HifWaveCBattleRegressionTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(hif_patch("STRATEGY_V2_CONFIG_PATH", str(_ABSENT_V2_PATH)))
+        PRODUCE._hif_recovery.reset(None)
+
+    @staticmethod
+    def _draw_title_frame(boxes_patterns, *, bg: int = 235, fg: int = 30):
+        import numpy as real_np
+        from extensions.hif import battle_vision as bv
+
+        frame = real_np.full((1280, 720, 3), 120, dtype=real_np.uint8)
+        for box, pattern in boxes_patterns:
+            roi = bv.title_strip_roi(box)
+            x, y, w, h = roi
+            frame[y:y + h, x:x + w] = bg
+            ix, iy, iw, ih = bv.title_inner_roi(roi)
+            if pattern == "alpha":
+                for col in range(0, iw, 8):
+                    frame[iy + 2:iy + ih - 2, ix + col:ix + min(col + 3, iw)] = fg
+            elif pattern == "beta":
+                for row in range(0, ih, 4):
+                    frame[iy + row:iy + min(row + 2, ih), ix + 4:ix + iw - 4] = fg
+            else:
+                for col in range(0, iw, 6):
+                    frame[iy + 3:iy + ih - 3, ix + col:ix + min(col + 2, iw)] = fg
+        return frame
+
+    def test_wait_until_playable_never_clicks_produce_button_and_requires_two_battle_end_frames(self):
+        # P0-1：结果页首帧严禁抢点 ProduceHIF__ProduceButton，必须连稳 2 帧 _is_battle_end 才退出。
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action.TIME_OUT = 10.0
+        frames = ["end1", "gap", "end2", "end3"]
+        idx = {"n": -1}
+        clicks, tasks, end_rois = [], [], []
+
+        def screencap():
+            idx["n"] += 1
+            return frames[min(idx["n"], len(frames) - 1)]
+
+        def reco(node, img, pipeline_override=None):
+            if node == "ProduceHIF__ProduceRecognitionBattleEnd":
+                if pipeline_override and node in pipeline_override:
+                    end_rois.append(list(pipeline_override[node]["roi"]))
+                return SimpleNamespace(hit=str(img).startswith("end"), best_result=None)
+            return SimpleNamespace(hit=False, best_result=None)
+
+        ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=screencap)),
+                post_click=lambda x, y: clicks.append((x, y)) or SimpleNamespace(wait=lambda: None),
+            )),
+            run_recognition=reco,
+            run_task=tasks.append,
+        )
+        with patch.object(COMMON.time, "sleep"), hif_patch("_hif_retry_network", return_value=False):
+            self.assertFalse(action._wait_until_playable(ctx, confirmation_count=3))
+        self.assertEqual(idx["n"], 3)
+        self.assertEqual(tasks, [])
+        self.assertEqual(clicks, [])
+        self.assertTrue(end_rois and all(roi == [180, 1030, 400, 180] for roi in end_rois))
+
+    def test_play_hif_card_three_tier_arbitration_deselect_duplicate_and_draw_replace(self):
+        # P0-8：skip.hit==True 且手牌/标题不变判误取消选中返 False；[A,A] 打一留一与抽牌换槽返 True。
+        from extensions.hif.followups import Followups
+
+        box0 = [100, 884, 180, 250]
+        box1 = [320, 884, 180, 250]
+        frame_a = self._draw_title_frame([(box0, "alpha")])
+        frame_b = self._draw_title_frame([(box0, "beta")])
+
+        # 1) 误取消选中：skip.hit 恒 True、几何与标题均不变 → 返 False，不增计数也不推进 combo。
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        clicks = []
+        ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_click=lambda x, y: clicks.append((x, y)) or SimpleNamespace(wait=lambda: None, job_id=1, succeeded=True),
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame_a)),
+            )),
+            run_recognition=lambda name, *_a, **_k: SimpleNamespace(hit=name == "ProduceHIF__ProduceRecognitionSkipRound"),
+        )
+        action._hif_bind_hand([(box0, 0.95)])
+        action._hif_frame_boxes = lambda *_a: [(box0, 0.95)]
+        action._hif_selected_index = lambda *_a, **_k: 0
+        action._hif_has_select = lambda *_a: not clicks
+        action._hif_panel_top = lambda *_a: 584 if not clicks else None
+        action._followups = Followups({"国民的アイドル+": {
+            "targets": ["脚光+"], "wait_turns": 2, "wait_after_success": False, "target_policy": "normal",
+        }})
+        with patch.object(COMMON.time, "sleep"):
+            self.assertFalse(action._play_a_card(ctx, box0))
+        self.assertEqual(len(clicks), 1)
+        self.assertIsNone(action._hif_selection_index)
+        self.assertEqual(action._battle_confirmed_plays, 0)
+        self.assertEqual(sum(action._card_played_counts.values()), 0)
+        self.assertIsNone(action._followups.active)
+
+        # 主循环联调：_play_hif_card 误取消选中返 False 时，不增 _card_played_counts 也不推进 _followups。
+        loop_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        loop_clicks, loop_plays = [], []
+        loop_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_click=lambda x, y: loop_clicks.append((x, y)) or SimpleNamespace(wait=lambda: None, job_id=1, succeeded=True),
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame_a)),
+            )),
+            run_recognition=lambda name, *_a, **_k: (
+                SimpleNamespace(hit=True, all_results=[SimpleNamespace(label="cards", box=box0, score=0.95)])
+                if name == "ProduceHIF__ProduceRecognitionCards"
+                else SimpleNamespace(hit=name == "ProduceHIF__ProduceRecognitionSkipRound")
+            ),
+            get_node_data=lambda _name: None,
+        )
+        loop_action._load_config = lambda *_a: None
+        loop_action._load_hif_battle_drink_policy = lambda: None
+        loop_action._load_hif_sequences = lambda: None
+        loop_action._wait_until_playable = lambda *_a, **_k: True
+        loop_action._load_hif_battle_skip = lambda *_a: False
+        loop_action._is_battle_end = lambda *_a, **_k: False
+        loop_action._handle_move_cards = lambda *_a, **_k: False
+        loop_action._is_drink_detail_open = lambda *_a, **_k: False
+        loop_action._read_turn_count = lambda *_a: 5
+        loop_action._process_battle_drink_timing = lambda *_a, **_k: False
+        loop_action._identify_card_cached = lambda *_a: ("国民的アイドル+", 0.0)
+        loop_action._hif_selected_index = lambda *_a, **_k: 0 if not loop_clicks else -1
+        loop_action._hif_has_select = lambda *_a: not loop_clicks
+        loop_action._hif_panel_top = lambda *_a: 584 if not loop_clicks else None
+        loop_action._decide = lambda *_a: {"type": "play", "box": box0, "key": "国民的アイドル+", "followup_role": "start"}
+        loop_followups = Followups({"国民的アイドル+": {
+            "targets": ["脚光+"], "wait_turns": 2, "wait_after_success": False, "target_policy": "normal",
+        }})
+
+        def fake_loop_detect(*_a, **_k):
+            loop_action._last_turn_count = 5
+            loop_action._followups = loop_followups
+            return 1
+
+        loop_action._detect_battle_number = fake_loop_detect
+        orig_play_card = loop_action._play_a_card
+
+        def tracked_play(c, b):
+            res = orig_play_card(c, b)
+            loop_plays.append(res)
+            loop_ctx.tasker.stopping = True
+            return res
+
+        loop_action._play_a_card = tracked_play
+        with patch.object(COMMON, "_hif_nonbattle_screencap", lambda _c, **_k: frame_a), \
+                patch.object(COMMON, "get_task_battle_session", return_value=None), \
+                patch.object(COMMON.time, "sleep"):
+            loop_action._run_battle(loop_ctx, SimpleNamespace(node_name="ProduceHIF__ProduceCardsAuto"))
+        self.assertEqual(loop_plays, [False])
+        self.assertEqual(loop_action._battle_confirmed_plays, 0)
+        self.assertEqual(dict(loop_action._card_played_counts), {})
+        self.assertIsNone(loop_followups.active)
+
+        # 2) [A, A] 双同名卡打一留一：几何变化（2张→1张），即使 skip.hit 恒 True 仍通过级 1 返 True。
+        frame_aa = self._draw_title_frame([(box0, "alpha"), (box1, "alpha")])
+        action_dup = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        dup_clicks = []
+        dup_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_click=lambda x, y: dup_clicks.append((x, y)) or SimpleNamespace(wait=lambda: None, job_id=1, succeeded=True),
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame_aa)),
+            )),
+            run_recognition=lambda name, *_a, **_k: SimpleNamespace(hit=name == "ProduceHIF__ProduceRecognitionSkipRound"),
+        )
+        action_dup._hif_bind_hand([(box0, 0.95), (box1, 0.95)])
+        action_dup._hif_frame_boxes = lambda *_a: [(box0, 0.95), (box1, 0.95)] if not dup_clicks else [(box1, 0.95)]
+        action_dup._hif_selected_index = lambda *_a, **_k: 0
+        action_dup._hif_has_select = lambda *_a: not dup_clicks
+        action_dup._hif_panel_top = lambda *_a: 584 if not dup_clicks else None
+        action_dup._wait_until_playable = lambda *_a, **_k: True
+        with patch.object(COMMON.time, "sleep"):
+            self.assertTrue(action_dup._play_a_card(dup_ctx, box0))
+        self.assertEqual(action_dup._battle_confirmed_plays, 1)
+
+        # 3) 抽牌换入同槽位：几何不变且 skip.hit 恒 True，标题字形变化（alpha→beta）触发级 2 返 True。
+        action_swap = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        swap_clicks = []
+        swap_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_click=lambda x, y: swap_clicks.append((x, y)) or SimpleNamespace(wait=lambda: None, job_id=1, succeeded=True),
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame_a if not swap_clicks else frame_b)),
+            )),
+            run_recognition=lambda name, *_a, **_k: SimpleNamespace(hit=name == "ProduceHIF__ProduceRecognitionSkipRound"),
+        )
+        action_swap._hif_bind_hand([(box0, 0.95)])
+        action_swap._hif_frame_boxes = lambda *_a: [(box0, 0.95)]
+        action_swap._hif_selected_index = lambda *_a, **_k: 0
+        action_swap._hif_has_select = lambda *_a: not swap_clicks
+        action_swap._hif_panel_top = lambda *_a: 584 if not swap_clicks else None
+        action_swap._wait_until_playable = lambda *_a, **_k: True
+        with patch.object(COMMON.time, "sleep"):
+            self.assertTrue(action_swap._play_a_card(swap_ctx, box0))
+        self.assertEqual(action_swap._battle_confirmed_plays, 1)
+
+    def test_unselected_suggestion_box_verifies_target_and_detail_backfill_handles_1px_jitter(self):
+        import numpy as real_np
+        from extensions.hif import battle_vision as bv
+
+        # 1) 未选中 suggestions 光晕框（y=870, y+h=1152）不再被误判抬起而跳过 _hif_verify_play_target。
+        suggestion_box = [100, 870, 180, 282]
+        raised_box = [100, 858, 180, 250]
+        self.assertFalse(PRODUCE.ProduceHIF__ProduceCardsAuto._is_raised_box(suggestion_box))
+        self.assertTrue(PRODUCE.ProduceHIF__ProduceCardsAuto._is_raised_box(raised_box))
+
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._last_turn_count = 5
+        action._hif_name_index = {"存在感": ["存在感+"], "覚悟": ["覚悟+"]}
+        action._hif_bind_hand([(suggestion_box, 0.95)])
+        frame_a = self._draw_title_frame([(suggestion_box, "alpha")])
+        frame_b = self._draw_title_frame([(suggestion_box, "beta")])
+        roi = bv.title_strip_roi(suggestion_box)
+        action._hif_last_title_cache[0] = (190, roi, "存在感+", True, frame_a, False)
+        action._hif_title_cache_turns[0] = 5
+        swap_ocr_ctx = SimpleNamespace(run_recognition=lambda *_a, **_k: SimpleNamespace(
+            hit=True, filtered_results=[SimpleNamespace(text="覚悟+", box=roi)],
+        ))
+        self.assertFalse(action._hif_verify_play_target(swap_ocr_ctx, frame_b, [(suggestion_box, 0.95)], 0))
+
+        # 2) 详情补认槽稳定两帧后回填 _hif_last_title_cache(from_detail=True)，0.97 / 1px 抖动放行不死循环。
+        box0 = [100, 884, 180, 250]
+        detail_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        detail_action._last_turn_count = 5
+        detail_action._hif_bind_hand([(box0, 0.95)])
+        detail_action._hif_detail_keys = {0: "オーバードライブ+"}
+        detail_action._hif_detail_upgraded = {0: True}
+        detail_action._hif_selection_index = None
+        base_frame = self._draw_title_frame([(box0, "alpha")])
+        identified = [{"box": box0, "key": "オーバードライブ+", "upgraded": True, "conf": 0.95}]
+        self.assertEqual(detail_action._confirm_card_hand(identified, image=base_frame), "wait")
+        self.assertEqual(detail_action._confirm_card_hand(identified, image=base_frame), "stable")
+        entry = detail_action._hif_last_title_cache[0]
+        self.assertTrue(entry[5])
+        self.assertEqual(detail_action._hif_title_cache_turns[0], 5)
+
+        # 1px 横向抖动（未对齐 NCC 跌破 0.99，OCR 未命中，对齐 NCC >= 0.92）→ 直接放行，无死循环。
+        roi0 = bv.title_strip_roi(box0)
+        ix, iy, iw, ih = bv.title_inner_roi(roi0)
+        jittered = real_np.full((1280, 720, 3), 120, dtype=real_np.uint8)
+        jittered[roi0[1]:roi0[1] + roi0[3], roi0[0]:roi0[0] + roi0[2]] = 235
+        jittered[iy:iy + ih, ix + 1:ix + 1 + iw] = base_frame[iy:iy + ih, ix:ix + iw]
+        empty_ctx = SimpleNamespace(run_recognition=lambda *_a, **_k: SimpleNamespace(hit=False, filtered_results=[]))
+        self.assertFalse(bv.title_glyph_unchanged(base_frame, jittered, roi0))
+        self.assertTrue(detail_action._hif_verify_play_target(empty_ctx, jittered, [(box0, 0.95)], 0))
+        with patch.object(bv, "title_glyph_unchanged", return_value=False), \
+                patch.object(bv, "title_ncc_aligned", return_value=0.97):
+            self.assertTrue(detail_action._hif_verify_play_target(empty_ctx, jittered, [(box0, 0.95)], 0))
+
+        # 真实换卡（aligned < 0.90）与换回合均必须拒点。
+        swapped_frame = self._draw_title_frame([(box0, "beta")])
+        self.assertFalse(detail_action._hif_verify_play_target(empty_ctx, swapped_frame, [(box0, 0.95)], 0))
+        detail_action._last_turn_count = 4
+        self.assertFalse(detail_action._hif_verify_play_target(empty_ctx, base_frame, [(box0, 0.95)], 0, pre_turn=5))
+
+    def test_identify_by_name_clamps_roi1_filters_right_neighbor_and_tolerant_preserves_plus(self):
+        # 1) 深度遮挡时 rois[1] 限宽 <= label_right 且过滤 r.box[0] >= label_right，防串读右邻卡名。
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._hif_name_index = {
+            "脚光": ["脚光+"],
+            "存在感": ["存在感+"],
+            "オーバードライブ": ["オーバードライブ+"],
+            "微熱ノスタルジー": ["微熱ノスタルジー+"],
+            "微熱ノスタルジー♡": ["微熱ノスタルジー♡+"],
+            "いつかあなたの隣で": ["いつかあなたの隣で+"],
+            "いつもあなたの隣で": ["いつもあなたの隣で+"],
+        }
+        box = [20, 884, 190, 250]
+        label_right = 110
+        queried_rois = []
+
+        def occluded_ocr(node, _img, pipeline_override=None):
+            roi = list(pipeline_override[node]["roi"])
+            queried_rois.append(roi)
+            if len(queried_rois) == 1:
+                return SimpleNamespace(hit=False, filtered_results=[])
+            return SimpleNamespace(hit=True, filtered_results=[
+                SimpleNamespace(text="脚光+", box=[24, 1090, 60, 26], score=0.95),
+                SimpleNamespace(text="存在感+", box=[115, 1090, 60, 26], score=0.95),
+            ])
+
+        ctx = SimpleNamespace(run_recognition=occluded_ocr)
+        self.assertEqual(action._identify_by_name(ctx, object(), box, label_right=label_right), "脚光+")
+        self.assertTrue(action._hif_last_upgraded)
+        self.assertEqual(len(queried_rois), 2)
+        self.assertEqual(queried_rois[0][2], 88)
+        self.assertEqual(queried_rois[1][2], 88)
+        self.assertLessEqual(queried_rois[1][1] + queried_rois[1][3], 1280)
+
+        # 可见宽度 < 36 直接返 None，不发 OCR 请求。
+        self.assertIsNone(action._identify_by_name(
+            SimpleNamespace(run_recognition=lambda *_a, **_k: self.fail("可见宽度<36不应调用OCR")),
+            object(), box, label_right=50,
+        ))
+
+        # 2) 489 卡容错恢复 1 字误读并保留末尾 +，同时拦截姐妹卡歧义。
+        typo_ctx = SimpleNamespace(run_recognition=lambda *_a, **_k: SimpleNamespace(
+            hit=True, filtered_results=[SimpleNamespace(text="オーパードライブ+", box=[30, 1102, 140, 26], score=0.90)],
+        ))
+        self.assertEqual(action._identify_by_name(typo_ctx, object(), box), "オーバードライブ+")
+        self.assertTrue(action._hif_last_upgraded)
+
+        for ambiguous_text in ("いつきあなたの隣で+", "微熱ノスタルジー★+"):
+            amb_ctx = SimpleNamespace(run_recognition=lambda *_a, t=ambiguous_text, **_k: SimpleNamespace(
+                hit=True, filtered_results=[SimpleNamespace(text=t, box=[30, 1102, 140, 26], score=0.90)],
+            ))
+            self.assertIsNone(action._identify_by_name(amb_ctx, object(), box), ambiguous_text)
+
+    def test_hif_card_boxes_high_useless_suppresses_ghost_and_halo_never_kills_real_card(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        # 高分 useless(0.90) 排斥同槽低分幽灵 cards(0.55)，且 _hif_no_playable_hand 同步视为全不可用。
+        ghost_results = [
+            SimpleNamespace(label="useless", box=[100, 884, 180, 250], score=0.90),
+            SimpleNamespace(label="cards", box=[102, 886, 178, 248], score=0.55),
+        ]
+        self.assertEqual(action._hif_card_boxes(ghost_results), [])
+        action._hif_log_detection = lambda *_a: None
+        action._is_drink_detail_open = lambda *_a: False
+        ctx = SimpleNamespace(run_recognition=lambda name, *_a: SimpleNamespace(hit=name.endswith("SkipRound")))
+        self.assertFalse(action._hif_no_playable_hand(ctx, None, ghost_results, current_turn=5))
+        self.assertTrue(action._hif_no_playable_hand(ctx, None, ghost_results, current_turn=5))
+        self.assertEqual(action._hif_skip_reason, "游戏内不可用")
+
+        # 0.59 低分 useless 与更大面积 0.59 光晕建议框绝不误杀 0.94 真卡；0.90 useless 亦不误杀 0.92 真卡。
+        real_box = [100, 884, 180, 250]
+        halo_results = [
+            SimpleNamespace(label="useless", box=real_box, score=0.59),
+            SimpleNamespace(label="suggestions", box=[92, 870, 198, 280], score=0.59),
+            SimpleNamespace(label="cards", box=real_box, score=0.94),
+        ]
+        kept = action._hif_card_boxes(halo_results)
+        self.assertEqual(kept, [(real_box, 0.94)])
+
+        strong_pair = [
+            SimpleNamespace(label="useless", box=real_box, score=0.90),
+            SimpleNamespace(label="cards", box=real_box, score=0.92),
+        ]
+        self.assertEqual(action._hif_card_boxes(strong_pair), [(real_box, 0.92)])
+
+    def test_missing_cards_hand_change_clears_ghost_raised_dx24_fills_and_rightmost_strip_selected(self):
+        # 1) _hif_missing_cards 换手立即清空，防旧槽幽灵身份污染新卡。
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        hand4 = [([19 + i * 124, 884, 140, 250], 0.95) for i in range(4)]
+        action._hif_bind_hand(hand4)
+        action._hif_detail_keys = {0: "始まりの合図+", 1: "脚光+", 2: "精神統一+", 3: "存在感+"}
+        action._hif_bind_hand([hand4[0], hand4[2], hand4[3]])
+        self.assertEqual(len(action._hif_missing_cards), 1)
+        self.assertEqual(len(action._hif_missing_cards[0]), 6)
+        self.assertEqual(action._hif_missing_cards[0][1], "脚光+")
+        shifted = [([75 + i * 165, 884, 140, 250], 0.95) for i in range(3)]
+        action._hif_bind_hand(shifted)
+        self.assertEqual(action._hif_missing_cards, [])
+        action._hif_bind_hand(hand4)
+        self.assertNotIn(1, action._hif_detail_keys)
+
+        # 2) 抬起邻牌宽度扩展 Δcx=+24px（左缘不动）仍识别为原地，正确补回被遮挡邻牌。
+        fill_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        fill_action._hif_bind_hand(hand4)
+        fill_action._hif_detail_keys = {0: "始まりの合図+", 1: "脚光+", 2: "精神統一+", 3: "存在感+"}
+        raised0 = [19, 858, 188, 248]  # old_cx=89 -> new_cx=113 (Δcx=+24px), |dx_left|=0
+        self.assertTrue(fill_action._hif_slot_in_place(raised0, hand4[0][0]))
+        kept = [(raised0, 0.95), hand4[2], hand4[3]]
+        filled = fill_action._hif_fill_occluded(kept, [])
+        self.assertEqual(len(filled), 4)
+        self.assertEqual(filled[1][0], hand4[1][0])
+
+        # 3) 最右窄条中心偏移 47px > 45px，凭一对一 _hif_duplicate_box 回退命中槽 4。
+        sel_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        hand5 = [([19 + i * 124, 884, 140, 250], 0.95) for i in range(4)] + [([513, 884, 180, 250], 0.95)]
+        sel_action._hif_bind_hand(hand5)
+        narrow_right = ([605, 884, 90, 250], 0.85)  # old_cx=603 -> new_cx=650 (Δcx=+47px)
+        frame_boxes = hand5[:4] + [narrow_right]
+        sel_action._hif_has_select = lambda _c, _i, b: b == narrow_right[0]
+        self.assertEqual(sel_action._hif_selected_index(SimpleNamespace(), object(), frame_boxes), 4)
+
+    def test_fatal_error_bypasses_grace_while_recoverable_grace_preserves_session(self):
+        # P0-4：A 级 HifBattleFatalError 直走 _hif_failure 不重入；B 级宽限补记 pending 用饮并保留会话。
+        fatal_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        fatal_action._run_battle = lambda *_a: (_ for _ in ()).throw(COMMON.HifBattleFatalError("30秒状态恢复仍无业务进展"))
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        argv = SimpleNamespace(node_name="ProduceHIF__ProduceCardsAuto", task_detail=SimpleNamespace(task_id=900))
+        with hif_patch("_hif_timeout") as timeout, hif_patch("_hif_failure", return_value=False) as failure:
+            self.assertFalse(fatal_action.run(ctx, argv))
+        timeout.assert_not_called()
+        failure.assert_called_once()
+
+        # 120s 停滞先执行只读复位，150s 抛 A 级 HifBattleFatalError。
+        stall = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        stall._last_turn_count = 5
+        stall._hif_selection_index = 2
+        stall._battle_progress_at = 0.0
+        stall._battle_progress_signature = None
+        stall._battle_recovery_deadline = None
+        with hif_patch("_hif_retry_network", return_value=False), \
+                patch.object(PRODUCE._hif_recovery, "now", return_value=0.0):
+            self.assertFalse(stall._check_battle_progress(ctx, object()))
+        with hif_patch("_hif_retry_network", return_value=False), \
+                patch.object(PRODUCE._hif_recovery, "now", return_value=120.0):
+            self.assertFalse(stall._check_battle_progress(ctx, object()))
+        self.assertIsNone(stall._hif_selection_index)
+        self.assertEqual(stall._battle_recovery_deadline, 150.0)
+        with hif_patch("_hif_retry_network", return_value=False), \
+                patch.object(PRODUCE._hif_recovery, "now", return_value=150.0):
+            with self.assertRaises(COMMON.HifBattleFatalError):
+                stall._check_battle_progress(ctx, object())
+
+        # B 级宽限交回：确认 pending 用饮已离页后补记 +1 并持久化，重入 _reconcile_battle_session 恢复会话。
+        task_id = 901
+        COMMON.clear_task_battle_session(task_id=task_id)
+        try:
+            grace_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+            grace_argv = SimpleNamespace(node_name="ProduceHIF__ProduceCardsAuto", task_detail=SimpleNamespace(task_id=task_id))
+
+            def raise_recoverable(_c, _a):
+                grace_action.hif_battle_number = 1
+                grace_action._last_turn_count = 8
+                grace_action._drink_used_counts = {"プロテイン": 1}
+                grace_action._battle_session_active = True
+                PRODUCE._hif_recovery.pending = "用饮:ブーストエキス"
+                raise PRODUCE.HifDrinkFlowError("用饮后未确认")
+
+            grace_action._run_battle = raise_recoverable
+            still_there_seen = []
+
+            def fake_timeout(_c, _n, _s, _r, still_there=None):
+                still_there_seen.append(callable(still_there))
+                PRODUCE._hif_recovery.pending = None
+                return True
+
+            with hif_patch("_hif_timeout", side_effect=fake_timeout), hif_patch("_hif_failure") as failure:
+                self.assertTrue(grace_action.run(ctx, grace_argv))
+            failure.assert_not_called()
+            self.assertEqual(still_there_seen, [True])
+            saved = COMMON.get_task_battle_session(task_id=task_id)
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved["drink_used_counts"], {"プロテイン": 1, "ブーストエキス": 1})
+
+            reentered = PRODUCE.ProduceHIF__ProduceCardsAuto()
+            reentered._last_turn_count = 8
+            self.assertTrue(reentered._reconcile_battle_session(1, saved))
+            self.assertEqual(reentered._drink_used_counts, {"プロテイン": 1, "ブーストエキス": 1})
+        finally:
+            COMMON.clear_task_battle_session(task_id=task_id)
 
 
 if __name__ == "__main__":

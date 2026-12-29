@@ -296,6 +296,16 @@ def classify_battle_slot_drink(
             result["reason"] = f"target_score_too_close:{target}"
             return result
 
+    # 跨稀有度兜底：即便启用圆环分桶，若全库中任一目标得分不低于桶内冠军，仍严禁判跳过（防圆环稀有度误判）。
+    if valid_rarity is not None:
+        active_set = set(active_targets)
+        for target in sorted(targets):
+            if target in active_set:
+                continue
+            if all_scores.get(target, -1.0) >= top_score:
+                result["reason"] = f"cross_rarity_target_higher:{target}"
+                return result
+
     if wants_aojiru and aojiru_possible:
         if dark_can or top_score < AOJIRU_SKIP_MIN_SCORE or margin < AOJIRU_SKIP_MIN_MARGIN:
             result["reason"] = "aojiru_target_guard"
@@ -333,17 +343,27 @@ def square_icon_scores(icon_bgr, catalog=None, image_root=None) -> list[tuple[fl
     return scores
 
 
-def match_square_drink_icon(icon_bgr, catalog=None, image_root=None) -> tuple[Optional[str], list[tuple[float, str]]]:
+def match_square_drink_icon(
+    icon_bgr,
+    catalog=None,
+    image_root=None,
+    *,
+    scores: Optional[list[tuple[float, str]]] = None,
+) -> tuple[Optional[str], list[tuple[float, str]]]:
     """方形饮料图标判定（兼容白色 i 角标压低得分的场景，并拦截高相似碰撞对）。"""
-    scores = square_icon_scores(icon_bgr, catalog=catalog, image_root=image_root)
-    if len(scores) < 2:
-        return None, scores
-    (top, name), (second, second_name) = scores[0], scores[1]
+    resolved_scores = (
+        list(scores)
+        if scores is not None
+        else square_icon_scores(icon_bgr, catalog=catalog, image_root=image_root)
+    )
+    if len(resolved_scores) < 2:
+        return None, resolved_scores
+    (top, name), (second, second_name) = resolved_scores[0], resolved_scores[1]
     if _in_collision_pair(name, second_name) and (top - second < 0.14 or second >= 0.75):
-        return None, scores
+        return None, resolved_scores
     if (top >= 0.82 and top - second >= 0.04) or (top >= 0.72 and top - second >= 0.20):
-        return name, scores
-    return None, scores
+        return name, resolved_scores
+    return None, resolved_scores
 
 
 def read_juice_label_crop(slot_crop_bgr, ocr_fn: Callable, catalog=None) -> Optional[str]:

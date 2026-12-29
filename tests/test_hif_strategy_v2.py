@@ -819,6 +819,196 @@ class TestActionModulesConsumeStrategyV2(unittest.TestCase):
         # 保留 prefer_uncustomized=False，但强制覆写 allow_customized=False
         self.assertEqual(view["acquisition"]["swap_out_options"][base], (False, False))
 
+    def test_both_battles_disabled_drinks_sync_into_disabled_set(self):
+        data = strategy_v2.blank_strategy_v2()
+        prof = data["professions"]["集中"]
+        prof["drinks"]["preferred_drink_ids"] = [22, 12, 14]
+        prof["drinks"]["shop_buy_drink_ids"] = [22, 12, 14]
+        prof["drinks"]["disabled_drink_ids"] = [19]
+        prof["drinks"]["battle_rules"] = [
+            # 22: 双战均关 -> 同步计入禁用集
+            {
+                "id": "dr_22",
+                "drink_id": 22,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "first_battle_enabled": False,
+                "second_battle_enabled": False,
+            },
+            # 12: 多条规则其中一条开启二战 -> 不得误计入禁用集
+            {
+                "id": "dr_12_a",
+                "drink_id": 12,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "first_battle_enabled": False,
+                "second_battle_enabled": False,
+            },
+            {
+                "id": "dr_12_b",
+                "drink_id": 12,
+                "trigger": "remaining_turn",
+                "turn": 2,
+                "first_battle_enabled": False,
+                "second_battle_enabled": True,
+            },
+            # 14: 缺省 first_battle_enabled 按 True 解释，仅关二战 -> 不计入禁用集
+            {
+                "id": "dr_14",
+                "drink_id": 14,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "second_battle_enabled": False,
+            },
+            # 19: 已在 disabled_drink_ids 且双战均关 -> 去重不重复
+            {
+                "id": "dr_19",
+                "drink_id": 19,
+                "trigger": "never",
+                "first_battle_enabled": False,
+                "second_battle_enabled": False,
+            },
+        ]
+        self.assertEqual(strategy_v2.validate_strategy_v2(data), [])
+        view = strategy_v2.project_profession_view(prof, "集中")
+        self.assertEqual(view["drinks"]["disabled_drink_ids"], [19, 22])
+        self.assertEqual(view["drinks"]["disabled_drink_names"], ["初星スペシャル青汁", "初星黒酢"])
+        self.assertNotIn("初星黒酢", view["drinks"]["protected_drink_names"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            v2_path = self._write_v2(tmp, data)
+            ctx = _DummyContext("集中")
+            with hif_patch("STRATEGY_V2_CONFIG_PATH", str(v2_path)):
+                self.assertEqual(DRINKS._hif_drink_priority_names(ctx), ["ブーストエキス", "センブリソーダ"])
+                self.assertEqual(DRINKS._hif_drink_priority_names(ctx, purchase_only=True), ["ブーストエキス", "センブリソーダ"])
+                self.assertEqual(
+                    DRINKS._hif_drink_priority_names(ctx, disabled_only=True),
+                    ["初星スペシャル青汁", "初星黒酢"],
+                )
+
+    def test_empty_hud_condition_drink_rule_rejected_and_defensively_projected(self):
+        for raw_conds in ([], None):
+            cfg = strategy_v2.blank_strategy_v2()
+            rule = {"id": "dr_empty", "drink_id": 22, "trigger": "hud_condition"}
+            if raw_conds is not None:
+                rule["conditions"] = raw_conds
+            cfg["professions"]["集中"]["drinks"]["battle_rules"] = [rule]
+            errs = strategy_v2.validate_strategy_v2(cfg)
+            self.assertTrue(any("hud_condition" in e for e in errs), msg=f"应拒绝空 hud_condition: {errs}")
+
+        # 分享包同样拒绝空条件 hud_condition
+        base_pkg = strategy_v2.export_share_package(
+            strategy_v2.blank_strategy_v2(), "集中", modules=strategy_v2.ALL_SHARE_MODULES,
+        )
+        bad_pkg = copy.deepcopy(base_pkg)
+        bad_pkg["data"]["drinks"]["battle_rules"] = [
+            {"id": "dr_empty", "drink_id": 22, "trigger": "hud_condition", "conditions": []},
+        ]
+        self.assertTrue(any("hud_condition" in e for e in strategy_v2.validate_share_package(bad_pkg)))
+
+        # 绕过校验直接投影时，防御性地按 never 保留一/二战与限次，绝不退回 default_timing
+        prof = strategy_v2.blank_profession_strategy("集中")
+        prof["drinks"]["battle_rules"] = [
+            {
+                "id": "dr_empty",
+                "drink_id": 22,
+                "trigger": "hud_condition",
+                "conditions": [],
+                "first_battle_enabled": False,
+                "second_battle_enabled": True,
+                "first_battle_max_uses": 1,
+            }
+        ]
+        view = strategy_v2.project_profession_view(prof, "集中")
+        projected = view["drinks"]["battle_rules"][0]
+        self.assertEqual(projected["trigger"], "never")
+        self.assertFalse(projected["first_battle_enabled"])
+        self.assertTrue(projected["second_battle_enabled"])
+        self.assertEqual(projected["first_battle_max_uses"], 1)
+
+    def test_drink_follow_default_validation_and_projection(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        prof = cfg["professions"]["集中"]
+        prof["drinks"]["default_timing"] = {"mode": "remaining_turn", "turn": 2}
+        prof["drinks"]["battle_rules"] = [
+            {
+                "id": "dr_22",
+                "drink_id": 22,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "follow_default": True,
+                "first_battle_enabled": False,
+                "second_battle_enabled": True,
+            }
+        ]
+        self.assertEqual(strategy_v2.validate_strategy_v2(cfg), [])
+        view = strategy_v2.project_profession_view(prof, "集中")
+        self.assertEqual(view["drinks"]["battle_rules"][0]["trigger"], "remaining_turn")
+        self.assertEqual(view["drinks"]["battle_rules"][0]["turn"], 2)
+
+        prof["drinks"]["default_timing"] = {"mode": "first_turn"}
+        view2 = strategy_v2.project_profession_view(prof, "集中")
+        self.assertEqual(view2["drinks"]["battle_rules"][0]["trigger"], "first_turn")
+        self.assertNotIn("turn", view2["drinks"]["battle_rules"][0])
+
+        bad = copy.deepcopy(cfg)
+        bad["professions"]["集中"]["drinks"]["battle_rules"][0]["follow_default"] = "yes"
+        self.assertTrue(any("follow_default" in e for e in strategy_v2.validate_strategy_v2(bad)))
+
+    def test_card_rules_gate_three_state_and_max_uses_contract(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        cfg["professions"]["集中"]["battle"]["card_rules"] = [
+            {"card_id": 816, "priority_boost": 0, "gate": False, "max_uses_per_battle": 1,
+             "conditions": [{"metric": "remaining_turns", "op": "<=", "value": 4}]},
+            {"card_id": 762, "priority_boost": 0, "gate": True, "max_uses_per_battle": None,
+             "conditions": [{"metric": "remaining_turns", "op": "<=", "value": 3}]},
+            {"card_id": 163, "priority_boost": 5, "gate": None,
+             "conditions": [{"metric": "remaining_turns", "op": "<=", "value": 5}]},
+            {"card_id": 111, "priority_boost": 0,
+             "conditions": [{"metric": "remaining_turns", "op": "<=", "value": 2}]},
+        ]
+        self.assertEqual(strategy_v2.validate_strategy_v2(cfg), [])
+        view = strategy_v2.project_profession_view(cfg["professions"]["集中"], "集中")
+        self.assertIs(view["battle"]["card_rules"][0]["gate"], False)
+        self.assertIs(view["battle"]["card_rules"][1]["gate"], True)
+        self.assertIsNone(view["battle"]["card_rules"][2]["gate"])
+        self.assertNotIn("gate", view["battle"]["card_rules"][3])
+
+        bad_gate = copy.deepcopy(cfg)
+        bad_gate["professions"]["集中"]["battle"]["card_rules"][0]["gate"] = "false"
+        self.assertTrue(any(".gate" in e for e in strategy_v2.validate_strategy_v2(bad_gate)))
+
+        bad_max = copy.deepcopy(cfg)
+        bad_max["professions"]["集中"]["battle"]["card_rules"][0]["max_uses_per_battle"] = 0
+        self.assertTrue(any("max_uses_per_battle" in e for e in strategy_v2.validate_strategy_v2(bad_max)))
+
+    def test_legacy_smart_unconfigured_policy_backward_compatible_and_normalized(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        cfg["professions"]["集中"]["battle"]["unconfigured_card_policy"] = "smart"
+        self.assertEqual(strategy_v2.validate_strategy_v2(cfg), [])
+
+        view = strategy_v2.project_profession_view(cfg["professions"]["集中"], "集中")
+        self.assertEqual(view["battle"]["unconfigured_card_policy"], "default")
+
+        # 导出与导入均自动归一化为 default，且旧分享包仍通过校验
+        exported = strategy_v2.export_share_package(cfg, "集中")
+        self.assertEqual(exported["data"]["battle"]["unconfigured_card_policy"], "default")
+
+        legacy_pkg = copy.deepcopy(exported)
+        legacy_pkg["data"]["battle"]["unconfigured_card_policy"] = "smart"
+        self.assertEqual(strategy_v2.validate_share_package(legacy_pkg, expected_profession="集中"), [])
+        imported = strategy_v2.import_share_package(strategy_v2.blank_strategy_v2(), legacy_pkg, target_profession="集中")
+        self.assertEqual(imported["professions"]["集中"]["battle"]["unconfigured_card_policy"], "default")
+
+    def test_phase1_hud_metric_boundaries_unchanged(self):
+        self.assertEqual(len(strategy_v2.KNOWN_BUFF_METRICS), 6)
+        self.assertNotIn("buff:double_card_effect", strategy_v2.KNOWN_BUFF_METRICS)
+        self.assertNotIn("additional_card_uses", strategy_v2.FIXED_NUMERIC_METRICS)
+        self.assertEqual(
+            strategy_v2.FIXED_ENUM_METRICS["pointer_state"],
+            frozenset({"full_power", "strong", "preserve"}),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

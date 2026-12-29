@@ -21,6 +21,7 @@ def _battle_vision():
     return battle_vision
 
 HUD_BUFF_TEMPLATE_SOURCE_COMMIT = "fa3d421934fc0aa73b0018c1c5b38f0e8892ed8d"
+HUD_UPSTREAM_STANCE_SOURCE_COMMIT = "f23ef94465370294e12396abdffaab99e7788744"
 HUD_BUFF_TEMPLATE_RESOLUTION = (720, 1280)
 
 NUMERIC_GAUGE_METRICS: frozenset[str] = frozenset({
@@ -68,6 +69,11 @@ POINTER_STATE_ALIASES: dict[str, str] = {
     "温存": "preserve",
     "preservation": "preserve",
 }
+CANONICAL_TO_POINTER_LABEL: dict[str, str] = {
+    "full_power": "全力",
+    "strong": "強気",
+    "preserve": "温存",
+}
 
 ATTRIBUTE_ALIASES: dict[str, str] = {
     "vocal": "vocal",
@@ -98,6 +104,7 @@ RING_ATTR_TO_CANONICAL: dict[str, str] = {
 
 # 720×1280 竖屏 HUD ROI：体力避左侧绿心防 0 体力连读十位；双宽元气框防 3~4 位左溢并支持 3× 放大仲裁。
 STAMINA_ROI: tuple[int, int, int, int] = (580, 206, 62, 44)
+PREBATTLE_STAMINA_MIN_CONFIDENCE = 0.80
 GENKI_ROIS: tuple[tuple[int, int, int, int], ...] = (
     (606, 170, 109, 43),
     (591, 169, 126, 45),
@@ -106,14 +113,91 @@ GENKI_CONFLICT_WEAK_CONF = 0.85
 GENKI_CONFLICT_STRONG_CONF = 0.95
 MULTIPLIER_ATTR_ROI: tuple[int, int, int, int] = (106, 44, 115, 81)
 POINTER_SLOT_ROI: tuple[int, int, int, int] = (0, 220, 95, 85)
+POINTER_AMBIGUITY_MARGIN = 0.025
+POINTER_BUFF_OVERLAP_IOU = 0.45
+FULL_POWER_CHARGE_OFFSETS: tuple[tuple[int, int, int, int], ...] = (
+    (92, 6, 65, 40),
+    (97, 8, 60, 38),
+)
+FULL_POWER_VALUE_FALLBACK_ROI: tuple[int, int, int, int] = (108, 238, 65, 46)
+ADDITIONAL_CARD_USES_ROI: tuple[int, int, int, int] = (0, 720, 95, 130)
 BUFF_SIDEBAR_ROI: tuple[int, int, int, int] = (0, 232, 84, 538)
 BUFF_SLOT_COUNT = 8
 BUFF_SLOT_BASE_Y = 263.0
 BUFF_SLOT_PITCH_Y = 61.4
 BUFF_OVERFLOW_BOTTOM_Y = 680
 BUFF_AMBIGUITY_MARGIN = 0.025
+BUFF_ABSENT_MAX_RAW_SCORE = 0.85
 BUFF_WIDE_PREFIX_MIN_CONFIDENCE = 0.70
 BUFF_NARROW_MIN_CONFIDENCE = 0.90
+
+# 上游 4 张 56×56 绿幕状态指针模板规格（f23ef94 / 720×1280 基准；stance_neutral 仅内部判槽 0 占位）
+POINTER_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "stance_strength",
+        "state": "強気",
+        "canonical_state": "strong",
+        "name": "強気",
+        "neutral": False,
+        "template": "hif/hud_buffs/stance_strength.png",
+        "template_sha256": "d30ec1f6d5ad34617e69db39b71dd56b4f6450a0c0f58cf5b9436732cc90f5bb",
+        "roi": [0, 232, 84, 68],
+        "threshold": 0.94,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": POINTER_AMBIGUITY_MARGIN,
+        "charge_offsets": FULL_POWER_CHARGE_OFFSETS,
+    },
+    {
+        "id": "stance_preservation",
+        "state": "温存",
+        "canonical_state": "preserve",
+        "name": "温存",
+        "neutral": False,
+        "template": "hif/hud_buffs/stance_preservation.png",
+        "template_sha256": "17eaa9aa70ed992371c32f44a34cc3ea268c40aa45e5522947601a7a3778f25e",
+        "roi": [0, 232, 84, 68],
+        "threshold": 0.98,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": POINTER_AMBIGUITY_MARGIN,
+        "charge_offsets": FULL_POWER_CHARGE_OFFSETS,
+    },
+    {
+        "id": "stance_full_power",
+        "state": "全力",
+        "canonical_state": "full_power",
+        "name": "全力",
+        "neutral": False,
+        "template": "hif/hud_buffs/stance_full_power.png",
+        "template_sha256": "5aa90c5beebb4f97b6f76564da80a9ca67fc784d4fdb2d9759b3de563105978d",
+        "roi": [0, 232, 84, 68],
+        "threshold": 0.94,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": POINTER_AMBIGUITY_MARGIN,
+        "charge_offsets": FULL_POWER_CHARGE_OFFSETS,
+    },
+    {
+        "id": "stance_neutral",
+        "state": None,
+        "canonical_state": None,
+        "name": "通常",
+        "neutral": True,
+        "template": "hif/hud_buffs/stance_neutral.png",
+        "template_sha256": "bfb3be05b3fc4e58537066f5dd35caaa302f6b7f9088840b0b0d288adca029f9",
+        "roi": [0, 210, 84, 90],
+        "threshold": 0.93,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": POINTER_AMBIGUITY_MARGIN,
+        "charge_offsets": FULL_POWER_CHARGE_OFFSETS,
+    },
+)
+_POINTER_TEMPLATE_BY_ID: dict[str, dict[str, Any]] = {entry["id"]: entry for entry in POINTER_TEMPLATES}
+_POINTER_TEMPLATE_BY_CANONICAL: dict[str, dict[str, Any]] = {
+    entry["canonical_state"]: entry for entry in POINTER_TEMPLATES if entry["canonical_state"] is not None
+}
 
 # 核心 6 职业绿幕 Buff 模板规格（720×1280 基准 / 56×56 绿幕 PNG）
 HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
@@ -132,7 +216,7 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
         "format": "turns",
         "roi_offset": (44, 23, 117, 45),
         "second_roi_offset": (48, 25, 113, 43),
-        "digits_roi_offset": (46, 25, 52, 34),
+        "digits_roi_offset": None,
     },
     {
         "id": "good_condition_inactive",
@@ -149,7 +233,7 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
         "format": "turns",
         "roi_offset": (44, 23, 117, 45),
         "second_roi_offset": (48, 25, 113, 43),
-        "digits_roi_offset": (46, 25, 52, 34),
+        "digits_roi_offset": None,
     },
     {
         "id": "perfect_condition",
@@ -166,7 +250,7 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
         "format": "turns",
         "roi_offset": (44, 23, 117, 45),
         "second_roi_offset": (48, 25, 113, 43),
-        "digits_roi_offset": (46, 25, 52, 34),
+        "digits_roi_offset": None,
     },
     {
         "id": "concentration",
@@ -275,6 +359,50 @@ HUD_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
     },
 )
 
+# 固定非侧栏绿幕徽标模板（Phase 1 纯后端内用；sidebar=False 严禁送入侧栏截断判据）
+HUD_FIXED_BADGE_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "additional_card_uses",
+        "buff_key": "additional_card_uses",
+        "metric": None,
+        "name": "スキルカード使用数追加",
+        "template": "hif/hud_buffs/additional_card_uses.png",
+        "template_sha256": "06e31dc0801e14a57165f832ad24f2a7e8b9fa008c61f3e9a717c7b25d1ffe5a",
+        "roi": ADDITIONAL_CARD_USES_ROI,
+        "threshold": 0.94,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": BUFF_AMBIGUITY_MARGIN,
+        "format": "integer",
+        "roi_offset": (36, 29, 70, 42),
+        "second_roi_offset": (40, 31, 66, 40),
+        "digits_roi_offset": None,
+        "sidebar": False,
+    },
+)
+
+# 侧栏内用绿幕 Buff 模板（Phase 1 纯后端内用，不加入 KNOWN_BUFF_METRICS / SUPPORTED_BUFF_KEYS）
+HUD_INTERNAL_BUFF_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "double_card_effect",
+        "buff_key": "double_card_effect",
+        "metric": None,
+        "name": "スキルカード追加発動",
+        "template": "hif/hud_buffs/double_card_effect_inactive.png",
+        "template_sha256": "aee6926e94eae5769f9b5097afef607ff2bceaf2e1d0ae20e1285e5f531312a4",
+        "roi": list(BUFF_SIDEBAR_ROI),
+        "threshold": 0.94,
+        "method": 10001,
+        "green_mask": True,
+        "ambiguity_margin": BUFF_AMBIGUITY_MARGIN,
+        "format": "times",
+        "roi_offset": (36, 29, 125, 42),
+        "second_roi_offset": (40, 31, 121, 40),
+        "digits_roi_offset": None,
+        "sidebar": True,
+    },
+)
+
 # 视觉易混淆对：请求其中任一指标时，同组互斥模板也纳入消歧匹配
 BUFF_RIVAL_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"good_condition", "great_condition"}),
@@ -348,6 +476,8 @@ class BattleHudSnapshot:
     attribute: Optional[str] = None
     buffs: dict[str, int] = field(default_factory=dict)
     buffs_complete: bool = False
+    additional_card_uses: Optional[int] = None
+    double_card_effect: Optional[int] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "pointer_state", normalize_pointer_state(self.pointer_state))
@@ -370,6 +500,16 @@ class BattleHudSnapshot:
                     normalized_buffs[key] = int(raw_val)
         object.__setattr__(self, "buffs", normalized_buffs)
         object.__setattr__(self, "buffs_complete", bool(self.buffs_complete))
+        object.__setattr__(
+            self,
+            "additional_card_uses",
+            int(self.additional_card_uses) if _is_valid_int(self.additional_card_uses) else None,
+        )
+        object.__setattr__(
+            self,
+            "double_card_effect",
+            int(self.double_card_effect) if _is_valid_int(self.double_card_effect) else None,
+        )
 
     def get_metric(self, metric: str) -> Optional[int | float | str]:
         """按标准指标名读取标量值；未读出或未知指标返回 None。"""
@@ -394,6 +534,8 @@ class BattleHudSnapshot:
             "attribute": self.attribute,
             "buffs": dict(self.buffs),
             "buffs_complete": self.buffs_complete,
+            "additional_card_uses": self.additional_card_uses,
+            "double_card_effect": self.double_card_effect,
         }
 
     @classmethod
@@ -417,6 +559,12 @@ class BattleHudSnapshot:
             attribute=data.get("attribute"),
             buffs=data.get("buffs") if isinstance(data.get("buffs"), Mapping) else {},
             buffs_complete=bool(data.get("buffs_complete", False)),
+            additional_card_uses=(
+                data.get("additional_card_uses") if _is_valid_int(data.get("additional_card_uses")) else None
+            ),
+            double_card_effect=(
+                data.get("double_card_effect") if _is_valid_int(data.get("double_card_effect")) else None
+            ),
         )
 
 
@@ -758,25 +906,62 @@ def resolve_genki_views(
     return merged
 
 
+def _parse_stamina_slash_text(text: str) -> tuple[Optional[tuple[int, int]], bool]:
+    """从单段 NFKC 文本解析唯一合法 '当前/上限' 体力对；返回 (pair, saw_invalid_slash)。"""
+    if "/" not in text:
+        return None, False
+    match = re.fullmatch(r"[^\d/\-]*(\d{1,3})\s*/\s*(\d{1,3})[^\d/]*", text)
+    if match:
+        cur, total = int(match.group(1)), int(match.group(2))
+        if 0 <= cur <= total <= 999 and total > 0:
+            return (cur, total), False
+        return None, True
+    if re.search(r"\d\s*/\s*\d", text):
+        return None, True
+    return None, False
+
+
 def parse_stamina_tokens(tokens: Any, *, min_confidence: float = 0.70) -> tuple[Optional[int], Optional[int]]:
-    """解析体力读数：兼容纯当前值（如 '28'）与 '当前/上限'（如 '28/35'）。"""
+    """解析体力读数：兼容纯当前值（如 '28'）与 '当前/上限'（如 '28/35'、三位数及拆框）。"""
     normalized = normalize_ocr_tokens(tokens)
+    eligible = [item for item in normalized if item["confidence"] >= min_confidence]
     slash_pairs: list[tuple[int, int]] = []
-    for item in normalized:
-        if item["confidence"] < min_confidence:
-            continue
+    saw_invalid_slash = False
+    for item in eligible:
         text = unicodedata.normalize("NFKC", item["text"]).strip()
-        match = re.fullmatch(r"(\d{1,3})\s*/\s*(\d{1,3})", text)
-        if match:
-            cur, total = int(match.group(1)), int(match.group(2))
-            if 0 <= cur <= total <= 999 and total > 0:
-                slash_pairs.append((cur, total))
-    if slash_pairs:
-        if len(set(slash_pairs)) == 1:
-            return slash_pairs[0]
+        pair, invalid = _parse_stamina_slash_text(text)
+        if pair is not None:
+            slash_pairs.append(pair)
+        elif invalid:
+            saw_invalid_slash = True
+    if saw_invalid_slash:
         return None, None
+    if slash_pairs:
+        return slash_pairs[0] if len(set(slash_pairs)) == 1 else (None, None)
+    if len(eligible) >= 2 and any("/" in unicodedata.normalize("NFKC", item["text"]) for item in eligible):
+        ordered = (
+            sorted(eligible, key=lambda item: (item["box"][0], item["box"][1]))
+            if all(item["box"] is not None and len(item["box"]) >= 2 for item in eligible)
+            else eligible
+        )
+        joined = "".join(unicodedata.normalize("NFKC", item["text"]).strip() for item in ordered)
+        pair, invalid = _parse_stamina_slash_text(joined)
+        if pair is not None:
+            return pair
+        if invalid:
+            return None, None
     parsed = parse_number_tokens(normalized, maximum=999, percent=False, min_confidence=min_confidence)
     return parsed["value"], None
+
+
+def parse_prebattle_stamina_max(
+    tokens: Any,
+    *,
+    min_confidence: float = PREBATTLE_STAMINA_MIN_CONFIDENCE,
+) -> Optional[int]:
+    """战前日程/商店体力栏解析上限（仅采信合法 'cur/max' 且 score >= min_confidence，拒收纯数字）。"""
+    _cur, stamina_max = parse_stamina_tokens(tokens, min_confidence=min_confidence)
+    return stamina_max
 
 
 def parse_multiplier_pct(tokens: Any, *, min_confidence: float = 0.70) -> Optional[int]:
@@ -808,6 +993,8 @@ def resolve_attribute_and_ring(
     image: Any,
     remaining_turns: Optional[int] = None,
     ocr_attribute: Optional[str] = None,
+    *,
+    allowed_totals: Optional[tuple[int, ...]] = None,
 ) -> dict[str, Any]:
     """综合倍率区 OCR、底色与色环解算当前审查属性；无 OCR 时须色环解算成功才采信底色。"""
     bv = _battle_vision()
@@ -816,11 +1003,14 @@ def resolve_attribute_and_ring(
     ring = None
     if _is_valid_int(remaining_turns) and remaining_turns >= 1:
         ring_attr = CANONICAL_TO_RING_ATTR.get(ocr_resolved) if ocr_resolved else None
+        ring_kwargs: dict[str, Any] = {"allow_color_attribute": (ring_attr is None)}
+        if allowed_totals is not None:
+            ring_kwargs["allowed_totals"] = allowed_totals
         ring = bv.exam_turn_ring(
             image,
             remaining_turns,
             ring_attr,
-            allow_color_attribute=(ring_attr is None),
+            **ring_kwargs,
         )
         if resolved is None and isinstance(ring, dict) and ring.get("remaining_types"):
             code_map = {1: "vocal", 2: "dance", 3: "visual"}
@@ -835,7 +1025,7 @@ def parse_buff_value_tokens(
     min_confidence: float = 0.70,
     allow_bare_digits_for_turns: bool = False,
 ) -> dict[str, Any]:
-    """解析单个 Buff 数值视图（含 ターン/ターノ/夕ーン/回合 OCR 容错）。"""
+    """解析单个 Buff 数值视图（含 ターン/ターノ/夕ーン/回合 与 回/次 OCR 容错）。"""
     normalized = normalize_ocr_tokens(tokens)
     if format_name in ("integer", "percent"):
         return parse_number_tokens(
@@ -856,6 +1046,16 @@ def parse_buff_value_tokens(
         result = parse_number_tokens(accepted, maximum=9999, percent=False, min_confidence=min_confidence)
         result["raw_ocr"] = normalized
         return result
+    if format_name == "times":
+        accepted = []
+        for item in normalized:
+            text = unicodedata.normalize("NFKC", item["text"]).strip()
+            match = re.fullmatch(r"(\d{1,4})\s*(?:回|次)", text)
+            if match:
+                accepted.append({**item, "text": match.group(1)})
+        result = parse_number_tokens(accepted, maximum=9999, percent=False, min_confidence=min_confidence)
+        result["raw_ocr"] = normalized
+        return result
     return {"value": None, "confidence": None, "raw_ocr": normalized, "reason": "unsupported_format"}
 
 
@@ -864,6 +1064,7 @@ def has_incompatible_buff_unit(views: list[dict[str, Any]], format_name: str) ->
     pattern = {
         "integer": r"\d\s*(?:%|ターン|ターノ|夕ーン|回合|回|次)",
         "turns": r"\d\s*%",
+        "times": r"\d\s*(?:%|ターン|ターノ|夕ーン|回合)",
     }.get(format_name)
     if not pattern:
         return False
@@ -967,15 +1168,165 @@ def resolve_buff_number_views(
     }
 
 
+def box_iou(
+    a: Optional[list[int] | tuple[int, ...]],
+    b: Optional[list[int] | tuple[int, ...]],
+) -> float:
+    """计算两个 [x, y, w, h] 矩形的 IoU；输入无效或非正尺寸时返回 0.0。"""
+    if a is None or b is None or len(a) < 4 or len(b) < 4:
+        return 0.0
+    aw, ah = float(a[2]), float(a[3])
+    bw, bh = float(b[2]), float(b[3])
+    if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        return 0.0
+    x0 = max(float(a[0]), float(b[0]))
+    y0 = max(float(a[1]), float(b[1]))
+    x1 = min(float(a[0]) + aw, float(b[0]) + bw)
+    y1 = min(float(a[1]) + ah, float(b[1]) + bh)
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
 def box_overlap_ratio(left: list[int] | tuple[int, ...], right: list[int] | tuple[int, ...]) -> float:
-    """计算两个 [x, y, w, h] 矩形的 IoU。"""
-    x0 = max(left[0], right[0])
-    y0 = max(left[1], right[1])
-    x1 = min(left[0] + left[2], right[0] + right[2])
-    y1 = min(left[1] + left[3], right[1] + right[3])
-    inter = max(0, x1 - x0) * max(0, y1 - y0)
-    union = left[2] * left[3] + right[2] * right[3] - inter
-    return float(inter) / float(union) if union > 0 else 0.0
+    """计算两个 [x, y, w, h] 矩形的 IoU（兼容旧名）。"""
+    return box_iou(left, right)
+
+
+def resolve_pointer_candidates(
+    candidates: Any,
+    buff_hits: Any = (),
+    *,
+    ambiguity_margin: float = POINTER_AMBIGUITY_MARGIN,
+    overlap_iou: float = POINTER_BUFF_OVERLAP_IOU,
+) -> dict[str, Any]:
+    """全量最高分 + 歧义差 + 槽 0 Buff 重叠仲裁，返回中文 state 与规范 canonical_state。"""
+    empty: dict[str, Any] = {
+        "state": None,
+        "canonical_state": None,
+        "box": None,
+        "score": None,
+        "id": None,
+        "neutral": False,
+        "ambiguous": False,
+        "reason": "no_pointer_match",
+        "definition": None,
+    }
+    valid: list[dict[str, Any]] = []
+    for raw in candidates or ():
+        if not isinstance(raw, Mapping):
+            continue
+        box = raw.get("box")
+        score = raw.get("score")
+        if box is None or len(box) < 4 or not _is_valid_number(score):
+            continue
+        entry = raw.get("definition") if isinstance(raw.get("definition"), Mapping) else {}
+        cid = raw.get("id") or entry.get("id")
+        raw_state = raw.get("state") if "state" in raw else entry.get("state")
+        raw_canonical = raw.get("canonical_state") if "canonical_state" in raw else entry.get("canonical_state")
+        canonical = normalize_pointer_state(raw_canonical) or normalize_pointer_state(raw_state)
+        is_neutral = bool(
+            raw.get("neutral", entry.get("neutral", False))
+            or cid == "stance_neutral"
+            or raw_state in ("neutral", "none", "通常")
+        )
+        default_def = (
+            _POINTER_TEMPLATE_BY_ID.get(str(cid))
+            if cid
+            else (_POINTER_TEMPLATE_BY_ID["stance_neutral"] if is_neutral else _POINTER_TEMPLATE_BY_CANONICAL.get(canonical or ""))
+        )
+        definition = dict(entry) if entry else (dict(default_def) if default_def else None)
+        if not is_neutral and canonical is None:
+            continue
+        resolved_id = str(cid or (definition["id"] if definition else canonical))
+        threshold_val = raw.get("threshold", definition["threshold"] if definition and "threshold" in definition else 0.0)
+        margin_val = raw.get(
+            "ambiguity_margin",
+            definition.get("ambiguity_margin", ambiguity_margin) if definition else ambiguity_margin,
+        )
+        if not _is_valid_number(threshold_val) or not _is_valid_number(margin_val):
+            continue
+        valid.append({
+            "id": resolved_id,
+            "state": None if is_neutral else CANONICAL_TO_POINTER_LABEL.get(canonical or ""),
+            "canonical_state": None if is_neutral else canonical,
+            "neutral": is_neutral,
+            "box": [int(box[0]), int(box[1]), int(box[2]), int(box[3])],
+            "score": float(score),
+            "threshold": float(threshold_val),
+            "ambiguity_margin": float(margin_val),
+            "definition": definition,
+        })
+
+    if not valid:
+        return empty
+
+    valid.sort(key=lambda item: -item["score"])
+    qualified = [item for item in valid if item["score"] >= item["threshold"]]
+    if not qualified:
+        return empty
+
+    best = qualified[0]
+    best_key = best["id"]
+    # 同框或全量候选中存在其他姿态得分接近最优值（含未达自身阈值但高于/贴近最优分的竞争项）-> 歧义拒判。
+    for rival in valid:
+        if rival["id"] == best_key:
+            continue
+        margin = max(best["ambiguity_margin"], rival["ambiguity_margin"], float(ambiguity_margin))
+        if best["score"] - rival["score"] < margin - 1e-9:
+            return {**empty, "ambiguous": True, "reason": "ambiguous_pointer_templates"}
+
+    # 同模板在非重叠区域多次达阈值 -> 异常多图标拒判。
+    for other in qualified[1:]:
+        if other["id"] == best_key and box_iou(best["box"], other["box"]) < overlap_iou:
+            return {**empty, "ambiguous": True, "reason": "multiple_pointer_icons"}
+
+    # 槽 0 Buff 重叠仲裁：同槽 Buff IoU >= 0.45 且得分 >= stance_score - margin 时拒判指针。
+    overlap_margin = max(best["ambiguity_margin"], float(ambiguity_margin))
+    for buff in buff_hits or ():
+        if isinstance(buff, Mapping):
+            buff_box = buff.get("box")
+            buff_score = buff.get("score")
+        else:
+            buff_box = getattr(buff, "box", None)
+            buff_score = getattr(buff, "score", None)
+        if buff_box is None or len(buff_box) < 4 or not _is_valid_number(buff_score):
+            continue
+        if (
+            box_iou(best["box"], buff_box) >= overlap_iou - 1e-9
+            and float(buff_score) >= best["score"] - overlap_margin - 1e-9
+        ):
+            return {**empty, "ambiguous": True, "reason": "conflicts_with_buff_icon"}
+
+    return {
+        "state": best["state"],
+        "canonical_state": best["canonical_state"],
+        "box": best["box"],
+        "score": best["score"],
+        "id": best["id"],
+        "neutral": best["neutral"],
+        "ambiguous": False,
+        "reason": None,
+        "definition": best["definition"],
+    }
+
+
+def buff_absence_ambiguous(
+    max_raw_score: Optional[float],
+    threshold: float,
+    *,
+    absent_max_raw_score: float = BUFF_ABSENT_MAX_RAW_SCORE,
+) -> bool:
+    """目标 Buff 未达阈值时，若全侧栏最高原始分落入 [absent_max_raw_score, threshold) 灰区则返回 True；None 返 False。"""
+    if max_raw_score is None:
+        return False
+    if not _is_valid_number(max_raw_score) or not _is_valid_number(threshold) or not _is_valid_number(absent_max_raw_score):
+        return True
+    low = float(absent_max_raw_score)
+    high = float(threshold)
+    if high <= low:
+        return False
+    return low <= float(max_raw_score) < high
 
 
 def resolve_buff_template_groups(
@@ -1077,7 +1428,7 @@ def detect_buff_sidebar_truncated(
     *,
     ignored_boxes: Any = (),
 ) -> bool:
-    """判定左侧 Buff 栏是否满格/截断（保守返 True）；ignored_boxes 排除指针等非 Buff 占用。"""
+    """纯侧栏溢出判定（保守返 True）：slot 6/7 被占、匹配框逼近底部或扣除 ignored_boxes 后占槽 >= 6。"""
     bv = _battle_vision()
     if not bv._is_bgr_image(image) or image.shape[:2] != (
         bv.FRAME_HEIGHT,
@@ -1086,27 +1437,34 @@ def detect_buff_sidebar_truncated(
         return True
     boxes = [box for box in (matched_boxes or ()) if box is not None and len(box) >= 4]
     ignored = [box for box in (ignored_boxes or ()) if box is not None and len(box) >= 4]
-    if len(boxes) >= BUFF_SLOT_COUNT - 1:
+    safe_limit = BUFF_SLOT_COUNT - 2
+    if len(boxes) >= safe_limit:
         return True
     if any(int(box[1]) + int(box[3]) >= BUFF_OVERFLOW_BOTTOM_Y for box in boxes):
         return True
-    explained_boxes = [*boxes, *ignored]
-    # slot 6/7 被占即视满格截断；slot 0..5 被占却未被 matched/ignored 覆盖亦保守判不完整，防漏检 Buff 被当 0。
+    # 方案 C：不要求 slot 0..5 中非目标图标命中模板；仅防 slot 6/7 溢出及扣除指针等 ignored_boxes 后满 6 槽。
+    occupied_slots: set[int] = set()
     for slot in range(BUFF_SLOT_COUNT):
         cy = round(BUFF_SLOT_BASE_Y + slot * BUFF_SLOT_PITCH_Y)
         slot_roi = (14, cy - 30, 60, 60)
-        if not _slot_looks_occupied(image, slot_roi):
-            continue
-        if slot >= BUFF_SLOT_COUNT - 2:
-            return True
-        covered = any(
+        visual_hit = _slot_looks_occupied(image, slot_roi)
+        box_hit = any(
             abs((float(box[1]) + float(box[3]) / 2.0) - cy) <= BUFF_SLOT_PITCH_Y / 2.0
             or box_overlap_ratio(box, slot_roi) >= 0.25
-            for box in explained_boxes
+            for box in boxes
         )
-        if not covered:
-            return True
-    return False
+        ignored_hit = any(
+            abs((float(box[1]) + float(box[3]) / 2.0) - cy) <= BUFF_SLOT_PITCH_Y / 2.0
+            or box_overlap_ratio(box, slot_roi) >= 0.25
+            for box in ignored
+        )
+        if slot >= safe_limit:
+            if box_hit or (visual_hit and not ignored_hit):
+                return True
+            continue
+        if box_hit or (visual_hit and not ignored_hit):
+            occupied_slots.add(slot)
+    return len(occupied_slots) >= safe_limit
 
 
 def is_buff_sidebar_complete(

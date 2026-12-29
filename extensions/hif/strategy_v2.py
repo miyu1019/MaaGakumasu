@@ -779,6 +779,8 @@ def _validate_battle(battle: Any, catalog: StrategyCatalog, *, path: str) -> lis
             if "max_uses_per_battle" in rule and rule["max_uses_per_battle"] is not None:
                 if not _is_int(rule["max_uses_per_battle"]) or rule["max_uses_per_battle"] < 1:
                     errors.append(f"{rp}.max_uses_per_battle: 必须是正整数或 null")
+            if "gate" in rule and rule["gate"] is not None and type(rule["gate"]) is not bool:
+                errors.append(f"{rp}.gate: 必须是布尔值或 null")
             errors.extend(_validate_conditions_list(rule.get("conditions", []), path=f"{rp}.conditions"))
 
     if "play_sequences" in battle:
@@ -910,7 +912,11 @@ def _validate_drinks(drinks: Any, catalog: StrategyCatalog, *, path: str) -> lis
                     errors.append(f"{rp}.turn: remaining_turn 触发必须提供 turn 或 remaining_turns 条件")
                 elif turn is not None and (not _is_int(turn) or not 1 <= turn <= 99):
                     errors.append(f"{rp}.turn: 必须是 1–99 整数")
-            for bkey in ("first_battle_enabled", "second_battle_enabled"):
+            elif trigger == "hud_condition":
+                conds = rule.get("conditions")
+                if conds is None or (isinstance(conds, list) and not conds):
+                    errors.append(f"{rp}.conditions: hud_condition 触发至少需要 1 条 HUD 条件")
+            for bkey in ("first_battle_enabled", "second_battle_enabled", "follow_default"):
                 if bkey in rule and type(rule[bkey]) is not bool:
                     errors.append(f"{rp}.{bkey}: 必须是布尔值")
             if "first_battle_max_uses" in rule and (not _is_int(rule["first_battle_max_uses"]) or not -1 <= rule["first_battle_max_uses"] <= 4):
@@ -1184,6 +1190,8 @@ def export_share_package(
     selected = _normalize_share_modules(modules)
     data_payload: dict[str, Any] = {}
     battle_copy = copy.deepcopy(prof_cfg["battle"])
+    if battle_copy.get("unconfigured_card_policy") == "smart":
+        battle_copy["unconfigured_card_policy"] = "default"
     sequences_copy = battle_copy.pop("play_sequences", [])
     data_payload["battle"] = battle_copy
     data_payload["sequences"] = sequences_copy
@@ -1286,6 +1294,8 @@ def import_share_package(
     payload = package["data"]
 
     battle_merged = copy.deepcopy(payload["battle"])
+    if battle_merged.get("unconfigured_card_policy") == "smart":
+        battle_merged["unconfigured_card_policy"] = "default"
     battle_merged["play_sequences"] = copy.deepcopy(payload["sequences"])
     target["battle"] = battle_merged
     for opt_mod in OPTIONAL_SHARE_MODULES:
@@ -1482,32 +1492,64 @@ def project_profession_view(
     preferred_drink_ids = [did for did in raw_drinks.get("preferred_drink_ids", []) if _is_int(did) and did in cat.drink_ids]
     keep_drink_ids = [did for did in raw_drinks.get("keep_drink_ids", []) if _is_int(did) and did in cat.drink_ids]
     shop_buy_drink_ids = [did for did in raw_drinks.get("shop_buy_drink_ids", []) if _is_int(did) and did in cat.drink_ids]
-    disabled_drink_ids = [did for did in raw_drinks.get("disabled_drink_ids", []) if _is_int(did) and did in cat.drink_ids]
+    explicit_disabled_drink_ids = [did for did in raw_drinks.get("disabled_drink_ids", []) if _is_int(did) and did in cat.drink_ids]
 
-    preferred_drink_names = [cat.drink_name(d) for d in preferred_drink_ids if cat.drink_name(d)]
-    keep_drink_names = [cat.drink_name(d) for d in keep_drink_ids if cat.drink_name(d)]
-    shop_buy_drink_names = [cat.drink_name(d) for d in shop_buy_drink_ids if cat.drink_name(d)]
-    disabled_drink_names = [cat.drink_name(d) for d in disabled_drink_ids if cat.drink_name(d)]
-    protected_drink_names = list(dict.fromkeys([*shop_buy_drink_names, *keep_drink_names]))
-
-    battle_drink_rules = []
-    for rule in raw_drinks.get("battle_rules", []):
-        if not isinstance(rule, dict) or not _is_int(rule.get("drink_id")) or rule["drink_id"] not in cat.drink_ids:
-            continue
-        retrieve_ids = [cid for cid in rule.get("retrieve_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
-        battle_drink_rules.append({
-            **copy.deepcopy(rule),
-            "drink_name": cat.drink_name(rule["drink_id"]),
-            "retrieve_card_names": [cat.card_name(cid) for cid in retrieve_ids if cat.card_name(cid)],
-        })
-
-    required_metrics = extract_required_hud_metrics(profession_cfg)
     fbp = copy.deepcopy(defaults["drinks"]["first_battle_policy"])
     if isinstance(raw_drinks.get("first_battle_policy"), dict):
         fbp.update(raw_drinks["first_battle_policy"])
     default_timing = copy.deepcopy(defaults["drinks"]["default_timing"])
     if isinstance(raw_drinks.get("default_timing"), dict):
         default_timing.update(raw_drinks["default_timing"])
+
+    battle_drink_rules = []
+    rules_by_drink_id: dict[int, list[dict[str, Any]]] = {}
+    for rule in raw_drinks.get("battle_rules", []):
+        if not isinstance(rule, dict) or not _is_int(rule.get("drink_id")) or rule["drink_id"] not in cat.drink_ids:
+            continue
+        retrieve_ids = [cid for cid in rule.get("retrieve_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
+        projected_rule = {
+            **copy.deepcopy(rule),
+            "drink_name": cat.drink_name(rule["drink_id"]),
+            "retrieve_card_names": [cat.card_name(cid) for cid in retrieve_ids if cat.card_name(cid)],
+        }
+        if projected_rule.get("follow_default") is True:
+            dt_mode = default_timing.get("mode", "remaining_turn")
+            projected_rule["trigger"] = dt_mode
+            if dt_mode == "remaining_turn":
+                projected_rule["turn"] = default_timing.get("turn", 4)
+            else:
+                projected_rule.pop("turn", None)
+        elif projected_rule.get("trigger") == "hud_condition" and not projected_rule.get("conditions"):
+            # 防御：未过校验的空 hud_condition 绝不退回默认时机，按 never 保留场次与限次语义。
+            projected_rule["trigger"] = "never"
+        battle_drink_rules.append(projected_rule)
+        rules_by_drink_id.setdefault(rule["drink_id"], []).append(projected_rule)
+
+    # 双战均关饮料同步并入禁用集，与前台灰显购买承诺保持一致。
+    both_battles_disabled_ids = [
+        did
+        for did, rules_for_did in rules_by_drink_id.items()
+        if rules_for_did and all(
+            r.get("first_battle_enabled", True) is False and r.get("second_battle_enabled", True) is False
+            for r in rules_for_did
+        )
+    ]
+    disabled_drink_ids = list(dict.fromkeys([*explicit_disabled_drink_ids, *both_battles_disabled_ids]))
+
+    preferred_drink_names = [cat.drink_name(d) for d in preferred_drink_ids if cat.drink_name(d)]
+    keep_drink_names = [cat.drink_name(d) for d in keep_drink_ids if cat.drink_name(d)]
+    shop_buy_drink_names = [cat.drink_name(d) for d in shop_buy_drink_ids if cat.drink_name(d)]
+    disabled_drink_names = [cat.drink_name(d) for d in disabled_drink_ids if cat.drink_name(d)]
+    disabled_drink_names_set = set(disabled_drink_names)
+    protected_drink_names = [
+        name for name in dict.fromkeys([*shop_buy_drink_names, *keep_drink_names])
+        if name not in disabled_drink_names_set
+    ]
+
+    required_metrics = extract_required_hud_metrics(profession_cfg)
+    raw_unconfigured_policy = raw_battle.get("unconfigured_card_policy", "default")
+    if raw_unconfigured_policy == "smart":
+        raw_unconfigured_policy = "default"
 
     return {
         "profession": profession,
@@ -1517,7 +1559,7 @@ def project_profession_view(
             "priority_card_names": priority_card_names,
             "priority_entries": priority_entries,
             "unknown_priority": raw_battle.get("unknown_priority", defaults["battle"]["unknown_priority"]),
-            "unconfigured_card_policy": raw_battle.get("unconfigured_card_policy", "default"),
+            "unconfigured_card_policy": raw_unconfigured_policy,
             "unconfigured_card_preference": copy.deepcopy(
                 raw_battle.get("unconfigured_card_preference", defaults["battle"]["unconfigured_card_preference"])
             ),

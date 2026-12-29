@@ -54,6 +54,8 @@ public static class HifPriorityShare
         var selected = NormalizeModules(modules);
         var payload = new JObject();
         var battleCopy = (JObject)profCfg["battle"]!.DeepClone();
+        if ((string?)battleCopy["unconfigured_card_policy"] == "smart")
+            battleCopy["unconfigured_card_policy"] = "default";
         var sequencesCopy = battleCopy["play_sequences"] is JArray seqs ? (JArray)seqs.DeepClone() : new JArray();
         battleCopy.Remove("play_sequences");
         payload["battle"] = battleCopy;
@@ -178,6 +180,8 @@ public static class HifPriorityShare
 
         var payload = (JObject)package["data"]!;
         var battleMerged = (JObject)payload["battle"]!.DeepClone();
+        if ((string?)battleMerged["unconfigured_card_policy"] == "smart")
+            battleMerged["unconfigured_card_policy"] = "default";
         battleMerged["play_sequences"] = payload["sequences"]!.DeepClone();
         target["battle"] = battleMerged;
 

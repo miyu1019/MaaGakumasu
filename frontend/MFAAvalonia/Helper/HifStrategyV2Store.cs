@@ -484,10 +484,13 @@ public sealed class HifStrategyV2Store
         if (!string.IsNullOrEmpty(OriginalHash) && currentHash != OriginalHash)
             throw new InvalidOperationException("配置已被其他窗口修改，未保存。点「放弃修改」重新读取后再修改。");
 
-        // 清理各职业无内容的空编排（避免保存时因空编排校验失败）
+        // 清理各职业无内容的空编排，归一化旧版 "smart" 策略并同步跟随默认时机的饮料规则。
         foreach (var prof in Professions)
         {
-            if (Battle(prof)["play_sequences"] is JArray sequences)
+            var battle = Battle(prof);
+            if ((string?)battle["unconfigured_card_policy"] == "smart")
+                battle["unconfigured_card_policy"] = "default";
+            if (battle["play_sequences"] is JArray sequences)
             {
                 for (var i = sequences.Count - 1; i >= 0; i--)
                 {
@@ -497,6 +500,7 @@ public sealed class HifStrategyV2Store
                         HifPlaySequenceConfig.Normalize(validSeq, Catalog);
                 }
             }
+            SyncFollowDefaultDrinkRules(Drinks(prof));
         }
 
         var errors = ValidateStrategyV2(Document, Catalog);
@@ -673,6 +677,24 @@ public sealed class HifStrategyV2Store
             ["schema_version"] = SchemaVersion,
             ["professions"] = professions
         };
+    }
+
+    public static void SyncFollowDefaultDrinkRules(JObject drinks)
+    {
+        if (drinks["battle_rules"] is not JArray rules) return;
+        var dt = drinks["default_timing"] as JObject;
+        var mode = (string?)dt?["mode"] ?? "remaining_turn";
+        if (mode is not ("never" or "first_turn" or "remaining_turn")) return;
+        var turn = IsInt(dt?["turn"], out var tv) ? Math.Clamp(tv, 1, 99) : 4;
+        foreach (var rule in rules.OfType<JObject>())
+        {
+            if (rule["follow_default"]?.Type == JTokenType.Boolean && (bool)rule["follow_default"]!)
+            {
+                rule["trigger"] = mode;
+                if (mode == "remaining_turn") rule["turn"] = turn;
+                else rule.Remove("turn");
+            }
+        }
     }
 
     public static bool IsInt(JToken? token, out int value)
@@ -1190,6 +1212,8 @@ public sealed class HifStrategyV2Store
                         errors.Add($"{rp}.priority_override: 必须是非负数字或 null");
                     if (rule["max_uses_per_battle"] is { Type: not JTokenType.Null } mu && (!IsInt(mu, out var muVal) || muVal < 1))
                         errors.Add($"{rp}.max_uses_per_battle: 必须是正整数或 null");
+                    if (rule["gate"] is { Type: not JTokenType.Null } gt && gt.Type != JTokenType.Boolean)
+                        errors.Add($"{rp}.gate: 必须是布尔值或 null");
                     errors.AddRange(ValidateConditionsList(rule["conditions"], $"{rp}.conditions"));
                 }
             }
@@ -1358,7 +1382,13 @@ public sealed class HifStrategyV2Store
                         else if (turnToken != null && turnToken.Type != JTokenType.Null && (!IsInt(turnToken, out var tv) || tv < 1 || tv > 99))
                             errors.Add($"{rp}.turn: 必须是 1–99 整数");
                     }
-                    foreach (var bk in new[] { "first_battle_enabled", "second_battle_enabled" })
+                    else if (trigger == "hud_condition")
+                    {
+                        var conds = rule["conditions"];
+                        if (conds == null || conds.Type == JTokenType.Null || (conds is JArray condArr && condArr.Count == 0))
+                            errors.Add($"{rp}.conditions: hud_condition 触发至少需要 1 条 HUD 条件");
+                    }
+                    foreach (var bk in new[] { "first_battle_enabled", "second_battle_enabled", "follow_default" })
                         if (rule[bk] != null && rule[bk]!.Type != JTokenType.Boolean)
                             errors.Add($"{rp}.{bk}: 必须是布尔值");
                     if (rule["first_battle_max_uses"] != null && (!IsInt(rule["first_battle_max_uses"], out var fbm) || fbm < -1 || fbm > 4))
