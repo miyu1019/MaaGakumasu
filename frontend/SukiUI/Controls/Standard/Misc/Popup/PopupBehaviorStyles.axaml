@@ -1,0 +1,21 @@
+<Styles xmlns="https://github.com/avaloniaui">
+    <!--
+        Popups render in their own host (a PopupRoot top-level on desktop), so they are not visual
+        descendants of the content SukiMainHost scales through its LayoutTransformControl. Avalonia
+        only propagates that scale when Popup.InheritsTransform is true, and it defaults to false:
+        Popup.UpdateHostSizing() then assigns `popupHost.Transform = null` and the popup renders at
+        1:1 while the window content around it is scaled.
+
+        ContextMenu, MenuFlyout/Flyout and ToolTip build their Popup in code (ContextMenu.Open,
+        PopupFlyoutBase.CreatePopup, ToolTip) with a private field and no virtual factory, so there
+        is no XAML surface to set the flag on. A style reaches them because those popups are given a
+        logical parent (SetPopupParent), which is what style resolution walks.
+
+        Do not opt all overlay popups in: a layer inside a scaled tree would apply the
+        transform twice. The ComboBox and AutoCompleteBox templates explicitly opt in
+        because their overlay host is outside the scaled content in MFA's SukiWindow.
+    -->
+    <Style Selector="Popup[ShouldUseOverlayLayer=False]">
+        <Setter Property="InheritsTransform" Value="True" />
+    </Style>
+</Styles>

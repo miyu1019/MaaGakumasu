@@ -139,7 +139,7 @@ class ConsultEntryTest(unittest.TestCase):
         self.assertEqual(len(self.tasks), 1)
 
     def test_consult_button_regex_rejects_dialogue_line(self):
-        pipeline = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+        pipeline = json.loads((COMMON.hif_resource_root() / 'pipeline/HIF.json').read_text(encoding='utf-8'))
         expected = pipeline['ProduceHIF__ProduceHIFConsultFlag']['recognition']['param']['expected']
         for pattern in (expected, PRODUCE.ProduceHIF__ProduceHIFConsultAuto.CONSULT_EXPECTED):
             self.assertTrue(re.search(pattern, '相談'))

@@ -391,19 +391,19 @@ public class AvaloniaMemoryCracker : IDisposable
 
         if (freedMemory > 1024 * 1024) // 只记录释放超过1MB的情况
         {
-            LoggerHelper.Info($"[内存管理]释放了{freedMB:F2} MB ({freedRatio * 100:F1}%)");
+            LoggerHelper.Debug($"[内存管理]释放了{freedMB:F2} MB ({freedRatio * 100:F1}%)");
             _ineffectiveCleanupCount = 0; // 重置无效计数
         }
         else if (beforeMemory > HighMemoryPressureThreshold)
         {
             // 高内存但清理效果差
             _ineffectiveCleanupCount++;
-            LoggerHelper.Info($"[内存管理]清理效果不佳 (释放 {freedMB:F2} MB)，连续无效次数: {_ineffectiveCleanupCount}");
+            LoggerHelper.Debug($"[内存管理]清理效果不佳 (释放 {freedMB:F2} MB)，连续无效次数: {_ineffectiveCleanupCount}");
 
             // 如果连续多次清理无效，下次将使用更激进的策略
             if (_ineffectiveCleanupCount >= MaxIneffectiveCleanupCount)
             {
-                LoggerHelper.Info("[内存管理]连续清理无效，将在下次使用激进策略");
+                LoggerHelper.Debug("[内存管理]连续清理无效，将在下次使用激进策略");
             }
         }
 
@@ -483,19 +483,19 @@ public class AvaloniaMemoryCracker : IDisposable
             // 连续清理无效且内存高：强制使用激进策略
             intensity = GcIntensity.Aggressive;
             _ineffectiveCleanupCount = 0; // 重置计数
-            LoggerHelper.Info("[内存管理]由于连续清理无效，执行激进清理");
+            LoggerHelper.Debug("[内存管理]由于连续清理无效，执行激进清理");
         }
         else if (memoryInfo.TotalMemory > EmergencyMemoryThreshold)
         {
             // 紧急情况：内存超过 1.5GB
             intensity = GcIntensity.Aggressive;
-            LoggerHelper.Info($"[内存管理]内存紧急({memoryInfo.TotalMemory / (1024 * 1024)} MB)，执行激进清理");
+            LoggerHelper.Debug($"[内存管理]内存紧急({memoryInfo.TotalMemory / (1024 * 1024)} MB)，执行激进清理");
         }
         else if (memoryInfo.TotalMemory > CriticalMemoryPressureThreshold)
         {
             // 临界情况：内存超过 1GB
             intensity = isUserIdle ? GcIntensity.Aggressive : GcIntensity.Heavy;
-            LoggerHelper.Info($"[内存管理]内存临界({memoryInfo.TotalMemory / (1024 * 1024)} MB)，执行{(isUserIdle ? "激进" : "重度")}清理");
+            LoggerHelper.Debug($"[内存管理]内存临界({memoryInfo.TotalMemory / (1024 * 1024)} MB)，执行{(isUserIdle ? "激进" : "重度")}清理");
         }
         else if (memoryInfo.TotalMemory > HighMemoryPressureThreshold)
         {
@@ -613,7 +613,7 @@ public class AvaloniaMemoryCracker : IDisposable
                 try
                 {
                     disposable.Dispose();
-                    LoggerHelper.Info($"[内存管理]已强制释放资源: {key}");
+                    LoggerHelper.Debug($"[内存管理]已强制释放资源: {key}");
                     return true;
                 }
                 catch (Exception ex)
@@ -658,7 +658,7 @@ public class AvaloniaMemoryCracker : IDisposable
 
         if (disposedCount > 0 || failedCount > 0)
         {
-            LoggerHelper.Info($"[内存管理]强制释放资源完成: 成功 {disposedCount} 个, 失败 {failedCount} 个");
+            LoggerHelper.Debug($"[内存管理]强制释放资源完成: 成功 {disposedCount} 个, 失败 {failedCount} 个");
         }
     }
 
@@ -684,7 +684,7 @@ public class AvaloniaMemoryCracker : IDisposable
 
         if (deadKeys.Count > 0)
         {
-            LoggerHelper.Info($"[内存管理]清理了 {deadKeys.Count} 个已失效的资源引用");
+            LoggerHelper.Debug($"[内存管理]清理了 {deadKeys.Count} 个已失效的资源引用");
         }
     }
 

@@ -25,7 +25,7 @@ class ForkUpdateTests(unittest.TestCase):
         self.root = Path(self.directory.name) / 'installed'
         self.root.mkdir()
         self.lock = {'version': 'v261008.1', 'repository': updater.REPOSITORY,
-                     'upstream_commit': 'original', **{key: 'fixed' for key in updater.COMPONENTS}}
+                     'layout_version': updater.LAYOUT_VERSION, **{key: 'fixed' for key in updater.COMPONENTS}}
         write(self.root / 'hif-release.json', self.lock)
         write(self.root / 'hif-build-info.json', self.lock)
         self.before = digest_tree(self.root)
@@ -70,20 +70,27 @@ class ForkUpdateTests(unittest.TestCase):
             archive.writestr('MaaGakumasu-HIF/hif-build-info.json', json.dumps(info))
         package.with_suffix('.zip.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest() + '  ' + package.name)
         pointer = repository / 'temp/hif-update-pending.json'
+        updates_dir = repository / 'temp/hif-updates'
         original_pointer = pointer.read_bytes() if pointer.exists() else None
+        before_stages = {p.name for p in updates_dir.iterdir()} if updates_dir.is_dir() else set()
         result = subprocess.run([sys.executable, str(repository / 'tools/hif_app.py'), 'prepare-update', '--package', str(package)],
                                 capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'PYTHONUTF8': '1'})
-        stage = Path(json.loads(pointer.read_text(encoding='utf-8'))['operation']).parent
+        after_stages = {p.name for p in updates_dir.iterdir()} if updates_dir.is_dir() else set()
+        new_stages = [updates_dir / name for name in after_stages - before_stages]
         try:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(json.loads(result.stdout.strip().splitlines()[-1])['skipped'])
-            self.assertFalse((stage / 'extracted').exists())
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
-            if not any(stage.parent.iterdir()):
-                stage.parent.rmdir()
+            self.assertEqual(len(new_stages), 1)
+            self.assertFalse((new_stages[0] / 'extracted').exists())
             if original_pointer is None:
-                pointer.unlink()
+                self.assertFalse(pointer.exists())
+        finally:
+            for stage in new_stages:
+                shutil.rmtree(stage, ignore_errors=True)
+            if updates_dir.is_dir() and not any(updates_dir.iterdir()):
+                updates_dir.rmdir()
+            if original_pointer is None:
+                pointer.unlink(missing_ok=True)
             else:
                 pointer.write_bytes(original_pointer)
 
@@ -218,6 +225,57 @@ class ForkUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '发布缺少'):
                 updater.prepare_update(self.root)
             download.assert_not_called()
+
+    def test_configured_proxies_normalizes_and_mirrors_env_http_proxy(self):
+        self.assertIsNone(updater.configured_proxies({}))
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': ' 127.0.0.1:7890 '}),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:7890'},
+        )
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': 'http://127.0.0.1:7890', 'HTTPS_PROXY': 'http://127.0.0.1:8888'}),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:8888'},
+        )
+        self.assertEqual(
+            updater.configured_proxies({'HTTP_PROXY': 'http://upper:1', 'http_proxy': 'http://lower:2'}),
+            {'http': 'http://lower:2', 'https': 'http://lower:2'},
+        )
+        self.assertIsNone(updater.configured_proxies({'HTTP_PROXY': 'socks5://127.0.0.1:1080', 'HTTPS_PROXY': 'socks5://127.0.0.1:1080'}))
+
+    def test_open_url_prefers_env_http_proxy_over_windows_registry_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                body = b'{"proxied":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), ProxyHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        proxy_url = f'http://127.0.0.1:{httpd.server_address[1]}'
+        env = {'HTTP_PROXY': proxy_url, 'HTTPS_PROXY': proxy_url, 'NO_PROXY': ''}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(updater.urllib.request, 'getproxies_registry',
+                             return_value={'http': 'http://127.0.0.1:1', 'https': 'http://127.0.0.1:1'}):
+            req = updater.urllib.request.Request('http://example.invalid/releases/latest')
+            with updater.open_url(req, timeout=5) as resp:
+                self.assertEqual(json.loads(resp.read().decode('utf-8')), {'proxied': True})
+        self.assertEqual(seen, ['http://example.invalid/releases/latest'])
 
 
 if __name__ == '__main__':

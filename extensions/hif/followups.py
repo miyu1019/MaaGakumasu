@@ -15,11 +15,7 @@ def _drink_list(value, known_drinks, label):
 
 
 def validate_sequences(rules, known_cards, known_drinks):
-    """校验并规范化一个职业的出牌编排，结构无效时抛 ValueError。
-
-    以起始卡为键：targets 是按顺序衔接的后续候选，可为空（只给这张卡前后用饮）；
-    drinks 含起始卡的前置、后置饮料、组合等待用饮，以及各候选的前置、后置饮料。
-    """
+    """校验并规范化单职业出牌编排（含后续候选与前后/等待用饮），无效抛 ValueError。"""
     if not isinstance(rules, dict):
         raise ValueError('出牌编排配置不是对象')
     result = {}
@@ -80,26 +76,38 @@ def validate_sequences(rules, known_cards, known_drinks):
 class Followups:
     """本战组合衔接状态；只接收有后续候选的编排。"""
 
-    def __init__(self, rules):
+    def __init__(self, rules, *, source_allowed=None):
         self.rules = copy.deepcopy(rules)
+        self.source_allowed = source_allowed
         self.active = None
         self.successful = set()
         self.released = set()
+        self.bypassed = set()
         self.skips = 0
         self.waiting_attempted = False
         self.full_wait = False
 
-    def ordinary_allowed(self, key):
+    def ordinary_allowed(self, key, *, source_allowed=None):
+        check = source_allowed if source_allowed is not None else self.source_allowed
         # Unknown cards cannot bypass an exclusive/reserved target restriction.
         if key is None:
-            return not any(self._reserved(source, rule) for source, rule in self.rules.items())
-        return not any(key in rule['targets'] and self._reserved(source, rule)
+            return not any(self._reserved(source, rule, source_allowed=check) for source, rule in self.rules.items())
+        return not any(key in rule['targets'] and self._reserved(source, rule, source_allowed=check)
                        for source, rule in self.rules.items())
 
-    def _reserved(self, source, rule):
-        return rule['target_policy'] == 'combo_only' or (
-            rule['target_policy'] == 'reserve_first'
-            and source not in self.successful and source not in self.released)
+    def _reserved(self, source, rule, *, source_allowed=None):
+        check = source_allowed if source_allowed is not None else self.source_allowed
+        if callable(check) and not check(source):
+            return False
+        policy = rule.get('target_policy')
+        if policy == 'combo_only':
+            return source not in self.bypassed
+        return (
+            policy == 'reserve_first'
+            and source not in self.successful
+            and source not in self.released
+            and source not in self.bypassed
+        )
 
     def committed(self, key, role):
         if role == 'target':
@@ -110,9 +118,13 @@ class Followups:
             if role == 'start':
                 self.active = key
                 self.waiting_attempted = False
+            self.bypassed.discard(key)
             self.skips = 0
             rule = self.rules[key]
             self.full_wait = key not in self.successful or rule['wait_after_success']
+        elif role is None and key in self.rules:
+            self.released.add(key)
+            self.bypassed.add(key)
 
     def release(self):
         if self.active:
@@ -124,3 +136,37 @@ class Followups:
             self.skips += 1
             if self.skips >= self.rules[self.active]['wait_turns']:
                 self.release()
+
+
+def validate_sequences_v2(play_sequences, *, catalog=None):
+    """校验 Schema v2 整数主键 play_sequences，并投影为按正式卡名索引的编排规则字典。"""
+    from extensions.hif import strategy_v2
+
+    cat = catalog if catalog is not None else strategy_v2.load_catalog()
+    errors = strategy_v2._validate_play_sequences(play_sequences, cat, path="battle.play_sequences")
+    if errors:
+        raise ValueError("; ".join(errors))
+    projected = strategy_v2._project_sequences_to_followups(play_sequences, cat)
+    base_rules = {
+        source: {
+            "targets": rule["targets"],
+            "wait_turns": rule["wait_turns"],
+            "wait_after_success": rule["wait_after_success"],
+            "target_policy": rule["target_policy"],
+            "drinks": rule["drinks"],
+        }
+        for source, rule in projected.items()
+    }
+    validated = validate_sequences(base_rules, set(cat.card_name_to_id), set(cat.drink_name_to_id))
+    for source, rule in validated.items():
+        rule["id"] = projected[source].get("id", "")
+        rule["name"] = projected[source].get("name", "")
+        rule["conditions"] = copy.deepcopy(projected[source].get("conditions", []))
+    return validated
+
+
+def followups_from_v2(play_sequences, *, catalog=None):
+    """从 Schema v2 play_sequences 构造 (全部编排规则, 含后续候选的 Followups 实例)。"""
+    all_rules = validate_sequences_v2(play_sequences, catalog=catalog)
+    active_rules = {source: rule for source, rule in all_rules.items() if rule.get("targets")}
+    return all_rules, Followups(active_rules)

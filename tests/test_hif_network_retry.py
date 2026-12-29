@@ -28,7 +28,8 @@ class NetworkRetryTests(unittest.TestCase):
         self.assertEqual(action._battle_transition_taps, action.BATTLE_TRANSITION_MAX_TAPS)
         self.assertEqual(action._last_turn_count, 1)
         self.assertEqual(action._battle_transition_misses, 0)
-        sleep.assert_called_once_with(3)
+        self.assertGreater(sleep.call_count, 1)
+        self.assertAlmostEqual(sum(call.args[0] for call in sleep.call_args_list), 3.0, places=6)
         context.tasker.stopping = True
         action._skip_battle_end_animation(context, object())
         self.assertEqual(len(clicks), 1)
@@ -65,6 +66,14 @@ class NetworkRetryTests(unittest.TestCase):
         )
         clock = [100.0]
         with hif_patch('_hif_retry_network', return_value=False), patch.object(COMMON.time, 'monotonic', lambda: clock[0]):
+            # 未确认无待兑现额外回合前，严禁点击跳过过场。
+            for _ in range(6):
+                clock[0] += 1
+                action._skip_battle_end_animation(context, object())
+            self.assertEqual(clicks, [])
+            action._extra_turn_read_confirmed = True
+            action._pending_extra_turns = 0
+            action._extra_rollover_reserve = None
             for _ in range(3 * (action.BATTLE_TRANSITION_MAX_TAPS + 2)):
                 clock[0] += 1
                 action._skip_battle_end_animation(context, object())
@@ -78,7 +87,7 @@ class NetworkRetryTests(unittest.TestCase):
         action._skip_battle_end_animation(context, object())
 
     def test_pipeline_requires_error_and_retry_and_clicks_retry_box(self):
-        nodes = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+        nodes = json.loads((COMMON.hif_resource_root() / 'pipeline/HIF.json').read_text(encoding='utf-8'))
         retry = nodes['ProduceHIF__ProduceNetworkRetry']
         self.assertEqual(retry['recognition'], 'And')
         self.assertEqual(len(retry['all_of']), 2)

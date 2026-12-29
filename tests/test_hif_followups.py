@@ -116,7 +116,8 @@ class FollowupTests(unittest.TestCase):
         action._last_turn_count = None
         self.assertEqual(action._decide(None, hand('D'))['type'], 'retry')
         action._followup_skip_deadline = 0
-        with self.assertRaises(PRODUCE.HifDrinkFlowError): action._decide(None, hand('D'))
+        with self.assertRaises(COMMON.HifBattleFatalError):
+            action._decide(None, hand('D'))
 
     def test_target_restrictions_are_not_bypassed_and_repeat_source_keeps_waiting_budget(self):
         action = self.action()
@@ -132,15 +133,33 @@ class FollowupTests(unittest.TestCase):
         self.assertTrue(state.waiting_attempted)
         self.assertEqual(action._decide(None, hand('B', 'C'))['key'], 'C')
 
-    def test_full_power_presence_conditions_use_real_hand_even_when_finisher_reserved(self):
+    def test_full_power_presence_conditions_use_filtered_candidates(self):
         action = self.action({'A': rule(('羽ばたけ！+',), target_policy='combo_only')})
         action.profession = '全力'
         action.priority_index['アイドルになります+'] = 0
+        # 羽ばたけ！+ 被其他编排 combo_only 保留时，アイドルになります+ 不能空打
         decision = action._decide(None, hand('アイドルになります+', '羽ばたけ！+', 'D'))
-        self.assertEqual(decision['key'], 'アイドルになります+')
+        self.assertEqual(decision['key'], 'D')
+
+        # 羽ばたけ！+ 被使用条件禁用时，同样拦截 アイドルになります+（含直调 _decide_full_power）
+        action = self.action({})
+        action.profession = '全力'
+        action.priority_index['アイドルになります+'] = 0
         action.use_conditions = {'羽ばたけ！+': [{'remaining_turns_lte': 1}]}
         action._last_turn_count = 5
+        self.assertEqual(action._decide(None, hand('アイドルになります+', '羽ばたけ！+', 'D'))['key'], 'D')
+        self.assertEqual(action._decide_full_power(hand('アイドルになります+', '羽ばたけ！+', 'D'))['key'], 'D')
+
+        # 羽ばたけ！+ 满足使用条件时，アイドルになります+ 正常放行
+        action._last_turn_count = 1
         self.assertEqual(action._decide(None, hand('アイドルになります+', '羽ばたけ！+', 'D'))['key'], 'アイドルになります+')
+
+        # 自身编排 アイドルになります+ → 羽ばたけ！+（reserve_first）保留可用收尾卡时，不自锁起始卡
+        self_seq = self.action({'アイドルになります+': rule(('羽ばたけ！+',), target_policy='reserve_first')})
+        self_seq.profession = '全力'
+        self_seq.priority_index['アイドルになります+'] = 0
+        dec_self = self_seq._decide(None, hand('アイドルになります+', '羽ばたけ！+', 'D'))
+        self.assertEqual((dec_self['key'], dec_self.get('followup_role')), ('アイドルになります+', 'start'))
 
     def test_zero_wait_and_waiting_drinks_once_per_chain_in_order(self):
         action = self.action({'A': rule(wait_turns=0, waiting=('初星黒酢', '初星湯'))})
@@ -429,6 +448,265 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(result['A']['drinks'], {'before': [], 'after': [], 'waiting': [], 'targets': {'B': {'before': [], 'after': []}}})
         self.assertEqual(result['C']['drinks']['after'], ['初星水'])
         self.assertEqual(result['C']['targets'], [])
+
+    def test_conditional_sequence_does_not_permanently_lock_targets_or_unknowns(self):
+        from extensions.hif import hud_vision as hv
+
+        for policy in ('reserve_first', 'combo_only'):
+            with self.subTest(policy=policy):
+                action = self.action({'A': rule(('B',), target_policy=policy)})
+                action._sequence_conditions = {'A': [{'metric': 'multiplier_pct', 'op': '>=', 'value': 700}]}
+
+                # 条件未满足时，不锁 B 也不锁未识卡(key=None)
+                action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6, multiplier_pct=200)
+                self.assertEqual(action._decide(None, hand('B'))['key'], 'B')
+                self.assertIsNone(action._decide(None, hand(None))['key'])
+
+                # 条件满足且 A 尚未打出时，正常锁留 B 与 None
+                action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6, multiplier_pct=750)
+                self.assertEqual(action._decide(None, hand('B'))['type'], 'skip')
+                self.assertEqual(action._decide(None, hand(None))['type'], 'skip')
+
+                # A 在条件未满足时打出（未触发 start）后，即使后续条件满足也不永久锁卡
+                action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6, multiplier_pct=200)
+                dec_a = action._decide(None, hand('A', 'B'))
+                self.assertEqual(dec_a['key'], 'A')
+                self.assertNotIn('followup_role', dec_a)
+                self.commit(action, dec_a)
+                action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=3, multiplier_pct=750)
+                self.assertEqual(action._decide(None, hand('B'))['key'], 'B')
+                self.assertIsNone(action._decide(None, hand(None))['key'])
+
+        # 默认无条件集中 国民的アイドル+ → 脚光+ 100% 保持原锁留语义
+        default_conc = self.action({'国民的アイドル+': rule(('脚光+',), wait_turns=3, target_policy='reserve_first')})
+        self.assertEqual(default_conc._decide(None, hand('脚光+'))['type'], 'skip')
+        self.assertEqual(default_conc._decide(None, hand(None))['type'], 'skip')
+        start = default_conc._decide(None, hand('国民的アイドル+', '脚光+'))
+        self.assertEqual((start['key'], start.get('followup_role')), ('国民的アイドル+', 'start'))
+        self.commit(default_conc, start)
+        target = default_conc._decide(None, hand('脚光+'))
+        self.assertEqual((target['key'], target.get('followup_role')), ('脚光+', 'target'))
+        self.commit(default_conc, target)
+        self.assertEqual(default_conc._decide(None, hand('脚光+'))['key'], '脚光+')
+
+    def test_card_rules_three_state_gate_and_scoped_max_uses(self):
+        from extensions.hif import hud_vision as hv
+
+        action = self.action({})
+        action._apply_strategy_v2_battle(
+            {
+                'priority_card_ids': [1, 2, 3],
+                'card_rules': [
+                    # UI 提权模式设 boost=0 + 显式 gate=False：不得静默变为硬门控
+                    {
+                        'card_id': 1,
+                        'priority_boost': 0,
+                        'gate': False,
+                        'conditions': [{'metric': 'remaining_turns', 'op': '<=', 'value': 2}],
+                    },
+                    # 显式 gate=True：条件不满足即阻断
+                    {
+                        'card_id': 2,
+                        'priority_boost': 5,
+                        'gate': True,
+                        'conditions': [{'metric': 'remaining_turns', 'op': '<=', 'value': 2}],
+                    },
+                    # 旧格式省略 gate 且 boost=0, override=None：兼容硬门控
+                    {
+                        'card_id': 3,
+                        'priority_boost': 0,
+                        'conditions': [{'metric': 'remaining_turns', 'op': '<=', 'value': 2}],
+                    },
+                ],
+            },
+            card_id_to_key={1: 'A', 2: 'B', 3: 'C'},
+        )
+        self.assertIs(action.card_hud_rules['A'][0]['gate'], False)
+        self.assertIs(action.card_hud_rules['B'][0]['gate'], True)
+        self.assertIsNone(action.card_hud_rules['C'][0]['gate'])
+
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6)
+        self.assertTrue(action._allowed_by_use_conditions('A'))
+        self.assertFalse(action._allowed_by_use_conditions('B'))
+        self.assertFalse(action._allowed_by_use_conditions('C'))
+
+        # 同卡多规则：末期提权规则限用 1 次仅在其条件满足时拦截，不封杀常规回合
+        action._apply_strategy_v2_battle(
+            {
+                'priority_card_ids': [1, 2],
+                'card_rules': [
+                    {
+                        'card_id': 1,
+                        'priority_boost': 5,
+                        'gate': False,
+                        'max_uses_per_battle': 1,
+                        'conditions': [{'metric': 'remaining_turns', 'op': '<=', 'value': 2}],
+                    },
+                    {
+                        'card_id': 2,
+                        'priority_boost': 0,
+                        'gate': False,
+                        'max_uses_per_battle': 1,
+                        'conditions': [],
+                    },
+                ],
+            },
+            card_id_to_key={1: 'A', 2: 'B'},
+        )
+        action._card_played_counts = {'A': 1, 'B': 1}
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=5)
+        self.assertTrue(action._allowed_by_use_conditions('A'))
+        self.assertFalse(action._allowed_by_use_conditions('B'))
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=2)
+        self.assertFalse(action._allowed_by_use_conditions('A'))
+
+        # max_uses_per_battle < 1 与非布尔 gate 均应被严格拒绝
+        with self.assertRaises(COMMON.HifConfigError):
+            action._apply_strategy_v2_battle(
+                {'card_rules': [{'card_id': 1, 'max_uses_per_battle': 0}]},
+                card_id_to_key={1: 'A'},
+            )
+        with self.assertRaises(COMMON.HifConfigError):
+            action._apply_strategy_v2_battle(
+                {'card_rules': [{'card_id': 1, 'gate': 'false'}]},
+                card_id_to_key={1: 'A'},
+            )
+
+    def test_strong_profession_full_power_lt_and_invalid_legacy_rule_still_applies_hud_boosts(self):
+        from extensions.hif import hud_vision as hv
+
+        action = self.action({})
+        action.profession = '強気'
+        action.priority_index = {'A': 10}
+        action.conditional_priority_rules = {'A': {'priority': 2, 'full_power_lt': 10, 'mode': 'any'}}
+        action._full_power_value = 7
+        self.assertEqual(action._full_power_priority({'key': 'A'}, 5)[:2], (10, 2))
+        action._full_power_value = 10
+        self.assertEqual(action._full_power_priority({'key': 'A'}, 5)[:2], (10, 10))
+
+        # 旧版 conditional_priority_rules 无效时仍叠加 strategy_v2 card_hud_rules 提权
+        action.conditional_priority_rules = {'A': {'priority': -1}}
+        action.card_hud_rules = {
+            'A': [{'priority_boost': 4, 'priority_override': None, 'conditions': [{'metric': 'genki', 'op': '>=', 'value': 10}]}]
+        }
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=5, genki=15)
+        base, effective, summary = action._full_power_priority({'key': 'A'}, 5)
+        self.assertEqual((base, effective), (10, 6))
+        self.assertIn('规则无效', summary)
+        self.assertIn('HUD提权', summary)
+
+    def test_unconfigured_policy_smart_normalization_and_three_tier_upgraded_ranking(self):
+        action = self.action({})
+        action._apply_strategy_v2_battle({'unconfigured_card_policy': 'smart'})
+        self.assertEqual(action.unconfigured_card_preference, {'mode': 'none'})
+
+        action._apply_strategy_v2_battle({
+            'unconfigured_card_policy': 'mental',
+            'unconfigured_card_preference': {
+                'mode': 'none', 'early': 'mental', 'late': 'active',
+                'remaining_turns_lte': 3, 'prefer_upgraded': True,
+            },
+        })
+        self.assertEqual(action.unconfigured_card_preference['mode'], 'mental')
+        self.assertTrue(action.unconfigured_card_preference['prefer_upgraded'])
+
+        action._apply_strategy_v2_battle({
+            'unconfigured_card_policy': 'default',
+            'unconfigured_card_preference': {
+                'mode': 'active', 'early': 'mental', 'late': 'active',
+                'remaining_turns_lte': 3, 'prefer_upgraded': True,
+            },
+        })
+        self.assertEqual(action.unconfigured_card_preference['mode'], 'active')
+
+        # 同名 A+/A 三档排序：True(0) < None(1) < False(2)
+        action._hif_card_types = {'M': 'mental'}
+        action.unconfigured_card_preference = {'mode': 'none', 'prefer_upgraded': True}
+        false_card = {'key': 'M+', 'box': [1, 900, 100, 100], 'conf': 0.99, 'upgraded': False}
+        none_card = {'key': 'M+', 'box': [2, 900, 100, 100], 'conf': 0.50, 'upgraded': None}
+        true_card = {'key': 'M+', 'box': [3, 900, 100, 100], 'conf': 0.10, 'upgraded': True}
+
+        action.priority_index = {}
+        self.assertEqual(action._decide(None, [false_card, none_card])['box'], none_card['box'])
+        self.assertEqual(action._decide(None, [none_card, true_card])['box'], true_card['box'])
+        action.priority_index = {'M+': 0}
+        self.assertEqual(action._decide(None, [false_card, none_card])['box'], none_card['box'])
+        self.assertEqual(action._decide(None, [none_card, true_card])['box'], true_card['box'])
+
+    def test_paired_card_releases_immediately_when_before_drink_inverts_conditions(self):
+        from extensions.hif import hud_vision as hv
+
+        # 场景 1：前置饮料附加额外回合令 no_extra_turn_keys 反转 -> 立即解绑并重选
+        action = self.action({})
+        action.no_extra_turn_keys = {'C'}
+        action._pending_extra_turns = 1
+        action._extra_turn_read_confirmed = True
+        action._paired_card = {'type': 'play', 'key': 'C', 'box': hand('C')[0]['box']}
+        action._paired_deadline = COMMON.time.monotonic() + 100
+        decision = action._decide(None, hand('C', 'B'))
+        self.assertEqual(decision['key'], 'B')
+        self.assertIsNone(action._paired_card)
+        self.assertIn('C', action._sequence_before_failed)
+
+        # 场景 2：前置饮料改变 HUD 令 card_rules 门控反转 -> 立即解绑并重选
+        action2 = self.action({})
+        action2.card_hud_rules = {
+            'C': [{'priority_boost': 0, 'priority_override': None, 'gate': True,
+                   'conditions': [{'metric': 'stamina_pct', 'op': '<=', 'value': 40}]}]
+        }
+        action2._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=5, stamina=35, stamina_max=40)
+        action2._paired_card = {'type': 'play', 'key': 'C', 'box': hand('C')[0]['box']}
+        action2._paired_deadline = COMMON.time.monotonic() + 100
+        decision2 = action2._decide(None, hand('C', 'B'))
+        self.assertEqual(decision2['key'], 'B')
+        self.assertIsNone(action2._paired_card)
+        self.assertIn('C', action2._sequence_before_failed)
+
+    def test_extra_turn_rollover_epoch_advances_followup_skip_for_1_to_1_and_1_to_2(self):
+        for next_turn in (1, 2):
+            with self.subTest(next_turn=next_turn):
+                action = self.action({'A': rule(('B',), wait_turns=2)})
+                action._last_turn_count = 1
+                action._rollover_epoch = 0
+                action._extra_turn_transition = False
+                action._followups.committed('A', 'start')
+                self.assertEqual(action._decide(None, hand('D'))['type'], 'skip')
+                action._followup_skip_turn = 1
+                # 同 epoch 1→1 尚未切回合，不得误推进
+                action._observe_followup_turn(1)
+                self.assertEqual(action._followups.skips, 0)
+                # _rollover_epoch 递增（即使 _extra_turn_transition 已复位）推进空过计数
+                action._rollover_epoch = 1
+                action._observe_followup_turn(next_turn)
+                self.assertEqual(action._followups.skips, 1)
+                self.assertIsNone(action._followup_skip_turn)
+                # 连续第二次 1→1 空过同样需等待 epoch 1→2
+                self.assertEqual(action._decide(None, hand('D'))['type'], 'skip')
+                action._followup_skip_turn = 1
+                action._observe_followup_turn(1)
+                self.assertEqual(action._followups.skips, 1)
+                action._rollover_epoch = 2
+                action._observe_followup_turn(1)
+                self.assertIsNone(action._followups.active)
+
+    def test_double_card_effect_suppresses_repeat_only_when_positively_detected(self):
+        from extensions.hif import hud_vision as hv
+
+        # 仅当正向检出 double_card_effect >= 1 时抑制 repeat，仍保持等待不提前 release
+        action = self.action({'国民的アイドル+': rule(('脚光+',), wait_turns=3, target_policy='reserve_first')})
+        action._followups.committed('国民的アイドル+', 'start')
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6, double_card_effect=1)
+        dec_suppressed = action._decide(None, hand('国民的アイドル+', 'D'))
+        self.assertEqual(dec_suppressed['type'], 'skip')
+        self.assertEqual(action._followups.active, '国民的アイドル+')
+
+        # 未检出（None）时完全沿用原逻辑：同手第 2 张走 repeat；无第 2 张时仍正常等待绝不提前 release
+        action._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=6, double_card_effect=None)
+        dec_repeat = action._decide(None, hand('国民的アイドル+', 'D'))
+        self.assertEqual((dec_repeat['key'], dec_repeat.get('followup_role')), ('国民的アイドル+', 'repeat'))
+        dec_wait = action._decide(None, hand('D'))
+        self.assertEqual(dec_wait['type'], 'skip')
+        self.assertEqual(action._followups.active, '国民的アイドル+')
 
 
 if __name__ == '__main__': unittest.main()

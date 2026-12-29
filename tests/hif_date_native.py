@@ -55,12 +55,14 @@ def main():
         from hif.reco.produce import ProduceHIF__DateRequestedAuto
 
     state = action._hif_recovery
-    nodes = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+    resource_root = action.hif_resource_root()
+    nodes = json.loads((resource_root / 'pipeline/HIF.json').read_text(encoding='utf-8'))
 
     class Inspect(CustomAction):
         def run(self, context, argv):
-            assert context.get_node_data('StartUpTestScreen') is None
-            print('Isolated startup next definition:', context.get_node_data(PREFIX + 'StartUpTestScreen')['next'])
+            startup = context.get_node_data(PREFIX + 'StartUpTestScreen')
+            assert startup and all(name.startswith(PREFIX) for name in startup['next']), startup
+            print('HIF startup next definition:', startup['next'])
             for path, expected in ((args.date_image, 'DateChanged'), (args.title_image, 'DateTitle')):
                 frame = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
                 assert frame is not None and frame.shape == (1280, 720, 3)
@@ -106,7 +108,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='hif-date-native-', ignore_cleanup_errors=True) as folder:
         Toolkit.init_option(folder)
         resource = Resource()
-        assert resource.post_bundle(ROOT / 'extensions/hif/resource/base').wait().succeeded
+        assert resource.post_bundle(resource_root).wait().succeeded
         recovered = Recovered()
         for name, callback in {
             'FixtureInspect': Inspect(), 'FixtureInterrupted': Interrupted(),

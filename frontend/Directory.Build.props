@@ -1,10 +1,19 @@
-<Project>
-    <!-- HIF：同一前台源码在不同提交、不同目录构建出的程序集逐字节相同，更新时只需下载真正改动的文件。 -->
-    <PropertyGroup>
-        <!-- SDK 默认查询 git，把提交 SHA 追加到 InformationalVersion 并写入 SourceLink，每次提交都会改变所有程序集。 -->
-        <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
-        <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-        <!-- 编译器写入程序集的源码路径统一映射为 /_/，与构建目录无关。 -->
-        <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
-    </PropertyGroup>
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <MfaAvaloniaVersion>12.2.2</MfaAvaloniaVersion>
+    <MfaDataGridVersion>12.1.2</MfaDataGridVersion>
+    <MfaSkiaSharpVersion>4.159.0</MfaSkiaSharpVersion>
+    <MfaAvaloniaEditVersion>12.0.0</MfaAvaloniaEditVersion>
+    <MfaAvaloniaSvgVersion>12.2.0.2</MfaAvaloniaSvgVersion>
+    <MfaBehaviorsVersion>12.2.0</MfaBehaviorsVersion>
+  </PropertyGroup>
+  <!-- HIF：同一前台源码在不同提交、不同目录构建出的程序集逐字节相同，更新时只需下载真正改动的文件。 -->
+  <PropertyGroup>
+    <!-- SDK 默认查询 git，把提交 SHA 追加到 InformationalVersion 并写入 SourceLink，每次提交都会改变所有程序集。 -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- 编译器写入程序集的源码路径统一映射为 /_/，与构建目录无关。 -->
+    <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+  </PropertyGroup>
 </Project>

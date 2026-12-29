@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -23,7 +24,14 @@ static class KeepAlivePageQa
         menu.Items.Add(homeItem);
         menu.Items.Add(strategyItem);
         menu.Items.Add(otherItem);
-        QaHost.Show(menu);
+        // SukiSideMenu 模板绑定了祖先 SukiWindow.ShowTitlebarBackground，测试宿主需与生产 RootView 一致使用 SukiWindow。
+        var host = new SukiWindow
+        {
+            Width = 1000, Height = 700, Content = menu, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual, Position = new PixelPoint(-10000, -10000)
+        };
+        host.Show();
+        Dispatcher.UIThread.RunJobs();
         try
         {
             Settle();
@@ -67,11 +75,11 @@ static class KeepAlivePageQa
             Select(menu, homeItem);
             Expect(!Attached(strategy) && Interactive(home), "strategy not released after leaving");
         }
-        finally { QaHost.Close(menu); }
+        finally { host.Close(); }
         Console.WriteLine("Keep-alive pages passed: home and strategy kept together, toggle releases on leave, other pages unload, rapid switching recovers.");
     }
 
-    static bool Attached(Control c) => c.GetVisualRoot() != null;
+    static bool Attached(Control c) => c.IsAttachedToVisualTree();
     static bool Shown(Control c) => Attached(c) && c.IsEffectivelyVisible;
 
     static bool Interactive(Control c)

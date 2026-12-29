@@ -45,8 +45,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--library', type=Path, required=True)
     args = parser.parse_args()
+    expected_version = json.loads((ROOT / 'hif-release.json').read_text(encoding='utf-8-sig'))['framework_version']
     Library.open(args.library)
-    assert Library.version() == 'v5.14.2', Library.version()
+    assert Library.version() == f'v{expected_version}', Library.version()
     # Register production callbacks on the resource, not an external Agent server.
     with patch.object(AgentServer, 'custom_action', side_effect=lambda _name: lambda cls: cls), \
             patch.object(AgentServer, 'custom_recognition', side_effect=lambda _name: lambda cls: cls):
@@ -57,7 +58,8 @@ def main():
     recovery = 'ProduceHIF__ProduceHIFEntryRecovery'
     expired = 'ProduceHIF__ProduceHIFRecoveryExpired'
     home = 'ProduceHIF__ProduceHIFMainScreenFlag'
-    base = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+    resource_root = action.hif_resource_root()
+    base = json.loads((resource_root / 'pipeline/HIF.json').read_text(encoding='utf-8'))
     parameters = {
         entry: {**base[entry], 'timeout': 1, 'rate_limit': 0, 'next': ['FixtureReady']},
         recovery: base[recovery], expired: base[expired],
@@ -89,7 +91,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='hif-recovery-native-', ignore_cleanup_errors=True) as folder:
         Toolkit.init_option(folder)
         resource, screen, tasker, events = Resource(), Screen(), Tasker(), Events()
-        assert resource.post_bundle(ROOT / 'extensions/hif/resource/base').wait().succeeded
+        assert resource.post_bundle(resource_root).wait().succeeded
         callbacks = {
             'ProduceHIF__ProduceHIFEntryObserveAuto': action.ProduceHIF__ProduceHIFEntryObserveAuto(),
             'ProduceHIF__ProduceHIFEntryRecoveryAuto': action.ProduceHIF__ProduceHIFEntryRecoveryAuto(),
@@ -141,7 +143,8 @@ def main():
         assert events.nodes['FixtureReady'] == 0
         assert not state.entry_recovered and state.deadline is not None
         assert tasker.post_task('FixtureReady', {**parameters, 'FixtureReady': {'recognition': 'DirectHit'}}).wait().succeeded
-    print('MaaFramework 5.14.2 recovery PASS: real on_error, new task reset, repeated timeout, pending transaction, expiry, next task')
+    print(f'MaaFramework {expected_version} recovery PASS: real on_error, new task reset, '
+          'repeated timeout, pending transaction, expiry, next task')
 
 
 if __name__ == '__main__':

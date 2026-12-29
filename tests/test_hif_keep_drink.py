@@ -1,12 +1,15 @@
 import json
+import os
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import cv2
 import numpy as np
-from test_hif_behavior import PRODUCE, ROOT
+from test_hif_behavior import COMMON, PRODUCE, ROOT, hif_patch
 from extensions.hif import drink_keep as KEEP
+from extensions.hif import strategy_v2
 
 
 class Page:
@@ -85,7 +88,7 @@ def action_for(page):
 class DrinkIconCacheTest(unittest.TestCase):
     def setUp(self):
         self.catalog = json.loads((ROOT / 'extensions/hif/catalog/hif_drink_catalog.json').read_text('utf-8'))['drinks'][:2]
-        self.image_root = ROOT / 'extensions/hif/resource/base/image/hif/hif_drink_icons'
+        self.image_root = COMMON.hif_resource_root() / 'image/hif/hif_drink_icons'
         self.icons = [cv2.imread(str(self.image_root / (str(drink['id']) + '.webp'))) for drink in self.catalog]
         self.assertTrue(all(icon is not None for icon in self.icons))
         KEEP._icon_templates.cache_clear()
@@ -272,6 +275,12 @@ class KeepDrinkTest(unittest.TestCase):
             image[y + height - 6:y + height, 653:658] = 255
         rows = KEEP.page_rows(image)
         self.assertEqual([r['selected'] for r in rows], [False, True, True])
+        # P1：满栏行图标裁切固定为行中心 y 基准的标准方形 [65, y-36, 72, 72]（避免长行拉伸失真）
+        for row in rows:
+            self.assertIsNotNone(row['icon'])
+            self.assertEqual(row['icon'].shape, (72, 72, 3))
+            expected_crop = image[row['y'] - 36 : row['y'] + 36, 65:137]
+            self.assertTrue(np.array_equal(row['icon'], expected_crop))
 
     def test_capacity_four_and_duplicate_items_are_not_merged(self):
         page = Page(selected=(False, False, True, True), capacity=4, names=('same', 'same', 'same', 'same'))
@@ -308,20 +317,25 @@ class KeepDrinkTest(unittest.TestCase):
         self.assertEqual(len(page.clicks), 1)
         self.assertFalse(page.submitted)
 
-    def test_switch_default_off_and_both_task_entries_have_option(self):
-        tasks = json.loads((ROOT / 'extensions/hif/tasks/produce_hif.json').read_text(encoding='utf-8'))
+    def test_switch_default_off_and_migrated_to_strategy_v2(self):
+        tasks = json.loads((COMMON.hif_tasks_root() / 'produce_hif.json').read_text(encoding='utf-8'))
         key = 'HIF.所持上限页按优先级保留'
-        self.assertEqual(tasks['option'][key]['default_case'], 'No')
-        # 前台读取 task.option 字符串列表时默认补 index=0；旧任务必须得到关闭分支。
-        cases = tasks['option'][key]['cases']
-        self.assertEqual(cases[0]['name'], 'No')
-        self.assertFalse(cases[0]['pipeline_override']['ProduceHIF__ProduceHIFKeepDrinkPriority']['enabled'])
-        self.assertEqual(cases[1]['name'], 'Yes')
-        self.assertTrue(cases[1]['pipeline_override']['ProduceHIF__ProduceHIFKeepDrinkPriority']['enabled'])
-        self.assertTrue(all(key in t['option'] for t in tasks['task']))
+        self.assertNotIn(key, tasks['option'])
+        self.assertTrue(all(key not in t['option'] for t in tasks['task']))
+        defaults_v2 = json.loads((ROOT / 'extensions/hif/defaults/strategy_v2.json').read_text(encoding='utf-8'))
+        for prof, cfg in defaults_v2['professions'].items():
+            self.assertFalse(cfg['schedule']['custom_shop']['keep_drink_by_priority'], prof)
         action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
-        self.assertFalse(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
-        self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: {'enabled': True})))
+        with tempfile.TemporaryDirectory() as tmp:
+            absent_v2 = Path(tmp) / 'absent_strategy_v2.json'
+            with hif_patch('STRATEGY_V2_CONFIG_PATH', str(absent_v2)):
+                self.assertFalse(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
+                self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: {'enabled': True})))
+            v2_path = Path(tmp) / 'strategy_v2.json'
+            defaults_v2['professions']['集中']['schedule']['custom_shop']['keep_drink_by_priority'] = True
+            v2_path.write_text(json.dumps(defaults_v2, ensure_ascii=False), encoding='utf-8')
+            with hif_patch('STRATEGY_V2_CONFIG_PATH', str(v2_path)):
+                self.assertTrue(action._priority_enabled(SimpleNamespace(get_node_data=lambda _: None)))
 
     def test_information_name_is_read_above_effect_area_and_detail_closed(self):
         self.check_info_detail('初星スペシャル青汁')
@@ -691,6 +705,415 @@ class KeepDrinkTest(unittest.TestCase):
                 self.assertTrue(result)
             self.assertEqual(page.clicks, [(360, 1158)])
             self.assertLess(captures[0], 155)
+
+
+class CommonAndDrinksContractTest(unittest.TestCase):
+    def setUp(self):
+        COMMON.clear_task_strategy_snapshot()
+        PRODUCE._hif_recovery.reset(None)
+
+    def tearDown(self):
+        COMMON.clear_task_strategy_snapshot()
+        PRODUCE._hif_recovery.reset(None)
+
+    def test_keep_button_enabled_rejects_cool_white_and_light_gray_uint8_underflow(self):
+        fn = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto._keep_button_enabled
+        # 冷白/浅灰像素在 uint8 下 (r - b) 会下溢成 >160，必须用 int16 判定为禁用。
+        for bgr, expected in (
+            ((230, 228, 225), False),
+            ((255, 250, 240), False),
+            ((255, 255, 255), False),
+            ((180, 180, 180), False),
+            ((0, 130, 255), True),
+            ((40, 140, 235), True),
+        ):
+            with self.subTest(bgr=bgr):
+                frame = np.full((1280, 720, 3), 240, np.uint8)
+                frame[1125:1185, 260:345] = bgr
+                self.assertIs(fn(frame), expected)
+
+        # 非 720x1280 的 9:16 帧经 normalized_image 归一化后同样正确判别。
+        with patch.object(COMMON, "cv2", cv2):
+            hi_cool = np.full((1920, 1080, 3), (230, 228, 225), np.uint8)
+            self.assertFalse(fn(hi_cool))
+            hi_orange = np.full((1920, 1080, 3), 240, np.uint8)
+            hi_orange[int(1125 * 1.5):int(1185 * 1.5), int(260 * 1.5):int(345 * 1.5)] = (0, 130, 255)
+            self.assertTrue(fn(hi_orange))
+
+        self.assertFalse(fn(None))
+        self.assertFalse(fn(np.full((720, 1280, 3), (0, 130, 255), np.uint8)))
+
+    def test_stop_inventory_flow_does_not_call_post_stop_and_preserves_error_log(self):
+        action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+        post_stop = Mock(side_effect=AssertionError("不得在 _stop_inventory_flow 中调用 post_stop()"))
+        errors = []
+        fake_logger = SimpleNamespace(
+            debug=lambda *_a, **_k: None,
+            info=lambda *_a, **_k: None,
+            warning=lambda *_a, **_k: None,
+            error=lambda msg: errors.append(msg),
+        )
+        context = SimpleNamespace(tasker=SimpleNamespace(stopping=False, post_stop=post_stop))
+        action._run_receive = lambda ctx, _argv: action._stop_inventory_flow(ctx, "HIF满栏换饮料: 持有饮料详情未关闭，停止")
+
+        with hif_patch("_hif_timeout", return_value=False), hif_patch("logger", fake_logger):
+            self.assertFalse(action.run(context, None))
+        post_stop.assert_not_called()
+        self.assertTrue(any("持有饮料详情未关闭" in msg for msg in errors), errors)
+
+    def test_inventory_stop_passes_popup_still_there_guard(self):
+        popup_rows = [
+            SimpleNamespace(text="キャンセル", box=[166, 1144, 145, 30]),
+            SimpleNamespace(text="捨てる", box=[572, 923, 66, 30]),
+        ]
+        for case in ("make_room", "discard_detail"):
+            with self.subTest(case=case):
+                action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+                context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+                action._inventory_popup_results = lambda _ctx, img: popup_rows if img == "popup" else []
+                captured_kwargs = {}
+
+                def fake_timeout(*_args, **kwargs):
+                    captured_kwargs.update(kwargs)
+                    return False
+
+                with hif_patch("_hif_timeout", side_effect=fake_timeout):
+                    if case == "make_room":
+                        action._inventory_detail = lambda *_a: {"name": "初星水", "discard": [572, 923, 66, 30]}
+                        action._cancel_inventory_detail = lambda *_a: False
+                        with self.assertRaises(PRODUCE.HifDrinkFlowError):
+                            action._make_inventory_room(context, "初星湯", ["初星湯"])
+                    else:
+                        action._inventory_detail = lambda *_a: None
+                        with self.assertRaises(PRODUCE.HifDrinkFlowError):
+                            action._discard_inventory_drink(context, (62, 1210), "初星水")
+
+                still_there = captured_kwargs.get("still_there")
+                self.assertTrue(callable(still_there))
+                self.assertTrue(still_there("popup"))
+                self.assertFalse(still_there("receive_page"))
+
+    def test_v2_both_battles_disabled_drinks_treated_as_disabled_in_supply_shop_and_keep(self):
+        cat = strategy_v2.load_catalog()
+        doc = strategy_v2.blank_strategy_v2()
+        prof = doc["professions"]["集中"]
+        prof["schedule"]["custom_shop"]["keep_drink_by_priority"] = True
+        prof["drinks"]["preferred_drink_ids"] = [28, 14, 12]
+        prof["drinks"]["keep_drink_ids"] = [28, 14, 12]
+        prof["drinks"]["shop_buy_drink_ids"] = [28, 14, 12]
+        prof["drinks"]["disabled_drink_ids"] = [19]
+        prof["drinks"]["battle_rules"] = [
+            {
+                "id": "both-off-14",
+                "drink_id": 14,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "first_battle_enabled": False,
+                "second_battle_enabled": False,
+            },
+            {
+                "id": "partial-off-12-a",
+                "drink_id": 12,
+                "trigger": "remaining_turn",
+                "turn": 4,
+                "first_battle_enabled": False,
+                "second_battle_enabled": False,
+            },
+            {
+                "id": "partial-off-12-b",
+                "drink_id": 12,
+                "trigger": "remaining_turn",
+                "turn": 2,
+                "first_battle_enabled": False,
+                "second_battle_enabled": True,
+            },
+        ]
+        name_28, name_14, name_12, name_19 = (cat.drink_name(i) for i in (28, 14, 12, 19))
+        context = SimpleNamespace(
+            get_node_data=lambda _name: None,
+            tasker=SimpleNamespace(stopping=False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            v2_path = Path(tmp) / "strategy_v2.json"
+            v2_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            with hif_patch("STRATEGY_V2_CONFIG_PATH", str(v2_path)):
+                self.assertEqual(PRODUCE._hif_drink_priority_names(context), [name_28, name_12])
+                self.assertEqual(PRODUCE._hif_drink_priority_names(context, purchase_only=True), [name_28, name_12])
+                disabled = PRODUCE._hif_drink_priority_names(context, disabled_only=True)
+                self.assertIn(name_19, disabled)
+                self.assertIn(name_14, disabled)
+                self.assertNotIn(name_12, disabled)
+                self.assertEqual(
+                    PRODUCE._hif_drink_priority_names(context, purchase_only=True, include_disabled=True),
+                    [name_28, name_14, name_12],
+                )
+
+                keep_action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+                keep_action._screencap = lambda _ctx: object()
+                keep_action._window_open = lambda *_a: True
+                with patch("extensions.hif.drink_keep.KeepDrinkFlow") as flow_cls:
+                    flow_cls.return_value.run.return_value = True
+                    self.assertTrue(keep_action.run(context, None))
+                passed_priority = flow_cls.call_args.args[2]
+                passed_disabled = flow_cls.call_args.args[3]
+                self.assertEqual(passed_priority, [name_28, name_12])
+                self.assertIn(name_14, passed_disabled)
+                self.assertIn(name_19, passed_disabled)
+                self.assertNotIn(name_12, passed_disabled)
+
+                # 满栏换饮料保护集合不再保护双战全关饮料（即使 shop_buy_drink_ids 仍残留该 ID）。
+                receive_action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+                held_iter = iter([name_14, name_28, name_12, name_28])
+                discarded = []
+                receive_action._inventory_detail = lambda *_a: {"name": next(held_iter)}
+                receive_action._cancel_inventory_detail = lambda *_a: True
+                receive_action._discard_inventory_drink = lambda _c, _pos, name: discarded.append(name) or True
+                self.assertTrue(
+                    receive_action._make_inventory_room(context, name_28, [name_28, name_12], [name_19, name_14])
+                )
+                self.assertEqual(discarded, [name_14])
+
+    def test_receive_cap_banner_marks_bar_full_and_inventory_detail_avoids_instantiation(self):
+        action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+        declined = []
+
+        def run_reco(_name, _img, pipeline_override):
+            expected = pipeline_override["ProduceHIF__ProduceRecognitionScore"]["expected"]
+            if expected == action.RECEIVE_CAP_BANNER_EXPECTED:
+                return SimpleNamespace(hit=True, filtered_results=[])
+            return SimpleNamespace(hit=False, filtered_results=[])
+
+        context = SimpleNamespace(
+            run_recognition=run_reco,
+            get_node_data=lambda _n: None,
+            tasker=SimpleNamespace(
+                stopping=False,
+                controller=SimpleNamespace(
+                    post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: object()))
+                ),
+            ),
+        )
+        action._wait_for_bar_stable = lambda _ctx, img: (img, 3)
+
+        def fake_select(*_a):
+            action._supply_fallback_pos = action.SUPPLY_DRINK_SLOTS[0]
+            return None
+
+        action._select_priority_supply_drink = fake_select
+        action._try_decline = lambda _ctx: declined.append(True) or True
+        with hif_patch("_hif_drink_priority_names", side_effect=[["初星湯"], []]):
+            self.assertTrue(action.run(context, None))
+        self.assertEqual(declined, [True])
+
+        # _inventory_detail 应直接类调用 _battle_drink_identity_from_results，不得实例化 ProduceCardsAuto。
+        detail_rows = [
+            SimpleNamespace(text="Pドリンク詳細", box=[53, 841, 100, 30]),
+            SimpleNamespace(text="初星水", box=[191, 927, 200, 30]),
+            SimpleNamespace(text="捨てる", box=[572, 923, 66, 30]),
+            SimpleNamespace(text="キャンセル", box=[166, 1144, 145, 30]),
+        ]
+        detail_action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+        detail_action._click = lambda *_a, **_k: None
+        detail_action._inventory_popup_results = lambda *_a: detail_rows
+        with patch.object(
+            PRODUCE.ProduceHIF__ProduceCardsAuto, "__init__", side_effect=AssertionError("不应实例化 ProduceCardsAuto")
+        ), patch.object(COMMON.time, "sleep", return_value=None):
+            detail = detail_action._inventory_detail(context, (62, 1210))
+        self.assertEqual(detail["name"], "初星水")
+
+    def test_task_stamina_max_and_battle_session_isolation_and_cleanup(self):
+        # task_id=None（无作用域）时读返 None、写/清均为空操作。
+        self.assertFalse(COMMON.record_task_stamina_max(40))
+        self.assertIsNone(COMMON.get_task_stamina_max())
+        COMMON.save_task_battle_session({"battle_number": 1})
+        self.assertIsNone(COMMON.get_task_battle_session())
+
+        # 参数合法性校验（仅允许 1..999 整数）。
+        for bad in (0, -1, 1000, True, False, None, "abc", 40.5, float("nan")):
+            with self.subTest(bad=bad):
+                self.assertFalse(COMMON.record_task_stamina_max(bad, task_id=101))
+        self.assertTrue(COMMON.record_task_stamina_max(1, task_id=101))
+        self.assertEqual(COMMON.get_task_stamina_max(task_id=101), 1)
+        self.assertTrue(COMMON.record_task_stamina_max(999, task_id=101))
+        self.assertEqual(COMMON.get_task_stamina_max(task_id=101), 999)
+
+        # 跨 task_id 与 base_dir 隔离，并验证 _CURRENT_TASK_ID 作用域与 None 内层隔离。
+        with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
+            with COMMON.task_strategy_scope(201):
+                self.assertTrue(COMMON.record_task_stamina_max(42))
+                raw_state = {"battle_number": 2, "drink_used_counts": {"初星湯": 1}}
+                COMMON.save_task_battle_session(raw_state)
+                raw_state["battle_number"] = 99
+                raw_state["drink_used_counts"]["初星湯"] = 99
+                loaded = COMMON.get_task_battle_session()
+                self.assertEqual(loaded, {"battle_number": 2, "drink_used_counts": {"初星湯": 1}})
+                loaded["drink_used_counts"]["初星湯"] = 77
+                self.assertEqual(COMMON.get_task_battle_session()["drink_used_counts"]["初星湯"], 1)
+
+                with COMMON.task_strategy_scope(None):
+                    self.assertIsNone(COMMON.get_task_stamina_max())
+                    self.assertFalse(COMMON.record_task_stamina_max(88))
+                    self.assertIsNone(COMMON.get_task_battle_session())
+                    COMMON.save_task_battle_session({"battle_number": 9})
+                self.assertEqual(COMMON.get_task_stamina_max(), 42)
+                self.assertEqual(COMMON.get_task_battle_session()["battle_number"], 2)
+
+            self.assertTrue(COMMON.record_task_stamina_max(55, task_id=202))
+            self.assertTrue(COMMON.record_task_stamina_max(60, task_id=201, base_dir=dir_a))
+            self.assertTrue(COMMON.record_task_stamina_max(70, task_id=201, base_dir=dir_b))
+            COMMON.save_task_battle_session({"battle_number": 1}, task_id=202)
+            COMMON.save_task_battle_session({"battle_number": 1}, task_id=201, base_dir=dir_a)
+
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=201, base_dir=dir_a), 60)
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=201, base_dir=dir_b), 70)
+            # clear_task_stamina_max / clear_task_battle_session 支持位置与关键字传 task_id，None 清全表。
+            COMMON.clear_task_stamina_max(201, base_dir=dir_a)
+            self.assertIsNone(COMMON.get_task_stamina_max(task_id=201, base_dir=dir_a))
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=201, base_dir=dir_b), 70)
+            COMMON.clear_task_battle_session(201, base_dir=dir_a)
+            self.assertIsNone(COMMON.get_task_battle_session(task_id=201, base_dir=dir_a))
+            self.assertEqual(COMMON.get_task_battle_session(task_id=201)["battle_number"], 2)
+
+            # clear_task_strategy_snapshot 联动按 task_id 与全量清理。
+            COMMON.clear_task_strategy_snapshot(task_id=201)
+            self.assertIsNone(COMMON.get_task_stamina_max(task_id=201))
+            self.assertIsNone(COMMON.get_task_stamina_max(task_id=201, base_dir=dir_b))
+            self.assertIsNone(COMMON.get_task_battle_session(task_id=201))
+            self.assertIsNone(COMMON.get_task_battle_session(task_id=201, base_dir=dir_a))
+            self.assertEqual(COMMON.get_task_stamina_max(task_id=202), 55)
+            self.assertEqual(COMMON.get_task_battle_session(task_id=202), {"battle_number": 1})
+
+            COMMON.clear_task_stamina_max()
+            COMMON.clear_task_battle_session()
+            self.assertIsNone(COMMON.get_task_stamina_max(task_id=202))
+            self.assertIsNone(COMMON.get_task_battle_session(task_id=202))
+
+            self.assertTrue(COMMON.record_task_stamina_max(66, task_id=203))
+            COMMON.save_task_battle_session({"battle_number": 2}, task_id=203)
+            COMMON.clear_task_strategy_snapshot()
+            self.assertIsNone(COMMON.get_task_stamina_max(task_id=203))
+            self.assertIsNone(COMMON.get_task_battle_session(task_id=203))
+
+    def test_save_debug_png_unicode_path_fifo_and_failure_safety(self):
+        img = np.full((32, 48, 3), (10, 120, 240), np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            unicode_dir = Path(tmp) / "中文路径_测试" / "调试图"
+            first = unicode_dir / "截图_01.png"
+            with patch.object(COMMON, "cv2", cv2):
+                self.assertTrue(COMMON.save_debug_png(first, img, max_files=3))
+                self.assertTrue(first.is_file())
+                decoded = cv2.imdecode(np.frombuffer(first.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+                self.assertIsNotNone(decoded)
+                self.assertEqual(decoded.shape, img.shape)
+
+                # 同目录非 PNG 文件不受影响；按 mtime FIFO 仅保留最新 3 个 PNG。
+                marker = unicode_dir / "readme.txt"
+                marker.write_text("keep", encoding="utf-8")
+                files = [first]
+                os.utime(first, (1000, 1000))
+                for idx in range(2, 6):
+                    path = unicode_dir / f"截图_0{idx}.png"
+                    self.assertTrue(COMMON.save_debug_png(path, img, max_files=3))
+                    os.utime(path, (1000 + idx * 10, 1000 + idx * 10))
+                    files.append(path)
+                # 再写入第 6 张，确认最旧文件被裁掉且仅剩 3 张 PNG。
+                sixth = unicode_dir / "截图_06.png"
+                self.assertTrue(COMMON.save_debug_png(sixth, img, max_files=3))
+                remaining_pngs = sorted(p.name for p in unicode_dir.glob("*.png"))
+                self.assertEqual(len(remaining_pngs), 3)
+                self.assertIn("截图_06.png", remaining_pngs)
+                self.assertNotIn("截图_01.png", remaining_pngs)
+                self.assertTrue(marker.is_file())
+
+            # cv2 缺失或编码失败时安全返回 False，不抛异常。
+            missing_target = Path(tmp) / "未创建目录" / "fail.png"
+            with patch.object(COMMON, "cv2", None):
+                self.assertFalse(COMMON.save_debug_png(missing_target, img))
+            self.assertFalse(missing_target.exists())
+            broken_cv2 = SimpleNamespace(imencode=lambda *_a: (False, None))
+            with patch.object(COMMON, "cv2", broken_cv2):
+                self.assertFalse(COMMON.save_debug_png(missing_target, img))
+
+            # _hif_failure 也经 save_debug_png 落盘，兼容中文 BASE_DIR。
+            unicode_base = Path(tmp) / "根目录_中文"
+            ctx = SimpleNamespace(
+                tasker=SimpleNamespace(
+                    stopping=False,
+                    controller=SimpleNamespace(
+                        post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: img))
+                    ),
+                )
+            )
+            with patch.object(COMMON, "cv2", cv2), hif_patch("BASE_DIR", str(unicode_base)):
+                self.assertFalse(COMMON._hif_failure(ctx, "Node", "stage", "reason"))
+            saved_failures = list((unicode_base / "debug" / "custom" / "hif_recovery_failures").glob("*.png"))
+            self.assertEqual(len(saved_failures), 1)
+
+    def test_battle_fatal_error_and_screencap_wall_clock_retry_limit(self):
+        self.assertTrue(issubclass(COMMON.HifBattleFatalError, COMMON.HifDrinkFlowError))
+        clock = [0.0]
+
+        def retry_forever(_ctx, _img):
+            clock[0] += 4.0
+            return True
+
+        context = SimpleNamespace(
+            tasker=SimpleNamespace(
+                stopping=False,
+                controller=SimpleNamespace(
+                    post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: "network"))
+                ),
+            )
+        )
+        with patch.object(COMMON.time, "monotonic", side_effect=lambda: clock[0]), \
+                hif_patch("_hif_retry_network", side_effect=retry_forever):
+            with self.assertRaises(COMMON.HifBattleFatalError):
+                COMMON._hif_nonbattle_screencap(context, max_retry_seconds=10.0)
+        self.assertGreaterEqual(PRODUCE._hif_recovery.paused, 10.0)
+
+        # 最后一次重试后若恰好恢复，必须正常返回恢复画面而不误抛异常。
+        PRODUCE._hif_recovery.reset(None)
+        clock[0] = 0.0
+        frames = iter(["network", "network", "network", "normal"])
+        context_recover = SimpleNamespace(
+            tasker=SimpleNamespace(
+                stopping=False,
+                controller=SimpleNamespace(
+                    post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: next(frames)))
+                ),
+            )
+        )
+
+        def retry_if_network(_ctx, img):
+            if img != "network":
+                return False
+            clock[0] += 4.0
+            return True
+
+        with patch.object(COMMON.time, "monotonic", side_effect=lambda: clock[0]), \
+                hif_patch("_hif_retry_network", side_effect=retry_if_network):
+            self.assertEqual(COMMON._hif_nonbattle_screencap(context_recover, max_retry_seconds=10.0), "normal")
+
+        # 重试途中收到停止请求时直接返回，不误抛 HifBattleFatalError。
+        PRODUCE._hif_recovery.reset(None)
+        clock[0] = 0.0
+        stop_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(
+                stopping=False,
+                controller=SimpleNamespace(
+                    post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: "network"))
+                ),
+            )
+        )
+
+        def retry_then_stop(ctx, _img):
+            clock[0] += 15.0
+            ctx.tasker.stopping = True
+            return True
+
+        with patch.object(COMMON.time, "monotonic", side_effect=lambda: clock[0]), \
+                hif_patch("_hif_retry_network", side_effect=retry_then_stop):
+            self.assertEqual(COMMON._hif_nonbattle_screencap(stop_ctx, max_retry_seconds=10.0), "network")
 
 
 if __name__ == '__main__':

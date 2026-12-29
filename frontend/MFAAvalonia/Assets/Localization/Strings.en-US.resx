@@ -1,4 +1,4 @@
-﻿<root>
+<root>
     <resheader name="resmimetype">
         <value>text/microsoft-resx</value>
     </resheader>
@@ -149,6 +149,9 @@
     </data>
     <data name="CannotStart" xml:space="preserve">
         <value>Unable to start task</value>
+    </data>
+    <data name="TaskStartValidationFailure" xml:space="preserve">
+        <value>Unable to start task "{0}": please check the task configuration: {1}</value>
     </data>
     <data name="CaptureModeOption" xml:space="preserve">
         <value>Capture Mode</value>
@@ -439,10 +442,10 @@
         <value>Webhook Name</value>
     </data>
     <data name="ExternalNotificationEmailAccount" xml:space="preserve">
-        <value>Email Account</value>
+        <value>Email Address</value>
     </data>
     <data name="ExternalNotificationEmailSecret" xml:space="preserve">
-        <value>Email Secret</value>
+        <value>SMTP App Password / Authorization Code</value>
     </data>
     <data name="ExternalNotificationEnabled" xml:space="preserve">
         <value>Enabled configuration</value>
@@ -873,6 +876,9 @@
     <data name="AutoConnectAfterRefresh" xml:space="preserve">
         <value>Auto connect after refreshing device list</value>
     </data>
+    <data name="ProjectSettings" xml:space="preserve">
+        <value>Project Settings</value>
+    </data>
     <data name="RunningSettings" xml:space="preserve">
         <value>Running</value>
     </data>
@@ -1227,6 +1233,21 @@
     <data name="ExternalNotificationEnableCustomNotificationMessage" xml:space="preserve">
         <value>Enable Custom Notification Message</value>
     </data>
+    <data name="ExternalNotificationIncludeTaskList" xml:space="preserve">
+        <value>Include Task Results in External Notifications</value>
+    </data>
+    <data name="ExternalNotificationSucceededTasks" xml:space="preserve">
+        <value>Succeeded</value>
+    </data>
+    <data name="ExternalNotificationFailedTasks" xml:space="preserve">
+        <value>Failed</value>
+    </data>
+    <data name="ExternalNotificationSkippedTasks" xml:space="preserve">
+        <value>Skipped</value>
+    </data>
+    <data name="ExternalNotificationMoreTasks" xml:space="preserve">
+        <value>... ({0} total)</value>
+    </data>
     <data name="ExternalNotificationCustomNotificationContent" xml:space="preserve">
         <value>Custom Notification Content</value>
     </data>
@@ -1508,6 +1529,9 @@
     </data>
     <data name="Reset" xml:space="preserve">
         <value>Reset</value>
+    </data>
+    <data name="RestoreDefaultBackground" xml:space="preserve">
+        <value>Restore default background</value>
     </data>
     <data name="BackgroundImageTitle" xml:space="preserve">
         <value>Background Image</value>
@@ -1904,13 +1928,13 @@ Please do not copy only the main executable by itself.</value>
         <value>Select All / Deselect All</value>
     </data>
     <data name="TutorialStepSelectAllDesc" xml:space="preserve">
-        <value>These two buttons quickly check or uncheck all tasks. The left one is "Select All" and the right one is "Deselect All".</value>
+        <value>Open More task actions to select or deselect all tasks.</value>
     </data>
     <data name="TutorialStepAddTaskBtnTitle" xml:space="preserve">
         <value>Add &amp; Reset Tasks</value>
     </data>
     <data name="TutorialStepAddTaskBtnDesc" xml:space="preserve">
-        <value>The "Add Task" button adds new tasks to the list; the "Reset Tasks" button restores the task list to its default state.</value>
+        <value>Use the plus button to add a task. To restore the defaults or the current preset, choose Reset from the adjacent menu.</value>
     </data>
     <data name="TutorialStepResetTaskTitle" xml:space="preserve">
         <value>Start Tasks</value>
@@ -2168,7 +2192,37 @@ Please do not copy only the main executable by itself.</value>
         <value>Remove Timer</value>
     </data>
   <data name="InstanceDropdownSearch" xml:space="preserve">
-    <value>Search configs</value>
+    <value>Search groups or instances</value>
+  </data>
+  <data name="TabGroupAll" xml:space="preserve">
+    <value>All</value>
+  </data>
+  <data name="TabGroupUngrouped" xml:space="preserve">
+    <value>Ungrouped</value>
+  </data>
+  <data name="TabGroupAdd" xml:space="preserve">
+    <value>New group</value>
+  </data>
+  <data name="TabGroupRename" xml:space="preserve">
+    <value>Rename group</value>
+  </data>
+  <data name="TabGroupRemove" xml:space="preserve">
+    <value>Delete group</value>
+  </data>
+  <data name="TabGroupRemoveMessage" xml:space="preserve">
+    <value>Delete the group "{0}"? Its instances go back to "Ungrouped".</value>
+  </data>
+  <data name="TabGroupMoveTo" xml:space="preserve">
+    <value>Move to group</value>
+  </data>
+  <data name="TabGroupNameRequired" xml:space="preserve">
+    <value>Enter a group name</value>
+  </data>
+  <data name="TabGroupNameExists" xml:space="preserve">
+    <value>A group with this name already exists</value>
+  </data>
+  <data name="TabGroupEmpty" xml:space="preserve">
+    <value>No open instances in this group yet</value>
   </data>
   <data name="InstanceDropdownOpenConfigs" xml:space="preserve">
     <value>Open configs</value>
@@ -2300,11 +2354,69 @@ Update using this archive?</value>
   <data name="AndroidVirtualDisplayMode" xml:space="preserve"><value>Background · Virtual display</value></data>
   <data name="AndroidCurrentScreenMode" xml:space="preserve"><value>Foreground · Current screen</value></data>
   <data name="CurrentScreen" xml:space="preserve"><value>Current screen</value></data>
-  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>Restore this field to the resource default</value></data>
-  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>Restore this group to resource defaults</value></data>
-  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>Restore {1} changed item(s) in “{0}” to the defaults declared by the resource, rather than preset values. Fields without declared defaults and sub-option settings will be kept.</value></data>
+  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>Restore this field to its default</value></data>
+  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>Restore this group to defaults</value></data>
+  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>Restore {1} item(s) in “{0}” to their defaults; they will then follow the resource's defaults. These are not preset values. Sub-option settings are kept.</value></data>
   <data name="RestoreResourceDefaultsConfirm" xml:space="preserve"><value>Restore group</value></data>
-  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>When restarting the queue, resume from the first unfinished task (succeeded tasks are skipped)</value></data>
+  <data name="ResetTasksToPreset" xml:space="preserve"><value>Reset to preset “{0}”</value></data>
+  <data name="ChooseQueueRun" xml:space="preserve"><value>Run options</value></data>
+  <data name="QueueResumeHint" xml:space="preserve"><value>Resuming skips tasks that succeeded in the last 12 hours. Run all checked tasks if you need to launch the game or sign in again.</value></data>
+  <data name="ResumePending" xml:space="preserve"><value>Resume remaining</value></data>
+  <data name="RunAllChecked" xml:space="preserve"><value>Run all checked</value></data>
+  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>Allow resuming interrupted queues (ask on manual start, skip successful tasks on automatic start)</value></data>
+  <data name="TaskConfigurationTitle" xml:space="preserve"><value>Task configuration</value></data>
+  <data name="TaskCleanupPaused" xml:space="preserve"><value>Many tasks were not found in the resource. Automatic cleanup is paused. Please check the resource package.</value></data>
+  <data name="TaskMissingFromResource" xml:space="preserve"><value>This task is no longer in the resource. If it is still missing the next time the application starts, it will be removed automatically.</value></data>
+  <data name="TaskConfigurationReadFailed" xml:space="preserve"><value>Failed to read the task configuration. The original configuration has been preserved. See the logs for details.</value></data>
+  <data name="TaskConfigurationDefinitionsNotLoaded" xml:space="preserve"><value>The resource&apos;s task definitions have not fully loaded. The original task configuration has been preserved. See the logs for details.</value></data>
+  <data name="TaskConfigurationDefinitionsInvalid" xml:space="preserve"><value>The resource&apos;s task definitions are invalid. The original task configuration has been preserved. Check the resource package and see the logs for details.</value></data>
+  <data name="TaskConfigurationSaveFailed" xml:space="preserve"><value>Failed to save the task configuration. The original configuration has been preserved. See the logs for details.</value></data>
+  <data name="TaskConfigurationInstanceDeleted" xml:space="preserve"><value>This instance has been deleted. Its task configuration cannot be saved. See the logs for details.</value></data>
+  <data name="TaskConfigurationSyncFailed" xml:space="preserve"><value>Failed to synchronize the task configuration. Task execution has been blocked. See the logs for details.</value></data>
+  <data name="OptionCaseDefinitionInvalid" xml:space="preserve"><value>This option has missing choices or duplicate choice names. Please check the resource package.</value></data>
+  <data name="OptionSavedSelectionInvalid" xml:space="preserve"><value>The saved selection is no longer valid. Please select an option again.</value></data>
+  <data name="OptionDefaultCaseUnavailable" xml:space="preserve"><value>The default choice specified by the resource is unavailable. Check the resource package or select another choice.</value></data>
+  <data name="TaskExecutionBlockedByOptions" xml:space="preserve"><value>Invalid global, resource, or controller options blocked these tasks: {0}. Reselect the options or correct their input in the options panel.</value></data>
+  <data name="TaskSkippedInvalidOptions" xml:space="preserve"><value>Task skipped because its options are invalid: {0}. Reselect the options or correct their input in the options panel.</value></data>
+  <data name="ExportLogSplitArchive" xml:space="preserve">
+      <value>Export log as split archive</value>
+  </data>
+  <data name="MinLogLevelTitle" xml:space="preserve"><value>Minimum Display Log Level</value></data>
+  <data name="MinLogLevelDescription" xml:space="preserve"><value>Filter the minimum log level shown in the UI log panel (automatically includes Debug in debug mode). This filter only affects the panel and does not remove records already written to file; Debug and Trace records are still only saved to the log file in debug mode</value></data>
+  <data name="LogLevelFollowDefault" xml:space="preserve"><value>Follow Default</value></data>
+    <data name="QueueChooseTask" xml:space="preserve">
+        <value>Select a task to view its settings</value>
+    </data>
+    <data name="QueueNoOptions" xml:space="preserve">
+        <value>No options to configure</value>
+    </data>
+    <data name="QueueNoDescription" xml:space="preserve">
+        <value>No description for this task</value>
+    </data>
+    <data name="QueueNoLogs" xml:space="preserve">
+        <value>Run logs will appear here</value>
+    </data>
+    <data name="QueueWaiting" xml:space="preserve">
+        <value>Queued</value>
+    </data>
+    <data name="QueueSkipped" xml:space="preserve">
+        <value>Skipped</value>
+    </data>
+    <data name="QueueMoreActions" xml:space="preserve">
+        <value>More task actions</value>
+    </data>
+    <data name="DashboardCollapse" xml:space="preserve">
+        <value>Collapse card</value>
+    </data>
+    <data name="DashboardExpand" xml:space="preserve">
+        <value>Expand card</value>
+    </data>
+    <data name="QueueEmptyTitle" xml:space="preserve">
+        <value>No tasks yet</value>
+    </data>
+    <data name="QueueEmptyHint" xml:space="preserve">
+        <value>Add tasks, select the ones to run, and drag to reorder them.</value>
+    </data>
 </root>
 
 

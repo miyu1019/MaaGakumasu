@@ -19,94 +19,49 @@
 
 ## 功能
 
-- **HIF培育任务**：固定本战，沿用游戏中已选偶像，无需选择偶像、剧本或难度；支持培育次数设置、体力药，以及培育中途通过「跳过准备阶段」续跑。
-- **HIF 策略页**（左侧导航）：
-  - **出牌优先级**：按职业设置战斗出牌顺序、条件优先级和使用限制，以及未配置卡偏好和保留卡（全力、強気）；
-  - **获取与定制**：授业换入、支给领卡时优先获取的卡，以及技能卡定制项目与目标次数；
-  - **授业换出卡**：授业换卡时优先换出的卡；
-  - **出牌编排**：起始卡打出前后用饮，并按顺序衔接后续卡；
-  - **卡库**：按职业筛选全部卡牌，点卡加入或移出各名单；
-  - **饮料**：领取顺序、购买范围与使用时机。
-- **职业配置分享**：以 JSON 导出、导入单个职业的出牌配置，详见[按职业分享配置](extensions/hif/docs/hif_native_priority_panel.md#按职业分享配置)。
-- **更新与备份**：应用内检查本 Fork 的 Releases，只下载变化的文件（必要时下载完整包）并安装，失败自动回滚；附带一键导出、导入设置脚本。
-
-战斗职业：好调、集中、好印象、元気、全力、強気。发行包只预置「集中」策略，其他职业为空白模板，可在策略页中自行配置。
+- **「HIF本战」**：沿用游戏内已选偶像，按局控制次数、体力药/道具、跳过准备、选拔回忆、职业、SKIP 与再挑战/败退处理（悬停 `?` 看说明）。
+- **「HIF 策略」页**：按职业保存至 `config/hif/strategy_v2.json`（流程/出牌/定制/换出/编排/卡库/饮料与 HUD 条件），支持[按职业分享配置](extensions/hif/docs/hif_native_priority_panel.md#按职业分享配置)；运行中可改，下次启动生效。仅预置「集中」（含 `国民的アイドル+ → 脚光+` 等待，缺 `初星黒酢` 最多空过 3 回合，可在「出牌编排」调小或移除）。
+- **「HIF 战绩」页**：记录得分、评级、结局与截图至 `data/hif/run_history.jsonl`，挂机期间可实时刷新与导出 CSV/JSON。
+- **日常与偶像之路**：保留常用日常、商店兑换与 `IdolRoad`。
+- **更新与备份**：应用内增量更新（失败回滚）、一键备份/导入设置脚本与旧版配置转换脚本。
 
 ## 运行环境
 
-| 项目 | 说明 |
-| --- | --- |
-| 系统 | Windows x64 |
-| 模拟器 | MuMu 模拟器，分辨率 `1280x720 (240DPI)` |
-| 游戏版本 | 官服已在 MuMu 完成育成测试；DMM 尚未完整验证；不支持插件版汉化 |
-| 运行库 | 若无法启动，请安装 [VC++ 可再发行程序包](https://aka.ms/vs/17/release/vc_redist.x64.exe) 与 [.NET 桌面运行时 10](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0) |
+- Windows x64 + MuMu `1280x720 (240DPI)`；官服已测试，DMM 未完整验证，不支持汉化插件。
+- 运行库：[VC++ 2015–2022 (x64, v14.28+)](https://aka.ms/vs/17/release/vc_redist.x64.exe)、[.NET 桌面运行时 10](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/miyu1019/MaaGakumasu/releases/latest) 下载 `MaaGakumasu-HIF-win-x64-<版本>.zip`（可用同名 `.sha256` 校验），解压到新目录。
-2. 运行 `MaaGakumasu.exe`，连接模拟器。首次启动只有「HIF培育」任务，默认职业为「集中」、培育一次、不使用体力药。
-3. 在游戏中选好偶像，并开启剧情、弹窗相关的跳过选项。
-4. 按需在「HIF 策略」页调整策略并保存，检查任务选项后，让游戏停在主界面（ホーム）再启动；任务会从主界面进入培育。培育中途卡住、需要接着跑时，打开「跳过准备阶段」，在培育画面直接启动。
+1. 从 [Releases](https://github.com/miyu1019/MaaGakumasu/releases/latest) 下载 `MaaGakumasu-HIF-win-x64-<版本>.zip` 解压到新目录。
+2. 启动 `MaaGakumasu.exe` 连接模拟器，选好偶像并开启跳过剧情/弹窗，建议**关闭实时预览**。
+3. 在「HIF 策略」页保存配置，回到主界面启动「HIF本战」；续跑勾选「跳过准备阶段」在培育画面启动。
 
-> [!TIP]
-> 建议在自动培育时**关闭实时预览**，以减少演出横竖屏切换时截图失败对任务的干扰。
+## 更新与配置
 
-## 版本与更新
-
-- **正式版**：标签为 `vYYMMDD.序号`，同日递增序号。
-- **测试版（AutoBuild）**：每天北京时间 04:00 从 `hif-dev` 分支自动构建，仅保留最新一次通过验证的 Windows x64 包；请解压到独立目录测试。
-- **应用内更新**：「设置 → 版本更新」可选择正式版或测试版渠道。更新会等待全部任务结束，备份后安装并重启；个人配置、连接、任务选项与布局保留。
-- **手动升级**：退出旧版，运行 `export_settings_导出设置.bat` 备份；解压新版后运行 `import_settings_导入设置.bat` 导入。详见[一键备份与导入](docs/hif/使用与构建.md#一键备份与导入设置和个人策略)。
-
-本客户端只从本 Fork 的 Releases 更新，不提供 Mirror 酱下载源，也不跟随原版 MaaGakumasu 更新。
-
-## 配置文件
-
-- 个人策略：`config/hif/`（如 `cards_priority.json`），策略页与脚本共用；
-- 实例、任务与连接：`config/instances/`。
-
-默认模板只在文件不存在时复制，不会覆盖已有设置。仅兼容 v261015.1 及之后版本的配置；更早的旧格式内容会被忽略，并在策略页顶部提示所属模块。
+- **更新**：「设置 → 更新设置」可切「正式版」（`vYYMMDD.序号`）或「测试版 (AutoBuild)」，仅从本 Fork 更新。旧双层版请解压完整包后用 `export_settings_导出设置.bat` / `import_settings_导入设置.bat` 迁移（见[一键备份与导入](docs/hif/使用与构建.md#一键备份与导入设置和个人策略)）。
+- **数据**：策略存 `config/hif/strategy_v2.json`，实例存 `config/instances/`，战绩存 `data/`（更新保留，备份不打包）。旧 v1 策略自动原样归档至 `backup/legacy_v1_<时间戳>/`，**不自动迁入个人微调**。如需迁移旧配置，可退出前台后运行 `convert_legacy_config_转换旧版配置.bat`（支持旧目录、`maa-settings-*.zip`、`backup/legacy_v1_*` 或单职业分享 JSON，写入前自动备份至 `backup/pre_convert_*`，详见[旧版配置转换](docs/hif/使用与构建.md#旧版配置转换)）。
 
 ## 问题反馈
 
-请在 [Issues](https://github.com/miyu1019/MaaGakumasu/issues) 中附上：
-
-- `debug/` 下的日志（如 `maa.log`）及出问题时的截图；
-- `hif-build-info.json` 中的 HIF 版本；
-- 模拟器类型、分辨率与游戏版本（官服 / DMM）。
-
-日志可用 `clear_logs_清除日志.bat` 清理。
+在 [Issues](https://github.com/miyu1019/MaaGakumasu/issues) 附上 `debug/maafw.log`、`debug/custom/*.log`、`logs/log-*.log`、截图、`hif-build-info.json` 及模拟器/游戏版本。手牌诊断图在「设置 → 运行设置 → 启用保存截图 (用于调试)」开启；清日志用 `clear_logs_清除日志.bat`。
 
 ## 从源码构建
 
-需要 Windows x64、Git、Python 3.12.9 与 .NET SDK 10。
+需 Windows x64、Git、Python 3.12.9、.NET SDK 10（`layout_version: 2`、MaaFramework 5.16.1、MFAAvalonia v2.17.0），详见[使用与构建](docs/hif/使用与构建.md)：
 
 ```powershell
-python tools/hif_build.py build      # 生成运行目录 build/MaaGakumasu-HIF
-python tools/hif_verify.py           # 完整验证
-python tools/hif_build.py package    # 打包到 dist/
+python tools/hif_build.py build
+python tools/hif_verify.py
+python tools/hif_build.py package
 ```
-
-固定版本：MaaFramework 5.14.2、MFAAvalonia v2.16.4（定制源码位于 `frontend/`）、Python 3.12.9。上游同步、前台升级与发布流程见[使用与构建](docs/hif/使用与构建.md)。
-
-| 目录 | 内容 |
-| --- | --- |
-| `extensions/hif/` | HIF 动作与识别、流水线、任务定义、卡牌目录、默认策略 |
-| `frontend/` | 定制的 MFAAvalonia 前台，含「HIF 策略」页 |
-| `agent/`、`assets/` | 原版 MaaGakumasu v1.5.1 脚本与资源，保持与上游一致 |
-| `tools/`、`tests/` | 构建、验证、更新与同步工具；回归测试 |
 
 ## 文档
 
-- [使用与构建](docs/hif/使用与构建.md)
-- [出牌优先级、授业换出卡、出牌编排与卡库](extensions/hif/docs/hif_native_priority_panel.md)
-- [获取与定制（技能卡定制）](extensions/hif/docs/hif_custom_card_panel.md)
-- [饮料](extensions/hif/docs/hif_drink_panel.md)
-- [新卡更新流程](extensions/hif/docs/hif_new_card_update.md)
+- [使用与构建](docs/hif/使用与构建.md) · [出牌优先级/换出/编排/卡库](extensions/hif/docs/hif_native_priority_panel.md) · [获取与定制](extensions/hif/docs/hif_custom_card_panel.md) · [饮料](extensions/hif/docs/hif_drink_panel.md) · [新卡更新](extensions/hif/docs/hif_new_card_update.md) · [战斗识别与跳过回合](extensions/hif/docs/hif_battle_card_recognition.md)
 
 ## 与上游的关系
 
-本项目 Fork 自 [SuperWaterGod/MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu)，只开发 HIF 路线。原版的日常、商店、竞赛、初/NIA 培育等功能来自上游、不在本 Fork 维护；如需这些功能请使用原版。原版的下载、交流群与 Mirror 酱渠道均不对应本 Fork。
+Fork 自 [SuperWaterGod/MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu)，聚焦 HIF 本战并保留常用日常与偶像之路，不含初/NIA、汉化插件及支援卡识别；原版下载与交流群不对应本 Fork。
 
 ## 免责声明
 
@@ -122,5 +77,5 @@ python tools/hif_build.py package    # 打包到 dist/
 
 - [MaaGakumasu](https://github.com/SuperWaterGod/MaaGakumasu) 原作者及[全体贡献者](https://github.com/SuperWaterGod/MaaGakumasu/graphs/contributors)
 - [MaaFramework](https://github.com/MaaXYZ/MaaFramework)：自动化框架
-- [MFAAvalonia](https://github.com/SweetSmellFox/MFAAvalonia)：前台界面
+- [MFAAvalonia](https://github.com/MaaXYZ/MFAAvalonia)：前台界面
 - [Gakumas Tools](https://github.com/gakumas-tools)：卡牌、定制数据与卡图来源

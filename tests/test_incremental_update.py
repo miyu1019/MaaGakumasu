@@ -150,7 +150,8 @@ class IncrementalUpdateTests(unittest.TestCase):
         download = result['download']
         self.assertEqual(download['mode'], 'incremental', download)
         self.assertEqual(digest_tree(self.candidate_of(result)), digest_tree(self.candidate))
-        changed = {'MaaGakumasu.exe', 'libs/changed.dll', 'hif-release.json', 'config/config.json', 'config/new-feature.json'}
+        changed = {'MaaGakumasu.exe', 'libs/changed.dll', 'hif-release.json', 'config/config.json',
+                   'config/hif/strategy_v2.json', 'config/new-feature.json'}
         self.assertEqual(download['downloaded_files'], len(changed))
         self.assertLess(self.server.served, len(self.server.files[self.zip.name]) / 2)
         ranges = self.server.signed(self.zip.name)
@@ -179,7 +180,7 @@ class IncrementalUpdateTests(unittest.TestCase):
         result = self.prepare(reinstall=True)
         self.assertEqual(result['download']['mode'], 'incremental')
         # 个人配置与公开默认模板不同，只有它们需要下载。
-        self.assertEqual(result['download']['downloaded_files'], 2)
+        self.assertEqual(result['download']['downloaded_files'], 3)
         self.assertEqual(digest_tree(self.candidate_of(result)), digest_tree(self.candidate))
 
     def test_server_without_range_support_falls_back_to_full_package(self):
@@ -223,17 +224,30 @@ class IncrementalUpdateTests(unittest.TestCase):
         self.assertIn('较多', result['download']['incremental_error'])
 
     def test_cancellation_stops_without_falling_back(self):
+        cancelled_stages = []
+
         def cancel(server, name):
             if len(server.signed(name)) == 3:
                 pointer = json.loads((self.root / 'temp/hif-update-pending.json').read_text(encoding='utf-8'))
-                (Path(pointer['operation']).parent / 'cancel').write_bytes(b'cancel')
+                stage_dir = Path(pointer['operation']).parent
+                cancelled_stages.append(stage_dir)
+                (stage_dir / 'cancel').write_bytes(b'cancel')
         self.server.on_signed = cancel
         with self.assertRaises(InterruptedError):
             self.prepare()
         self.assertFalse(self.server.signed(self.zip.name + '.sha256'))
         self.assertTrue(all(r[2] for r in self.server.signed(self.zip.name)))
-        pointer = json.loads((self.root / 'temp/hif-update-pending.json').read_text(encoding='utf-8'))
-        self.assertFalse((Path(pointer['operation']).parent / 'extracted').exists())
+        self.assertFalse((self.root / 'temp/hif-update-pending.json').exists())
+        self.assertTrue(cancelled_stages)
+        self.assertFalse((cancelled_stages[0] / 'extracted').exists())
+        self.assertFalse((self.root / 'backup').exists())
+
+    def test_disk_space_error_aborts_without_falling_back_to_full_package(self):
+        with patch.object(updater.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(1, 1, 0)):
+            with self.assertRaisesRegex(updater.DiskSpaceError, '磁盘空间不足'):
+                self.prepare()
+        self.assertFalse(self.server.signed(self.zip.name + '.sha256'))
+        self.assertFalse((self.root / 'temp/hif-update-pending.json').exists())
         self.assertFalse((self.root / 'backup').exists())
 
 

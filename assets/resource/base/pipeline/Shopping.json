@@ -1,17 +1,4 @@
 {
-  "ShoppingBack": {
-    "recognition": {
-      "type": "TemplateMatch",
-      "param": {
-        "template": "back.png"
-      }
-    },
-    "action": {
-      "type": "Click",
-      "param": {}
-    },
-    "post_wait_freezes": 200
-  },
   "ShoppingPlus": {
     "recognition": {
       "type": "TemplateMatch",

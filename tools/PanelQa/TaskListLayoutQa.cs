@@ -21,7 +21,7 @@ static class TaskListLayoutQa
         var list = new ListBox
         {
             MinHeight = minimum, Margin = new Thickness(0, 3, 0, 0),
-            ItemsSource = new[] { "资源设置", "启动游戏", "HIF培育", "其他任务" },
+            ItemsSource = new[] { "资源设置", "启动游戏", "HIF本战", "其他任务" },
             ItemTemplate = new FuncDataTemplate<string>((name, _) => new TextBlock { Text = name, Height = 40 }),
             ItemsPanel = new FuncTemplate<Panel?>(() => new StackPanel())
         };

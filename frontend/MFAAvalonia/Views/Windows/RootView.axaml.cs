@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Notifications;
 using Avalonia.Input;
+using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using MFAAvalonia;
 using System.Collections.Generic;
@@ -18,6 +19,7 @@ using SukiUI.Controls;
 using SukiUI.Dialogs;
 using SukiUI.MessageBox;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -27,6 +29,11 @@ namespace MFAAvalonia.Views.Windows;
 
 public partial class RootView : SukiWindow
 {
+    private readonly long _windowConstructionMs = StartupDiagnostics.ElapsedMilliseconds;
+
+    // Migration has finished. Overlap read-only JSON validation with shell construction.
+    private readonly Task<Dictionary<string, string?>> _instanceScan = Task.Run(MaaProcessorManager.ScanAllInstanceFiles);
+
     public RootView()
     {
         // 添加初始化标志
@@ -37,31 +44,6 @@ public partial class RootView : SukiWindow
 
         // 初始化组件
         InitializeComponent();
-        // HIF 只通过完整包更新流程安装，不启用上游的拖拽资源包更新。
-        if (!HifLayout.IsIndependent)
-        {
-            DragDrop.SetAllowDrop(this, true);
-            AddHandler(DragDrop.DragOverEvent, OnResourcePackageDragOver);
-            AddHandler(DragDrop.DropEvent, OnResourcePackageDrop);
-        }
-        AppRuntime.RegisterLaunchCommandHandler(command =>
-        {
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            DispatcherHelper.PostOnMainThread(() =>
-            {
-                try
-                {
-                    HandleForwardedLaunchCommand(command);
-                    completion.TrySetResult(true);
-                }
-                catch (Exception e)
-                {
-                    LoggerHelper.Error($"处理转发启动命令失败：{e.Message}", e);
-                    completion.TrySetResult(false);
-                }
-            });
-            return completion.Task;
-        });
 
         // 设置事件处理
         PropertyChanged += (_, e) =>
@@ -70,6 +52,12 @@ public partial class RootView : SukiWindow
             {
                 HandleWindowStateChange();
             }
+        };
+
+        _windowPlacementSaveTimer.Tick += (_, _) =>
+        {
+            _windowPlacementSaveTimer.Stop();
+            ExecuteActualSave();
         };
 
         // 为窗口大小变化添加监听，保存窗口大小
@@ -83,12 +71,6 @@ public partial class RootView : SukiWindow
             LoggerHelper.Info("界面初始化开始");
             _ = InitializeAfterLoadedAsync();
         };
-        if (AppRuntime.IsNewInstance)
-        {
-            MaaProcessorManager.Instance.LoadInstanceConfig();
-            // 启动懒加载（LoadInstanceConfig 已加载 ActiveTab 实例）
-            _ = MaaProcessorManager.Instance.StartLazyLoadingAsync();
-        }
     }
 
 
@@ -99,16 +81,16 @@ public partial class RootView : SukiWindow
     private int _beforeClosed;
     private CancellationTokenSource? _attentionAnimationCancellation;
     private int _resourcePackageDropInProgress;
-    private bool _hasValidPosition = false;
     // 缓存最后一个有效的窗口位置和大小
-    private PixelPoint _lastValidPosition;
+    private PixelPoint? _lastValidPosition;
     private double _lastValidWidth;
     private double _lastValidHeight;
+    private bool _lastWindowMaximized;
+    private bool _startupFrameChecked;
+    private bool _windowPlacementCapturePending;
+    private bool _windowPlacementSavedOnClose;
 
-    // 防抖机制：避免频繁保存窗口位置导致内存泄漏
-    private CancellationTokenSource? _saveWindowPositionCts;
-    private bool _pendingSave = false;
-    private const int SaveDebounceDelayMs = 500; // 500ms 防抖延迟
+    private readonly DispatcherTimer _windowPlacementSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
 
     private void HandleWindowStateChange()
     {
@@ -116,12 +98,25 @@ public partial class RootView : SukiWindow
         {
             Instances.RootViewModel.IsWindowVisible = WindowState != WindowState.Minimized;
         }
+
+        SaveWindowSizeAndPosition();
     }
 
     private void OnResourcePackageDragOver(object? sender, DragEventArgs e)
     {
         var files = e.DataTransfer.TryGetFiles()?.ToList();
         var packagePath = files is { Count: 1 } ? files[0].TryGetLocalPath() : null;
+        if (HifLayout.IsIndependent)
+        {
+            e.DragEffects = !Instances.RootViewModel.IsUpdating
+                            && !HifUpdateService.IsBusy
+                            && packagePath != null
+                            && HifUpdateService.IsSupportedLocalPackage(packagePath)
+                ? DragDropEffects.Copy
+                : DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
         e.DragEffects = !Instances.RootViewModel.IsRunning
                         && !Instances.RootViewModel.IsUpdating
                         && packagePath != null
@@ -136,6 +131,11 @@ public partial class RootView : SukiWindow
         e.Handled = true;
         var files = e.DataTransfer.TryGetFiles()?.ToList();
         var packagePath = files is { Count: 1 } ? files[0].TryGetLocalPath() : null;
+        if (HifLayout.IsIndependent)
+        {
+            await HandleHifLocalPackageDropAsync(packagePath);
+            return;
+        }
         if (packagePath == null || !VersionChecker.IsSupportedLocalResourcePackage(packagePath))
             return;
 
@@ -194,6 +194,66 @@ public partial class RootView : SukiWindow
         }
     }
 
+    private async Task HandleHifLocalPackageDropAsync(string? packagePath)
+    {
+        if (string.IsNullOrWhiteSpace(packagePath) || !HifUpdateService.IsSupportedLocalPackage(packagePath))
+            return;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            ToastHelper.Warn("HIF 更新", "HIF 运行包只提供 Windows x64，完整包更新不可用。");
+            return;
+        }
+
+        if (Instances.RootViewModel.IsUpdating || HifUpdateService.IsBusy)
+        {
+            ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.CurrentOtherUpdatingTask.ToLocalization());
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _resourcePackageDropInProgress, 1) != 0)
+            return;
+
+        try
+        {
+            if (!HifUpdateService.TryValidateLocalPackage(packagePath, out var error))
+            {
+                ToastHelper.Warn("HIF 本地更新包无效", error, 10000);
+                return;
+            }
+
+            var result = await SukiMessageBox.ShowDialog(new SukiMessageBoxHost
+            {
+                Content = $"确定使用本地 HIF 完整包进行更新吗？\n\n安装包：{Path.GetFileName(packagePath)}\n\n将校验同目录同名 .sha256 文件，并等待所有实例任务结束后安装并重启。",
+                ActionButtonsPreset = SukiMessageBoxButtons.YesNo,
+                IconPreset = SukiMessageBoxIcons.Information
+            }, new SukiMessageBoxOptions
+            {
+                Title = "HIF 本地完整包更新"
+            });
+
+            if (result.Equals(SukiMessageBoxResult.Yes))
+            {
+                if (Instances.RootViewModel.IsUpdating || HifUpdateService.IsBusy)
+                {
+                    ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.CurrentOtherUpdatingTask.ToLocalization());
+                    return;
+                }
+
+                VersionChecker.UpdateResourceFromLocalPackageAsync(packagePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            LoggerHelper.Error($"处理拖拽 HIF 本地更新包失败：文件={packagePath}，原因={ex.Message}", ex);
+            ToastHelper.Warn("HIF 本地更新包无效", ex.Message, 10000);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _resourcePackageDropInProgress, 0);
+        }
+    }
+
     private static bool IsResourcePackageDropBlocked(bool showMessage)
     {
         if (Instances.RootViewModel.IsRunning)
@@ -226,20 +286,120 @@ public partial class RootView : SukiWindow
         Activate();
     }
 
+    private bool _homeReady;
+
+    private void RegisterLaunchCommands()
+    {
+        AppRuntime.RegisterLaunchCommandHandler(command =>
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            DispatcherHelper.PostOnMainThread(() =>
+            {
+                try
+                {
+                    HandleForwardedLaunchCommand(command);
+                    completion.TrySetResult(true);
+                }
+                catch (Exception e)
+                {
+                    LoggerHelper.Error($"处理转发启动命令失败：{e.Message}", e);
+                    completion.TrySetResult(false);
+                }
+            });
+            return completion.Task;
+        });
+    }
+
+    private async Task<bool> YieldStartupFrameAsync()
+    {
+        // Post below render/input so the next phase never runs inside the animation callback.
+        // A tray/minimized window may receive no callbacks at all.
+        if (IsVisible && WindowState != WindowState.Minimized)
+        {
+            var frame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            RequestAnimationFrame(_ => frame.TrySetResult());
+            await Task.WhenAny(frame.Task, Task.Delay(200));
+        }
+        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+        return Volatile.Read(ref _beforeClosed) == 0;
+    }
+
+    private void ShowCurrentInstance(Dictionary<string, string?> scannedNames)
+    {
+        MaaProcessorManager.Instance.LoadConfiguredInstances(scannedNames);
+        Instances.RootViewModel.AttachCurrentInstance();
+        ShellContent.ShowHome();
+        _ = Instances.SettingsViewModel; // Register shortcuts without constructing the settings page.
+        TrayIconManager.InitializeTrayIcon(Application.Current!, this, Instances.RootViewModel);
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, OnResourcePackageDragOver);
+        AddHandler(DragDrop.DropEvent, OnResourcePackageDrop);
+        _homeReady = true;
+    }
+
     private async Task InitializeAfterLoadedAsync()
     {
         if (Interlocked.Exchange(ref _loadedInitializationStarted, 1) != 0)
             return;
 
+        // Loaded is also a readiness signal if the platform did not raise Opened.
+        StartupDiagnostics.WindowOpened();
         _isInitializing = false;
+        SaveWindowSizeAndPosition();
 
+        try
+        {
+            if (!await YieldStartupFrameAsync()) return;
+            var scannedNames = await _instanceScan;
+            if (Volatile.Read(ref _beforeClosed) != 0) return;
+            ShowCurrentInstance(scannedNames);
+            LoggerHelper.Info($"[Startup] Home mounted: {StartupDiagnostics.ElapsedMilliseconds} ms");
+            if (!await YieldStartupFrameAsync()) return;
+            LoggerHelper.Info($"[Startup] Activating options and preview: {StartupDiagnostics.ElapsedMilliseconds} ms");
+            Instances.GuiSettingsUserControlModel.EnableWallpaper();
+            Instances.RootViewModel.PreviewReady = true;
+        }
+        catch (Exception ex)
+        {
+            App.ShowStartupErrorAndExit(ex, "Desktop startup");
+            return;
+        }
+
+        var autoRun = AppRuntime.IsAutoStart;
         try
         {
             if (AppRuntime.IsNewInstance)
             {
-                // interface/config 就绪且窗口已显示后立即检查更新。
-                // 自动启动任务会等待本次检查结束，避免刚启动任务就被自动更新打断。
-                await VersionChecker.CheckOnStartupAsync();
+                var settings = GlobalConfiguration.ReadSnapshot();
+                var allowStartup = !Convert.ToBoolean(settings[ConfigurationKeys.NoAutoStart]);
+                var globalStart = allowStartup && settings[ConfigurationKeys.GlobalStartEnabled] == bool.TrueString;
+                autoRun = autoRun || globalStart || (allowStartup && ConfigurationManager.CurrentInstance
+                    .GetValue(ConfigurationKeys.BeforeTask, "None").Contains("Startup", StringComparison.OrdinalIgnoreCase));
+                if (!AppRuntime.IsAutoStart && !globalStart && Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel is { } vm
+                    && !vm.Processor.IsV3)
+                    ShowInitialOptions(vm);
+            }
+        }
+        catch (Exception ex)
+        {
+            LoggerHelper.Error($"Initial task options failed: {ex.Message}", ex);
+        }
+
+        if (!await YieldStartupFrameAsync()) return;
+        LoggerHelper.Info($"[Startup] Starting background work: {StartupDiagnostics.ElapsedMilliseconds} ms");
+        // Keep accepting commands in the pipe queue until the first task view is ready.
+        RegisterLaunchCommands();
+        Instances.InstanceTabBarViewModel.CanPreparePages = true;
+        App.StartMemoryMonitor();
+        _ = MaaProcessorManager.Instance.StartLazyLoadingAsync();
+        try { TelemetryService.InitializeFromInterface(); }
+        catch (Exception ex) { LoggerHelper.Warning($"Telemetry initialization failed: {ex.Message}"); }
+        try
+        {
+            if (AppRuntime.IsNewInstance)
+            {
+                _ = Task.Run(CleanupExpiredBackups);
+                await VersionChecker.CheckOnStartupAsync(autoRun);
             }
         }
         catch (Exception ex)
@@ -247,7 +407,7 @@ public partial class RootView : SukiWindow
             LoggerHelper.Error($"启动更新检测失败：{ex.Message}", ex);
         }
 
-        if (!VersionChecker.IsRestartPending)
+        if (_beforeClosed == 0 && !VersionChecker.IsRestartPending)
         {
             LoadUI();
         }
@@ -266,6 +426,8 @@ public partial class RootView : SukiWindow
 
         Instances.EnsureShutdownWatchdogStarted();
         base.OnClosing(e);
+        if (!e.Cancel)
+            SaveWindowPlacementOnClose();
     }
 
     private async Task ConfirmExitAndShutdownAsync()
@@ -294,9 +456,13 @@ public partial class RootView : SukiWindow
         base.OnClosed(e);
     }
 
-    public void BeforeClosed(bool noLog, bool stopTask)
+    public void BeforeClosed(bool noLog, bool stopTask, bool forceStop = false)
     {
         if (Interlocked.Exchange(ref _beforeClosed, 1) != 0) return;
+
+        // 强制退出可能是 UI 线程无响应后的回退路径。
+        if (!forceStop || Dispatcher.UIThread.CheckAccess())
+            SaveWindowPlacementOnClose();
 
         if (!GlobalHotkeyService.IsStopped)
         {
@@ -315,19 +481,16 @@ public partial class RootView : SukiWindow
             // Save current instance tasks
             // 注意：必须用 .ToList() 物化最终结果，否则存入 Config 字典的是懒惰 IEnumerable，
             // 后续 GetValue<List<T>> 无法通过类型转换读取，会返回空列表
-            var currentVM = Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel;
+            var currentVM = _homeReady ? Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel : null;
             if (currentVM != null)
             {
                 currentVM.PersistConfigurationState();
             }
 
-            // 确保窗口大小和位置被立即保存（绕过防抖机制）
             foreach (var processor in MaaProcessor.Processors.ToList())
             {
                 processor.Dispose();
             }
-            if (HifUpdateService.IsCommitting) SaveWindowSizeAndPositionImmediately();
-            else DispatcherHelper.PostOnMainThread(SaveWindowSizeAndPositionImmediately);
             if (!noLog)
                 LoggerHelper.Info("应用已关闭");
             TrayIconManager.DisposeTrayIcon(Application.Current);
@@ -341,7 +504,15 @@ public partial class RootView : SukiWindow
                 LoggerHelper.DisposeLogger();
             GlobalHotkeyService.Shutdown();
             AppRuntime.ReleaseMutex();
-            HifUpdateService.BeforeClosed();
+            try
+            {
+                HifUpdateService.BeforeClosed();
+            }
+            catch (Exception ex)
+            {
+                // Logger 已在上方释放，避免退出阶段未捕获异常中断关闭流程。
+                Trace.WriteLine($"HifUpdateService.BeforeClosed failed: {ex.Message}");
+            }
         }
     }
 
@@ -383,10 +554,26 @@ public partial class RootView : SukiWindow
 
 
 #pragma warning  disable CS4014 // 由于此调用不会等待，因此在此调用完成之前将会继续执行当前方法。请考虑将 "await" 运算符应用于调用结果。
-    public void LoadUI()
+    private static void ShowInitialOptions(TaskQueueViewModel vm)
     {
-        if (AppRuntime.IsNewInstance)
+        if (vm != Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel || vm.IsRunning
+            || vm.TaskItemViewModels.Any(task => task.EnableSetting)) return;
+
+        var first = vm.TaskItemViewModels.FirstOrDefault(task =>
+            (task.IsResourceOptionItem && task.ResourceItem?.SelectOptions is { Count: > 0 })
+            || task.InterfaceItem?.Advanced is { Count: > 0 }
+            || task.InterfaceItem?.Option is { Count: > 0 }
+            || !string.IsNullOrWhiteSpace(task.InterfaceItem?.Description)
+            || task.InterfaceItem?.Document != null
+            || task.InterfaceItem?.Repeatable == true);
+        if (first != null) first.EnableSetting = true;
+    }
+
+    private static void CleanupExpiredBackups()
+    {
+        try
         {
+            App.CleanupExecutableBackups();
             foreach (var rfile in Directory.EnumerateFiles(AppPaths.DataRoot, "*.backupMFA", SearchOption.AllDirectories))
             {
                 try
@@ -406,7 +593,17 @@ public partial class RootView : SukiWindow
                     LoggerHelper.Error($"文件删除失败：{rfile}", ex);
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            LoggerHelper.Warning($"Backup cleanup skipped: {ex.Message}");
+        }
+    }
 
+    public void LoadUI()
+    {
+        if (AppRuntime.IsNewInstance)
+        {
             var vm = Instances.InstanceTabBarViewModel.ActiveTab?.TaskQueueViewModel;
             if (vm == null) return;
 
@@ -436,119 +633,86 @@ public partial class RootView : SukiWindow
 
             if (!vm.Processor.IsV3)
             {
-                DispatcherHelper.RunOnMainThread(
-                    (Action)(async () =>
+                DispatcherHelper.PostOnMainThread(async () =>
+                {
+                    if ((MaaProcessor.Interface?.Controller?.Count ?? 0) == 1 || !ConfigurationManager.CurrentInstance.ContainsKey(ConfigurationKeys.CurrentController))
+                        vm.CurrentController = vm.SelectedController?.ControllerType ?? vm.CurrentController;
+                    var beforeTask = ConfigurationManager.CurrentInstance.GetValue(ConfigurationKeys.BeforeTask, "None");
+                    var startupScriptOnly = beforeTask.Equals("StartupScriptOnly", StringComparison.OrdinalIgnoreCase);
+                    var delayFingerprintMatching = beforeTask.Contains("StartupSoftware", StringComparison.OrdinalIgnoreCase);
+                    if (!Convert.ToBoolean(GlobalConfiguration.GetValue(ConfigurationKeys.NoAutoStart, bool.FalseString))
+                        && (beforeTask.Contains("Startup", StringComparison.OrdinalIgnoreCase) || startupScriptOnly))
                     {
-                        await Task.Delay(300);
-                        if ((MaaProcessor.Interface?.Controller?.Count ?? 0) == 1 || !ConfigurationManager.CurrentInstance.ContainsKey(ConfigurationKeys.CurrentController))
-                            vm.CurrentController = (MaaProcessor.Interface?.Controller?.FirstOrDefault()?.Type).ToMaaControllerTypes(vm.CurrentController);
-                        var beforeTask = ConfigurationManager.CurrentInstance.GetValue(ConfigurationKeys.BeforeTask, "None");
-                        var startupScriptOnly = beforeTask.Equals("StartupScriptOnly", StringComparison.OrdinalIgnoreCase);
-                        var delayFingerprintMatching = beforeTask.Contains("StartupSoftware", StringComparison.OrdinalIgnoreCase);
-                        if (!Convert.ToBoolean(GlobalConfiguration.GetValue(ConfigurationKeys.NoAutoStart, bool.FalseString))
-                            && (beforeTask.Contains("Startup", StringComparison.OrdinalIgnoreCase) || startupScriptOnly))
+                        // 只有当不是 StartupScriptOnly 时才启动游戏
+                        if (!startupScriptOnly)
                         {
-                            // 只有当不是 StartupScriptOnly 时才启动游戏
-                            if (!startupScriptOnly)
+                            vm.Processor.TaskQueue.Enqueue(new MFATask
                             {
-                                vm.Processor.TaskQueue.Enqueue(new MFATask
-                                {
-                                    Name = "启动前",
-                                    Type = MFATask.MFATaskType.MFA,
-                                    Action = async () => await vm.Processor.WaitSoftware(),
-                                    OwnerViewModel = vm,
-                                });
-                            }
-                            // StartupScriptOnly 或 StartupSoftwareAndScript 时启动脚本 (onlyStart = false)
-                            // StartupSoftware 时只启动游戏不启动脚本 (onlyStart = true)
-                            var controllerType = vm.CurrentController;
-                            if (controllerType == MaaControllerTypes.PlayCover)
-                            {
-                                vm.TryReadPlayCoverConfig();
-                            }
-                            else if (ConfigurationManager.CurrentInstance.GetValue(ConfigurationKeys.RememberAdb, true) && !delayFingerprintMatching)
-                            {
-                                vm.TryReadAdbDeviceFromConfig(false, false);
-                            }
-                            var onlyStart = beforeTask.Equals("StartupSoftware", StringComparison.OrdinalIgnoreCase);
-                            vm.Processor.Start(onlyStart, checkUpdate: false);
+                                Name = "启动前",
+                                Type = MFATask.MFATaskType.MFA,
+                                Action = async () => await vm.Processor.WaitSoftware(),
+                                OwnerViewModel = vm,
+                            });
+                        }
+                        // StartupScriptOnly 或 StartupSoftwareAndScript 时启动脚本 (onlyStart = false)
+                        // StartupSoftware 时只启动游戏不启动脚本 (onlyStart = true)
+                        var controllerType = vm.CurrentController;
+                        if (controllerType == MaaControllerTypes.PlayCover)
+                        {
+                            vm.TryReadPlayCoverConfig();
+                        }
+                        else if (ConfigurationManager.CurrentInstance.GetValue(ConfigurationKeys.RememberAdb, true) && !delayFingerprintMatching)
+                        {
+                            await Task.Run(() => vm.TryReadAdbDeviceFromConfig(false, false));
+                        }
+                        var onlyStart = beforeTask.Equals("StartupSoftware", StringComparison.OrdinalIgnoreCase);
+                        vm.Processor.Start(onlyStart, checkUpdate: false);
+                    }
+                    else if (vm.CurrentController is not (MaaControllerTypes.Custom or MaaControllerTypes.None)
+                             && vm.SelectedController?.DeferredBinding != true)
+                    {
+                        var controllerType = vm.CurrentController;
+                        var controllerKey = controllerType switch
+                        {
+                            MaaControllerTypes.Adb => "Emulator",
+                            MaaControllerTypes.Win32 => "Window",
+                            MaaControllerTypes.MacOS => "Window",
+                            MaaControllerTypes.PlayCover => "TabPlayCover",
+                            _ => "Window"
+                        };
+
+                        vm.AddLogByKey("ConnectingTo", (IBrush?)null, true, true, controllerKey);
+
+                        if (controllerType == MaaControllerTypes.PlayCover)
+                        {
+                            vm.TryReadPlayCoverConfig();
                         }
                         else
                         {
-                            var controllerType = vm.CurrentController;
-                            var controllerKey = controllerType switch
-                            {
-                                MaaControllerTypes.Adb => "Emulator",
-                                MaaControllerTypes.Win32 => "Window",
-                                MaaControllerTypes.MacOS => "Window",
-                                MaaControllerTypes.PlayCover => "TabPlayCover",
-                                _ => "Window"
-                            };
-
-                            vm.AddLogByKey("ConnectingTo", (IBrush?)null, true, true, controllerKey);
-
-                            if (controllerType == MaaControllerTypes.PlayCover)
-                            {
-                                vm.TryReadPlayCoverConfig();
-                            }
-                            else
-                            {
-                                vm.TryReadAdbDeviceFromConfig();
-                            }
-
-                            vm.Processor.TaskQueue.Enqueue(new MFATask
-                            {
-                                Name = "连接检测",
-                                Type = MFATask.MFATaskType.MFA,
-                                Action = async () => await vm.Processor.TestConnecting(),
-                                OwnerViewModel = vm,
-                            });
-                            vm.Processor.Start(true, checkUpdate: false);
+                            vm.TryReadAdbDeviceFromConfig();
                         }
 
-                        GlobalConfiguration.SetValue(ConfigurationKeys.NoAutoStart, bool.FalseString);
-
-                        // 重新初始化控制器选项，确保 ControllerOptions 包含正确的控制器列表
-                        // 因为 TaskQueueViewModel.Initialize() 可能在 MaaProcessor.Interface初始化之前被调用
-                        vm.InitializeControllerOptions();
-
-                        // 只有当 SelectedController 不为 null 时才锁定控制器
-                        // Instances.RootViewModel.LockController = (MaaProcessor.Interface?.Controller?.Count ?? 0) == 1
-                        //     && Instances.TaskQueueViewModel.SelectedController != null;
-
-                        ConfigurationManager.Current.SetValue(ConfigurationKeys.EnableEdit, ConfigurationManager.Current.GetValue(ConfigurationKeys.EnableEdit, false));
-                        DragItemViewModel? tempTask = null;
-                        foreach (var task in vm.TaskItemViewModels)
+                        vm.Processor.TaskQueue.Enqueue(new MFATask
                         {
-                            // 优先选择资源选项项
-                            if (task.IsResourceOptionItem && task.ResourceItem?.SelectOptions is { Count: > 0 })
-                            {
-                                tempTask ??= task;
-                            }
-                            else if (task.InterfaceItem?.Advanced is { Count: > 0 }
-                                     || task.InterfaceItem?.Option is { Count: > 0 }
-                                     || !string.IsNullOrWhiteSpace(task.InterfaceItem?.Description)
-                                     || task.InterfaceItem?.Document != null
-                                     || task.InterfaceItem?.Repeatable == true)
-                            {
-                                // 如果还没有找到资源选项项，则选择第一个有配置的普通任务
-                                tempTask ??= task;
-                            }
-                        }
+                            Name = "连接检测",
+                            Type = MFATask.MFATaskType.MFA,
+                            Action = async () => await vm.Processor.TestConnecting(),
+                            OwnerViewModel = vm,
+                        });
+                        vm.Processor.Start(true, checkUpdate: false);
+                    }
 
-                        // 只对最终选中的任务设置 EnableSetting = true，这会触发面板显示
-                        if (tempTask != null)
-                            tempTask.EnableSetting = true;
+                    GlobalConfiguration.SetValue(ConfigurationKeys.NoAutoStart, bool.FalseString);
 
-                        if (!string.IsNullOrWhiteSpace(MaaProcessor.Interface?.Message))
-                        {
-                            ToastHelper.Info(MaaProcessor.Interface.Message);
-                        }
+                    if (!string.IsNullOrWhiteSpace(MaaProcessor.Interface?.Message))
+                    {
+                        ToastHelper.Info(MaaProcessor.Interface.Message);
+                    }
 
-                        await AnnouncementViewModel.SetWelcomeAnnouncementsAsync(
-                            MaaProcessor.Interface?.Welcome,
-                            AppPaths.DataRoot);
-                    }));
+                    await AnnouncementViewModel.SetWelcomeAnnouncementsAsync(
+                        MaaProcessor.Interface?.Welcome,
+                        AppPaths.DataRoot);
+                }, DispatcherPriority.Background);
 
 
                 TaskManager.RunTaskAsync(async () =>
@@ -611,58 +775,45 @@ public partial class RootView : SukiWindow
     /// </summary>
     private void LoadWindowSizeAndPosition()
     {
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
         try
         {
-            // 加载窗口大小
-            var widthStr = ConfigurationManager.Current.GetValue(ConfigurationKeys.MainWindowWidth, "");
-            var heightStr = ConfigurationManager.Current.GetValue(ConfigurationKeys.MainWindowHeight, "");
-
-            if (!string.IsNullOrEmpty(widthStr) && !string.IsNullOrEmpty(heightStr))
+            var config = ConfigurationManager.Current;
+            var widthStr = config.GetValue(ConfigurationKeys.MainWindowWidth, "");
+            var heightStr = config.GetValue(ConfigurationKeys.MainWindowHeight, "");
+            if (double.TryParse(widthStr, out var width) && IsValidWindowDimension(width) &&
+                double.TryParse(heightStr, out var height) && IsValidWindowDimension(height))
             {
-                if (double.TryParse(widthStr, out double width) && double.TryParse(heightStr, out double height))
-                {
-                    if (width > 100 && height > 100) // 确保有效的窗口大小
-                    {
-                        Width = width;
-                        Height = height;
-                        _lastValidWidth = width;
-                        _lastValidHeight = height;
-                        LoggerHelper.Info($"窗口大小已加载：宽度={width}，高度={height}");
-                    }
-                }
+                _lastValidWidth = Width = width;
+                _lastValidHeight = Height = height;
             }
 
+            var positionX = config.GetValue(ConfigurationKeys.MainWindowPositionX, "");
+            var positionY = config.GetValue(ConfigurationKeys.MainWindowPositionY, "");
+            var screens = Screens;
+            var savedPosition = int.TryParse(positionX, out var x) && int.TryParse(positionY, out var y)
+                ? new PixelPoint(x, y)
+                : (PixelPoint?)null;
+            var savedScreen = savedPosition is { } point ? FindPlacementScreen(point, Width) : null;
+            var startupScreen = savedScreen ?? screens?.ScreenFromPoint(Position) ?? screens?.Primary;
 
-            // 加载窗口位置
-            var posXStr = ConfigurationManager.Current.GetValue(ConfigurationKeys.MainWindowPositionX, "");
-            var posYStr = ConfigurationManager.Current.GetValue(ConfigurationKeys.MainWindowPositionY, "");
-
-            if (!string.IsNullOrEmpty(posXStr) && !string.IsNullOrEmpty(posYStr))
+            if (startupScreen is not null)
             {
-                if (int.TryParse(posXStr, out int posX) && int.TryParse(posYStr, out int posY))
-                {
-                    // 验证位置是否在屏幕范围内
-                    if (IsPositionValid(posX, posY))
-                    {
-                        Position = new PixelPoint(posX, posY);
-                        WindowStartupLocation = WindowStartupLocation.Manual;
-                        _hasValidPosition = true; // 标记已有有效位置
-                        _lastValidPosition = new PixelPoint(posX, posY); // 缓存位置
-                        LoggerHelper.Info($"窗口位置已加载：X={posX}，Y={posY}");
-                    }
-                    else
-                    {
-                        LoggerHelper.Info($"保存的窗口位置 ({posX}, {posY}) 不在有效屏幕范围内，使用默认居中位置");
-                    }
-                }
+                var position = savedScreen is null ? null : savedPosition;
+                FitWindowToWorkingArea(startupScreen, position);
+                if (position.HasValue)
+                    WindowStartupLocation = WindowStartupLocation.Manual;
             }
 
-            // 加载窗口最大化状态
-            var maximizedStr = ConfigurationManager.Current.GetValue(ConfigurationKeys.MainWindowMaximized, "false");
-            if (bool.TryParse(maximizedStr, out bool isMaximized) && isMaximized)
+            if (savedPosition is { } invalidPosition && savedScreen is null)
+                LoggerHelper.Info($"保存的窗口位置 {invalidPosition} 不在有效屏幕范围内，使用默认居中位置");
+
+            if (bool.TryParse(config.GetValue(ConfigurationKeys.MainWindowMaximized, "false"), out var maximized)
+                && maximized)
             {
+                _lastWindowMaximized = true;
                 WindowState = WindowState.Maximized;
-                LoggerHelper.Info("窗口将以最大化状态启动");
             }
         }
         catch (Exception ex)
@@ -671,111 +822,134 @@ public partial class RootView : SukiWindow
         }
     }
 
-    /// <summary>
-    /// 验证窗口位置是否在有效屏幕范围内
-    /// </summary>
-    private bool IsPositionValid(int x, int y)
+    protected override void OnOpened(EventArgs e)
     {
-        try
+        // IsVisible can open the window while CreateView is still assigning DataContext.
+        StartupDiagnostics.WindowOpened();
+        if (!_startupFrameChecked)
         {
-            var screens = Screens;
-            if (screens?.All == null || screens.All.Count == 0)
-                return true; // 如果无法获取屏幕信息，默认认为有效
-
-            // 检查位置是否在任意屏幕范围内（允许一定的边界容差）
-            const int margin = 50; // 至少要有50像素在屏幕内
-            foreach (var screen in screens.All)
+            _startupFrameChecked = true;
+            var openedMs = StartupDiagnostics.ElapsedMilliseconds;
+            RequestAnimationFrame(_ =>
             {
-                var bounds = screen.Bounds;
-                if (x >= bounds.X - (Width - margin) && x <= bounds.X + bounds.Width - margin && y >= bounds.Y - (Height - margin) && y <= bounds.Y + bounds.Height - margin)
-                {
-                    return true;
-                }
+                var frameMs = StartupDiagnostics.ElapsedMilliseconds;
+                Dispatcher.UIThread.Post(() => LoggerHelper.Info(
+                    $"[Startup] Main entry to window construction: {_windowConstructionMs} ms, opened: {openedMs} ms, first animation callback: {frameMs} ms"),
+                    DispatcherPriority.Background);
+            });
+            // Avalonia 在首次显示时填充 FrameSize。用最终窗框复核启动边界。
+            if (WindowState == WindowState.Normal && FrameSize.HasValue && Screens is { } screens)
+            {
+                var screen = screens.ScreenFromWindow(this) ?? screens.ScreenFromPoint(Position);
+                if (screen is not null)
+                    FitWindowToWorkingArea(screen, Position);
             }
-            return false;
         }
-        catch
-        {
-            return true; // 出错时默认认为有效
-        }
+
+        base.OnOpened(e);
     }
 
-    private void SaveWindowSizeOnChange(object? sender, SizeChangedEventArgs e)
+    private void FitWindowToWorkingArea(Screen screen, PixelPoint? position)
     {
-        // 初始化过程中不保存窗口大小
-        if (!_isInitializing && WindowState == WindowState.Normal)
-        {
-            SaveWindowSizeAndPosition();
-        }
+        var area = screen.WorkingArea;
+        var scaling = screen.Scaling;
+        var client = ClientSize;
+        var frame = FrameSize ?? client;
+        var extraWidth = Math.Max(0, frame.Width - client.Width);
+        var extraHeight = Math.Max(0, frame.Height - client.Height);
+        if (IsValidWindowDimension(Width))
+            _lastValidWidth = Width = Math.Min(Width, Math.Max(1, area.Width / scaling - extraWidth));
+        if (IsValidWindowDimension(Height))
+            _lastValidHeight = Height = Math.Min(Height, Math.Max(1, area.Height / scaling - extraHeight));
+
+        if (position is not { } point)
+            return;
+
+        var frameWidth = ((double.IsFinite(Width) ? Width : client.Width) + extraWidth) * scaling;
+        var frameHeight = ((double.IsFinite(Height) ? Height : client.Height) + extraHeight) * scaling;
+        var restoredPosition = new PixelPoint(
+            Math.Clamp(point.X, area.X, area.Right - (int)Math.Ceiling(Math.Clamp(frameWidth, 0, area.Width))),
+            Math.Clamp(point.Y, area.Y, area.Bottom - (int)Math.Ceiling(Math.Clamp(frameHeight, 0, area.Height))));
+        if (Position != restoredPosition)
+            Position = restoredPosition;
+        _lastValidPosition = restoredPosition;
     }
 
-    private void SaveWindowPositionOnChange(object? sender, PixelPointEventArgs e)
+    private static bool IsValidWindowDimension(double value) => double.IsFinite(value) && value > 100;
+
+    private Screen? FindPlacementScreen(PixelPoint position, double width)
     {
-        // 初始化过程中不保存窗口位置
-        if (!_isInitializing && WindowState == WindowState.Normal)
+        // Windows NT 沿用的最小化窗口停放坐标，属于历史实现细节。
+        // https://devblogs.microsoft.com/oldnewthing/20041028-00/?p=37453/
+        // 仅排除这对已知坐标，其他负坐标可能属于副屏。
+        if (OperatingSystem.IsWindows() && position == new PixelPoint(-32000, -32000))
+            return null;
+
+        var screens = Screens?.All;
+        var screenAtPosition = screens?.FirstOrDefault(screen => screen.WorkingArea.ContainsExclusive(position));
+        if (screenAtPosition is not null || !IsValidWindowDimension(width))
+            return screenAtPosition;
+
+        // 窗口左上角可能在屏幕外，保留标题栏仍有一部分可见的摆放方式。
+        const int visiblePixels = 50;
+        return screens?.FirstOrDefault(screen =>
         {
-            // 检查位置是否有效（不是 0,0 或者已经确认有效）
-            var position = e.Point;
-            if (position.X == 0 && position.Y == 0 && !_hasValidPosition)
-            {
-                // 忽略初始的 (0, 0) 位置
-                return;
-            }
-
-            // 一旦位置不是 (0, 0)，标记为有效并缓存位置
-            if (position.X != 0 || position.Y != 0)
-            {
-                _hasValidPosition = true;
-                _lastValidPosition = position;
-            }
-
-            SaveWindowSizeAndPosition();
-        }
+            var area = screen.WorkingArea;
+            return position.Y > area.Y - visiblePixels && position.Y < area.Bottom &&
+                   position.X <= area.Right - visiblePixels &&
+                   position.X + width * screen.Scaling >= area.X + visiblePixels;
+        });
     }
 
-    /// <summary>
-    /// 保存窗口大小和位置（带防抖机制）
-    /// </summary>
+    private void SaveWindowSizeOnChange(object? sender, SizeChangedEventArgs e) => SaveWindowSizeAndPosition();
+
+    private void SaveWindowPositionOnChange(object? sender, PixelPointEventArgs e) => SaveWindowSizeAndPosition();
+
     public void SaveWindowSizeAndPosition()
     {
-        // 初始化过程中不保存
-        if (_isInitializing)
+        if (_isInitializing || _windowPlacementCapturePending || _windowPlacementSavedOnClose)
+            return;
+
+        // Win32 的移动通知可能先于窗口状态通知。两者处理完成后再读取几何信息。
+        _windowPlacementCapturePending = true;
+        Dispatcher.UIThread.Post(() =>
         {
+            _windowPlacementCapturePending = false;
+            if (_windowPlacementSavedOnClose)
+                return;
+
+            UpdateCachedWindowState();
+            _windowPlacementSaveTimer.Stop();
+            _windowPlacementSaveTimer.Start();
+        }, DispatcherPriority.Background);
+    }
+
+    private void UpdateCachedWindowState()
+    {
+        if (PlatformImpl is null)
+            return;
+
+        if (WindowState == WindowState.Maximized)
+        {
+            _lastWindowMaximized = true;
             return;
         }
 
-        // 更新缓存的窗口状态（这部分是轻量级操作，可以立即执行）
-        UpdateCachedWindowState();
+        if (WindowState != WindowState.Normal || !IsVisible)
+            return;
 
-        // 使用防抖机制延迟实际的配置保存
-        ScheduleDebouncedSave();
-    }
-
-    /// <summary>
-    /// 更新缓存的窗口状态（轻量级操作）
-    /// </summary>
-    private void UpdateCachedWindowState()
-    {
+        _lastWindowMaximized = false;
         try
         {
-            if (WindowState == WindowState.Normal)
-            {
-                // 缓存窗口大小
-                double width = Width;
-                double height = Height;
-                if (width > 100 && height > 100)
-                {
-                    _lastValidWidth = width;
-                    _lastValidHeight = height;
-                }
+            var position = Position;
+            if (FindPlacementScreen(position, Width) is null)
+                return;
 
-                // 缓存窗口位置
-                var position = Position;
-                if (position.X != 0 || position.Y != 0)
-                {
-                    _hasValidPosition = true;
-                    _lastValidPosition = position;
-                }
+            _lastValidPosition = position;
+            if (IsValidWindowDimension(Width) && IsValidWindowDimension(Height))
+            {
+                _lastValidWidth = Width;
+                _lastValidHeight = Height;
             }
         }
         catch (Exception ex)
@@ -784,70 +958,27 @@ public partial class RootView : SukiWindow
         }
     }
 
-    /// <summary>
-    /// 调度防抖保存
-    /// </summary>
-    private void ScheduleDebouncedSave()
-    {
-        // 标记有待保存的更改
-        _pendingSave = true;
-
-        // 取消之前的延迟保存任务
-        _saveWindowPositionCts?.Cancel();
-        _saveWindowPositionCts?.Dispose();
-        _saveWindowPositionCts = new CancellationTokenSource();
-
-        var token = _saveWindowPositionCts.Token;
-
-        // 启动新的延迟保存任务
-        Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(SaveDebounceDelayMs, token);
-
-                // 如果没有被取消，执行实际保存
-                if (!token.IsCancellationRequested && _pendingSave)
-                {
-                    _pendingSave = false;
-                    await Dispatcher.UIThread.InvokeAsync(ExecuteActualSave);
-                }
-            }
-            catch (TaskCanceledException)
-            {
-                // 任务被取消，忽略
-            }
-            catch (Exception ex)
-            {
-                LoggerHelper.Error($"防抖保存任务失败：{ex.Message}");
-            }
-        }, token);
-    }
-
-    /// <summary>
-    /// 执行实际的配置保存（在防抖延迟后调用）
-    /// </summary>
     private void ExecuteActualSave()
     {
         try
         {
-            // 保存最大化状态
-            bool isMaximized = WindowState == WindowState.Maximized;
-            ConfigurationManager.Current.SetValue(ConfigurationKeys.MainWindowMaximized, isMaximized.ToString().ToLower());
-
-            // 保存缓存的窗口大小
-            if (_lastValidWidth > 100 && _lastValidHeight > 100)
+            var values = new Dictionary<string, object>
             {
-                ConfigurationManager.Current.SetValue(ConfigurationKeys.MainWindowWidth, _lastValidWidth.ToString());
-                ConfigurationManager.Current.SetValue(ConfigurationKeys.MainWindowHeight, _lastValidHeight.ToString());
+                [ConfigurationKeys.MainWindowMaximized] = _lastWindowMaximized ? "true" : "false"
+            };
+            if (IsValidWindowDimension(_lastValidWidth) && IsValidWindowDimension(_lastValidHeight))
+            {
+                values[ConfigurationKeys.MainWindowWidth] = _lastValidWidth.ToString();
+                values[ConfigurationKeys.MainWindowHeight] = _lastValidHeight.ToString();
             }
 
-            // 保存缓存的窗口位置
-            if (_hasValidPosition)
+            if (_lastValidPosition is { } position)
             {
-                ConfigurationManager.Current.SetValue(ConfigurationKeys.MainWindowPositionX, _lastValidPosition.X.ToString());
-                ConfigurationManager.Current.SetValue(ConfigurationKeys.MainWindowPositionY, _lastValidPosition.Y.ToString());
+                values[ConfigurationKeys.MainWindowPositionX] = position.X.ToString();
+                values[ConfigurationKeys.MainWindowPositionY] = position.Y.ToString();
             }
+
+            ConfigurationManager.Current.SetValues(values);
         }
         catch (Exception ex)
         {
@@ -855,20 +986,34 @@ public partial class RootView : SukiWindow
         }
     }
 
-    /// <summary>
-    /// 立即保存窗口大小和位置（用于关闭窗口时）
-    /// </summary>
     public void SaveWindowSizeAndPositionImmediately()
     {
-        // 取消任何待处理的防抖保存
-        _saveWindowPositionCts?.Cancel();
-        _saveWindowPositionCts?.Dispose();
-        _saveWindowPositionCts = null;
-        _pendingSave = false;
+        if (_isInitializing)
+            return;
 
-        // 更新缓存并立即保存
-        UpdateCachedWindowState();
-        ExecuteActualSave();
+        DispatcherHelper.RunOnMainThread(() =>
+        {
+            _windowPlacementSaveTimer.Stop();
+            UpdateCachedWindowState();
+            ExecuteActualSave();
+        });
+    }
+
+    private void SaveWindowPlacementOnClose()
+    {
+        if (_windowPlacementSavedOnClose)
+            return;
+
+        DispatcherHelper.RunOnMainThread(() =>
+        {
+            if (_windowPlacementSavedOnClose)
+                return;
+
+            _windowPlacementSavedOnClose = true;
+            _windowPlacementSaveTimer.Stop();
+            UpdateCachedWindowState();
+            ExecuteActualSave();
+        });
     }
 
     private void ResourceInfo_OnPointerPressed(object? sender, PointerPressedEventArgs e)

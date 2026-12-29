@@ -8,8 +8,8 @@ from test_hif_behavior import PRODUCE, ROOT, COMMON, hif_patch
 
 
 PREFIX = 'ProduceHIF__'
-NODES = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
-LOGIN_NODES = json.loads((ROOT / 'extensions/hif/resource/base/pipeline/HIFDateLogin.json').read_text(encoding='utf-8'))
+NODES = json.loads((COMMON.hif_resource_root() / 'pipeline/HIF.json').read_text(encoding='utf-8'))
+LOGIN_NODES = json.loads((COMMON.hif_resource_root() / 'pipeline/HIFDateLogin.json').read_text(encoding='utf-8'))
 
 
 class DateRecoveryTest(unittest.TestCase):
@@ -100,7 +100,7 @@ class DateRecoveryTest(unittest.TestCase):
 
     def test_isolated_login_resources_have_no_upstream_dependencies(self):
         nodes = {}
-        for path in (ROOT / 'extensions/hif/resource/base/pipeline').glob('*.json'):
+        for path in (COMMON.hif_resource_root() / 'pipeline').glob('HIF*.json'):
             nodes.update(json.loads(path.read_text(encoding='utf-8')))
         startup = nodes[PREFIX + 'StartUpTestScreen']
         for name in [*startup['next'], PREFIX + 'StartUpCloseButton']:
@@ -109,7 +109,7 @@ class DateRecoveryTest(unittest.TestCase):
             self.assertIn(node['action'], ('Click', 'DoNothing'))
             self.assertNotIn('next', node)
             if 'template' in node:
-                self.assertTrue((ROOT / 'extensions/hif/resource/base/image' / node['template']).is_file())
+                self.assertTrue((COMMON.hif_resource_root() / 'image' / node['template']).is_file())
 
     def test_missing_save_fails_without_starting_new_produce(self):
         self.scene = 'empty_home'

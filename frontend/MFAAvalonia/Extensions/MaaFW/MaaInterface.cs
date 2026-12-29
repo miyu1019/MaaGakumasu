@@ -328,22 +328,16 @@ public partial class MaaInterface
         /// 根据用户输入生成处理后的 pipeline override（用于 input 类型）
         /// </summary>
         /// <param name="inputValues">用户输入的值字典（key: 输入字段名，value: 用户输入值）</param>
+        /// <param name="controller">快捷键的目标控制器类型</param>
+        /// <param name="useWin32VkCode">Linux 控制器是否启用 Win32 VK 转换</param>
         /// <returns>处理后的 JSON 字符串</returns>
-        public string GenerateProcessedPipeline(Dictionary<string, string> inputValues)
+        public string GenerateProcessedPipeline(Dictionary<string, string> inputValues,
+            MaaControllerTypes controller = MaaControllerTypes.Win32, bool useWin32VkCode = false)
         {
             if (PipelineOverride == null || (!IsInput && !IsHotkey)) return "{}";
 
             if (IsHotkey)
-            {
-                var converted = new Dictionary<string, string>();
-                foreach (var hotkey in Hotkeys ?? [])
-                {
-                    if (string.IsNullOrEmpty(hotkey.Name)) continue;
-                    var gesture = inputValues.GetValueOrDefault(hotkey.Name) ?? hotkey.Default ?? string.Empty;
-                    AddHotkeyValues(converted, hotkey.Name, gesture);
-                }
-                inputValues = converted;
-            }
+                return ProcessHotkeys(inputValues, controller, useWin32VkCode);
 
             // 深拷贝原始数据
             var cloned = JsonConvert.DeserializeObject<Dictionary<string, Dictionary<string, JToken>>>(
@@ -377,18 +371,6 @@ public partial class MaaInterface
         private Dictionary<string, Type> GetTypeMap()
         {
             var typeMap = new Dictionary<string, Type>();
-            if (IsHotkey)
-            {
-                foreach (var hotkey in Hotkeys ?? [])
-                {
-                    if (string.IsNullOrEmpty(hotkey.Name)) continue;
-                    typeMap[hotkey.Name] = typeof(long);
-                    typeMap[$"{hotkey.Name}.primary"] = typeof(long);
-                    typeMap[$"{hotkey.Name}.modifier1"] = typeof(long);
-                    typeMap[$"{hotkey.Name}.modifier2"] = typeof(long);
-                }
-                return typeMap;
-            }
             if (Inputs == null) return typeMap;
 
             foreach (var input in Inputs)
@@ -411,13 +393,6 @@ public partial class MaaInterface
         private Dictionary<string, string> GetDefaultValues()
         {
             var defaults = new Dictionary<string, string>();
-            if (IsHotkey)
-            {
-                foreach (var hotkey in Hotkeys ?? [])
-                    if (!string.IsNullOrEmpty(hotkey.Name) && !string.IsNullOrEmpty(hotkey.Default))
-                        AddHotkeyValues(defaults, hotkey.Name, hotkey.Default);
-                return defaults;
-            }
             if (Inputs == null) return defaults;
 
             foreach (var input in Inputs)
@@ -430,33 +405,35 @@ public partial class MaaInterface
             return defaults;
         }
 
-        public static void AddHotkeyValues(Dictionary<string, string> values, string name, string gesture)
+        private string ProcessHotkeys(Dictionary<string, string> values, MaaControllerTypes controller, bool useWin32VkCode)
         {
-            var keys = gesture.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            var primary = keys.LastOrDefault() ?? string.Empty;
-            var modifiers = keys.Take(Math.Max(0, keys.Length - 1)).ToList();
-            values[name] = HotkeyToVirtualKey(primary).ToString();
-            values[$"{name}.primary"] = values[name];
-            values[$"{name}.modifier1"] = modifiers.Count > 0 ? HotkeyToVirtualKey(modifiers[0]).ToString() : "0";
-            values[$"{name}.modifier2"] = modifiers.Count > 1 ? HotkeyToVirtualKey(modifiers[1]).ToString() : "0";
-        }
-
-        private static int HotkeyToVirtualKey(string key)
-        {
-            if (key.Length == 1)
+            var pipeline = JObject.FromObject(PipelineOverride!);
+            foreach (var token in pipeline.Descendants().OfType<JValue>().Where(t => t.Type == JTokenType.String))
             {
-                var ch = char.ToUpperInvariant(key[0]);
-                if (char.IsLetterOrDigit(ch)) return ch;
+                // PI 2.12.1: {name}.primary is canonical; keep accepting {name.primary}.
+                var match = Regex.Match(token.ToString(), @"^\{([^{}]+?)\}(?:\.(primary|modifier[12]))?$");
+                if (!match.Success) continue;
+                var name = match.Groups[1].Value;
+                var part = match.Groups[2].Value;
+                var field = Hotkeys?.FirstOrDefault(h => h.Name == name);
+                if (field == null && part == "" && name.LastIndexOf('.') is > 0 and var dot)
+                {
+                    part = name[(dot + 1)..];
+                    name = name[..dot];
+                    field = Hotkeys?.FirstOrDefault(h => h.Name == name);
+                }
+                if (field == null) continue;
+                var keys = (values.GetValueOrDefault(name) ?? field.Default ?? "").Split('+', StringSplitOptions.TrimEntries);
+                var key = part switch
+                {
+                    "" or "primary" => keys[^1],
+                    "modifier1" when keys.Length >= 2 => keys[0],
+                    "modifier2" when keys.Length >= 3 => keys[1],
+                    _ => throw new InvalidDataException($"快捷键 {name} 缺少 {part}。")
+                };
+                token.Value = PiHotkey.KeyCode(key, controller, useWin32VkCode);
             }
-            if (key.StartsWith('F') && int.TryParse(key[1..], out var f) && f is >= 1 and <= 24) return 0x6F + f;
-            return key.ToUpperInvariant() switch
-            {
-                "CTRL" or "CONTROL" => 0x11, "SHIFT" => 0x10, "ALT" => 0x12,
-                "ENTER" => 0x0D, "ESC" or "ESCAPE" => 0x1B, "SPACE" => 0x20,
-                "TAB" => 0x09, "BACKSPACE" => 0x08, "DELETE" => 0x2E,
-                "UP" => 0x26, "DOWN" => 0x28, "LEFT" => 0x25, "RIGHT" => 0x27,
-                _ => 0
-            };
+            return pipeline.ToString(Formatting.None);
         }
 
         /// <summary>
@@ -603,7 +580,7 @@ public partial class MaaInterface
         }
 
         /// <summary>
-        /// 验证所有输入字段
+        /// 验证所有输入字段；没有用户值的字段按当前默认值验证
         /// </summary>
         public (bool IsValid, string? ErrorMessage) ValidateAllInputs(Dictionary<string, string?>? data)
         {
@@ -612,7 +589,9 @@ public partial class MaaInterface
             foreach (var input in Inputs)
             {
                 if (string.IsNullOrEmpty(input.Name)) continue;
-                var value = data != null && data.TryGetValue(input.Name, out var v) ? v ?? string.Empty : string.Empty;
+                var value = data != null && data.TryGetValue(input.Name, out var v) && v != null
+                    ? v
+                    : input.Default ?? string.Empty;
                 var result = ValidateInput(input.Name, value);
                 if (!result.IsValid) return result;
             }
@@ -656,11 +635,58 @@ public partial class MaaInterface
         public string? Name { get; set; }
 
         /// <summary>用于 select/switch 类型的选项索引</summary>
-        [JsonProperty("index")]
-        public int? Index { get; set; }
+        [JsonIgnore]
+        public int? Index
+        {
+            get => _index;
+            set
+            {
+                _index = value;
+                _invalidIndex = null;
+            }
+        }
 
-        /// <summary>用于 checkbox 类型的多选 case 名称列表</summary>
-        [JsonProperty("selected_cases")]
+        private int? _index;
+        private JToken? _invalidIndex;
+
+        // Keep malformed legacy values recoverable instead of failing the entire task list.
+        // Value fields left null follow the current resource default and are not written out.
+        [JsonProperty("index", NullValueHandling = NullValueHandling.Ignore)]
+        private JToken? PersistedIndex
+        {
+            get => _invalidIndex?.DeepClone() ?? (_index.HasValue ? new JValue(_index.Value) : null);
+            set
+            {
+                _index = null;
+                _invalidIndex = null;
+                if (value == null || value.Type == JTokenType.Null) return;
+                if (value.Type == JTokenType.Integer && int.TryParse(value.ToString(), out var index))
+                    _index = index;
+                else
+                    _invalidIndex = value.DeepClone();
+            }
+        }
+
+        /// <summary>Client configuration identity; never emitted by the PI string-list converter.</summary>
+        [JsonProperty("selected_case", NullValueHandling = NullValueHandling.Ignore)]
+        public string? SelectedCase { get; set; }
+
+        [JsonIgnore]
+        public bool HasInvalidIndex => _invalidIndex != null;
+
+        [JsonIgnore]
+        public string? SelectionError { get; set; } // Localization key; resolved by the displaying control.
+
+        public void CopySelectionFrom(MaaInterfaceSelectOption source)
+        {
+            _index = source._index;
+            _invalidIndex = source._invalidIndex?.DeepClone();
+            SelectedCase = source.SelectedCase;
+            SelectionError = source.SelectionError;
+        }
+
+        /// <summary>用于 checkbox 类型的多选 case 名称列表；null 跟随当前默认，[] 表示全不选</summary>
+        [JsonProperty("selected_cases", NullValueHandling = NullValueHandling.Ignore)]
         [JsonConverter(typeof(GenericSingleOrListConverter<string>))]
         public List<string>? SelectedCases { get; set; }
 
@@ -684,30 +710,27 @@ public partial class MaaInterface
             _passwordFields.UnionWith(source._passwordFields);
         }
 
-        public void InitializeInputData(MaaInterfaceOption definition)
+        /// <summary>登记该定义的密码字段，保存时加密。不写入任何值：缺失的字段跟随当前默认。</summary>
+        public void MarkPasswordFields(MaaInterfaceOption definition)
         {
-            Data ??= new Dictionary<string, string?>();
             foreach (var input in definition.Inputs ?? [])
-            {
-                if (string.IsNullOrEmpty(input.Name)) continue;
-                if (input.IsPassword) _passwordFields.Add(input.Name);
-                if (!Data.TryGetValue(input.Name, out var value) || value == null)
-                    Data[input.Name] = input.Default ?? string.Empty;
-            }
+                if (input.IsPassword && !string.IsNullOrEmpty(input.Name)) _passwordFields.Add(input.Name);
         }
 
         // Keep runtime values in memory. Only the persistence representation is encrypted.
         // The envelope is self-describing, so loading does not depend on interface load order.
-        [JsonProperty("data")]
+        // A null field follows the current default, so it is not written; an empty dictionary is omitted.
+        [JsonProperty("data", NullValueHandling = NullValueHandling.Ignore)]
         private Dictionary<string, JToken>? PersistedData
         {
             get
             {
                 if (Data == null) return null;
-                return Data.ToDictionary(pair => pair.Key, pair =>
-                    _passwordFields.Contains(pair.Key) && pair.Value != null
+                var persisted = Data.Where(pair => pair.Value != null).ToDictionary(pair => pair.Key, pair =>
+                    _passwordFields.Contains(pair.Key)
                         ? (JToken)new JObject { ["encrypted"] = SimpleEncryptionHelper.Encrypt("pi-password:" + pair.Value) }
-                        : pair.Value == null ? JValue.CreateNull() : new JValue(pair.Value));
+                        : new JValue(pair.Value));
+                return persisted.Count == 0 ? null : persisted;
             }
             set
             {
@@ -725,7 +748,7 @@ public partial class MaaInterface
         }
 
         /// <summary>子配置项列表（当选中某个 case 时会展开的选项）</summary>
-        [JsonProperty("sub_options")]
+        [JsonProperty("sub_options", NullValueHandling = NullValueHandling.Ignore)]
         public List<MaaInterfaceSelectOption>? SubOptions { get; set; }
 
         /// <summary>input 类型生成的 pipeline override（运行时使用）</summary>
@@ -982,13 +1005,17 @@ public partial class MaaInterface
         /// <summary>是否有图标</summary>
         [ObservableProperty] [JsonIgnore] private bool _hasIcon;
 
+        private bool _displayInitialized;
+
         /// <summary>
         /// 初始化显示名称并注册语言变化监听
         /// </summary>
         public void InitializeDisplayName()
         {
+            if (_displayInitialized) return;
             UpdateDisplayName();
             LanguageHelper.LanguageChanged += OnLanguageChanged;
+            _displayInitialized = true;
         }
 
         private void OnLanguageChanged(object? sender, LanguageHelper.LanguageEventArgs e)
@@ -1063,6 +1090,8 @@ public partial class MaaInterface
 
     public class MaaResourceControllerWin32
     {
+        [JsonProperty("deferred_binding")]
+        public bool DeferredBinding { get; set; }
         [JsonProperty("class_regex")]
         public string? ClassRegex { get; set; }
         [JsonProperty("window_regex")]
@@ -1236,6 +1265,16 @@ public partial class MaaInterface
         public MaaResourceControllerGamepad? Gamepad { get; set; }
         [JsonProperty("macos")]
         public MaaResourceControllerMacOS? MacOS { get; set; }
+        [JsonProperty("platforms")]
+        public List<string>? Platforms { get; set; }
+        [JsonProperty("custom")]
+        public MaaResourceControllerCustom? Custom { get; set; }
+        [JsonProperty("linux")]
+        public MaaResourceControllerLinux? Linux { get; set; }
+        [JsonProperty("ios")]
+        public MaaResourceControllerIOS? IOS { get; set; }
+        [JsonProperty("browser")]
+        public MaaResourceControllerBrowser? Browser { get; set; }
         [JsonProperty("wlroots")]
         public MaaResourceControllerWlRoots? WlRoots { get; set; }
 
@@ -1254,15 +1293,19 @@ public partial class MaaInterface
 
         /// <summary>控制器类型枚举值</summary>
         [JsonIgnore]
-        public MaaControllerTypes ControllerType => Type.ToMaaControllerTypes();
+        public MaaControllerTypes ControllerType => Type.ToMaaControllerTypes(MaaControllerTypes.None);
+
+        private bool _displayInitialized;
 
         /// <summary>
         /// 初始化显示名称并注册语言变化监听
         /// </summary>
         public void InitializeDisplayName()
         {
+            if (_displayInitialized) return;
             UpdateDisplayName();
             LanguageHelper.LanguageChanged += OnLanguageChanged;
+            _displayInitialized = true;
         }
 
         private void OnLanguageChanged(object? sender, LanguageHelper.LanguageEventArgs e)
@@ -1700,6 +1743,10 @@ public partial class MaaInterface
     /// <summary>项目许可证信息，显示在"关于"页面。支持文件路径、URL或直接文本，内容支持Markdown格式。支持国际化（以$开头）</summary>
     [JsonProperty("license")]
     public string? License { get; set; }
+
+    /// <summary>资源默认的最低界面日志显示等级（trace/debug/info/warning/error/critical）</summary>
+    [JsonProperty("default_log_level")]
+    public string? DefaultLogLevel { get; set; }
 
 
     /// <summary>

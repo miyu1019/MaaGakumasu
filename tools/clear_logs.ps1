@@ -1,7 +1,7 @@
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [switch]$DryRun,
-    [switch]$PriorityBackup
+    [Alias('ConfigBackups')][switch]$PriorityBackup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +56,19 @@ if ($PriorityBackup) {
         $snapshot = Join-Path $directory 'cards_priority.before_visual_editor.json'
         if (Test-Path -LiteralPath $snapshot -PathType Leaf) {
             $item = Get-Item -LiteralPath $snapshot -Force
+            if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $files.Add($item) }
+        }
+    }
+    $instancesDir = $cleanupRoot
+    $instancesLinked = $false
+    foreach ($part in @('config', 'instances')) {
+        $instancesDir = Join-Path $instancesDir $part
+        if (Test-Path -LiteralPath $instancesDir) {
+            if ((Get-Item -LiteralPath $instancesDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $instancesLinked = $true }
+        }
+    }
+    if (-not $instancesLinked -and (Test-Path -LiteralPath $instancesDir -PathType Container)) {
+        foreach ($item in Get-ChildItem -LiteralPath $instancesDir -File -Filter '*.before-task-state-v1.bak' -Force) {
             if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $files.Add($item) }
         }
     }

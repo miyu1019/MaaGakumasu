@@ -8,6 +8,7 @@ using MFAAvalonia.Extensions.MaaFW;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Helper.ValueType;
 using MFAAvalonia.ViewModels.Other;
+using System;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Collections.ObjectModel;
@@ -20,6 +21,8 @@ public partial class SettingsViewModel : ViewModelBase
 {
     private bool _hotkeysInitialized;
     private bool _syncingCurrentConfiguration;
+
+    [ObservableProperty] private bool _showTelemetryToggle;
 
     [ObservableProperty] private bool _helpImproveSoftware =
         bool.TryParse(GlobalConfiguration.GetValue(ConfigurationKeys.HelpImproveSoftware, bool.TrueString), out var helpImproveSoftware)
@@ -79,6 +82,7 @@ public partial class SettingsViewModel : ViewModelBase
     {
         if (maaInterface == null)
         {
+            ShowTelemetryToggle = false;
             ShowResourceIssues = false;
             ResourceGithub = string.Empty;
             ResourceIssues = string.Empty;
@@ -91,11 +95,45 @@ public partial class SettingsViewModel : ViewModelBase
             return;
         }
 
-        ShowResourceIssues = !string.IsNullOrWhiteSpace(maaInterface.Url) || !string.IsNullOrWhiteSpace(maaInterface.Github);
-        ResourceGithub = (!string.IsNullOrWhiteSpace(maaInterface.Github) ? maaInterface.Github : maaInterface.Url) ?? string.Empty;
-        ResourceIssues = string.IsNullOrWhiteSpace(ResourceGithub)
+        ShowTelemetryToggle = !string.IsNullOrWhiteSpace(maaInterface.Telemetry?.Sentry?.Dsn);
+
+        var repoUrl = !string.IsNullOrWhiteSpace(maaInterface.Github)
+            ? maaInterface.Github.Trim()
+            : !string.IsNullOrWhiteSpace(maaInterface.Url)
+                ? maaInterface.Url.Trim()
+                : string.Empty;
+
+        if (string.IsNullOrWhiteSpace(repoUrl) && HifLayout.IsIndependent)
+        {
+            repoUrl = TryExtractGitHubRepoUrl(maaInterface.Contact);
+        }
+
+        repoUrl = repoUrl.TrimEnd('/');
+        ShowResourceIssues = !string.IsNullOrWhiteSpace(repoUrl);
+        ResourceGithub = repoUrl;
+        ResourceIssues = string.IsNullOrWhiteSpace(repoUrl)
             ? string.Empty
-            : $"{ResourceGithub}/issues";
+            : $"{repoUrl}/issues";
+    }
+
+    internal static string TryExtractGitHubRepoUrl(string? contact)
+    {
+        if (string.IsNullOrWhiteSpace(contact))
+            return string.Empty;
+
+        var trimmed = contact.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return string.Empty;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            return string.Empty;
+
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length < 2)
+            return string.Empty;
+
+        return $"https://github.com/{segments[0]}/{segments[1]}";
     }
 
     partial void OnCurrentConfigurationChanged(InstanceTabViewModel? value)

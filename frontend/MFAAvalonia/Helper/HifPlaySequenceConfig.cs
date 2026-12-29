@@ -1,155 +1,198 @@
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Globalization;
 using System.Linq;
-using System.Text;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>
-/// 出牌编排配置：以起始卡为键，后续候选按顺序衔接第一张可用的卡；起始卡与每张候选可设前置、后置饮料，组合另有等待用饮。
-/// 规则与 Agent 端 extensions/hif/followups.py 的 validate_sequences 一致。
-/// </summary>
 public static class HifPlaySequenceConfig
 {
-    public const string ConfigKey = "play_sequence_profiles";
-    public static readonly string[] Professions = ["好调", "集中", "好印象", "元気", "全力", "強気"];
+    public const string ConfigKey = "play_sequences";
+    public static readonly string[] Professions = HifStrategyV2Store.Professions;
     public static readonly string[] Policies = ["normal", "reserve_first", "combo_only"];
     public static readonly string[] PolicyLabels = ["可单独出", "首次组合前保留", "只用于衔接"];
 
-    private static IReadOnlySet<string>? _drinkNames;
-
-    /// <summary>饮料目录中的全部饮料名。</summary>
-    public static IReadOnlySet<string> DrinkNames => _drinkNames ??= LoadDrinkNames();
-
-    private static HashSet<string> LoadDrinkNames()
+    public static JObject NewRule(int sourceCardId, HifStrategyCatalog catalog)
     {
-        var catalog = JObject.Parse(File.ReadAllText(HifLayout.CatalogPath("hif_drink_catalog.json"), Encoding.UTF8));
-        return (catalog["drinks"] as JArray ?? throw new InvalidOperationException("缺少饮料目录")).OfType<JObject>()
-            .Select(drink => (string?)drink["name"]).OfType<string>().ToHashSet();
+        var rule = new JObject
+        {
+            ["id"] = $"seq_{sourceCardId}_{Guid.NewGuid().ToString("N")[..6]}",
+            ["name"] = catalog.CardName(sourceCardId),
+            ["source_card_id"] = sourceCardId,
+            ["target_card_ids"] = new JArray(),
+            ["wait_turns"] = 3,
+            ["wait_after_success"] = false,
+            ["target_policy"] = Policies[0],
+            ["conditions"] = new JArray(),
+            ["steps"] = new JArray(),
+            ["drinks"] = new JObject
+            {
+                ["before"] = new JArray(),
+                ["after"] = new JArray(),
+                ["waiting"] = new JArray(),
+                ["targets"] = new JObject()
+            }
+        };
+        return Normalize(rule, catalog);
     }
 
-    /// <summary>新建编排的默认设置：没有后续候选与饮料，等待 3 回合、后续卡可单独出。</summary>
-    public static JObject NewRule() => Normalize(new JObject
+    public static int SourceCardId(JObject rule)
     {
-        ["targets"] = new JArray(), ["wait_turns"] = 3, ["wait_after_success"] = false, ["target_policy"] = Policies[0]
-    });
+        if (HifStrategyV2Store.IsInt(rule["source_card_id"], out var cid)) return cid;
+        if (rule["steps"] is JArray steps)
+        {
+            foreach (var step in steps.OfType<JObject>())
+                if ((string?)step["kind"] == "card" && HifStrategyV2Store.IsInt(step["card_id"], out var scid))
+                    return scid;
+        }
+        return 0;
+    }
 
-    public static List<string> Targets(JObject rule) =>
-        (rule["targets"] as JArray)?.Values<string>().OfType<string>().ToList() ?? new List<string>();
-
-    /// <summary>补齐饮料各位置，按候选清理候选饮料；没有候选时去掉等待用饮。就地修改并返回同一对象。</summary>
-    public static JObject Normalize(JObject rule)
+    public static List<int> Targets(JObject rule)
     {
+        var source = SourceCardId(rule);
+        if (rule["target_card_ids"] is JArray arr)
+        {
+            var result = new List<int>();
+            foreach (var item in arr)
+                if (HifStrategyV2Store.IsInt(item, out var cid) && cid != source && !result.Contains(cid))
+                    result.Add(cid);
+            return result;
+        }
+        if (rule["steps"] is JArray steps)
+        {
+            var result = new List<int>();
+            var seenFirst = false;
+            foreach (var step in steps.OfType<JObject>())
+            {
+                if ((string?)step["kind"] != "card" || !HifStrategyV2Store.IsInt(step["card_id"], out var cid)) continue;
+                if (!seenFirst) { seenFirst = true; continue; }
+                if (cid != source && !result.Contains(cid)) result.Add(cid);
+            }
+            return result;
+        }
+        return [];
+    }
+
+    public static JObject Normalize(JObject rule, HifStrategyCatalog? catalog = null)
+    {
+        var source = SourceCardId(rule);
+        if (source > 0) rule["source_card_id"] = source;
+        if (rule["id"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)rule["id"]))
+            rule["id"] = $"seq_{source}_{Guid.NewGuid().ToString("N")[..6]}";
         var targets = Targets(rule);
+        rule["target_card_ids"] = new JArray(targets);
+        if (!HifStrategyV2Store.IsInt(rule["wait_turns"], out var wt) || wt < 0 || wt > 6)
+            rule["wait_turns"] = targets.Count > 0 ? 3 : 0;
+        if (rule["wait_after_success"]?.Type != JTokenType.Boolean)
+            rule["wait_after_success"] = false;
+        if (rule["target_policy"]?.Type != JTokenType.String || !Policies.Contains((string)rule["target_policy"]!))
+            rule["target_policy"] = Policies[0];
+        if (rule["conditions"] is not JArray)
+            rule["conditions"] = new JArray();
+
         var drinks = rule["drinks"] as JObject ?? new JObject();
         foreach (var slot in new[] { "before", "after", "waiting" })
             if (drinks[slot] is not JArray) drinks[slot] = new JArray();
         if (targets.Count == 0) drinks["waiting"] = new JArray();
-        var old = drinks["targets"] as JObject ?? new JObject();
+        var oldTargets = drinks["targets"] as JObject ?? new JObject();
         var perTarget = new JObject();
-        foreach (var target in targets)
+        foreach (var targetId in targets)
         {
-            var entry = old[target] as JObject ?? new JObject();
+            var tKey = targetId.ToString(CultureInfo.InvariantCulture);
+            var entry = oldTargets[tKey] as JObject ?? new JObject();
             foreach (var slot in new[] { "before", "after" })
                 if (entry[slot] is not JArray) entry[slot] = new JArray();
-            perTarget[target] = entry;
+            perTarget[tKey] = entry;
         }
         drinks["targets"] = perTarget;
         rule["drinks"] = drinks;
+
+        var steps = new JArray();
+        foreach (var d in IntIds(drinks["before"]))
+            steps.Add(new JObject { ["kind"] = "drink", ["drink_id"] = d });
+        if (source > 0)
+            steps.Add(new JObject { ["kind"] = "card", ["card_id"] = source });
+        if (targets.Count > 0)
+        {
+            foreach (var d in IntIds(drinks["waiting"]))
+                steps.Add(new JObject { ["kind"] = "drink", ["drink_id"] = d });
+            foreach (var tid in targets)
+                steps.Add(new JObject { ["kind"] = "card", ["card_id"] = tid });
+        }
+        foreach (var d in IntIds(drinks["after"]))
+            steps.Add(new JObject { ["kind"] = "drink", ["drink_id"] = d });
+        rule["steps"] = steps;
+
+        if (catalog != null && source > 0)
+        {
+            var startName = catalog.CardName(source);
+            rule["name"] = targets.Count > 0
+                ? $"{startName} -> {string.Join("/", targets.Take(2).Select(catalog.CardName))}"
+                : startName;
+        }
         return rule;
     }
 
-    /// <summary>饮料位置；target 为空时是起始卡的 before/after 或组合的 waiting。</summary>
-    public static JArray Slot(JObject rule, string slot, string? target = null) =>
-        (JArray)(target == null ? rule["drinks"]![slot]! : rule["drinks"]!["targets"]![target]![slot]!);
+    public static JArray Slot(JObject rule, string slot, int? targetCardId = null)
+    {
+        var drinks = rule["drinks"] as JObject ?? (JObject)(rule["drinks"] = new JObject());
+        if (targetCardId is not { } tid)
+        {
+            if (drinks[slot] is not JArray arr) drinks[slot] = arr = new JArray();
+            return arr;
+        }
+        var perTarget = drinks["targets"] as JObject ?? (JObject)(drinks["targets"] = new JObject());
+        var key = tid.ToString(CultureInfo.InvariantCulture);
+        var entry = perTarget[key] as JObject ?? (JObject)(perTarget[key] = new JObject());
+        if (entry[slot] is not JArray tArr) entry[slot] = tArr = new JArray();
+        return tArr;
+    }
 
-    /// <summary>没有后续候选也没有起始卡饮料的编排没有作用，保存时去掉。</summary>
     public static bool IsEmpty(JObject rule) =>
         Targets(rule).Count == 0 && Slot(rule, "before").Count == 0 && Slot(rule, "after").Count == 0;
 
-    /// <summary>编排用到的饮料（含重复引用）。</summary>
-    public static IEnumerable<string> DrinkUses(JObject rule)
+    public static IEnumerable<int> DrinkUses(JObject rule)
     {
         foreach (var slot in new[] { "before", "after", "waiting" })
-            foreach (var name in Slot(rule, slot).Values<string>().OfType<string>()) yield return name;
-        foreach (var target in Targets(rule))
+            foreach (var id in IntIds(Slot(rule, slot))) yield return id;
+        foreach (var tid in Targets(rule))
             foreach (var slot in new[] { "before", "after" })
-                foreach (var name in Slot(rule, slot, target).Values<string>().OfType<string>()) yield return name;
+                foreach (var id in IntIds(Slot(rule, slot, tid))) yield return id;
     }
 
-    /// <summary>加入 candidate 后是否形成循环：candidate 已能（直接或间接）衔接回 start。</summary>
-    public static bool WouldCycle(JObject rules, string start, string candidate)
+    public static JObject? FindBySource(JArray sequences, int sourceCardId) =>
+        sequences.OfType<JObject>().FirstOrDefault(seq => SourceCardId(seq) == sourceCardId);
+
+    public static bool WouldCycle(JArray sequences, int startCardId, int candidateCardId)
     {
-        if (candidate == start) return true;
-        var seen = new HashSet<string>();
-        var stack = new Stack<string>();
-        stack.Push(candidate);
+        if (candidateCardId == startCardId) return true;
+        var seen = new HashSet<int>();
+        var stack = new Stack<int>();
+        stack.Push(candidateCardId);
         while (stack.Count > 0)
         {
             var current = stack.Pop();
-            if (current == start) return true;
-            if (!seen.Add(current) || rules[current] is not JObject rule) continue;
+            if (current == startCardId) return true;
+            if (!seen.Add(current) || FindBySource(sequences, current) is not { } rule) continue;
             foreach (var next in Targets(rule)) stack.Push(next);
         }
         return false;
     }
 
-    public static void Validate(JObject rules, JObject catalog, IReadOnlySet<string>? drinks = null)
+    public static void Validate(JArray sequences, HifStrategyCatalog catalog)
     {
-        drinks ??= DrinkNames;
-        void DrinkList(JToken? token, string label)
-        {
-            if (token == null) return;
-            if (token is not JArray list || list.Any(item => item.Type != JTokenType.String || !drinks.Contains((string)item!))
-                || list.Values<string>().Distinct().Count() != list.Count)
-                throw new InvalidOperationException($"无效饮料：{label}");
-        }
-        foreach (var property in rules.Properties())
-        {
-            var source = property.Name;
-            if (catalog[source] == null || property.Value is not JObject rule || rule["targets"] is not JArray targets
-                || targets.Any(t => t.Type != JTokenType.String || catalog[(string)t!] == null || (string)t! == source)
-                || targets.Values<string>().Distinct().Count() != targets.Count
-                || rule["wait_turns"]?.Type != JTokenType.Integer || (int)rule["wait_turns"]! is < 0 or > 6
-                || rule["wait_after_success"]?.Type != JTokenType.Boolean
-                || !Policies.Contains((string?)rule["target_policy"]))
-                throw new InvalidOperationException($"无效出牌编排：{source}");
-            var names = targets.Values<string>().OfType<string>().ToHashSet();
-            var drinkRules = rule["drinks"] ?? new JObject();
-            if (drinkRules is not JObject drinkObject
-                || drinkObject.Properties().Any(p => p.Name is not ("before" or "after" or "waiting" or "targets")))
-                throw new InvalidOperationException($"无效编排饮料：{source}");
-            foreach (var slot in new[] { "before", "after", "waiting" }) DrinkList(drinkObject[slot], $"{source}/{slot}");
-            if (drinkObject["targets"] is { } perToken)
-            {
-                if (perToken is not JObject perTarget || perTarget.Properties().Any(p => !names.Contains(p.Name)))
-                    throw new InvalidOperationException($"无效后续卡饮料：{source}");
-                foreach (var entry in perTarget.Properties())
-                {
-                    if (entry.Value is not JObject slots || slots.Properties().Any(p => p.Name is not ("before" or "after")))
-                        throw new InvalidOperationException($"无效后续卡饮料：{source}/{entry.Name}");
-                    DrinkList(slots["before"], $"{source}/{entry.Name}/before");
-                    DrinkList(slots["after"], $"{source}/{entry.Name}/after");
-                }
-            }
-            bool HasDrinks(string slot) => drinkObject[slot] is JArray { Count: > 0 };
-            if (targets.Count == 0 && HasDrinks("waiting"))
-                throw new InvalidOperationException($"没有后续卡的编排不能设置等待用饮：{source}");
-            if (targets.Count == 0 && !HasDrinks("before") && !HasDrinks("after"))
-                throw new InvalidOperationException($"空的出牌编排：{source}");
-        }
-        var visiting = new HashSet<string>();
-        var visited = new HashSet<string>();
-        void Visit(string source)
-        {
-            if (visited.Contains(source)) return;
-            if (!visiting.Add(source)) throw new InvalidOperationException("组合不能形成循环");
-            foreach (var target in (rules[source]?["targets"] as JArray ?? new JArray()).Values<string>()) Visit(target!);
-            visiting.Remove(source);
-            visited.Add(source);
-        }
-        foreach (var source in rules.Properties()) Visit(source.Name);
+        var errors = HifStrategyV2Store.ValidatePlaySequences(sequences, catalog);
+        if (errors.Count > 0)
+            throw new InvalidOperationException(string.Join("；", errors.Take(5)));
+    }
+
+    private static IEnumerable<int> IntIds(JToken? token)
+    {
+        if (token is not JArray arr) yield break;
+        foreach (var item in arr)
+            if (HifStrategyV2Store.IsInt(item, out var id))
+                yield return id;
     }
 }

@@ -113,6 +113,191 @@ class BattleDrinkSlotTest(unittest.TestCase):
         with patch.object(COMMON.time, 'sleep'):
             self.assertFalse(action._consume_battle_drinks(context, ['初星スーパーソーダ'], 'test'))
 
+    def test_wait_for_drink_list_stable_dedups_duplicate_templates_per_physical_slot(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        dup_hits = [
+            NS(box=[27, 1165, 70, 70], score=0.92),
+            NS(box=[30, 1165, 70, 70], score=0.84),
+            NS(box=[111, 1165, 70, 70], score=0.91),
+            NS(box=[115, 1165, 70, 70], score=0.83),
+        ]
+        context = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object()))),
+            ),
+            run_recognition=lambda *_a, **_k: NS(hit=True, filtered_results=dup_hits),
+        )
+        with patch.object(COMMON.time, 'sleep'):
+            self.assertTrue(action._wait_for_drink_list_stable(context, expected_count=2))
+
+    def test_use_drink_never_counts_self_closed_dialog_without_click_and_respects_stopping(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        context = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object()))),
+            ),
+        )
+        # attempt==1 未见「使う」且详情已自闭：绝不能当作已喝
+        action._find_drink_detail_actions = lambda *_a: {}
+        action._wait_for_drink_detail = lambda *_a, **_k: True
+        action._click_drink_detail_action = lambda *_a, **_k: self.fail('未见按钮不应点击')
+        self.assertFalse(action._use_drink(context))
+        self.assertIs(action._last_use_drink_clicked, False)
+
+        # attempt==1 按钮点击前消失导致 _click_drink_detail_action 返回 False 且详情自闭：同样返回 False
+        action._find_drink_detail_actions = lambda *_a: {'use': [1, 1, 1, 1], 'cancel': [2, 2, 1, 1]}
+        action._read_battle_drink_identity = lambda *_a: ('初星水', '初星水')
+        action._click_drink_detail_action = lambda *_a, **_k: False
+        self.assertFalse(action._use_drink(context))
+        self.assertIs(action._last_use_drink_clicked, False)
+
+        # attempt==1 首帧 OCR 漏读「使う」但弹窗仍未关闭 -> attempt==2 首次真实点击用 compatibility=False 并成功
+        actions_seq = iter([{}, {'use': [1, 1, 1, 1], 'cancel': [2, 2, 1, 1]}])
+        waits_seq = iter([False, True])
+        clicks = []
+        action._find_drink_detail_actions = lambda *_a: next(actions_seq)
+        action._wait_for_drink_detail = lambda *_a, **_k: next(waits_seq)
+        action._click_drink_detail_action = lambda _c, act, **kw: clicks.append((act, kw['compatibility'])) or True
+        self.assertTrue(action._use_drink(context))
+        self.assertEqual(clicks, [('use', False)])
+
+        # stopping=True 立即返回 False
+        context.tasker.stopping = True
+        self.assertFalse(action._use_drink(context))
+
+    def test_close_drink_detail_retries_when_identity_unreadable_and_aborts_fatal_on_change(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        context = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object()))),
+            ),
+        )
+        action._find_drink_detail_actions = lambda *_a: {'cancel': [1, 1, 1, 1]}
+        action._read_battle_drink_identity = lambda *_a: (None, '')
+        clicks = []
+        action._click_drink_detail_action = lambda _c, act, **kw: clicks.append((act, kw['compatibility'])) or True
+        waits = iter([False, True])
+        action._wait_for_drink_detail = lambda *_a, **_k: next(waits)
+        self.assertTrue(action._close_drink_detail(context))
+        self.assertEqual(clicks, [('cancel', False), ('cancel', True)])
+
+        # 身份明确切换为另一瓶饮料时，抛 A 级 HifBattleFatalError
+        identities = iter([('初星湯', '初星湯'), ('初星水', '初星水')])
+        action._read_battle_drink_identity = lambda *_a: next(identities)
+        action._wait_for_drink_detail = lambda *_a, **_k: False
+        with patch.object(COMMON, 'save_debug_png', return_value=False):
+            with self.assertRaises(COMMON.HifBattleFatalError):
+                action._close_drink_detail(context)
+
+    def test_used_safely_recovers_choose_move_cards_and_multiframe_flicker(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._drink_disabled_names = set()
+        action._drink_imported_names = ['初星黒酢']
+        action._battle_drink_limit_reached = lambda _: False
+        action._wait_for_drink_list_stable = lambda *_a, **_k: True
+        action._open_drink_detail = lambda *_: True
+        action._read_battle_drink_identity = lambda _: ('初星黒酢', '初星黒酢')
+        action._use_drink = lambda _: True
+        action._wait_for_battle_drink_return = lambda _: False
+        action._is_drink_detail_open = lambda *_: False
+
+        handled_move = []
+        action._handle_move_cards = lambda _c, _img: handled_move.append(True) or True
+        # 初扫返回 2 瓶；用后单帧 image!=None 模拟浅色圆环闪断返回 None，多帧 image=None 返回 1 瓶
+        before_done = [False]
+
+        def fake_boxes(_ctx, image=None):
+            if not before_done[0]:
+                before_done[0] = True
+                return [[27, 1165, 70, 70], [111, 1165, 70, 70]]
+            if image is not None:
+                return None
+            return [[27, 1165, 70, 70]]
+
+        action._battle_drink_boxes = fake_boxes
+        frames = iter(['move', 'battle', 'battle', 'battle'])
+        context = NS(
+            tasker=NS(stopping=False),
+            run_recognition=lambda node, image: NS(
+                hit=(image == 'move' if 'ChooseMoveCards' in node else image == 'battle')
+            ),
+        )
+        with hif_patch('_hif_nonbattle_screencap', side_effect=lambda _c, **_k: next(frames)), \
+             patch.object(COMMON.time, 'sleep'):
+            self.assertTrue(action._consume_battle_drinks(context, ['初星黒酢'], 'test', max_uses=1))
+        self.assertEqual(handled_move, [True])
+        self.assertEqual(action._drink_used_counts, {'初星黒酢': 1})
+        self.assertIsNone(PRODUCE._hif_recovery.pending)
+
+    def test_drink_wait_loops_route_screencap_and_exclude_network_pause_from_clock(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        PRODUCE._hif_recovery.reset(None)
+        self.addCleanup(PRODUCE._hif_recovery.reset, None)
+        clock = [10.0]
+        calls = []
+
+        def fake_screencap(ctx, **kw):
+            calls.append(kw.get('max_retry_seconds'))
+            if len(calls) == 1:
+                # 模拟断网重试耗时 6 秒（超过 4 秒超时，但 paused 同步加 6 秒，有效耗时为 0）
+                clock[0] += 6.0
+                PRODUCE._hif_recovery.paused += 6.0
+                return 'retry_done'
+            return 'playable'
+
+        context = NS(
+            tasker=NS(stopping=False),
+            run_recognition=lambda node, image: NS(hit=(node.endswith('SkipRound') and image == 'playable')),
+        )
+        action._is_drink_detail_open = lambda *_: False
+        with patch.object(COMMON.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(COMMON.time, 'sleep', return_value=None), \
+             hif_patch('_hif_nonbattle_screencap', side_effect=fake_screencap):
+            self.assertTrue(action._wait_for_battle_drink_return(context))
+        self.assertTrue(all(v == 300.0 for v in calls))
+        self.assertGreaterEqual(len(calls), 3)
+
+    def test_use_drink_self_closed_before_click_rescans_instead_of_fatal_abort(self):
+        PRODUCE._hif_recovery.reset(None)
+        self.addCleanup(PRODUCE._hif_recovery.reset, None)
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._drink_disabled_names = set()
+        action._drink_imported_names = ['初星水']
+        action._battle_drink_limit_reached = lambda _: False
+        action._wait_for_drink_list_stable = lambda *_a, **_k: True
+        action._wait_for_battle_drink_return = lambda _c: True
+        action._open_drink_detail = lambda *_a: True
+        action._read_battle_drink_identity = lambda _c: ('初星水', '初星水')
+
+        inventory = ['初星水']
+        action._battle_drink_boxes = lambda _c: [[27, 1165, 70, 70]] * len(inventory)
+        # 第一次进 _use_drink 未见「使う」且弹窗自闭；重扫后第二次正常点击并喝下
+        actions_seq = iter([{}, {'use': [1, 1, 1, 1], 'cancel': [2, 2, 1, 1]}])
+        action._find_drink_detail_actions = lambda *_a: next(actions_seq)
+        action._wait_for_drink_detail = lambda *_a, **_k: True
+        clicked = []
+
+        def click_action(_c, act, **_k):
+            clicked.append(act)
+            inventory.clear()
+            return True
+
+        action._click_drink_detail_action = click_action
+        context = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: object()))),
+            ),
+        )
+        with patch.object(COMMON.time, 'sleep', return_value=None):
+            self.assertTrue(action._consume_battle_drinks(context, ['初星水'], 'test', max_uses=1))
+        self.assertEqual(clicked, ['use'])
+        self.assertEqual(action._drink_used_counts, {'初星水': 1})
+        self.assertIsNone(PRODUCE._hif_recovery.pending)
+
 
 if __name__ == '__main__':
     unittest.main()

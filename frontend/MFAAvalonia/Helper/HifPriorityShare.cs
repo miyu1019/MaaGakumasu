@@ -1,146 +1,316 @@
 using Newtonsoft.Json.Linq;
 using System;
-using System.Globalization;
+using System.Collections.Generic;
 using System.Linq;
 
 namespace MFAAvalonia.Helper;
 
-/// <summary>单职业分享文件；只接收策略值，识别资源始终使用本地目录。</summary>
 public static class HifPriorityShare
 {
-    public const string Format = "MaaGakumasu-HIF-priority";
+    public const string Format = "MaaGakumasu-HIF-strategy-v2";
+    public const int Version = 2;
 
-    public static JObject TypePreference(JToken? token)
+    public static readonly string[] RequiredModules = ["battle", "sequences"];
+    public static readonly string[] OptionalModules = ["schedule", "acquisition", "drinks"];
+    public static readonly string[] AllModules = ["battle", "sequences", "schedule", "acquisition", "drinks"];
+
+    public static string ModuleLabel(string module) => module switch
     {
-        var rule = token == null ? new JObject() : token as JObject
-            ?? throw new InvalidOperationException("未配置卡偏好必须是对象");
-        string Choice(string field, string fallback, string[] choices)
+        "battle" => "出牌优先级与条件规则",
+        "sequences" => "出牌编排",
+        "schedule" => "本战流程",
+        "acquisition" => "获取、换出与定制",
+        "drinks" => "饮料策略",
+        _ => module
+    };
+
+    public static List<string> NormalizeModules(IEnumerable<string> modules)
+    {
+        var chosen = modules.Distinct(StringComparer.Ordinal).ToList();
+        var unknown = chosen.Where(m => !AllModules.Contains(m)).ToList();
+        if (unknown.Count > 0)
+            throw new InvalidOperationException($"包含未知分享模块：{string.Join("、", unknown)}");
+        var missing = RequiredModules.Where(m => !chosen.Contains(m)).ToList();
+        if (missing.Count > 0)
+            throw new InvalidOperationException($"分享模块必须包含必选模块（{string.Join("、", RequiredModules)}），缺少：{string.Join("、", missing)}");
+        return AllModules.Where(chosen.Contains).ToList();
+    }
+
+    public static JObject Export(
+        JObject strategyDocument,
+        string profession,
+        IEnumerable<string> modules,
+        HifStrategyCatalog catalog)
+    {
+        if (!HifStrategyV2Store.Professions.Contains(profession))
+            throw new InvalidOperationException($"未知职业：{profession}");
+        var profCfg = strategyDocument["professions"]?[profession] as JObject
+            ?? throw new InvalidOperationException($"缺少职业配置：{profession}");
+
+        var profErrors = HifStrategyV2Store.ValidateProfessionStrategy(profCfg, catalog, $"professions.{profession}");
+        if (profErrors.Count > 0)
+            throw new InvalidOperationException("源配置校验失败，无法导出：" + string.Join("；", profErrors.Take(5)));
+
+        var selected = NormalizeModules(modules);
+        var payload = new JObject();
+        var battleCopy = (JObject)profCfg["battle"]!.DeepClone();
+        if ((string?)battleCopy["unconfigured_card_policy"] == "smart")
+            battleCopy["unconfigured_card_policy"] = "default";
+        HifStrategyV2Store.NormalizePriorityValues(battleCopy);
+        var sequencesCopy = battleCopy["play_sequences"] is JArray seqs ? (JArray)seqs.DeepClone() : new JArray();
+        battleCopy.Remove("play_sequences");
+        payload["battle"] = battleCopy;
+        payload["sequences"] = sequencesCopy;
+
+        foreach (var optMod in OptionalModules)
         {
-            if (rule[field] == null) return fallback;
-            if (rule[field]!.Type != JTokenType.String || !choices.Contains((string?)rule[field]))
-                throw new InvalidOperationException($"未配置卡偏好 {field} 无效");
-            return (string)rule[field]!;
+            if (selected.Contains(optMod))
+            {
+                var cloned = profCfg[optMod]!.DeepClone();
+                if (optMod == "schedule" && cloned is JObject scheduleClone)
+                    HifStrategyV2Store.NormalizeScheduleOptionalFlags(scheduleClone);
+                else if (optMod == "drinks" && cloned is JObject drinksClone)
+                    HifStrategyV2Store.NormalizeDrinkLimits(drinksClone);
+                payload[optMod] = cloned;
+            }
         }
-        if (rule.Properties().Any(p => p.Name is not ("mode" or "early" or "late" or "remaining_turns_lte" or "prefer_upgraded")))
-            throw new InvalidOperationException("未配置卡偏好含不支持的设置");
-        if (rule["remaining_turns_lte"] is { } turns && (turns.Type != JTokenType.Integer || (long)turns < 1 || (long)turns > 99))
-            throw new InvalidOperationException("收尾门槛必须是 1–99 的整数");
-        if (rule["prefer_upgraded"] is { } upgraded && upgraded.Type != JTokenType.Boolean)
-            throw new InvalidOperationException("优先强化卡必须是开关值");
+
         return new JObject
         {
-            ["mode"] = Choice("mode", "none", ["none", "mental", "active", "remaining_turns"]),
-            ["early"] = Choice("early", "mental", ["none", "mental", "active"]),
-            ["late"] = Choice("late", "active", ["none", "mental", "active"]),
-            ["remaining_turns_lte"] = (int?)rule["remaining_turns_lte"] ?? 3,
-            ["prefer_upgraded"] = (bool?)rule["prefer_upgraded"] ?? false
+            ["format"] = Format,
+            ["version"] = Version,
+            ["profession"] = profession,
+            ["modules"] = new JArray(selected),
+            ["data"] = payload
         };
     }
 
-    public static JObject Validate(JObject data, string profession, JObject catalog)
+    public static List<string> ValidateErrors(JToken? token, string? expectedProfession, HifStrategyCatalog catalog)
     {
-        // 旧版分享文件中的旧卡名按目录正式名导入。
-        HifCardRenames.Apply(data);
-        void Require(bool valid, string message)
+        var errors = new List<string>();
+        if (token is not JObject package)
         {
-            if (!valid) throw new InvalidOperationException(message);
+            errors.Add("分享包必须是 JSON 对象");
+            return errors;
         }
-        decimal Number(JToken? token, int maximum = 9999)
-        {
-            Require(token?.Type is JTokenType.Integer or JTokenType.Float, "优先级必须是数字");
-            Require(decimal.TryParse(token!.ToString(Newtonsoft.Json.Formatting.None), NumberStyles.Float, CultureInfo.InvariantCulture,
-                out var value) && value >= 0 && value <= maximum, "优先级超出范围");
-            return value;
-        }
-        void Threshold(JObject rule, string field, int minimum, int maximum)
-        {
-            if (rule[field] == null) return;
-            Require(rule[field]!.Type == JTokenType.Integer && (long)rule[field]! >= minimum && (long)rule[field]! <= maximum,
-                $"{field} 必须是 {minimum}–{maximum} 的整数");
-        }
-        Require(data["format"]?.Type == JTokenType.String && (string?)data["format"] == Format
-            && data["version"]?.Type == JTokenType.Integer && (long)data["version"]! == 1, "不是受支持的 HIF 职业分享文件");
-        Require(HifPlaySequenceConfig.Professions.Contains(profession) && data["profession"]?.Type == JTokenType.String,
-            "职业无效");
-        Require((string?)data["profession"] == profession, $"文件职业为 {data["profession"]}，请先切换到该职业再导入");
-        foreach (var field in new[] { "priority", "recognition", "no_extra_turn" })
-            Require(data[field] is JArray, $"缺少或无效的 {field}");
-        foreach (var field in new[] { "use_conditions", "conditional_priorities" })
-            Require(data[field] is JObject, $"缺少或无效的 {field}");
-        Require(data["play_sequences"] is null or JObject, "出牌编排格式无效");
+        if (package["format"]?.Type != JTokenType.String || (string?)package["format"] != Format)
+            errors.Add($"分享包 format 不受支持：{package["format"]}（需使用 Schema v2 分享文件）");
+        if (!HifStrategyV2Store.IsInt(package["version"], out var ver) || ver != Version)
+            errors.Add($"分享包 version 必须为 {Version}");
+        var profession = package["profession"]?.Type == JTokenType.String ? (string)package["profession"]! : null;
+        if (profession == null || !HifStrategyV2Store.Professions.Contains(profession))
+            errors.Add($"分享包职业无效：{package["profession"]}");
+        else if (expectedProfession != null && profession != expectedProfession)
+            errors.Add($"分享包职业为 {profession}，请先切换到该职业再导入");
 
-        var result = (JObject)data.DeepClone();
-        result.Remove("acquisition");
-        result.Remove("swap_out");
-        // 旧版后续卡组合不导入，出牌编排需重新设置。
-        result.Remove("followups");
-        var keys = new System.Collections.Generic.HashSet<string>();
-        var priority = new JArray();
-        foreach (var entry in (JArray)data["priority"]!)
+        List<string> selected = [];
+        if (package["modules"] is not JArray rawModules || rawModules.Any(m => m.Type != JTokenType.String))
         {
-            Require(entry is JObject && entry["key"]?.Type == JTokenType.String, "优先级卡牌格式无效");
-            var key = (string)entry["key"]!;
-            Require(catalog[key] is JObject && keys.Add(key), $"未知或重复卡牌：{key}；请检查双方卡牌目录版本");
-            var local = (JObject)catalog[key]!.DeepClone();
-            local["key"] = key;
-            local["priority"] = Number(entry["priority"]);
-            priority.Add(local);
+            errors.Add("分享包 modules 必须是字符串数组");
         }
-        result["priority"] = priority;
-        result["unknown_priority"] = Number(data["unknown_priority"]);
-        result["unconfigured_card_preference"] = TypePreference(data["unconfigured_card_preference"]);
-        foreach (var field in new[] { "recognition", "no_extra_turn" })
+        else
         {
-            var values = (JArray)data[field]!;
-            Require(values.All(v => v.Type == JTokenType.String && catalog[(string)v!] != null)
-                && values.Values<string>().Distinct().Count() == values.Count, $"{field} 含未知或重复卡牌");
-        }
-        foreach (var property in ((JObject)data["use_conditions"]!).Properties())
-        {
-            Require(catalog[property.Name] != null && property.Value is JArray { Count: > 0 and <= 3 }, $"使用限制无效：{property.Name}");
-            foreach (var item in (JArray)property.Value)
+            try
             {
-                Require(item is JObject, "使用限制格式无效");
-                var clause = (JObject)item;
-                Require(clause.Properties().All(p => p.Name is "state" or "remaining_turns_lte") && clause.HasValues, "使用限制含不支持的条件");
-                if (clause["state"] != null)
-                    Require(profession is "全力" or "強気" && clause["state"]!.Type == JTokenType.String
-                        && new[] { "全力", "強気", "温存" }.Contains((string?)clause["state"]), "使用限制状态无效");
-                Threshold(clause, "remaining_turns_lte", 1, 99);
+                selected = NormalizeModules(rawModules.Values<string>().OfType<string>());
+            }
+            catch (InvalidOperationException ex)
+            {
+                errors.Add(ex.Message);
             }
         }
-        foreach (var property in ((JObject)data["conditional_priorities"]!).Properties())
+
+        if (package["data"] is not JObject payload)
         {
-            Require(keys.Contains(property.Name) && property.Value is JObject, $"条件优先级无效：{property.Name}");
-            var rule = (JObject)property.Value;
-            Number(rule["priority"]);
-            Require(rule["mode"]?.Type == JTokenType.String && new[] { "any", "all" }.Contains((string?)rule["mode"]), "条件优先级模式无效");
-            Require(rule.Properties().All(p => p.Name is "priority" or "mode" or "remaining_turns_gte" or "remaining_turns_lte" or "full_power_lt" or "pointer_states")
-                && (rule["remaining_turns_gte"] != null || rule["remaining_turns_lte"] != null || rule["full_power_lt"] != null || rule["pointer_states"] != null), "条件优先级缺少条件或含不支持的条件");
-            if (rule["pointer_states"] != null)
-                Require(profession is "全力" or "強気" && rule["pointer_states"] is JArray { Count: > 0 and <= 3 } states
-                    && states.All(s => s.Type == JTokenType.String && new[] { "全力", "強気", "温存" }.Contains((string?)s))
-                    && states.Values<string>().Distinct().Count() == states.Count, "条件优先级指针状态无效");
-            Threshold(rule, "remaining_turns_gte", 0, 99);
-            Threshold(rule, "remaining_turns_lte", 0, 99);
-            Threshold(rule, "full_power_lt", 0, 999);
-            Require(rule["full_power_lt"] == null || profession == "全力", "全力值条件只适用于全力职业");
-            Require(rule["remaining_turns_gte"] == null || rule["remaining_turns_lte"] == null
-                || (int)rule["remaining_turns_gte"]! <= (int)rule["remaining_turns_lte"]!, "回合下限不能大于上限");
+            errors.Add("分享包 data 必须是对象");
+            return errors;
         }
-        var sequences = data["play_sequences"] as JObject ?? new JObject();
-        HifPlaySequenceConfig.Validate(sequences, catalog);
-        result["play_sequences"] = sequences.DeepClone();
-        // 保留为后加字段：旧分享文件没有时按空名单、先找到先保留导入。
-        var hold = data["hold_priority"] == null ? new JObject { ["ordered"] = false, ["cards"] = new JArray() }
-            : data["hold_priority"] as JObject ?? throw new InvalidOperationException("缺少或无效的 hold_priority");
-        Require(hold.Properties().All(p => p.Name is "ordered" or "cards")
-            && hold["ordered"]?.Type == JTokenType.Boolean && hold["cards"] is JArray, "保留格式无效");
-        var holdCards = (JArray)hold["cards"]!;
-        Require(holdCards.All(v => v.Type == JTokenType.String && keys.Contains((string)v!))
-            && holdCards.Values<string>().Distinct().Count() == holdCards.Count, "保留含未知、重复或不在出牌卡表中的卡牌");
-        Require(holdCards.Count == 0 || profession is "全力" or "強気", "保留只适用于全力与強気职业");
-        result["hold_priority"] = hold.DeepClone();
+
+        if (selected.Count > 0)
+        {
+            var payloadKeys = payload.Properties().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+            if (!payloadKeys.SetEquals(selected))
+                errors.Add("分享包 data 分区与 modules 声明不一致");
+
+            var merged = HifStrategyV2Store.BlankProfessionStrategy(profession ?? "");
+            if (payload["battle"] is JObject battleObj)
+            {
+                var battleMerged = (JObject)battleObj.DeepClone();
+                if (payload["sequences"] is JArray seqArr)
+                    battleMerged["play_sequences"] = seqArr.DeepClone();
+                merged["battle"] = battleMerged;
+            }
+            else
+            {
+                errors.Add("分享包缺少有效 battle 数据");
+            }
+            if (payload["sequences"] is not JArray)
+                errors.Add("分享包 sequences 必须是数组");
+
+            foreach (var optMod in OptionalModules)
+            {
+                if (selected.Contains(optMod))
+                    merged[optMod] = payload[optMod]?.DeepClone() ?? JValue.CreateNull();
+            }
+            errors.AddRange(HifStrategyV2Store.ValidateProfessionStrategy(merged, catalog, "share.data"));
+        }
+
+        return errors;
+    }
+
+    public static JObject Validate(JObject package, string? expectedProfession, HifStrategyCatalog catalog)
+    {
+        var errors = ValidateErrors(package, expectedProfession, catalog);
+        if (errors.Count > 0)
+            throw new InvalidOperationException(string.Join("；", errors.Take(5)));
+        return (JObject)package.DeepClone();
+    }
+
+    public static JObject Import(
+        JObject strategyDocument,
+        JObject package,
+        string? targetProfession,
+        IEnumerable<string>? modules,
+        HifStrategyCatalog catalog)
+    {
+        Validate(package, targetProfession, catalog);
+        var profession = (string)package["profession"]!;
+        var pkgModules = ((JArray)package["modules"]!).Values<string>().OfType<string>().ToList();
+        var applyModules = modules == null ? pkgModules : NormalizeModules(modules);
+        var missingInPkg = applyModules.Where(m => !pkgModules.Contains(m)).ToList();
+        if (missingInPkg.Count > 0)
+            throw new InvalidOperationException($"分享包不包含所选模块：{string.Join("、", missingInPkg)}");
+
+        var result = (JObject)strategyDocument.DeepClone();
+        var profs = result["professions"] as JObject ?? (JObject)(result["professions"] = new JObject());
+        if (profs[profession] is not JObject target)
+            profs[profession] = target = HifStrategyV2Store.BlankProfessionStrategy(profession);
+
+        var payload = (JObject)package["data"]!;
+        var battleMerged = (JObject)payload["battle"]!.DeepClone();
+        if ((string?)battleMerged["unconfigured_card_policy"] == "smart")
+            battleMerged["unconfigured_card_policy"] = "default";
+        HifStrategyV2Store.NormalizePriorityValues(battleMerged);
+        battleMerged["play_sequences"] = payload["sequences"]!.DeepClone();
+        target["battle"] = battleMerged;
+
+        foreach (var optMod in OptionalModules)
+        {
+            if (applyModules.Contains(optMod))
+            {
+                var cloned = payload[optMod]!.DeepClone();
+                if (optMod == "schedule" && cloned is JObject scheduleClone)
+                    HifStrategyV2Store.NormalizeScheduleOptionalFlags(scheduleClone);
+                else if (optMod == "drinks" && cloned is JObject drinksClone)
+                    HifStrategyV2Store.NormalizeDrinkLimits(drinksClone);
+                target[optMod] = cloned;
+            }
+        }
         return result;
+    }
+
+    public static string SummarizeModule(JObject package, string module, HifStrategyCatalog catalog)
+    {
+        var payload = package["data"] as JObject;
+        if (payload == null) return "";
+        switch (module)
+        {
+            case "battle":
+            {
+                var battle = payload["battle"] as JObject;
+                var cardIds = (battle?["priority_card_ids"] as JArray)?.Select(t => (int)t!).ToList() ?? [];
+                var rulesCount = (battle?["card_rules"] as JArray)?.Count ?? 0;
+                var preview = cardIds.Count == 0
+                    ? "无"
+                    : string.Join("、", cardIds.Take(4).Select(catalog.CardName)) + (cardIds.Count > 4 ? $" 等 {cardIds.Count} 张" : "");
+                return $"出牌优先级 {cardIds.Count} 张（{preview}），条件规则 {rulesCount} 条";
+            }
+            case "sequences":
+            {
+                var seqs = payload["sequences"] as JArray ?? new JArray();
+                var names = seqs.OfType<JObject>().Take(3).Select(seq =>
+                {
+                    var start = catalog.CardName(HifPlaySequenceConfig.SourceCardId(seq));
+                    var targets = HifPlaySequenceConfig.Targets(seq).Select(catalog.CardName).ToList();
+                    return targets.Count > 0 ? $"{start}→{string.Join("/", targets.Take(2))}" : $"{start}(用饮)";
+                }).ToList();
+                var tail = seqs.Count > 3 ? $" 等 {seqs.Count} 条" : "";
+                return seqs.Count == 0 ? "0 条出牌编排" : $"{seqs.Count} 条（{string.Join("；", names)}{tail}）";
+            }
+            case "schedule":
+            {
+                var sch = payload["schedule"] as JObject;
+                var l1 = $"{sch?["lesson1_attr"]}/{sch?["lesson1_category"]}";
+                var l2 = $"{sch?["lesson2_attr"]}/{sch?["lesson2_category"]}";
+                var d3 = (string?)sch?["day3_action"] switch
+                {
+                    "supply" => "支给",
+                    "go_out" => "外出",
+                    "rest" => "休息",
+                    var other => other ?? "休息"
+                };
+                var d6 = (string?)sch?["day6_action"] switch
+                {
+                    "consult" => "相谈",
+                    "rest" => "休息",
+                    var other => other ?? "休息"
+                };
+                var swap = (string?)sch?["second_swap_mode"] switch
+                {
+                    "prefer_first_out" => "优先换出首入卡",
+                    "consult_delete" => "相谈删卡",
+                    "none" => "无",
+                    var other => other ?? "无"
+                };
+                var summary = $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
+                var revertUpgrade = sch?["revert_random_upgrade"]?.Type == JTokenType.Boolean && (bool)sch!["revert_random_upgrade"]!;
+                var revertChange = sch?["revert_random_change"]?.Type == JTokenType.Boolean && (bool)sch!["revert_random_change"]!;
+                if (revertUpgrade && revertChange)
+                    return $"{summary}，随机撤回=强化/换卡";
+                if (revertUpgrade)
+                    return $"{summary}，随机撤回=强化";
+                if (revertChange)
+                    return $"{summary}，随机撤回=换卡";
+                return summary;
+            }
+            case "acquisition":
+            {
+                var acq = payload["acquisition"] as JObject;
+                var pref = (acq?["preferred_card_ids"] as JArray)?.Select(t => (int)t!).ToList() ?? [];
+                var swap = (acq?["swap_out_card_ids"] as JArray)?.Select(t => (int)t!).ToList() ?? [];
+                var cust = (acq?["customizations"] as JArray)?.Count ?? 0;
+                var prefText = pref.Count > 0 ? $"（{string.Join("、", pref.Take(3).Select(catalog.CardName))}{(pref.Count > 3 ? "…" : "")}）" : "";
+                return $"优先获取 {pref.Count} 张{prefText}，授业换出 {swap.Count} 张，定制 {cust} 张";
+            }
+            case "drinks":
+            {
+                var dr = payload["drinks"] as JObject;
+                var pref = (dr?["preferred_drink_ids"] as JArray)?.Select(t => (int)t!).ToList() ?? [];
+                var buy = (dr?["shop_buy_drink_ids"] as JArray)?.Count ?? 0;
+                var rules = (dr?["battle_rules"] as JArray)?.Count ?? 0;
+                var preview = pref.Count > 0 ? $"（{string.Join("、", pref.Take(3).Select(catalog.DrinkName))}{(pref.Count > 3 ? "…" : "")}）" : "";
+                var summary = $"单独设置 {pref.Count} 瓶{preview}，商店购买 {buy} 瓶，本战规则 {rules} 条";
+                var limitCount = CountEffectiveDrinkLimits(dr?["drink_limits"] as JObject);
+                return limitCount > 0 ? $"{summary}，持有上限 {limitCount} 种" : summary;
+            }
+            default:
+                return "";
+        }
+    }
+
+    private static int CountEffectiveDrinkLimits(JObject? limits)
+    {
+        if (limits == null) return 0;
+        var count = 0;
+        foreach (var prop in limits.Properties())
+        {
+            if (prop.Value is JObject entry
+                && (HifStrategyV2Store.IsInt(entry["max"], out _)
+                    || HifStrategyV2Store.IsInt(entry["pre_battle2_max"], out _)))
+            {
+                count++;
+            }
+        }
+        return count;
     }
 }

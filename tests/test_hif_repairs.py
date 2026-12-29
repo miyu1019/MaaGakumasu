@@ -91,15 +91,17 @@ class HifRepairTests(unittest.TestCase):
 
     def test_only_unusable_cards_skip_after_two_stable_frames_not_during_dialog(self):
         action, context = self.action(), self.context()
+        action._last_turn_count = 6
+        action._read_turn_count = lambda *_args: self.fail('_hif_no_playable_hand 不应二次调用 _read_turn_count')
         context.run_recognition = lambda name, *_args: NS(hit=name.endswith('SkipRound'))
         action._is_drink_detail_open = lambda *_args: False
         hand = [NS(label='useless', box=[268, 884, 184, 250], score=.957)]
-        with patch.object(COMMON.time, 'time', side_effect=[100, 101]):
+        with patch.object(PRODUCE._hif_recovery, 'now', side_effect=[100, 101]):
             self.assertFalse(action._hif_no_playable_hand(context, None, hand))
             self.assertTrue(action._hif_no_playable_hand(context, None, hand))
         action._reset_hif_recognition()
         action._is_drink_detail_open = lambda *_args: True
-        with patch.object(COMMON.time, 'time', side_effect=[100, 101]):
+        with patch.object(PRODUCE._hif_recovery, 'now', side_effect=[100, 101]):
             self.assertFalse(action._hif_no_playable_hand(context, None, hand))
             self.assertFalse(action._hif_no_playable_hand(context, None, hand))
 
@@ -149,13 +151,14 @@ class HifRepairTests(unittest.TestCase):
 
     def test_unusable_cards_require_stable_battle_hud(self):
         action, context = self.action(), self.context()
+        action._last_turn_count = None
+        action._read_turn_count = lambda *_args: self.fail('_hif_no_playable_hand 不应二次调用 _read_turn_count')
         context.run_recognition = lambda name, *_args: NS(hit=name.endswith('SkipRound'))
         action._is_drink_detail_open = lambda *_args: False
         hand = [NS(label='useless', box=[268, 884, 184, 250], score=.957)]
-        action._read_turn_count = lambda *_args: None
-        with patch.object(COMMON.time, 'time', side_effect=[100, 101]):
-            self.assertFalse(action._hif_no_playable_hand(context, None, hand))
-            self.assertFalse(action._hif_no_playable_hand(context, None, hand))
+        with patch.object(PRODUCE._hif_recovery, 'now', side_effect=[100, 101]):
+            self.assertFalse(action._hif_no_playable_hand(context, None, hand, current_turn=None))
+            self.assertFalse(action._hif_no_playable_hand(context, None, hand, current_turn=None))
 
     def test_drink_return_has_no_fixed_three_second_sleep(self):
         action, context = self.action(), self.context()
@@ -213,16 +216,19 @@ class HifRepairTests(unittest.TestCase):
 class HifDrinkPageGraceTests(unittest.TestCase):
     def test_inventory_stop_hands_back_after_grace_or_stops(self):
         drinks = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto
-        stops = []
+        stops, errors = [], []
         context = NS(tasker=NS(stopping=False, post_stop=lambda: stops.append(True)))
         action = drinks()
         action._run_receive = lambda *_a: action._stop_inventory_flow(context, 'timeout')
-        with hif_patch('_hif_timeout', return_value=True):
+        logger = NS(info=lambda _m: None, warning=lambda _m: None, error=errors.append)
+        with hif_patch('_hif_timeout', return_value=True), hif_patch('logger', logger):
             self.assertTrue(action.run(context, None))
-        self.assertEqual(stops, [])
-        with hif_patch('_hif_timeout', return_value=False):
+        self.assertEqual((stops, errors), ([], []))
+        with hif_patch('_hif_timeout', return_value=False), hif_patch('logger', logger):
             self.assertFalse(action.run(context, None))
-        self.assertEqual(stops, [True])
+        # Wave A 移除了 post_stop()，改为返回 False 并保留 logger.error / on_error 链路。
+        self.assertEqual(stops, [])
+        self.assertTrue(any('timeout' in msg for msg in errors))
 
     def test_keep_page_error_goes_through_grace(self):
         from extensions.hif import drink_keep

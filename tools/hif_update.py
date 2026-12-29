@@ -1,4 +1,5 @@
 """Manual updates from this Fork's HIF Releases; never synchronize upstream."""
+import errno
 import hashlib
 from html.parser import HTMLParser
 import http.client
@@ -15,10 +16,15 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from hif_app import ROOT, digest_tree, extract_package, https_context, read, write
+from hif_app import ROOT, extract_package, https_context, read, write
 
+LAYOUT_VERSION = 2
 MANIFEST = 'hif-package-manifest.json'
-PRIVATE = {'config', 'resource', 'appsettings.json', 'plugins', 'logs', 'debug', 'backup', 'temp', 'tests'}
+PRIVATE_DIRS = {'config', 'data', 'plugins', 'logs', 'debug', 'backup', 'temp', 'tests'}
+PRIVATE_FILES = {'appsettings.json', 'resource/mfa_layout.json'}
+PRIVATE = PRIVATE_DIRS | PRIVATE_FILES
+VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+REQUIRED_VC_DLL = 'MSVCP140_ATOMIC_WAIT.dll'
 
 
 def safe_relative(name):
@@ -42,7 +48,9 @@ def safe_target(root, name):
 
 
 def managed_file(name):
-    return safe_relative(name)[0].lower() not in PRIVATE and name != MANIFEST
+    parts = safe_relative(name)
+    lowered = '/'.join(parts).lower()
+    return parts[0].lower() not in PRIVATE_DIRS and lowered not in PRIVATE_FILES and name != MANIFEST
 
 
 def package_manifest(root, release_version):
@@ -90,12 +98,48 @@ def verify_manifest(root, expected_version=None, verify_files=True):
     return manifest
 
 
-def runtime_prerequisites(candidate):
-    options = read(candidate / 'MFAAvalonia.runtimeconfig.json')['runtimeOptions']
-    frameworks = options.get('frameworks', [options['framework']] if 'framework' in options else [])
-    dotnet = shutil.which('dotnet') or str(Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'dotnet/dotnet.exe')
+def check_vc_runtime(candidate=None):
+    """MaaFramework 5.16.1 的 webgpu_dawn_maa.dll 静态依赖 VC++ 2015–2022 (x64, v14.28+) 运行库。"""
+    if os.name != 'nt':
+        return
+    system_root = os.environ.get('SystemRoot') or os.environ.get('WINDIR')
+    candidates = [Path(system_root) / 'System32' / REQUIRED_VC_DLL] if system_root else []
+    if candidate is not None:
+        candidates.append(Path(candidate) / 'runtimes/win-x64/native' / REQUIRED_VC_DLL)
+    if any(path.is_file() for path in candidates):
+        return
     try:
-        installed = subprocess.check_output([dotnet, '--list-runtimes'], text=True, timeout=15)
+        import ctypes
+        ctypes.WinDLL(REQUIRED_VC_DLL)
+        return
+    except OSError as error:
+        raise ValueError(
+            f'系统缺少 VC++ 2015–2022 (x64, v14.28+) 运行库组件 {REQUIRED_VC_DLL}，'
+            f'请先下载并安装 {VC_REDIST_URL}（vc_redist.x64.exe），当前程序未退出。'
+        ) from error
+
+
+def _subprocess_kwargs():
+    return {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW') else {}
+
+
+def find_dotnet():
+    """Windows 优先检测 64 位 %ProgramFiles%\\dotnet\\dotnet.exe，避免 PATH 中的 32 位 dotnet 误判运行时。"""
+    if os.name == 'nt':
+        program_files = os.environ.get('ProgramFiles') or os.environ.get('ProgramW6432')
+        if program_files:
+            preferred = Path(program_files) / 'dotnet/dotnet.exe'
+            if preferred.is_file():
+                return str(preferred)
+    return shutil.which('dotnet') or 'dotnet'
+
+
+def check_dotnet(candidate):
+    options = read(Path(candidate) / 'MFAAvalonia.runtimeconfig.json')['runtimeOptions']
+    frameworks = options.get('frameworks', [options['framework']] if 'framework' in options else [])
+    dotnet = find_dotnet()
+    try:
+        installed = subprocess.check_output([dotnet, '--list-runtimes'], text=True, timeout=15, **_subprocess_kwargs())
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError('无法检查新版所需 .NET 运行时，请先安装运行时。') from error
     for framework in frameworks:
@@ -105,12 +149,57 @@ def runtime_prerequisites(candidate):
             raise ValueError('请先安装 ' + framework['name'] + ' ' + framework['version'] + '，当前程序未退出。')
 
 
+def runtime_prerequisites(candidate):
+    check_vc_runtime(candidate)
+    check_dotnet(candidate)
+
+
+RECOVERABLE_STATES = frozenset({'installing', 'starting', 'rollback_failed', 'recovering'})
+ACTIVE_PENDING_STATES = RECOVERABLE_STATES | {'prepared'}
+
+
+class DiskSpaceError(ValueError):
+    """磁盘空间不足：直接中止更新，不触发增量回退下载完整包。"""
+
+
+def _is_disk_full(error):
+    return isinstance(error, OSError) and (error.errno == errno.ENOSPC or getattr(error, 'winerror', None) in (39, 112))
+
+
+def _existing_pending_state(root):
+    pointer = Path(root) / 'temp/hif-update-pending.json'
+    if not pointer.is_file():
+        return None
+    try:
+        data = read(pointer)
+        raw_op = data.get('operation') if isinstance(data, dict) else None
+        if not raw_op:
+            return None
+        op_path = Path(raw_op).resolve()
+        updates_root = (Path(root) / 'temp/hif-updates').resolve()
+        if not op_path.is_relative_to(updates_root) or not op_path.is_file():
+            return None
+        op = read(op_path)
+        state = op.get('state') if isinstance(op, dict) else None
+        return state if state in ACTIVE_PENDING_STATES else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _clear_preparing_pointer(pointer, operation_str):
+    if not pointer.is_file():
+        return
+    try:
+        data = read(pointer)
+        if isinstance(data, dict) and data.get('state') == 'preparing' and data.get('operation') == operation_str:
+            pointer.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def prepare_update(root=ROOT, package=None, expected_version=None, channel='stable', reinstall=False, *,
                    expected_manifest=None, release_notes=None):
-    """Persistent preparation; never stop an Agent or write installed configuration.
-
-    reinstall 重新安装渠道里不低于当前版本的最新包；安装器只替换内容不同的文件，用于修复缺失或被改动的程序文件。
-    """
+    """后台准备更新（不停止 Agent 或写入已安装配置）；reinstall 模式按内容差异重装不低于当前版本的包。"""
     root = Path(root).resolve()
     installed = read(root / 'hif-release.json')['version']
     installed_commit = installed_autobuild_commit(root)
@@ -141,7 +230,12 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
                 size += len(chunk)
                 report('downloading', mode='full', downloaded=size, total=total)
 
-    write(root / 'temp/hif-update-pending.json', {'operation': str(stage / 'operation.json'), 'state': 'preparing'})
+    pending_path = root / 'temp/hif-update-pending.json'
+    operation_str = str(stage / 'operation.json')
+    wrote_preparing_pointer = False
+    if _existing_pending_state(root) is None:
+        write(pending_path, {'operation': operation_str, 'state': 'preparing'})
+        wrote_preparing_pointer = True
     # 下载的包和解压目录只为已准备的操作保留；失败、取消或跳过时立即删除，只留进度记录。
     payload = [stage / 'extracted']
     prepared = False
@@ -156,12 +250,14 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
             package_name = name
             try:
                 download = incremental_candidate(root, assets[name], candidate, report)
-            except InterruptedError:
+            except (InterruptedError, DiskSpaceError):
                 raise
             except Exception as error:
                 # zipfile 会把读取中的 OSError（取消也是）改写成 BadZipFile，所以按取消标记判断，而不是按异常类型。
                 if (stage / 'cancel').exists():
                     raise InterruptedError('更新已取消。') from error
+                if _is_disk_full(error):
+                    raise DiskSpaceError('磁盘空间不足，当前程序未退出。') from error
                 # 增量下载只是省流量的捷径：任何问题都改为下载并校验完整包，原因留在操作记录里。
                 discard([stage / 'extracted'])
                 fallback = str(error) or type(error).__name__
@@ -182,7 +278,9 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         # A confirmed AutoBuild identity was matched against the release before downloading.
         if expected_version and target_version != (release['version'] if release and release.get('commit') else expected_version):
             raise ValueError('安装包与确认的版本不一致，请重新检查后确认。')
-        if incoming.get('repository') != REPOSITORY or any(info.get(k) != incoming.get(k) for k in ('version', 'upstream_commit', *COMPONENTS)):
+        if incoming.get('layout_version') != LAYOUT_VERSION or info.get('layout_version') != LAYOUT_VERSION:
+            raise ValueError(f'安装包布局版本不兼容（仅支持单层布局 layout_version={LAYOUT_VERSION}），请下载对应完整包。')
+        if incoming.get('repository') != REPOSITORY or any(info.get(k) != incoming.get(k) for k in ('version', 'layout_version', *COMPONENTS)):
             raise ValueError('安装包来源或构建信息不一致。')
         # AutoBuild keeps its base version; the source commit identifies each build, downloaded or local.
         autobuild = info.get('build_channel') == AUTOBUILD_TAG
@@ -202,21 +300,21 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         manifest = verify_manifest(candidate, target_version)
         if expected_manifest is not None and manifest != expected_manifest:
             raise ValueError('ZIP 文件清单与本次构建不一致。')
-        required = {'MaaGakumasu.exe', 'MFAAvalonia.runtimeconfig.json', 'python/python.exe', 'tools/validate.py',
-                    'tools/hif_update_runner.ps1', 'tools/export_settings.ps1', 'tools/import_settings.ps1',
-                    'extensions/hif/tasks/produce_hif.json'}
+        required = {'MaaGakumasu.exe', 'MFAAvalonia.runtimeconfig.json', 'python/python.exe',
+                    'interface.json', 'tasks/produce_hif.json',
+                    'tools/validate.py', 'tools/hif_update_runner.ps1', 'tools/export_settings.ps1', 'tools/import_settings.ps1'}
         if not required.issubset(manifest['files']):
             raise ValueError('安装包缺少必需程序文件。')
         actual = {p.relative_to(candidate).as_posix() for p in candidate.rglob('*') if p.is_file()}
         if actual != set(manifest['files']) | set(manifest['defaults']) | {MANIFEST}:
             raise ValueError('安装包存在清单外文件。')
-        provenance = read(candidate / 'upstream-provenance.json')
-        if provenance.get('commit') != incoming['upstream_commit'] or provenance.get('files') != digest_tree(candidate / 'upstream'):
-            raise ValueError('包内上游脚本清单不一致。')
+        if (candidate / 'upstream').exists() or (candidate / 'upstream-provenance.json').exists():
+            raise ValueError('安装包包含已废弃的 upstream 双层目录，与单层布局不兼容。')
         report('validating')
         runtime_prerequisites(candidate)
         validated = subprocess.run([str(candidate / 'python/python.exe'), str(candidate / 'tools/validate.py'),
-                                    '--root', str(candidate), '--native'], cwd=candidate, capture_output=True, text=True, errors='replace', timeout=120)
+                                    '--root', str(candidate), '--native'], cwd=candidate, capture_output=True, text=True,
+                                   errors='replace', timeout=120, **_subprocess_kwargs())
         if validated.returncode:
             raise ValueError('新版运行环境检查失败：' + validated.stderr[-1500:])
         old_files = verify_manifest(root, installed, verify_files=False)['files'] if (root / MANIFEST).is_file() else {}
@@ -230,24 +328,29 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         if release_notes is None:
             release_notes = release.get('body', '') if release else (
                 notes_path.read_text(encoding='utf-8-sig') if notes_path.is_file() else '')
+        from_display_version = installed_identity(root, installed)
         display_version = release_identity(release) if release else build_identity(target_version, commit, info.get('source_dirty'))
         operation = {'format': 1, 'id': operation_id, 'root': str(root), 'stage': str(stage), 'candidate': str(candidate),
-                     'backup': str(backup), 'from_version': installed, 'version': target_version,
-                     'display_version': display_version, 'state': 'prepared', 'files': names, 'defaults': list(manifest['defaults']), 'changes': [],
+                     'backup': str(backup), 'from_version': installed, 'from_display_version': from_display_version,
+                     'version': target_version, 'display_version': display_version, 'state': 'prepared',
+                     'files': names, 'defaults': list(manifest['defaults']), 'changes': [],
                      'release_notes': release_notes, 'download': download}
         for name in ('hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
             shutil.copy2(root / 'tools' / name, stage / name)
         write(stage / 'operation.json', operation)
         prepared = True
         report('prepared', version=target_version)
-        write(root / 'temp/hif-update-pending.json', {'operation': str(stage / 'operation.json'), 'state': 'prepared'})
-        return {'operation': str(stage / 'operation.json'), 'version': target_version, 'state': 'prepared', 'download': download}
+        if _existing_pending_state(root) not in RECOVERABLE_STATES:
+            write(pending_path, {'operation': operation_str, 'state': 'prepared'})
+        return {'operation': operation_str, 'version': target_version, 'state': 'prepared', 'download': download}
     except BaseException as error:
         write(progress, {'state': 'cancelled' if isinstance(error, InterruptedError) else 'failed', 'error': str(error)})
         raise
     finally:
         if not prepared:
             discard(payload)
+            if wrote_preparing_pointer:
+                _clear_preparing_pointer(pending_path, operation_str)
 
 
 def discard(paths):
@@ -290,7 +393,7 @@ def extract_full_package(root, package, destination, report):
         check_entries(archive.infolist())
         needed = sum(e.file_size for e in archive.infolist()) * 2 + package.stat().st_size
         if shutil.disk_usage(root).free < needed + 64 * 1024 * 1024:
-            raise ValueError('磁盘空间不足，当前程序未退出。')
+            raise DiskSpaceError('磁盘空间不足，当前程序未退出。')
     report('extracting')
     extract_package(package, destination)
 
@@ -480,7 +583,7 @@ def incremental_candidate(root, url, candidate, report):
         if set(entries) != set(listed) | {MANIFEST}:
             raise ValueError('安装包存在清单外文件。')
         if shutil.disk_usage(root).free < sum(entries[n].file_size for n in listed) + 64 * 1024 * 1024:
-            raise ValueError('磁盘空间不足，当前程序未退出。')
+            raise DiskSpaceError('磁盘空间不足，当前程序未退出。')
         names = sorted(listed)
         needed = []
         for index, name in enumerate(names):
@@ -529,10 +632,7 @@ def version(value):
 
 
 def is_newer(target_version, target_commit, installed, installed_commit=None, reinstall=False):
-    """AutoBuild 不递增版本号，按源码提交区分；装着 AutoBuild 时，同版本号的正式版也可切换安装。
-
-    reinstall 时只要不低于当前版本即可。
-    """
+    """判断目标版本是否更新：AutoBuild 按源码提交区分，同版本正式版可切出 AutoBuild；reinstall 放行同版本。"""
     if version(target_version) < version(installed):
         return False
     if reinstall:
@@ -551,7 +651,59 @@ def github_api(path):
     return urllib.request.Request('https://api.github.com/repos/' + REPOSITORY + '/releases/' + path, headers=headers)
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _normalize_http_proxy(raw):
+    if not raw:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    if '://' in value:
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            return None
+        return value
+    parsed = urllib.parse.urlsplit('http://' + value)
+    return 'http://' + value if parsed.netloc else None
+
+
+def configured_proxies(environ=None):
+    """优先解析环境变量 HTTP/HTTPS 代理；未显式配置时返回 None 以沿用系统代理。"""
+    env = os.environ if environ is None else environ
+
+    def pick(*names):
+        for name in names:
+            value = env.get(name)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return None
+
+    raw_http = pick('http_proxy', 'HTTP_PROXY')
+    raw_https = pick('https_proxy', 'HTTPS_PROXY')
+    if raw_http is None and raw_https is None:
+        return None
+    http_url = _normalize_http_proxy(raw_http)
+    https_url = _normalize_http_proxy(raw_https) or http_url
+    proxies = {}
+    if http_url:
+        proxies['http'] = http_url
+    if https_url:
+        proxies['https'] = https_url
+    return proxies or None
+
+
 def open_url(request, timeout):
+    proxies = configured_proxies()
+    # Keep unittest mocks on urllib.request.urlopen working while explicitly prioritizing
+    # environment HTTP/HTTPS proxies over Windows registry proxies in real execution.
+    if proxies and urllib.request.urlopen is _STDLIB_URLOPEN:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies),
+            urllib.request.HTTPSHandler(context=https_context()),
+        )
+        return opener.open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout, context=https_context())
 
 

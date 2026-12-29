@@ -35,6 +35,11 @@ class Events(ContextEventSink):
     def on_raw_notification(self, _context, message, details):
         if message == 'Node.PipelineNode.Succeeded':
             self.nodes[details['node_details']['name']] += 1
+        elif message == 'Node.Action.Succeeded':
+            # MaaFramework >= 5.15 (#1565) exits PipelineTask::run_next after StopTask without emitting PipelineNode.Succeeded.
+            action = details.get('action_details') or {}
+            if action.get('action') == 'StopTask':
+                self.nodes[action['name']] += 1
 
 
 def main():
@@ -43,8 +48,9 @@ def main():
     args = parser.parse_args()
     root = Path(args.root).resolve()
     Toolkit.init_option(str(root))
+    base = root / 'resource/base' if (root / 'resource/base').is_dir() else root / 'assets/resource/base'
     resource = Resource()
-    assert resource.post_bundle(root / 'extensions/hif/resource/base').wait().succeeded
+    assert resource.post_bundle(base).wait().succeeded
     controller = Screen()
     assert controller.post_connection().wait().succeeded
     tasker = Tasker()
@@ -55,7 +61,7 @@ def main():
     entry, branch, home = ('ProduceHIF__ProduceEntryHIF',
                            'ProduceHIF__ProduceHIFEndFlag',
                            'ProduceHIF__ProduceHIFMainScreenFlag')
-    nodes = json.loads((root / 'extensions/hif/resource/base/pipeline/HIF.json').read_text(encoding='utf-8'))
+    nodes = json.loads((base / 'pipeline/HIF.json').read_text(encoding='utf-8'))
     # Only replace game recognition/actions; use the real count and terminal nodes.
     override = {name: {'recognition': 'DirectHit', 'action': 'DoNothing',
                        'pre_delay': 0, 'post_delay': 0, 'rate_limit': 0,

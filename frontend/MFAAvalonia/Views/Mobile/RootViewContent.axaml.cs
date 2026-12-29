@@ -16,6 +16,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using SukiUI.Controls;
+using Microsoft.Extensions.DependencyInjection;
+using MFAAvalonia.Views.Pages;
 
 namespace MFAAvalonia.Views.Mobile;
 
@@ -24,8 +26,8 @@ public partial class RootViewContent : UserControl
     public RootViewContent()
     {
         InitializeComponent();
-        Loaded += OnLoaded;
         InitializeHifStrategyPage();
+        InitializeHifHistoryPage();
     }
 
     private void InitializeHifStrategyPage()
@@ -36,10 +38,10 @@ public partial class RootViewContent : UserControl
         HifStrategyKeepAliveSetting.Changed += enabled => HifStrategyMenuItem.KeepContentAlive = enabled;
         HifStrategyView.ShowPage = () =>
         {
-            if (SideMenu.SelectedItem == HifStrategyMenuItem) EnsureHifStrategyPage();
-            else SideMenu.SelectedItem = HifStrategyMenuItem;
+            if (Navigation.SelectedItem == HifStrategyMenuItem) EnsureHifStrategyPage();
+            else Navigation.SelectedItem = HifStrategyMenuItem;
         };
-        SideMenu.PropertyChanged += (_, e) =>
+        Navigation.PropertyChanged += (_, e) =>
         {
             if (e.Property == SukiSideMenu.SelectedItemProperty && e.NewValue == HifStrategyMenuItem)
                 EnsureHifStrategyPage()?.OnPageEntered();
@@ -54,10 +56,40 @@ public partial class RootViewContent : UserControl
         return null;
     }
 
-    private void OnLoaded(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private void InitializeHifHistoryPage()
     {
-        Loaded -= OnLoaded;
+        HifHistoryMenuItem.IsVisible = HifLayout.IsIndependent;
+        if (!HifLayout.IsIndependent) return;
+        HifHistoryMenuItem.KeepContentAlive = true;
+        HifHistoryView.ShowPage = () =>
+        {
+            if (Navigation.SelectedItem == HifHistoryMenuItem) EnsureHifHistoryPage()?.OnPageEntered();
+            else Navigation.SelectedItem = HifHistoryMenuItem;
+        };
+        Navigation.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == SukiSideMenu.SelectedItemProperty && e.NewValue == HifHistoryMenuItem)
+                EnsureHifHistoryPage()?.OnPageEntered();
+        };
+    }
 
+    /// <summary>首次进入时创建战绩页（构造时已读取战绩，返回 null）；之后复用同一页面并在切入时自动刷新。</summary>
+    private HifHistoryView? EnsureHifHistoryPage()
+    {
+        if (HifHistoryHost.Content is HifHistoryView view) return view;
+        HifHistoryHost.Content = new HifHistoryView();
+        return null;
+    }
+
+    internal void ShowHome()
+    {
+        HomeHost.Content = App.Services.GetRequiredService<InstanceContainerView>();
+        Navigation.IsEnabled = true;
+        StartTutorialIfNeeded();
+    }
+
+    private void StartTutorialIfNeeded()
+    {
         if (!AppRuntime.IsNewInstance) return;
 
         var completed = ConfigurationManager.Current.GetValue(
@@ -118,14 +150,6 @@ public partial class RootViewContent : UserControl
     #endregion
 
     #region Control Finders
-
-    private Control? FindTaskListHeaderButton(int index)
-    {
-        var panel = FindDescendantByName<StackPanel>(this, "TaskListHeaderButtons");
-        if (panel == null) return null;
-        var buttons = panel.Children.OfType<Button>().ToList();
-        return index < buttons.Count ? buttons[index] : null;
-    }
 
     private Control? FindLogExportButton()
     {
@@ -229,7 +253,7 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepResourceTitle,
                 DescriptionKey = LangKeys.TutorialStepResourceDesc,
-                FindTarget = () => FindAdaptiveControl("ResourceSelectorPanel", "ResourceSelectorPanelCompact"),
+                FindTarget = () => FindDescendantByName<Control>(this, "ResourceSelectorPanel"),
                 PreferredPlacement = TipPlacement.Bottom
             });
 
@@ -238,7 +262,7 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepControllerTitle,
                 DescriptionKey = LangKeys.TutorialStepControllerDesc,
-                FindTarget = () => FindAdaptiveControl("ControllerSelectorPanel", "ControllerSelectorPanelCompact"),
+                FindTarget = () => FindDescendantByName<Control>(this, "ControllerSelectorPanel"),
                 PreferredPlacement = TipPlacement.Bottom
             });
 
@@ -247,7 +271,7 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepDeviceTitle,
                 DescriptionKey = LangKeys.TutorialStepDeviceDesc,
-                FindTarget = () => FindAdaptiveControl("DeviceSelectorPanel", "DeviceSelectorPanelCompact"),
+                FindTarget = () => FindDescendantByName<Control>(this, "DeviceSelectorPanel"),
                 PreferredPlacement = TipPlacement.Bottom
             });
 
@@ -256,7 +280,7 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepConnectionTitle,
                 DescriptionKey = LangKeys.TutorialStepConnectionDesc,
-                FindTarget = () => FindAdaptiveControl("ConnectionButtonsPanel", "ConnectionButtonsPanelCompact"),
+                FindTarget = () => FindDescendantByName<Control>(this, "ConnectionButtonsPanel"),
                 PreferredPlacement = TipPlacement.Bottom
             });
 
@@ -269,14 +293,14 @@ public partial class RootViewContent : UserControl
                 PreferredPlacement = TipPlacement.Top
             });
 
-            // Step 7: SelectAll / DeselectAll buttons
+            // Step 7: Bulk task actions
             steps.Add(new TutorialStep
             {
                 TitleKey = LangKeys.TutorialStepSelectAllTitle,
                 DescriptionKey = LangKeys.TutorialStepSelectAllDesc,
-                FindTarget = () => FindTaskListHeaderButton(0),
+                FindTarget = () => FindDescendantByName<Button>(this, "TaskActionsButton"),
                 PreferredPlacement = TipPlacement.Bottom,
-                CutoutPadding = new Thickness(4, 4, 50, 4) // extend right to cover DeselectAll
+                CutoutPadding = new Thickness(4)
             });
 
             // Step 8: AddTask / Reset buttons
@@ -284,9 +308,9 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepAddTaskBtnTitle,
                 DescriptionKey = LangKeys.TutorialStepAddTaskBtnDesc,
-                FindTarget = () => FindTaskListHeaderButton(2),
+                FindTarget = () => FindDescendantByName<Button>(this, "AddTaskButton"),
                 PreferredPlacement = TipPlacement.Bottom,
-                CutoutPadding = new Thickness(4, 4, 50, 4) // extend right to cover Reset
+                CutoutPadding = new Thickness(4)
             });
 
             // Step 9: Start task button
@@ -294,7 +318,7 @@ public partial class RootViewContent : UserControl
             {
                 TitleKey = LangKeys.TutorialStepResetTaskTitle,
                 DescriptionKey = LangKeys.TutorialStepResetTaskDesc,
-                FindTarget = () => FindAdaptiveControl("TaskToggleBorder", "TaskToggleBorder1"),
+                FindTarget = () => FindDescendantByName<Control>(this, "TaskToggleBorder"),
                 PreferredPlacement = TipPlacement.Bottom,
                 CutoutPadding = new Thickness(4)
             });
@@ -437,26 +461,6 @@ public partial class RootViewContent : UserControl
         {
             LoggerHelper.Error($"启动新手引导失败：原因={ex.Message}", ex);
         }
-    }
-
-    /// <summary>
-    /// Finds a visible control by name, trying the compact variant if the primary one is hidden.
-    /// This handles the wide/compact responsive layout in TaskQueueView.
-    /// </summary>
-    private Control? FindAdaptiveControl(string wideName, string compactName)
-    {
-        // Use IsEffectivelyVisible to check the entire visual tree (including parent visibility)
-        // IsVisible only checks the control's own property, not ancestors
-        var wide = FindDescendantByName<Control>(this, wideName);
-        if (wide != null && wide.IsEffectivelyVisible && wide.Bounds.Width > 1)
-            return wide;
-
-        var compact = FindDescendantByName<Control>(this, compactName);
-        if (compact != null && compact.IsEffectivelyVisible && compact.Bounds.Width > 1)
-            return compact;
-
-        // Fallback: return whichever exists
-        return compact ?? wide;
     }
 
     private static T? FindDescendantByName<T>(Control root, string name) where T : Control

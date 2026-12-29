@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 
 <root>
     <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema"
@@ -157,6 +157,9 @@
     </data>
     <data name="CannotStart" xml:space="preserve">
         <value>无法启动任务</value>
+    </data>
+    <data name="TaskStartValidationFailure" xml:space="preserve">
+        <value>无法启动任务“{0}”:请查看任务配置：{1}</value>
     </data>
     <data name="CaptureModeOption" xml:space="preserve">
         <value>捕获方式</value>
@@ -448,10 +451,10 @@
         <value>Webhook 名称</value>
     </data>
     <data name="ExternalNotificationEmailAccount" xml:space="preserve">
-        <value>邮箱 账户</value>
+        <value>邮箱地址</value>
     </data>
     <data name="ExternalNotificationEmailSecret" xml:space="preserve">
-        <value>邮箱 Secret</value>
+        <value>SMTP 授权码 / 应用密码</value>
     </data>
     <data name="ExternalNotificationEnabled" xml:space="preserve">
         <value>启用的通知配置</value>
@@ -882,6 +885,9 @@
     <data name="AutoConnectAfterRefresh" xml:space="preserve">
         <value>刷新设备列表后自动连接</value>
     </data>
+    <data name="ProjectSettings" xml:space="preserve">
+        <value>项目设置</value>
+    </data>
     <data name="RunningSettings" xml:space="preserve">
         <value>运行设置</value>
     </data>
@@ -1245,6 +1251,21 @@
     <data name="ExternalNotificationEnableCustomNotificationMessage" xml:space="preserve">
         <value>启用自定义通知消息</value>
     </data>
+    <data name="ExternalNotificationIncludeTaskList" xml:space="preserve">
+        <value>在外部通知中附带任务结果列表</value>
+    </data>
+    <data name="ExternalNotificationSucceededTasks" xml:space="preserve">
+        <value>成功</value>
+    </data>
+    <data name="ExternalNotificationFailedTasks" xml:space="preserve">
+        <value>失败</value>
+    </data>
+    <data name="ExternalNotificationSkippedTasks" xml:space="preserve">
+        <value>未执行</value>
+    </data>
+    <data name="ExternalNotificationMoreTasks" xml:space="preserve">
+        <value>... 等共 {0} 项</value>
+    </data>
     <data name="ExternalNotificationCustomNotificationContent" xml:space="preserve">
         <value>自定义通知内容</value>
     </data>
@@ -1522,6 +1543,9 @@
     <data name="Reset" xml:space="preserve">
         <value>重置</value>
     </data>
+    <data name="RestoreDefaultBackground" xml:space="preserve">
+        <value>恢复默认背景</value>
+    </data>
     <data name="BackgroundImageTitle" xml:space="preserve">
             <value>背景图片</value>
     </data>
@@ -1791,7 +1815,7 @@
             <value>缺少系统组件</value>
         </data>
         <data name="RuntimeMissingDescription" xml:space="preserve">
-            <value>MFAAvalonia 需要 Microsoft Visual C++ Redistributable (x64) 才能运行。</value>
+            <value>MaaGakumasu-HIF 需要 Microsoft Visual C++ Redistributable (x64) 才能运行。</value>
         </data>
         <data name="DownloadAndInstall" xml:space="preserve">
             <value>下载并安装</value>
@@ -1914,13 +1938,13 @@
         <value>全选与全不选</value>
     </data>
     <data name="TutorialStepSelectAllDesc" xml:space="preserve">
-        <value>这两个按钮可以快速勾选或取消勾选所有任务。左侧为「全选」，右侧为「全不选」。</value>
+        <value>打开「更多任务操作」，可以全选或取消勾选所有任务。</value>
     </data>
     <data name="TutorialStepAddTaskBtnTitle" xml:space="preserve">
         <value>添加与重置任务</value>
     </data>
     <data name="TutorialStepAddTaskBtnDesc" xml:space="preserve">
-        <value>「添加任务」按钮可以将新任务加入列表；「重置任务」按钮可以将任务列表恢复为默认状态。</value>
+        <value>点击加号添加任务。要恢复默认任务或当前预设，请在旁边的更多菜单中选择重置。</value>
     </data>
     <data name="TutorialStepResetTaskTitle" xml:space="preserve">
         <value>开始任务</value>
@@ -2178,7 +2202,37 @@
         <value>删除定时</value>
     </data>
   <data name="InstanceDropdownSearch" xml:space="preserve">
-    <value>搜索配置</value>
+    <value>搜索分组或实例</value>
+  </data>
+  <data name="TabGroupAll" xml:space="preserve">
+    <value>全部</value>
+  </data>
+  <data name="TabGroupUngrouped" xml:space="preserve">
+    <value>未分组</value>
+  </data>
+  <data name="TabGroupAdd" xml:space="preserve">
+    <value>新建分组</value>
+  </data>
+  <data name="TabGroupRename" xml:space="preserve">
+    <value>重命名分组</value>
+  </data>
+  <data name="TabGroupRemove" xml:space="preserve">
+    <value>删除分组</value>
+  </data>
+  <data name="TabGroupRemoveMessage" xml:space="preserve">
+    <value>删除分组「{0}」？里面的实例会回到「未分组」。</value>
+  </data>
+  <data name="TabGroupMoveTo" xml:space="preserve">
+    <value>移动到分组</value>
+  </data>
+  <data name="TabGroupNameRequired" xml:space="preserve">
+    <value>请输入分组名称</value>
+  </data>
+  <data name="TabGroupNameExists" xml:space="preserve">
+    <value>已经有同名的分组了</value>
+  </data>
+  <data name="TabGroupEmpty" xml:space="preserve">
+    <value>这个分组里还没有打开的实例</value>
   </data>
   <data name="InstanceDropdownOpenConfigs" xml:space="preserve">
     <value>打开配置</value>
@@ -2310,9 +2364,67 @@
   <data name="AndroidVirtualDisplayMode" xml:space="preserve"><value>后台模式 · 虚拟屏</value></data>
   <data name="AndroidCurrentScreenMode" xml:space="preserve"><value>前台模式 · 当前屏</value></data>
   <data name="CurrentScreen" xml:space="preserve"><value>当前屏幕</value></data>
-  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>恢复此项资源默认值</value></data>
-  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>恢复本组资源默认值</value></data>
-  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>将“{0}”中 {1} 项已修改的内容恢复为资源默认值。此操作使用资源声明的默认值，不是预设值；未声明默认值的字段和子选项设置会保留。</value></data>
+  <data name="RestoreInputResourceDefault" xml:space="preserve"><value>恢复此项默认值</value></data>
+  <data name="RestoreGroupResourceDefaults" xml:space="preserve"><value>恢复本组默认值</value></data>
+  <data name="RestoreResourceDefaultsConfirmation" xml:space="preserve"><value>将“{0}”中 {1} 项恢复为默认值，之后随资源的默认设置变化。默认值不是预设方案中的值；子选项的设置会保留。</value></data>
   <data name="RestoreResourceDefaultsConfirm" xml:space="preserve"><value>恢复本组</value></data>
-  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>重新启动队列时，从上次未完成的任务继续（自动跳过已成功的任务）</value></data>
+  <data name="ResetTasksToPreset" xml:space="preserve"><value>重置为预设“{0}”</value></data>
+  <data name="ChooseQueueRun" xml:space="preserve"><value>选择运行方式</value></data>
+  <data name="QueueResumeHint" xml:space="preserve"><value>续跑会跳过最近 12 小时内已成功的任务。如果需要重新启动游戏或登录，请运行全部勾选任务。</value></data>
+  <data name="ResumePending" xml:space="preserve"><value>续跑剩余任务</value></data>
+  <data name="RunAllChecked" xml:space="preserve"><value>运行全部勾选任务</value></data>
+  <data name="ResumeInterruptedQueue" xml:space="preserve"><value>允许续跑中断的队列（手动启动时可选择，自动启动时跳过已成功的任务）</value></data>
+  <data name="TaskConfigurationTitle" xml:space="preserve"><value>任务配置</value></data>
+  <data name="TaskCleanupPaused" xml:space="preserve"><value>较多任务未在资源中找到，已暂停自动清理，请检查资源包。</value></data>
+  <data name="TaskMissingFromResource" xml:space="preserve"><value>资源中已没有这个任务；下次启动软件时若仍缺失，将自动移除。</value></data>
+  <data name="TaskConfigurationReadFailed" xml:space="preserve"><value>任务配置读取失败，已保留原配置。详情请查看日志。</value></data>
+  <data name="TaskConfigurationDefinitionsNotLoaded" xml:space="preserve"><value>资源任务定义尚未完整加载，已保留原任务配置。详情请查看日志。</value></data>
+  <data name="TaskConfigurationDefinitionsInvalid" xml:space="preserve"><value>资源任务定义无效，已保留原任务配置。请检查资源包，详情请查看日志。</value></data>
+  <data name="TaskConfigurationSaveFailed" xml:space="preserve"><value>任务配置保存失败，已保留原配置。详情请查看日志。</value></data>
+  <data name="TaskConfigurationInstanceDeleted" xml:space="preserve"><value>实例已删除，无法保存任务配置。详情请查看日志。</value></data>
+  <data name="TaskConfigurationSyncFailed" xml:space="preserve"><value>任务配置同步失败，已阻止任务执行。详情请查看日志。</value></data>
+  <data name="OptionCaseDefinitionInvalid" xml:space="preserve"><value>此选项的可选项定义缺失或名称重复，请检查资源包。</value></data>
+  <data name="OptionSavedSelectionInvalid" xml:space="preserve"><value>之前保存的选择已失效，请重新选择。</value></data>
+  <data name="OptionDefaultCaseUnavailable" xml:space="preserve"><value>资源指定的默认选项不存在，请检查资源包或重新选择。</value></data>
+  <data name="TaskExecutionBlockedByOptions" xml:space="preserve"><value>全局、资源或控制器选项无效，已阻止执行任务：{0}。请在选项面板重新选择或修正输入。</value></data>
+  <data name="TaskSkippedInvalidOptions" xml:space="preserve"><value>任务选项无效，已跳过：{0}。请在选项面板重新选择或修正输入。</value></data>
+  <data name="ExportLogSplitArchive" xml:space="preserve">
+      <value>日志导出分卷</value>
+  </data>
+  <data name="MinLogLevelTitle" xml:space="preserve"><value>最低显示日志等级</value></data>
+  <data name="MinLogLevelDescription" xml:space="preserve"><value>过滤界面日志面板显示的最低等级（调试模式开启时自动包含 Debug）。该过滤只影响面板显示，不会额外删除文件中的记录；Debug 和 Trace 记录仍只在调试模式下写入日志文件</value></data>
+  <data name="LogLevelFollowDefault" xml:space="preserve"><value>跟随默认</value></data>
+    <data name="QueueChooseTask" xml:space="preserve">
+        <value>选择任务以查看设置</value>
+    </data>
+    <data name="QueueNoOptions" xml:space="preserve">
+        <value>当前没有可调整的选项</value>
+    </data>
+    <data name="QueueNoDescription" xml:space="preserve">
+        <value>此任务暂无说明</value>
+    </data>
+    <data name="QueueNoLogs" xml:space="preserve">
+        <value>运行日志将在这里显示</value>
+    </data>
+    <data name="QueueWaiting" xml:space="preserve">
+        <value>等待执行</value>
+    </data>
+    <data name="QueueSkipped" xml:space="preserve">
+        <value>已跳过</value>
+    </data>
+    <data name="QueueMoreActions" xml:space="preserve">
+        <value>更多任务操作</value>
+    </data>
+    <data name="DashboardCollapse" xml:space="preserve">
+        <value>收起卡片</value>
+    </data>
+    <data name="DashboardExpand" xml:space="preserve">
+        <value>展开卡片</value>
+    </data>
+    <data name="QueueEmptyTitle" xml:space="preserve">
+        <value>还没有任务</value>
+    </data>
+    <data name="QueueEmptyHint" xml:space="preserve">
+        <value>添加任务后，勾选要执行的项目，拖动即可调整顺序。</value>
+    </data>
 </root>

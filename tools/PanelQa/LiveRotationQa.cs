@@ -3,6 +3,7 @@ using System.Reflection;
 using MaaFramework.Binding;
 using MFAAvalonia.Configuration;
 using MFAAvalonia.Extensions.MaaFW;
+using MFAAvalonia.Helper;
 using Newtonsoft.Json.Linq;
 
 static class LiveRotationQa
@@ -28,14 +29,17 @@ static class LiveRotationQa
         var configIndex = Array.IndexOf(args, "--device-config");
         if (configIndex < 0) throw new ArgumentException("--device-config is required; no device settings are embedded in this test");
         var device = JObject.Parse(File.ReadAllText(args[configIndex + 1]))["AdbDevice"]!;
+        var agentBinary = Path.Combine(AppPaths.DataRoot, "libs", "MaaAgentBinary");
+        if (!Directory.Exists(agentBinary))
+            agentBinary = Path.Combine(AppContext.BaseDirectory, "libs", "MaaAgentBinary");
         using var controller = new MaaAdbController(device["AdbPath"]!.Value<string>()!, device["AdbSerial"]!.Value<string>()!,
             AdbScreencapMethods.EmulatorExtras, AdbInputMethods.EmulatorExtras, device["Config"]!.Value<string>()!,
-            Path.Combine(AppContext.BaseDirectory, "MaaAgentBinary"));
+            agentBinary);
         if (controller.LinkStart().Wait() != MaaJobStatus.Succeeded) throw new Exception("Cannot connect main SDK controller");
         using var resource = new MaaResource();
         using var tasker = new MaaTasker { Controller = controller, Resource = resource, DisposeOptions = (DisposeOptions)0 };
         var processor = new MaaProcessor("live-rotation-qa");
-        processor.MaaTasker = tasker;
+        processor.SetTasker(tasker);
         processor.InstanceConfiguration.SetValue(ConfigurationKeys.EnableLiveView, false);
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
         typeof(MaaProcessor).GetField("_activeHifTasker", flags)!.SetValue(processor, tasker);
@@ -79,7 +83,7 @@ static class LiveRotationQa
             if (width > height) landscape++;
             Console.WriteLine($"FRAME {watch.Elapsed.TotalSeconds:F2}s {width}x{height}");
             if (processor.IsHifScreenshotRecoveryExpired) throw new Exception("Main screenshot recovery expired");
-            if (typeof(MaaProcessor).GetField("_screenshotTasker", flags)!.GetValue(processor) != null)
+            if (processor.ScreenshotTasker != null)
                 throw new Exception("Disabled preview created another controller");
             Thread.Sleep(150);
         }

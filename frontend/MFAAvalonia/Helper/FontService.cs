@@ -206,7 +206,7 @@ public partial class FontService : ObservableObject
             {
                 _fontFamilyCache.Remove(key);
             }
-            LoggerHelper.Info($"[字体服务]已清除字体缓存，移除了 {keysToRemove.Count} 个未使用的FontFamily对象");
+            LoggerHelper.Debug($"[字体服务]已清除字体缓存，移除了 {keysToRemove.Count} 个未使用的FontFamily对象");
         }
     }
 

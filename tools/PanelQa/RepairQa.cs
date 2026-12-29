@@ -1,32 +1,34 @@
 using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.Reflection;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Avalonia;
-using Avalonia.Media.Imaging;
+using Avalonia.Controls;
 using Avalonia.Threading;
 using MaaFramework.Binding;
-using MaaFramework.Binding.Buffers;
-using MaaFramework.Binding.Custom;
 using MFAAvalonia.Configuration;
 using MFAAvalonia.Extensions.MaaFW;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Helper.ValueType;
+using MFAAvalonia.LivePreview;
 using MFAAvalonia.ViewModels.Other;
 using MFAAvalonia.ViewModels.Pages;
+using MFAAvalonia.ViewModels.UsersControls.Settings;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json.Linq;
+using SukiUI.Controls;
+using SukiUI.MessageBox;
 
 static class RepairQa
 {
+    delegate bool SubmitFrameDelegate(ReadOnlySpan<byte> pixels, int width, int height, int channels, int generation);
+
     static FieldInfo F(object obj, string name) => obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
     static void Set(object obj, string name, object? value) => F(obj, name).SetValue(obj, value);
-    static object Invoke(object obj, string name, params object?[] args) => obj.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(obj, args)!;
+    static object? Invoke(object obj, string name, params object?[] args) => obj.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(obj, args);
     static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
-    static void Pump(Task task)
+    static void Pump(Task task, int timeoutSeconds = 10)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
         while (!task.IsCompleted)
         {
             Dispatcher.UIThread.RunJobs();
@@ -35,72 +37,95 @@ static class RepairQa
         }
         task.GetAwaiter().GetResult();
     }
+
     public static void Run(string root)
     {
         var services = new ServiceCollection();
         services.AddSingleton<MFAAvalonia.ViewModels.UsersControls.Settings.GuiSettingsUserControlModel>();
-        // v2.16 的任务回调每次都会读取命中框显示设置。
         services.AddSingleton<MFAAvalonia.ViewModels.UsersControls.Settings.GameSettingsUserControlModel>();
         services.AddSingleton<SukiUI.Toasts.ISukiToastManager, SukiUI.Toasts.SukiToastManager>();
         typeof(MFAAvalonia.App).GetProperty("Services")!.GetSetMethod(true)!.Invoke(null, [services.BuildServiceProvider()]);
-        Avalonia.Application.Current!.Styles.Add(new SukiUI.SukiTheme());
-        var processor = new MaaProcessor("repair-qa");
-        var vm = (TaskQueueViewModel)RuntimeHelpers.GetUninitializedObject(typeof(TaskQueueViewModel));
-        Set(vm, "_processorField", processor);
-        Set(vm, "_liveViewImageCache", new WriteableBitmap?[5]);
-        Set(vm, "_liveViewFpsWindowStart", DateTime.UtcNow);
-        Set(vm, "_taskItemViewModels", new ObservableCollection<DragItemViewModel>());
-        Set(vm, "_currentResources", new ObservableCollection<MaaInterface.MaaInterfaceResource>());
-        Set(vm, "_currentResource", "官服");
+        Application.Current!.Styles.Add(new SukiUI.SukiTheme());
+
+        using var vm = new TaskQueueViewModel("repair-qa");
+        var processor = vm.Processor;
         var loader = new TaskLoader(MaaProcessor.Interface, vm);
+        var loadTasksMethod = typeof(TaskLoader).GetMethod("LoadTasks", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var hif = new InstanceConfiguration("hif").GetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>()).Single();
         var originals = MaaProcessor.Interface!.Task!;
-        List<DragItemViewModel> rows = [new(hif.Clone()) { OwnerViewModel = vm }];
-        var history = new List<string> { hif.Name + TaskLoader.NEW_SEPARATOR + hif.Entry };
-        List<DragItemViewModel> Sync()
+        var state = new TaskQueueState
         {
-            object?[] args = [history, rows, originals];
-            var result = ((List<DragItemViewModel>, List<DragItemViewModel>))Invoke(loader, "SynchronizeTaskItems", args);
-            history = (List<string>)args[0]!;
-            Check(result.Item2.Count == 0, "Existing HIF was removed");
-            return result.Item1;
+            Tasks = [hif.Clone()],
+            CurrentTasks = [TaskQueueReconciler.HistoryKey(hif)],
+            IsInitialized = true,
+        };
+        TaskQueueReconciler.Result Sync()
+        {
+            var result = TaskQueueReconciler.Reconcile(state, MaaProcessor.Interface!, "repair-qa-launch", true,
+                AddTaskDialogViewModel.SpecialActionNames);
+            Check(result.RemovedNames.Count == 0, "Existing HIF was removed");
+            state = result.State;
+            return result;
         }
-        var originalOptions = JToken.FromObject(rows[0].InterfaceItem!.Option!);
+        var originalOptions = state.Tasks[0].Clone().Option!;
+        Sync();
+        Check(state.Tasks.Count == 1 && state.Tasks[0].Entry == "ProduceHIF", "Original tasks were auto-added");
+        var definitions = MaaProcessor.Interface!.Option!;
+        var synchronizedOptions = state.Tasks[0].Option!;
         foreach (var option in originalOptions)
-            if (option["sub_options"]?.Type == JTokenType.Null) option["sub_options"] = new JArray();
-        rows = Sync();
-        Check(rows.Count == 1 && rows[0].InterfaceItem!.Entry == "ProduceHIF", "Original tasks were auto-added");
-        var synchronizedOptions = JToken.FromObject(rows[0].InterfaceItem!.Option!);
-        foreach (JObject option in originalOptions)
         {
-            var actual = synchronizedOptions.Single(o => (string?)o["name"] == (string?)option["name"]);
-            foreach (var property in option.Properties())
+            var actual = synchronizedOptions.Single(o => o.Name == option.Name);
+            var def = definitions[option.Name!];
+            if (def.IsCheckbox)
             {
-                if (property.Value.Type == JTokenType.Null || property.Name == "sub_options" && !property.Value.Any()) continue;
-                Check(JToken.DeepEquals(property.Value, actual[property.Name]), "HIF saved option changed: " + property.Name);
+                Check(OptionValues.GetSelectedCases(def, option).SequenceEqual(OptionValues.GetSelectedCases(def, actual)),
+                    "HIF saved checkbox option changed: " + option.Name);
+            }
+            else if (def.IsInput || def.IsHotkey)
+            {
+                var beforeFields = OptionValues.GetFieldValues(def, option);
+                var afterFields = OptionValues.GetFieldValues(def, actual);
+                Check(beforeFields.Count == afterFields.Count && beforeFields.All(kv => afterFields.TryGetValue(kv.Key, out var v) && v == kv.Value),
+                    "HIF saved input option changed: " + option.Name);
+            }
+            else
+            {
+                Check(OptionValues.TryGetCaseIndex(def, option, out var beforeIdx, out _)
+                      && OptionValues.TryGetCaseIndex(def, actual, out var afterIdx, out _)
+                      && beforeIdx == afterIdx,
+                    "HIF saved select option changed: " + option.Name);
             }
         }
-        processor.InstanceConfiguration.SetValues(new Dictionary<string, object>
-        {
-            ["CurrentTasks"] = history, ["TaskItems"] = rows.Select(r => r.InterfaceItem!).ToList()
-        });
-        rows = new InstanceConfiguration("repair-qa").GetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>()).Select(t => new DragItemViewModel(t) { OwnerViewModel = vm }).ToList();
-        rows = Sync();
-        Check(rows.Count == 1, "Reload added tasks");
+        Check(processor.InstanceConfiguration.TryCommitTaskState(state, out var commitError), "Commit task state failed: " + commitError);
+        Check(new InstanceConfiguration("repair-qa").TryReadTaskState(out state, out var readError), "Read task state failed: " + readError);
+        Sync();
+        Check(state.Tasks.Count == 1, "Reload added tasks");
         var extra = originals.First(t => t.Entry != "ProduceHIF");
-        rows.Add(new(extra.Clone()) { OwnerViewModel = vm });
-        rows = Sync();
-        processor.InstanceConfiguration.SetValue("TaskItems", rows.Select(r => r.InterfaceItem!).ToList());
+        state.Tasks.Add(extra.Clone());
+        Sync();
+        Check(processor.InstanceConfiguration.TryCommitTaskState(state, out commitError), "Commit manual task failed: " + commitError);
         Check(new InstanceConfiguration("repair-qa").GetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>()).Count == 2, "Manual task did not persist");
-        var definitions = new ObservableCollection<DragItemViewModel>();
+
         var firstResourceLoad = false; // Resource initialization is separate from task restoration.
-        loader.LoadTasks(originals, definitions, ref firstResourceLoad);
+        bool InvokeLoadTasks()
+        {
+            object?[] loadArgs = [originals, null, firstResourceLoad, null];
+            var ok = (bool)loadTasksMethod.Invoke(loader, loadArgs)!;
+            firstResourceLoad = (bool)loadArgs[2]!;
+            Dispatcher.UIThread.RunJobs();
+            return ok;
+        }
+        Check(InvokeLoadTasks(), "Full task load failed");
         Check(vm.TaskItemViewModels.Count(t => t.InterfaceItem != null) == 2, "Full task load changed manually saved list");
-        processor.InstanceConfiguration.SetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask> { hif.Clone() });
-        loader.LoadTasks(originals, definitions, ref firstResourceLoad);
+        state.Tasks = [hif.Clone()];
+        state.KeepEmpty = false;
+        Check(processor.InstanceConfiguration.TryCommitTaskState(state, out commitError), "Commit single task failed: " + commitError);
+        Check(InvokeLoadTasks(), "Single task reload failed");
         Check(vm.TaskItemViewModels.Count(t => t.InterfaceItem != null) == 1, "Full reload added unselected tasks");
-        processor.InstanceConfiguration.SetValue("TaskItems", new List<MaaInterface.MaaInterfaceTask>());
-        loader.LoadTasks(originals, definitions, ref firstResourceLoad);
+        state.Tasks = [];
+        state.KeepEmpty = true;
+        Check(processor.InstanceConfiguration.TryCommitTaskState(state, out commitError), "Commit empty list failed: " + commitError);
+        Check(InvokeLoadTasks(), "Empty task reload failed");
         Check(!vm.TaskItemViewModels.Any(t => t.InterfaceItem != null), "Empty saved list was repopulated");
         Console.WriteLine("Task synchronization: restart, definition reload, HIF options and manual addition passed.");
 
@@ -149,15 +174,15 @@ static class RepairQa
         Console.WriteLine("Atomic save: concurrent read/write, option preservation and platform-specific save failure passed.");
 
         using var resource = new MaaResource();
-        processor.InstanceConfiguration.SetValue(ConfigurationKeys.EnableLiveView, true);
-        Set(vm, "_enableLiveView", true);
-        using var tasker = new MaaTasker { Resource = resource, Controller = MaaController.Null, DisposeOptions = (DisposeOptions)0 };
-        processor.MaaTasker = tasker;
+        ConfigurationManager.SetLiveViewEnabled(true);
+        vm.EnableLiveView = true;
+        var tasker = new MaaTasker { Resource = resource, Controller = MaaController.Null, DisposeOptions = (DisposeOptions)0 };
+        processor.SetTasker(tasker);
         Set(processor, "_activeHifTasker", tasker);
         Set(processor, "_hifLastScreenshotTicks", Stopwatch.GetTimestamp());
-        Check(!(bool)Invoke(processor, "ShouldScreencapForLiveView"), "HIF live view can capture");
+        Check(!(bool)Invoke(processor, "ShouldScreencapForLiveView")!, "HIF live view can capture");
         Check((bool)typeof(MaaProcessor).GetProperty("UseSeparateScreenshotTasker", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(processor)!, "Independent live view cannot use preview controller");
-        Check((bool)Invoke(processor, "HasReusableMainTasker"), "Rotation can rebuild active main controller");
+        Check((bool)Invoke(processor, "HasReusableMainTasker")!, "Rotation can rebuild active main controller");
         Set(processor, "_hifLastScreenshotTicks", Stopwatch.GetTimestamp() - 29 * Stopwatch.Frequency);
         Check(!processor.IsHifScreenshotRecoveryExpired, "A normal action delay was treated as a rotation failure");
         Set(processor, "_hifScreenshotFailureTicks", Stopwatch.GetTimestamp() - 29 * Stopwatch.Frequency);
@@ -188,27 +213,37 @@ static class RepairQa
             "A click failure was treated as screenshot recovery");
         var starting = Event("Node.Recognition.Starting", "{\"name\":\"qa\",\"reco_id\":987654321,\"focus\":null}");
         typeof(MaaProcessor).GetMethod("HandleCallBack")!.Invoke(processor, [null, starting]);
-        var looksLikePath = typeof(FocusHandler).GetMethod("LooksLikeFilePath", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Check(!(bool)looksLikePath.Invoke(null, ["[color=#fff]消息[/color]"])!, "Color markup treated as a path");
-        Console.WriteLine("Live view: independent preview enabled; main controller retained; 120-second main recovery and callback passed.");
 
+        var contentResolverType = typeof(FocusHandler).Assembly.GetType("MFAAvalonia.Helper.ContentResolver")!;
+        var resolveAsync = contentResolverType.GetMethod("ResolveAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var missingFileLogged = false;
+        Func<string, Task<string>> noFetch = _ => Task.FromResult(string.Empty);
+        Action<string> onMissing = _ => missingFileLogged = true;
+        var resolved = ((Task<string>)resolveAsync.Invoke(null, ["[color=#fff]消息[/color]", root, noFetch, onMissing])!).GetAwaiter().GetResult();
+        Check(!missingFileLogged && resolved == "[color=#fff]消息[/color]", "Color markup treated as a path");
+
+        // Verify FocusHandler / SukiMessageBox modal cancellation closes blocking dialogs on Stop.
+        CheckModalCancellation(processor, vm);
+        Console.WriteLine("Live view: independent preview enabled; main controller retained; 120-second main recovery, callback and modal cancel passed.");
+
+        var submitMethod = typeof(LiveFrameStream).GetMethod("Submit", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var presentMethod = typeof(LiveFrameStream).GetMethod("Present", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var generationProp = typeof(LiveFrameStream).GetProperty("Generation", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var submitFrame = (SubmitFrameDelegate)Delegate.CreateDelegate(typeof(SubmitFrameDelegate), vm.LiveFrames, submitMethod);
         foreach (var size in new[] { (720, 1280), (1280, 720), (720, 1280) })
         {
             var pixels = new byte[size.Item1 * size.Item2 * 3];
             Array.Fill(pixels, (byte)128);
-            var data = Marshal.AllocHGlobal(pixels.Length);
-            try
-            {
-                Marshal.Copy(pixels, 0, data, pixels.Length);
-                var buffer = new MaaImageBuffer();
-                Check(buffer.TrySetRawData(data, size.Item1, size.Item2, 16), "Cannot construct rotation frame");
-                Pump(vm.UpdateLiveViewImageAsync(buffer));
-                Check(vm.LiveViewImage?.PixelSize == new PixelSize(size.Item1, size.Item2), "Rotation frame has stale dimensions");
-            }
-            finally { Marshal.FreeHGlobal(data); }
+            var gen = (int)generationProp.GetValue(vm.LiveFrames)!;
+            Check(submitFrame(pixels, size.Item1, size.Item2, 3, gen), "Cannot submit rotation frame");
+            presentMethod.Invoke(vm.LiveFrames, null);
+            Dispatcher.UIThread.RunJobs();
+            Check(vm.LiveViewImage?.PixelSize == new PixelSize(size.Item1, size.Item2), "Rotation frame has stale dimensions");
         }
-        Pump(vm.UpdateLiveViewImageAsync(null));
+        Invoke(vm, "ClearLiveViewFrame");
+        Dispatcher.UIThread.RunJobs();
         Check(vm.LiveViewImage == null, "Cleared frame retained old image");
+
         processor.StopHifForScreenshotTimeout();
         Check((int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 0, "Recovered screenshot was stopped");
         Set(processor, "_hifScreenshotFailureTicks", Stopwatch.GetTimestamp() - 121 * Stopwatch.Frequency);
@@ -216,6 +251,70 @@ static class RepairQa
         processor.StopHifForScreenshotTimeout();
         Check((int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 1, "Timeout did not stop HIF");
         Set(processor, "_activeHifTasker", null);
-        Console.WriteLine("Rotation: portrait/landscape/portrait buffers, expired image clearing and bounded stop passed.");
+        Set(processor, "_hifScreenshotFailureTicks", 0L);
+        Set(processor, "_hifScreenshotRecoveryFailed", 0);
+
+        Check(HifLayout.IsIndependent, "Single-layer HIF layout was not detected");
+        Check(HifLayout.ImageRoot.EndsWith(Path.Combine("resource", "base", "image"), StringComparison.OrdinalIgnoreCase)
+            && !HifLayout.ImageRoot.Contains(Path.Combine("extensions", "hif", "resource"), StringComparison.OrdinalIgnoreCase),
+            "HifLayout.ImageRoot still points to legacy extensions/hif/resource: " + HifLayout.ImageRoot);
+        Check(typeof(HifLayout).GetMethod("ResourcePaths", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null,
+            "Legacy HifLayout.ResourcePaths was not removed");
+        var hifRun = (Task<MaaJobStatus>)Invoke(processor, "TryRunTasksAsync", tasker, "ProduceHIF", "{}", CancellationToken.None, null)!;
+        Pump(hifRun);
+        Check(!processor.IsHifRunning && (long)F(processor, "_hifScreenshotFailureTicks").GetValue(processor)! == 0
+            && (int)F(processor, "_hifScreenshotRecoveryFailed").GetValue(processor)! == 0,
+            "Main-tasker HIF watchdog did not clean up after task completion");
+        processor.SetTasker();
+        ConfigurationManager.SetLiveViewEnabled(false);
+        Console.WriteLine("Rotation: portrait/landscape/portrait buffers, expired image clearing, bounded stop and main-tasker watchdog cleanup passed.");
+    }
+
+    static void CheckModalCancellation(MaaProcessor processor, TaskQueueViewModel vm)
+    {
+        var owner = new Window { Width = 240, Height = 160, ShowInTaskbar = false };
+        owner.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            using var preCanceled = new CancellationTokenSource();
+            preCanceled.Cancel();
+            var immediate = SukiMessageBox.ShowDialog(owner, new SukiMessageBoxHost
+            {
+                Content = "pre-canceled modal",
+                ActionButtonsPreset = SukiMessageBoxButtons.OK,
+            }, new SukiMessageBoxOptions { Title = "QA", UseNativeWindow = true }, preCanceled.Token);
+            Check(immediate.IsCompletedSuccessfully && immediate.Result == null, "Pre-canceled modal did not return immediately");
+
+            using var liveCancel = new CancellationTokenSource();
+            var dialogTask = SukiMessageBox.ShowDialog(owner, new SukiMessageBoxHost
+            {
+                Content = "live-canceled modal",
+                ActionButtonsPreset = SukiMessageBoxButtons.OK,
+            }, new SukiMessageBoxOptions { Title = "QA", UseNativeWindow = true }, liveCancel.Token);
+            var cancelTimer = Task.Run(async () =>
+            {
+                await Task.Delay(80);
+                liveCancel.Cancel();
+            });
+            Pump(dialogTask, timeoutSeconds: 5);
+            cancelTimer.GetAwaiter().GetResult();
+            Check(dialogTask.Result == null, "Canceled modal did not return null");
+
+            // Also verify FocusHandler modal channel exits immediately when processor CTS is canceled.
+            using var canceledRun = new CancellationTokenSource();
+            canceledRun.Cancel();
+            typeof(MaaProcessor).GetProperty(nameof(MaaProcessor.CancellationTokenSource))!
+                .GetSetMethod(true)!.Invoke(processor, [canceledRun]);
+            var handler = new FocusHandler(new AutoInitDictionary(), vm);
+            var display = typeof(FocusHandler).GetMethod("DispatchToChannels", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            display.Invoke(handler, ["qa-modal", new List<string> { "modal" }]);
+            Check(!(bool)F(processor, "_isWaitingForModal").GetValue(processor)!, "Pre-canceled FocusHandler modal left waiting flag set");
+        }
+        finally
+        {
+            owner.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
     }
 }

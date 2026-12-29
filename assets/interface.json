@@ -1,18 +1,14 @@
 {
   "interface_version": 2,
-  "name": "MaaGakumasu",
-  "version": "v1.5.1",
-  "mirrorchyan_rid": "MaaGakumasu",
-  "mirrorchyan_multiplatform": true,
-  "github": "https://github.com/SuperWaterGod/MaaGakumasu",
-  "contact": "QQ群: 799823681",
+  "name": "MaaGakumasu-HIF",
+  "version": "v261229.1",
+  "contact": "https://github.com/miyu1019/MaaGakumasu",
   "icon": "./logo.ico",
   "license": "./LICENSE",
   "welcome": "./resource/announcement/04_欢迎使用.md",
-  "description": "学園アイドルマスター（学マス）小助手 | Assistant For Gakuen Idolmaster",
+  "description": "HIF 本战自动培育（支持在线增量更新）",
   "languages": {
-    "zh-CN": "lang/zh-CN.json",
-    "zh-Hant": "lang/zh-Hant.json"
+    "zh-CN": "./lang/zh-CN.json"
   },
   "controller": [
     {
@@ -31,10 +27,6 @@
         "keyboard": "SendMessageWithCursorPos"
       },
       "permission_required": true
-    },
-    {
-      "name": "PlayCover",
-      "type": "PlayCover"
     }
   ],
   "resource": [
@@ -44,19 +36,7 @@
         "./resource/base"
       ],
       "controller": [
-        "模拟器",
-        "PlayCover"
-      ]
-    },
-    {
-      "name": "插件版汉化",
-      "path": [
-        "./resource/base",
-        "./resource/zh_CN"
-      ],
-      "controller": [
-        "模拟器",
-        "PlayCover"
+        "模拟器"
       ]
     },
     {
@@ -68,32 +48,21 @@
       "controller": [
         "PC"
       ]
-    },
-    {
-      "name": "DMM插件汉化版",
-      "path": [
-        "./resource/base",
-        "./resource/zh_CN",
-        "./resource/DMM"
-      ],
-      "controller": [
-        "PC"
-      ]
     }
   ],
   "agent": {
-    "child_exec": "python",
+    "child_exec": "./python/python.exe",
     "child_args": [
       "-u",
-      "./../agent/main.py"
+      "./tools/agent_entry.py"
     ]
   },
   "import": [
     "./tasks/preset.json",
     "./tasks/shopping.json",
-    "./tasks/produce.json",
-    "./tasks/produce_cn.json",
-    "./tasks/Shutdown.json"
+    "./tasks/shutdown.json",
+    "./tasks/idol_road.json",
+    "./tasks/produce_hif.json"
   ],
   "task": [
     {
@@ -160,33 +129,6 @@
       "default_check": true,
       "doc": "",
       "label": "$领取奖励"
-    },
-    {
-      "name": "支援卡识别",
-      "entry": "SupportCards",
-      "option": [],
-      "default_check": true,
-      "doc": "$支援卡识别说明",
-      "resource": [
-        "插件版汉化",
-        "DMM插件汉化版"
-      ],
-      "label": "$支援卡识别"
-    },
-    {
-      "name": "偶像之路",
-      "entry": "IdolRoad",
-      "option": [
-        "偶像之路自动回忆",
-        "偶像之路失败重试次数"
-      ],
-      "default_check": true,
-      "doc": "$偶像之路说明",
-      "resource": [
-        "官服",
-        "DMM"
-      ],
-      "label": "$偶像之路"
     }
   ],
   "option": {
@@ -955,47 +897,6 @@
         }
       ],
       "label": "$启用领取任务"
-    },
-    "偶像之路自动回忆": {
-      "type": "switch",
-      "default_case": "Yes",
-      "cases": [
-        {
-          "name": "Yes",
-          "pipeline_override": {
-            "IdolRoadFormationAuto": {
-              "enabled": true
-            }
-          }
-        },
-        {
-          "name": "No",
-          "pipeline_override": {
-            "IdolRoadFormationAuto": {
-              "enabled": false
-            }
-          }
-        }
-      ],
-      "label": "$偶像之路自动回忆"
-    },
-    "偶像之路失败重试次数": {
-      "type": "input",
-      "inputs": [
-        {
-          "name": "idol_road_retry_times",
-          "label": "$偶像之路失败重试次数",
-          "default": "999",
-          "pipeline_type": "int",
-          "verify": "^[1-9]\\d*$",
-          "pattern_msg": "$偶像之路失败重试次数输入框说明"
-        }
-      ],
-      "pipeline_override": {
-        "IdolRoadRetryConfirm": {
-          "max_hit": "{idol_road_retry_times}"
-        }
-      }
     }
   }
 }

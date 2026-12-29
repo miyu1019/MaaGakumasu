@@ -1,7 +1,5 @@
 name: Bug Report (in English)
-description: >-
-  Recognition errors, operation abnormalities,
-  connection errors, etc.
+description: Report HIF cultivation, daily task, recognition, runtime, UI, or updater issues
 labels: ["bug"]
 body:
   - type: checkboxes
@@ -9,102 +7,83 @@ body:
     attributes:
       label: Before raising the issue...
       description: |
-        Please ensure that you have completed the requirements before checking the box.
+        Please read the [Usage & Build Guide](https://github.com/miyu1019/MaaGakumasu/blob/hif-independent/docs/hif/%E4%BD%BF%E7%94%A8%E4%B8%8E%E6%9E%84%E5%BB%BA.md) and confirm the checks below before submitting:
       options:
         - label: >-
-            I understand that Issues are for feedback and problem solving,
-            not trolling the comments section, and will provide as
-            much information as possible to help solve the problem.
+            I understand that Issues are for diagnosing and fixing problems,
+            and I will provide reproducible details, logs, and screenshots.
           required: true
         - label: >-
-            I filled in a short, clear title
-            so that developers could quickly identify the general problem
-            when going through the issue list.
-            Instead of "Some suggestions", "Stuck", etc.
+            I provided a short, clear title and confirmed this issue is within
+            MaaGakumasu-HIF scope (HIF finals cultivation, daily tasks, IdolRoad,
+            or HIF strategy/history/updater UI).
           required: true
         - label: >-
-            I am using the latest version of the current update and have reviewed
-            both the updates released so far and the unreleased changes in the Pull Requests,
-            there is no mention of the bug being fixed.
+            I am using the latest stable release or AutoBuild prerelease and
+            checked existing open/closed issues to ensure this is not a duplicate.
           required: true
         - label: >-
-            I have reviewed the Pinned issue (Announcements), Open issues, and Closed issues
-            to ensure that my issue has not been mentioned.
+            I ensured uploaded logs, screenshots, and details do not expose
+            personal credentials or GitHub tokens.
           required: true
   - type: textarea
     id: describe
     attributes:
-      label: Description
-      description: Please provide a detailed description of your issue.
+      label: Description & Steps to Reproduce
+      description: Describe what happened, the game screen, task options, profession strategy, and approximate timestamp.
     validations:
       required: true
   - type: textarea
     id: version
     attributes:
-      label: Version
-      description: >-
-        Please provide the MXX version.
+      label: Version & Build Info (hif-build-info.json)
+      description: |
+        Paste the full contents of `hif-build-info.json` from your MaaGakumasu-HIF runtime root.
       placeholder: |
-        MXX Version:
+        Paste hif-build-info.json (version / build_channel / source_commit / framework_version)
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Log and config files
-      description: >-
-        **After closing MXX, upload the following 3 files:**
-          1. The `maa.log` and `maa.bak.log` log file in the `debug` folder, and indicate the approximate point in time when the problem occurred.
-          2. The `maa_pi_config.json`(MaaPiCli) config file in the `config` folder
+      label: Log Files
+      description: |
+        **After closing MaaGakumasu-HIF, upload the complete log files (zipped if large):**
+          1. `debug/maafw.log` (and `debug/maafw.bak.log` if present)
+          2. `debug/custom/*.log` (Agent custom logs, if present)
+          3. `logs/log-*.log` (frontend log for the date of the issue)
 
-        If you are using MacBook, please click the "File" option in the top-left corner of the screen, then click "Open Log Folder".
-        **Please drag and drop the full file in, not your own cuttings or copies;**
-        **compress it before uploading if too large.**
+        Please mention the approximate timestamp when the issue occurred.
       placeholder: |
-        Please confirm that MXX is not running before uploading files.
+        Drag and drop the log files or zip archive here and note the timestamp.
     validations:
       required: true
   - type: textarea
     id: configuration
     attributes:
-      label: Configuration information
+      label: Environment
       description: |
-        Please specify the operating system and version, emulator brand, emulator resolution, DPI, and frame rate;
-        If you are using MuMu 12 or LDPlayer 9, please specify whether Screenshot Enhancement is enabled;
-        Finally, please specify whether GPU accelerated inference is enabled, and if so, provide the GPU model.
+        Target baseline is Windows x64, MuMu Player 12, `1280x720 (240DPI)`. Please specify:
+          - Windows version, and whether `.NET Desktop Runtime 10` and `VC++ 2015–2022 x64 (v14.28+)` are installed;
+          - Emulator brand/version (or DMM client), resolution, and DPI;
+          - Game edition (Official JP server / DMM);
+          - Whether GPU inference acceleration is enabled (and GPU model), and whether Live View is disabled.
     validations:
       required: true
   - type: textarea
     id: screenshots
     attributes:
-      label: Screenshots or recordings
-      description: >-
-        In the `debug` directory, within the functionally categorized folders, 
-        there are some error images captured automatically.
-        If related to this issue, please upload them together.
-
-        If available, upload screenshots and recordings to help explain your problem,
-        including but not limited to screenshots of MXX software,
-        screenshots of game screens, MXX debug screenshots (`debug/vision` path pictures,
-        after modifying `save_draw` in `config/maa_option.json` to `true`, run MXX again to obtain)
-
-        If the problem is **recognition related**, please help by providing
-        the **original image** taken by the emulator's own screenshot tool
-        (or via adb).
-
-        Screenshots taken with other tools may contain the frames of the window/emulator
-        and their aspect ratio and resolution are inconsistent,
-        which makes it harder for us to debug.
-
-        If the file siz is too large, you may compress it before uploading.
-
+      label: Screenshots or Recordings
+      description: |
+        - Include any relevant failure screenshots saved automatically under `debug/custom/`.
+        - For **recognition issues**, please provide raw `1280x720` screenshots captured via the emulator's built-in screenshot tool (or ADB) without window borders or scaling.
     validations:
       required: false
   - type: textarea
     id: others
     attributes:
-      label: Anthing else?
+      label: Anything Else?
       description: |
-        Anything that will give us more insight into the problem you are having.
+        Any additional context such as active profession, strategy rules, or reproduction rate.
     validations:
       required: false

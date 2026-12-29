@@ -1,4 +1,4 @@
-﻿using Avalonia.Controls.Notifications;
+using Avalonia.Controls.Notifications;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MFAAvalonia.Configuration;
@@ -20,19 +20,31 @@ public partial class RootViewModel : ViewModelBase
 
     protected override void Initialize()
     {
-        if (OperatingSystem.IsAndroid())
-        {
-            return;
-        }
+        // 启动时调试模式可能已经开启，此时不会触发 OnIsDebugModeChanged，需要主动同步文件日志阈值
+        LoggerHelper.SetDebugLoggingEnabled(IsDebugMode);
 
-        DispatcherHelper.PostOnMainThread(() =>
-        {
-            HookActiveInstanceState();
-            CheckDebug();
-        });
+        if (!OperatingSystem.IsAndroid() && Avalonia.Application.Current?.ApplicationLifetime is not
+            Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)
+            DispatcherHelper.PostOnMainThread(AttachCurrentInstance);
     }
 
+    internal void AttachCurrentInstance()
+    {
+        HookActiveInstanceState();
+        CheckDebug();
+    }
+
+    [ObservableProperty] private bool _previewReady = Avalonia.Application.Current?.ApplicationLifetime is not
+        Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+
+    public bool CanChangeUpdateSettings => !IsUpdating && Idle;
+    public bool CanChangeController => !LockController && Idle;
+    public bool CanChangeCurrentController => !LockController && CurrentInstanceIdle;
+
+    [NotifyPropertyChangedFor(nameof(CanChangeUpdateSettings))]
+    [NotifyPropertyChangedFor(nameof(CanChangeController))]
     [ObservableProperty] private bool _idle = true;
+    [NotifyPropertyChangedFor(nameof(CanChangeCurrentController))]
     [ObservableProperty] private bool _currentInstanceIdle = true;
     [ObservableProperty] private bool _isWindowVisible = true;
 
@@ -105,7 +117,7 @@ public partial class RootViewModel : ViewModelBase
             // var minor = version.Minor >= 0 ? version.Minor : 0;
             // var patch = version.Build >= 0 ? version.Build : 0;
             // return $"v{SemVersion.Parse($"{major}.{minor}.{patch}")}";
-            return "v2.16.4"; // Hardcoded version for now, replace with dynamic versioning later
+            return "v2.17.0"; // Hardcoded version for now, replace with dynamic versioning later
         }
     }
 
@@ -147,12 +159,15 @@ public partial class RootViewModel : ViewModelBase
 
     public void RefreshApplicationDisplayName() => OnPropertyChanged(nameof(ApplicationDisplayName));
 
+    [NotifyPropertyChangedFor(nameof(CanChangeController))]
+    [NotifyPropertyChangedFor(nameof(CanChangeCurrentController))]
     [ObservableProperty] private bool _lockController;
 
     [ObservableProperty] private bool _isDebugMode = ConfigurationManager.Maa.GetValue(ConfigurationKeys.Recording, false)
         || ConfigurationManager.Maa.GetValue(ConfigurationKeys.SaveDraw, false)
         || ConfigurationManager.Maa.GetValue(ConfigurationKeys.ShowHitDraw, false);
     private bool _shouldTip = true;
+    [NotifyPropertyChangedFor(nameof(CanChangeUpdateSettings))]
     [ObservableProperty] private bool _isUpdating;
     [ObservableProperty] private bool _isConfigSwitching;
     [ObservableProperty] private double _configSwitchProgress;
@@ -213,6 +228,8 @@ public partial class RootViewModel : ViewModelBase
     
     partial void OnIsDebugModeChanged(bool value)
     {
+        LoggerHelper.SetDebugLoggingEnabled(value);
+        MaaProcessor.RefreshAllVisibleLogs();
         if (value)
             CheckDebug();
     }

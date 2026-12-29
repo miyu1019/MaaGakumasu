@@ -1,13 +1,18 @@
-"""HIF 自定义动作汇总：导入各模块完成注册，并保持原有的导出名称。
-
-各模块自行导入所依赖的模块，此处的导入顺序不影响注册结果。
-"""
+"""HIF 自定义动作汇总导出（各模块导入时完成注册）。"""
 from .deck import (  # noqa: F401
     ProduceHIF__ProduceHIFCardSwapAuto,
     ProduceHIF__ProduceHIFExchangeAuto,
     ProduceHIF__ProduceHIFCardDeleteAuto,
     ProduceHIF__ProduceHIFCardCopyAuto,
     ProduceHIF__ProduceHIFSupplyCardAuto,
+)
+from .mid_events import (  # noqa: F401
+    ProduceHIFCardGetAuto,
+    ProduceHIFCardStrengthenAuto,
+    ProduceHIFGenericOptionsAuto,
+    ProduceHIFSupportOKAuto,
+    ProduceHIFRevertSafeConfirmAuto,
+    ProduceHIF__ProduceHIFCardOverlayDismissAuto,
 )
 from .shop import (  # noqa: F401
     ProduceHIF__ProduceHIFConsultAuto,
@@ -20,12 +25,37 @@ from .battle import (  # noqa: F401
 from .common import (  # noqa: F401
     EXT_DIR,
     BASE_DIR,
+    PRODUCE_FRAME_SIZE,
     _HIF_SAFE_SCENES,
     HIF_DRINK_CATALOG_PATH,
     HIF_DRINK_PROFILES_PATH,
     HIF_PRIORITY_CATALOG_PATH,
     CARDS_PRIORITY_CONFIG_PATH,
+    STRATEGY_V2_CONFIG_PATH,
+    STRATEGY_SNAPSHOT_NODE,
+    HifTaskStopped,
     HifDrinkFlowError,
+    check_stop,
+    wait_running,
+    click_running,
+    double_click_running,
+    swipe_running,
+    poll_stable,
+    normalized_image,
+    scale_point,
+    hif_resource_root,
+    hif_tasks_root,
+    hif_lang_root,
+    hif_catalog_root,
+    ensure_strategy_v2,
+    read_legacy_archive_marker,
+    load_strategy_catalog,
+    load_strategy_v2,
+    load_profession_view,
+    extract_required_hud_metrics,
+    task_strategy_scope,
+    clear_task_strategy_snapshot,
+    has_task_strategy_snapshot,
     _hif_defer,
     _hif_failure,
     _hif_recovery,
@@ -56,14 +86,24 @@ from .schedule import (  # noqa: F401
     ProduceHIF__ProduceChooseEventBase,
     ProduceHIF__ProduceUseItemClickAuto,
     ProduceHIF__ProduceUseNoteClickAuto,
-    ProduceHIF__ProduceChooseOptionsAuto,
     ProduceHIF__ProduceHIFHomeActionBase,
     ProduceHIF__ProduceHIFReChallengeAuto,
     ProduceHIF__ProduceHIFClickRecoBoxAuto,
 )
 from .entry_recovery import (  # noqa: F401
     ProduceHIF__DateRecoverAuto,
+    ProduceHIF__ProduceLoopResetAuto,
+    ProduceHIF__RecallSwapPauseAuto,
+    ProduceHIF__ProduceHIFDefeatObserveAuto,
+    ProduceHIF__ProduceHIFRetryRecordAuto,
+    ProduceHIF__ProduceHIFFailedMarkAuto,
+    ProduceHIF__ProduceHIFRecordHistoryAuto,
     ProduceHIF__ProduceHIFEntryObserveAuto,
     ProduceHIF__ProduceHIFEntryRecoveryAuto,
     ProduceHIF__ProduceHIFRecoveryExpiredAction,
+    get_active_run,
+    get_recall_swap_state,
+    get_round_progress_state,
+    reset_history_session,
+    record_run_event,
 )

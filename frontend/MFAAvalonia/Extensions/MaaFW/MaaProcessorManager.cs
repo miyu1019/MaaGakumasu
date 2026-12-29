@@ -7,6 +7,7 @@ using MFAAvalonia.Configuration;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Helper.Converters;
 using MFAAvalonia.ViewModels.Pages;
+using MFAAvalonia.ViewModels.UsersControls.Settings;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -22,7 +23,6 @@ public sealed class MaaProcessorManager
     private readonly Dictionary<string, string> _instanceNames = new();
     private readonly List<string> _instanceOrder = new();
     private readonly Dictionary<string, TaskQueueViewModel> _viewModels = new();
-    private readonly HashSet<string> _initializedInstances = new();
     private readonly Dictionary<string, int> _instancePresetIndexes = new(); // 存储实例对应的 preset 索引
     private readonly object _lock = new();
 
@@ -32,7 +32,7 @@ public sealed class MaaProcessorManager
     {
         // 构造函数初始化默认状态，后续 LoadInstanceConfig 可覆盖
         // 注意：不调用 SetValue 写磁盘，避免每次启动都创建 default.json
-        // 导致 ScanUnregisteredInstanceFiles 误将其识别为新实例
+        // 导致 ScanAllInstanceFiles 误将其识别为新实例
         Current = CreateInstanceInternal("default", setCurrent: true);
         var defaultName = $"{LangKeys.Config.ToLocalization()} 1";
         _instanceNames["default"] = defaultName;
@@ -114,7 +114,9 @@ public sealed class MaaProcessorManager
         }
     }
 
-    public bool SwitchCurrent(string instanceId)
+    public bool SwitchCurrent(string instanceId) => SwitchCurrent(instanceId, persist: true);
+
+    internal bool SwitchCurrent(string instanceId, bool persist)
     {
         lock (_lock)
         {
@@ -122,12 +124,13 @@ public sealed class MaaProcessorManager
                 return false;
 
             Current = processor;
-
-            SaveInstanceConfig();
+            if (persist) SaveInstanceConfig();
         }
 
         return true;
     }
+
+    internal bool HasLoadedConfiguration { get; private set; }
 
     public void PersistCurrentSelection()
     {
@@ -137,7 +140,7 @@ public sealed class MaaProcessorManager
         }
     }
 
-    private MaaProcessor CreateInstanceInternal(string instanceId, bool setCurrent)
+    private MaaProcessor CreateInstanceInternal(string instanceId, bool setCurrent, InstanceConfiguration? configuration = null)
     {
         lock (_lock)
         {
@@ -151,7 +154,7 @@ public sealed class MaaProcessorManager
                 return existing;
             }
 
-            var vm = new TaskQueueViewModel(instanceId);
+            var vm = new TaskQueueViewModel(instanceId, configuration);
             var processor = vm.Processor;
             _viewModels[instanceId] = vm;
             _instances[instanceId] = processor;
@@ -217,9 +220,10 @@ public sealed class MaaProcessorManager
         return $"{LangKeys.Config.ToLocalization()} {GetNextInstanceNumber()}";
     }
 
-    private static bool TryValidateInstanceFile(string instanceId, out string reason)
+    private static bool TryValidateInstanceFile(string instanceId, out string? name, out string reason)
     {
         var filePath = Path.Combine(InstanceConfiguration.InstancesDir, $"{instanceId}.json");
+        name = null;
         reason = string.Empty;
 
         try
@@ -265,6 +269,7 @@ public sealed class MaaProcessorManager
                 return false;
             }
 
+            name = (string?)instanceNameToken;
             return true;
         }
         catch (JsonException ex)
@@ -365,7 +370,7 @@ public sealed class MaaProcessorManager
                 // 如果删除的是当前实例，切换到其他实例
                 if (Current.InstanceId == instanceId)
                 {
-                    var otherId = _instanceOrder.FirstOrDefault(id => id != instanceId)
+                    var otherId = _instanceOrder.FirstOrDefault(id => id != instanceId && _instances.ContainsKey(id))
                         ?? _instances.Keys.FirstOrDefault(k => k != instanceId);
 
                     if (otherId != null && _instances.TryGetValue(otherId, out var other))
@@ -375,19 +380,7 @@ public sealed class MaaProcessorManager
                 }
 
                 // 删除实例独立配置文件 config/instances/{id}.json
-                processor.InstanceConfiguration.DeleteConfigFile();
-
-                if (_viewModels.TryGetValue(instanceId, out var viewModel))
-                {
-                    viewModel.Dispose();
-                }
-
-                processor.Dispose();
-                _instances.Remove(instanceId);
-                _instanceNames.Remove(instanceId);
-                _instanceOrder.Remove(instanceId);
-                _viewModels.Remove(instanceId);
-
+                RemoveInstanceState(instanceId, processor);
                 SaveInstanceConfig();
                 return true;
             }
@@ -395,24 +388,32 @@ public sealed class MaaProcessorManager
         return false;
     }
 
+    private void RemoveInstanceState(string id, MaaProcessor processor)
+    {
+        processor.InstanceConfiguration.DeleteConfigFile();
+        if (_viewModels.TryGetValue(id, out var vm)) vm.Dispose();
+        processor.Dispose();
+        _instances.Remove(id);
+        _viewModels.Remove(id);
+        _instanceNames.Remove(id);
+        _instancePresetIndexes.Remove(id);
+        _instanceOrder.Remove(id);
+        _pendingInstanceIds.Remove(id);
+    }
+
     private void SaveInstanceConfig(bool saveLastActive = true)
     {
         // 使用 _instanceOrder 作为实例列表源，因为迁移阶段实例已注册到 _instanceOrder 但尚未创建到 _instances
-        var list = string.Join(",", _instanceOrder);
         var order = string.Join(",", _instanceOrder);
-
-        GlobalConfiguration.SetValue(ConfigurationKeys.InstanceList, list);
-        GlobalConfiguration.SetValue(ConfigurationKeys.InstanceOrder, order);
-
-        if (!saveLastActive || Current == null)
-            return;
-
-        var lastActiveName = _instanceNames.TryGetValue(Current.InstanceId, out var name)
-            ? name
-            : Current.InstanceId;
-
-        GlobalConfiguration.SetValue(ConfigurationKeys.LastActiveInstance, Current.InstanceId);
-        GlobalConfiguration.SetValue(ConfigurationKeys.LastActiveInstanceName, lastActiveName);
+        var activeId = saveLastActive ? Current?.InstanceId : null;
+        GlobalConfiguration.Update(values =>
+        {
+            values[ConfigurationKeys.InstanceList] = order;
+            values[ConfigurationKeys.InstanceOrder] = order;
+            if (activeId == null) return;
+            values[ConfigurationKeys.LastActiveInstance] = activeId;
+            values[ConfigurationKeys.LastActiveInstanceName] = _instanceNames.GetValueOrDefault(activeId, activeId);
+        });
     }
 
     /// <summary>
@@ -435,7 +436,6 @@ public sealed class MaaProcessorManager
     /// 需要延迟加载的实例ID列表
     /// </summary>
     private readonly List<string> _pendingInstanceIds = new();
-    private bool _isLazyLoadingComplete;
 
     /// <summary>
     /// 迁移旧的 mfa_*.json 配置文件到多实例系统
@@ -493,6 +493,10 @@ public sealed class MaaProcessorManager
 
             if (defaultConfig != null)
             {
+                defaultConfig.IsLoadedSuccessfully &= ConfigurationManager.Current.IsLoadedSuccessfully;
+                if (activeData.Keys.Any(BackgroundDefaults.IsBackgroundKey)
+                    && !activeData.ContainsKey(BackgroundDefaults.MigrationKey))
+                    defaultConfig.Config.Remove(BackgroundDefaults.MigrationKey);
                 foreach (var kvp in activeData)
                 {
                     defaultConfig.Config[kvp.Key] = kvp.Value;
@@ -637,10 +641,11 @@ public sealed class MaaProcessorManager
             }
         }
 
-        AddCsv(GlobalConfiguration.GetValue(ConfigurationKeys.InstanceList, string.Empty));
-        AddCsv(GlobalConfiguration.GetValue(ConfigurationKeys.InstanceOrder, string.Empty));
+        var snapshot = GlobalConfiguration.ReadSnapshot();
+        AddCsv(snapshot[ConfigurationKeys.InstanceList] ?? string.Empty);
+        AddCsv(snapshot[ConfigurationKeys.InstanceOrder] ?? string.Empty);
 
-        var lastActive = GlobalConfiguration.GetValue(ConfigurationKeys.LastActiveInstance, string.Empty);
+        var lastActive = snapshot[ConfigurationKeys.LastActiveInstance] ?? string.Empty;
         if (!string.IsNullOrWhiteSpace(lastActive))
             ids.Add(lastActive);
 
@@ -820,11 +825,31 @@ public sealed class MaaProcessorManager
 
     public void LoadInstanceConfig()
     {
+        PrepareConfiguration();
+        LoadConfiguredInstances(ScanAllInstanceFiles());
+    }
+
+    internal void PrepareConfiguration()
+    {
         // 先迁移旧的 mfa_*.json 配置文件
         MigrateLegacyConfigs();
+        // The active legacy profile can reintroduce global background keys.
+        // Migrate only after that merge, before resolving the main window.
+        if (ConfigurationManager.MigrateBackgroundDefaults()
+            && MFAAvalonia.Helper.Instances.IsResolved<GuiSettingsUserControlModel>())
+            MFAAvalonia.Helper.Instances.GuiSettingsUserControlModel.ApplyBackgroundSettings();
+    }
 
+    internal void LoadConfiguredInstances(Dictionary<string, string?> scannedNames)
+    {
+        RestoreInstances(scannedNames);
+        HasLoadedConfiguration = true;
+    }
+
+    private void RestoreInstances(Dictionary<string, string?> scannedNames)
+    {
         // 先扫描 instances 目录，获取实际存在的实例文件（这是真实情况）
-        var scannedIds = ScanAllInstanceFiles();
+        var scannedIds = scannedNames.Keys.ToList();
         LoggerHelper.Info($"[调试] instances 目录中实际存在的实例文件数量: {scannedIds.Count}, ID列表: [{string.Join(", ", scannedIds)}]");
 
         // 构造函数创建的临时 default 实例可能因为大小写不一致被写成 Default.json/default.json。
@@ -914,11 +939,7 @@ public sealed class MaaProcessorManager
                     // 清理构造函数创建的 default 实例
                     if (_instances.TryGetValue("default", out var defaultProcessor))
                     {
-                        defaultProcessor.InstanceConfiguration.DeleteConfigFile();
-                        defaultProcessor.Dispose();
-                        _instances.Remove("default");
-                        _instanceNames.Remove("default");
-                        _instanceOrder.Remove("default");
+                        RemoveInstanceState("default", defaultProcessor);
                     }
                     // 为每个 preset 创建一个实例
                     for (int i = 0; i < presets.Count; i++)
@@ -933,13 +954,10 @@ public sealed class MaaProcessorManager
                         _instanceOrder.Add(instanceId);
                         _instancePresetIndexes[instanceId] = i; // 记录 preset 索引
 
-                        // 创建实例对象
-                        var processor = CreateInstanceInternal(instanceId, setCurrent: false);
-                        
-                        // 保存实例名称到配置文件
-                        processor.InstanceConfiguration.SetValue(ConfigurationKeys.InstanceName, instanceName);
-                        ApplyPresetSettings(processor, preset, i);
-                        // 先应用 preset，再写入专属配置，避免 preset 命令覆盖模板设置。
+                        // Register the preset without creating a queue, timers or live view before first paint.
+                        var settings = BuildPresetSettings(preset, i);
+                        settings.TryAdd(ConfigurationKeys.InstanceName, instanceName);
+                        new InstanceConfiguration(instanceId).SetValues(settings);
 
                         LoggerHelper.Info($"[初始化] 基于 preset '{preset.Name}' 创建实例 {instanceId} (显示名称: {instanceName})");
                     }
@@ -949,18 +967,18 @@ public sealed class MaaProcessorManager
                     if (_instanceOrder.Count > 0)
                     {
                         var firstId = _instanceOrder[0];
-                        LoadSingleInstance(firstId);
-                        Current = _instances[firstId];
+                        LoadSingleInstance(firstId, setCurrent: true);
                         SaveInstanceConfig();
 
                         // 应用对应的 preset 到该实例
                         var firstPreset = presets[0];
-                        if (Current.ViewModel != null)
+                        var firstProcessor = Current;
+                        if (firstProcessor.ViewModel is { } firstViewModel)
                         {
                             DispatcherHelper.PostOnMainThread(() =>
                             {
-                                Current.ViewModel.ApplyPresetCommand.Execute(firstPreset);
-                                ApplyPresetSettings(Current, firstPreset, 0);
+                                firstViewModel.ApplyPresetCommand.Execute(firstPreset);
+                                ApplyPresetSettings(firstProcessor, firstPreset, 0);
                             });
                         }
 
@@ -971,7 +989,6 @@ public sealed class MaaProcessorManager
                             _pendingInstanceIds.Add(_instanceOrder[i]);
                         }
 
-                        _isLazyLoadingComplete = false;
                     }
 
                     return;
@@ -991,12 +1008,10 @@ public sealed class MaaProcessorManager
                 if (!_instanceNames.ContainsKey("default"))
                     _instanceNames["default"] = $"{LangKeys.Config.ToLocalization()} 1";
 
-                LoadSingleInstance("default");
-                Current = _instances["default"];
+                LoadSingleInstance("default", setCurrent: true);
                 Current.InstanceConfiguration.SetValue(ConfigurationKeys.InstanceName, _instanceNames["default"]);
                 SaveInstanceConfig();
                 _pendingInstanceIds.Clear();
-                _isLazyLoadingComplete = true;
             }
 
             return;
@@ -1017,7 +1032,8 @@ public sealed class MaaProcessorManager
                 _instancePresetIndexes.Remove(staleId);
 
             // 1. 恢复顺序和名称（不创建实例）
-            var orderStr = GlobalConfiguration.GetValue(ConfigurationKeys.InstanceOrder, "");
+            var snapshot = GlobalConfiguration.ReadSnapshot();
+            var orderStr = snapshot[ConfigurationKeys.InstanceOrder] ?? "";
             _instanceOrder.Clear();
             if (!string.IsNullOrEmpty(orderStr))
             {
@@ -1035,13 +1051,13 @@ public sealed class MaaProcessorManager
                     _instanceOrder.Add(id);
 
                 // 优先从实例独立配置文件读取名称
-                var name = InstanceConfiguration.ReadValueFromFile(id, ConfigurationKeys.InstanceName);
+                var name = scannedNames[id];
                 var migratedFromGlobal = false;
                 if (string.IsNullOrEmpty(name))
                 {
                     // 回退：从全局配置的旧格式读取（兼容迁移）
                     var nameKey = string.Format(ConfigurationKeys.InstanceNameTemplate, id);
-                    name = GlobalConfiguration.GetValue(nameKey, "");
+                    name = snapshot[nameKey] ?? "";
                     if (!string.IsNullOrEmpty(name))
                         migratedFromGlobal = true;
                 }
@@ -1101,18 +1117,15 @@ public sealed class MaaProcessorManager
             {
                 if (_instances.TryGetValue(key, out var p))
                 {
-                    p.InstanceConfiguration.DeleteConfigFile();
-                    p.Dispose();
-                    _instances.Remove(key);
-                    _instanceNames.Remove(key);
+                    RemoveInstanceState(key, p);
                 }
             }
 
             // 3. 优先加载 ActiveTab 实例
-            var lastActive = GlobalConfiguration.GetValue(ConfigurationKeys.LastActiveInstance, "");
+            var lastActive = snapshot[ConfigurationKeys.LastActiveInstance] ?? "";
             if (string.IsNullOrWhiteSpace(lastActive) || !validIds.Contains(lastActive))
             {
-                var lastActiveName = GlobalConfiguration.GetValue(ConfigurationKeys.LastActiveInstanceName, "");
+                var lastActiveName = snapshot[ConfigurationKeys.LastActiveInstanceName] ?? "";
                 if (!string.IsNullOrWhiteSpace(lastActiveName))
                 {
                     var matchedIdByName = _instanceOrder.FirstOrDefault(id =>
@@ -1131,17 +1144,12 @@ public sealed class MaaProcessorManager
             // 支持 -c/-i/--instance 按实例 ID 或名称激活实例。
             if (AppRuntime.RequestedInstance is { } instanceSelector)
             {
-                var matchedId = _instanceOrder.FirstOrDefault(id =>
-                                    id.Equals(instanceSelector, StringComparison.OrdinalIgnoreCase))
-                                ?? _instanceOrder.FirstOrDefault(id =>
-                                    _instanceNames.TryGetValue(id, out var name)
-                                    && name.Equals(instanceSelector, StringComparison.OrdinalIgnoreCase));
+                var matchedId = ResolveInstanceId(instanceSelector);
                 if (matchedId != null)
                     lastActive = matchedId;
             }
 
-            LoadSingleInstance(lastActive);
-            Current = _instances[lastActive];
+            LoadSingleInstance(lastActive, setCurrent: true);
             SaveInstanceConfig();
 
             // 4. 收集剩余待加载的实例ID
@@ -1152,15 +1160,14 @@ public sealed class MaaProcessorManager
                     _pendingInstanceIds.Add(id);
             }
 
-            _isLazyLoadingComplete = false;
         }
     }
     /// <summary>
     /// 扫描 config/instances/ 目录，返回所有实例文件的 ID
     /// </summary>
-    private static List<string> ScanAllInstanceFiles()
+    internal static Dictionary<string, string?> ScanAllInstanceFiles()
     {
-        var instanceIds = new List<string>();
+        var instanceIds = new Dictionary<string, string?>();
         if (!Directory.Exists(InstanceConfiguration.InstancesDir))
             return instanceIds;
 
@@ -1169,9 +1176,9 @@ public sealed class MaaProcessorManager
             var id = Path.GetFileNameWithoutExtension(file);
             if (!string.IsNullOrWhiteSpace(id))
             {
-                if (TryValidateInstanceFile(id, out var reason))
+                if (TryValidateInstanceFile(id, out var name, out var reason))
                 {
-                    instanceIds.Add(id);
+                    instanceIds[id] = name;
                 }
                 else
                 {
@@ -1182,7 +1189,7 @@ public sealed class MaaProcessorManager
         return instanceIds;
     }
 
-    private static void ApplyPresetSettings(MaaProcessor processor, MaaInterface.MaaInterfacePreset? preset, int presetIndex = -1)
+    private static Dictionary<string, object> BuildPresetSettings(MaaInterface.MaaInterfacePreset? preset, int presetIndex)
     {
         var settings = new Dictionary<string, object>();
         foreach (var value in ConfigurationManager.GetTemplateSettings())
@@ -1199,6 +1206,16 @@ public sealed class MaaProcessorManager
         foreach (var value in presetSettings)
             settings[value.Key] = value.Value;
 
+        foreach (var key in settings.Keys.Where(key => BackgroundDefaults.IsBackgroundKey(key)
+                     || BackgroundDefaults.IsMetadataKey(key)).ToArray())
+            settings.Remove(key);
+
+        return settings;
+    }
+
+    private static void ApplyPresetSettings(MaaProcessor processor, MaaInterface.MaaInterfacePreset? preset, int presetIndex)
+    {
+        var settings = BuildPresetSettings(preset, presetIndex);
         if (settings.Count == 0)
         {
             LoggerHelper.Info($"[初始化] preset '{preset?.Name}' 未找到专属配置");
@@ -1226,49 +1243,13 @@ public sealed class MaaProcessorManager
     }
 
     /// <summary>
-    /// 扫描 config/instances/ 目录，返回未在已注册列表中的实例 ID
-    /// </summary>
-    private static List<string> ScanUnregisteredInstanceFiles(string[] registeredIds)
-    {
-        var extra = new List<string>();
-        if (!Directory.Exists(InstanceConfiguration.InstancesDir))
-            return extra;
-
-        var knownSet = new HashSet<string>(registeredIds, StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(InstanceConfiguration.InstancesDir, "*.json"))
-        {
-            var id = Path.GetFileNameWithoutExtension(file);
-            if (!string.IsNullOrWhiteSpace(id) && !knownSet.Contains(id))
-            {
-                if (TryValidateInstanceFile(id, out var reason))
-                {
-                    extra.Add(id);
-                    LoggerHelper.Info($"[扫描] 发现未注册的实例配置文件: {id}，将自动加载");
-                }
-                else
-                {
-                    LoggerHelper.Error($"[实例加载] 已排除异常实例文件: {file}，原因: {reason}");
-                }
-            }
-        }
-        return extra;
-    }
-
-    /// <summary>
     /// 加载单个实例（内部方法，需在锁内调用或确保线程安全）
     /// </summary>
-    private void LoadSingleInstance(string id)
+    private MaaProcessor LoadSingleInstance(string id, bool setCurrent = false)
     {
-        if (!_instances.ContainsKey(id))
-        {
-            CreateInstanceInternal(id, setCurrent: false);
-        }
-
-        // 防止同一实例被重复初始化（如 LoadInstanceConfig 被调用两次）
-        if (_initializedInstances.Add(id))
-        {
-            _instances[id].InitializeData();
-        }
+        var processor = CreateInstanceInternal(id, setCurrent);
+        processor.EnsureDataInitialized();
+        return processor;
     }
 
     /// <summary>
@@ -1286,10 +1267,18 @@ public sealed class MaaProcessorManager
             return;
         }
 
+        // 实例的任务链已在运行时不再后台刷新：刷新会先清空连接状态，结果也可能晚于链路自己的连接到达。
+        if (processor?.IsTaskRunActive == true)
+            return;
+
         _ = Task.Run(() =>
         {
             try
             {
+                // 排队期间任务链可能已经启动，执行前再确认一次。
+                if (processor?.IsTaskRunActive == true)
+                    return;
+
                 vm.TryReadAdbDeviceFromConfig(inTask: false, refresh: false, allowAutoDetect: true);
             }
             catch (Exception ex)
@@ -1302,7 +1291,7 @@ public sealed class MaaProcessorManager
     /// <summary>
     /// 懒加载第二阶段：加载当天有定时任务的实例
     /// </summary>
-    public void LoadScheduledInstances()
+    private void PrioritizeScheduledInstances()
     {
         var timerModel = MFAAvalonia.ViewModels.Other.TimerModel.Instance;
         var scheduledInstanceIds = new HashSet<string>();
@@ -1318,79 +1307,37 @@ public sealed class MaaProcessorManager
             }
         }
 
+        if (scheduledInstanceIds.Count == 0) return;
         lock (_lock)
         {
-            var loaded = new List<string>();
-            foreach (var id in _pendingInstanceIds)
-            {
-                if (scheduledInstanceIds.Contains(id))
-                {
-                    LoadSingleInstance(id);
-                    if (_instances.TryGetValue(id, out var processor))
-                    {
-                        WarmupConnectionSelection(processor);
-                    }
-                    loaded.Add(id);
-                }
-            }
-
-            foreach (var id in loaded)
-                _pendingInstanceIds.Remove(id);
+            var ordered = _pendingInstanceIds.OrderByDescending(scheduledInstanceIds.Contains).ToList();
+            _pendingInstanceIds.Clear();
+            _pendingInstanceIds.AddRange(ordered);
         }
     }
 
-    /// 懒加载第三阶段：逐个加载剩余实例
-    /// </summary>
-    public async Task LoadRemainingInstancesAsync()
+    private void LoadNextInstance(string id, InstanceConfiguration? configuration, TaskLoader.Prepared? prepared)
     {
-        // 获取 preset 列表用于自动应用（如果是基于 preset 创建的初始实例）
-        var presets = MaaProcessor.Interface?.Preset;
-
-        while (true)
+        MaaProcessor processor;
+        int presetIndex;
+        lock (_lock)
         {
-            string? nextId = null;
-            int presetIndex = -1;
-            MaaProcessor? processor = null;
-
-            lock (_lock)
-            {
-                if (_pendingInstanceIds.Count == 0)
-                {
-                    _isLazyLoadingComplete = true;
-                    return;
-                }
-
-                nextId = _pendingInstanceIds[0];
-                _pendingInstanceIds.RemoveAt(0);
-
-                LoadSingleInstance(nextId);
-                _instances.TryGetValue(nextId, out processor);
-
-                // 检查是否有对应的 preset 索引
-                if (_instancePresetIndexes.TryGetValue(nextId, out var idx))
-                {
-                    presetIndex = idx;
-                }
-            }
-
-            // 如果实例有对应的 preset，应用它
-            if (presetIndex >= 0 && presets is { Count: > 0 } && presetIndex < presets.Count && processor?.ViewModel != null)
-            {
-                var preset = presets[presetIndex];
-                DispatcherHelper.PostOnMainThread(() =>
-                {
-                    processor.ViewModel.ApplyPresetCommand.Execute(preset);
-                    ApplyPresetSettings(processor, preset, presetIndex);
-                });
-            }
-
-            WarmupConnectionSelection(processor);
-
-            // 每加载一个实例后等待0.5秒，缓慢加载避免卡UI
-            await Task.Delay(500);
+            // A user action may already have loaded the next instance while we yielded.
+            if (!_pendingInstanceIds.Remove(id)) return;
+            processor = CreateInstanceInternal(id, setCurrent: false, configuration);
+            processor.EnsureDataInitialized(prepared);
+            presetIndex = _instancePresetIndexes.GetValueOrDefault(id, -1);
         }
-    }
 
+        var presets = MaaProcessor.Interface?.Preset;
+        if (presetIndex >= 0 && presets != null && presetIndex < presets.Count && processor.ViewModel is { } vm)
+        {
+            var preset = presets[presetIndex];
+            vm.ApplyPresetCommand.Execute(preset);
+            ApplyPresetSettings(processor, preset, presetIndex);
+        }
+        WarmupConnectionSelection(processor);
+    }
 
     /// <summary>
     /// 检查实例是否已加载
@@ -1410,11 +1357,9 @@ public sealed class MaaProcessorManager
     {
         lock (_lock)
         {
-            if (!_instances.ContainsKey(instanceId))
-            {
-                LoadSingleInstance(instanceId);
-                _pendingInstanceIds.Remove(instanceId);
-            }
+            LoadSingleInstance(instanceId);
+            // Preset instances still need their deferred preset application.
+            if (!_instancePresetIndexes.ContainsKey(instanceId)) _pendingInstanceIds.Remove(instanceId);
         }
     }
 
@@ -1456,15 +1401,22 @@ public sealed class MaaProcessorManager
     {
         try
         {
-            // 阶段2：加载当天有定时任务的实例
-            LoadScheduledInstances();
-            LoggerHelper.Info("[懒加载] 已加载当天有定时任务的实例");
-
-            // 让UI有时间响应
-            await System.Threading.Tasks.Task.Delay(100);
-
-            // 阶段3：逐个加载剩余实例
-            await LoadRemainingInstancesAsync();
+            PrioritizeScheduledInstances();
+            while (true)
+            {
+                string id;
+                bool loaded;
+                lock (_lock)
+                {
+                    if (_pendingInstanceIds.Count == 0) break;
+                    id = _pendingInstanceIds[0];
+                    loaded = _instances.ContainsKey(id);
+                }
+                var configuration = loaded ? null : await Task.Run(() => new InstanceConfiguration(id));
+                var prepared = configuration == null ? null : await TaskLoader.PrepareInitialAsync(configuration, MaaProcessor.Interface);
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => LoadNextInstance(id, configuration, prepared),
+                    Avalonia.Threading.DispatcherPriority.Background);
+            }
             LoggerHelper.Info("[懒加载] 所有实例加载完成");
         }
         catch (Exception ex)

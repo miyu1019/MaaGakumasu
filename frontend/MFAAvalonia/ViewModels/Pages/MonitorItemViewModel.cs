@@ -9,7 +9,9 @@ using CommunityToolkit.Mvvm.Input;
 using MFAAvalonia.Extensions;
 using MFAAvalonia.Extensions.MaaFW;
 using MFAAvalonia.Helper;
+using MFAAvalonia.LivePreview;
 using MFAAvalonia.Helper.ValueType;
+using MFAAvalonia.Views.UserControls;
 using SukiUI.Controls;
 using System;
 using System.ComponentModel;
@@ -24,15 +26,26 @@ public partial class MonitorItemViewModel : ViewModelBase
     public MaaProcessor Processor { get; }
     public DateTime CreatedAt { get; } = DateTime.Now;
     private TaskQueueViewModel? _subscribedViewModel;
+    public LiveFrameStream? LiveFrames => _subscribedViewModel?.LiveFrames;
     private Window? _fullScreenWindow;
     private readonly MonitorViewModel? _owner;
+
+    public bool CanStart => IsConnected && !IsRunning;
+    public bool CanStop => IsConnected && IsRunning;
+    public bool IsDisconnectedAndIdle => !IsRunning && !IsConnected;
 
     [ObservableProperty] private Bitmap? _image;
 
     [ObservableProperty] private string _name = string.Empty;
 
+    [NotifyPropertyChangedFor(nameof(CanStart))]
+    [NotifyPropertyChangedFor(nameof(CanStop))]
+    [NotifyPropertyChangedFor(nameof(IsDisconnectedAndIdle))]
     [ObservableProperty] private bool _isConnected;
 
+    [NotifyPropertyChangedFor(nameof(CanStart))]
+    [NotifyPropertyChangedFor(nameof(CanStop))]
+    [NotifyPropertyChangedFor(nameof(IsDisconnectedAndIdle))]
     [ObservableProperty] private bool _isRunning;
 
     [ObservableProperty] private bool _hasImage;
@@ -47,18 +60,13 @@ public partial class MonitorItemViewModel : ViewModelBase
         if (_owner != null)
             _owner.PropertyChanged += OnOwnerPropertyChanged;
         UpdateInfo();
-        TrySubscribeViewModel();
     }
 
     private void OnOwnerPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(MonitorViewModel.CardWidth)
-            or nameof(MonitorViewModel.CardHeight)
-            or nameof(MonitorViewModel.CardScale))
-        {
-            OnPropertyChanged(nameof(CardWidth));
-            OnPropertyChanged(nameof(CardHeight));
-        }
+            or nameof(MonitorViewModel.CardHeight))
+            OnPropertyChanged(e.PropertyName);
     }
 
     private void TrySubscribeViewModel()
@@ -68,11 +76,12 @@ public partial class MonitorItemViewModel : ViewModelBase
         if (_subscribedViewModel != null)
             _subscribedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _subscribedViewModel = vm;
+        OnPropertyChanged(nameof(LiveFrames));
         if (vm != null)
         {
             vm.PropertyChanged += OnViewModelPropertyChanged;
-            SyncImage(vm.LiveViewImage);
         }
+        SyncImage(vm?.LiveViewImage);
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -175,18 +184,15 @@ public partial class MonitorItemViewModel : ViewModelBase
             return;
         }
 
-        var imageControl = new Image
-        {
-            Stretch = Avalonia.Media.Stretch.Uniform
-        };
-        imageControl.Bind(Avalonia.Controls.Image.SourceProperty, new Binding(nameof(Image)) { Source = this });
+        var imageControl = new LiveFrameSurface();
+        imageControl.Bind(LiveFrameSurface.StreamProperty, new Binding(nameof(LiveFrames)) { Source = this });
 
         var window = new Window
         {
             Title = Name,
             Content = imageControl,
             Background = Avalonia.Media.Brushes.Black,
-            SystemDecorations = SystemDecorations.None,
+            WindowDecorations = WindowDecorations.None,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             WindowState = WindowState.FullScreen
         };
@@ -233,11 +239,12 @@ public partial class MonitorItemViewModel : ViewModelBase
             ]
         };
 
+        using var snapshot = LiveFrameStream.Snapshot(Image);
         var result = await storageProvider.SaveFilePickerAsync(options);
         if (result?.TryGetLocalPath() is not { } path) return;
 
         using var stream = File.Create(path);
-        Image.Save(stream);
+        snapshot.Save(stream, new PngBitmapEncoderOptions());
     }
 
     [RelayCommand]
@@ -256,14 +263,15 @@ public partial class MonitorItemViewModel : ViewModelBase
             return;
         }
 
+        var snapshot = LiveFrameStream.Snapshot(Image);
         var dataTransfer = new DataTransfer();
-        dataTransfer.Add(DataTransferItem.Create(DataFormat.Bitmap, Image));
+        dataTransfer.Add(DataTransferItem.Create(DataFormat.Bitmap, snapshot));
 
         try
         {
             var tempPath = Path.Combine(Path.GetTempPath(), "MFAAvalonia_Clipboard", $"monitor_{Guid.NewGuid()}.png");
             Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
-            Image.Save(tempPath);
+            snapshot.Save(tempPath, new PngBitmapEncoderOptions());
             IStorageFile? storageFile = null;
             var storageProvider = Instances.StorageProvider;
             if (storageProvider != null)

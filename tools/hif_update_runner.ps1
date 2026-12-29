@@ -37,6 +37,51 @@ function Target-Path([string]$Base, [string]$Name) {
     }
     return $path
 }
+$privateDirs = @('config','data','plugins','logs','debug','backup','temp','tests')
+$privateFiles = @('appsettings.json','resource/mfa_layout.json')
+$protectedEmptyDirs = @('runtimes/win-x64/native/plugins','data')
+function Is-PrivatePath([string]$Name) {
+    $lower = $Name.Replace('\', '/').Trim('/').ToLowerInvariant()
+    return ($lower.Split('/')[0] -in $privateDirs) -or ($lower -in $privateFiles)
+}
+function Is-ProtectedDir([string]$RelativeDir) {
+    $lower = $RelativeDir.Replace('\', '/').Trim('/').ToLowerInvariant()
+    if (-not $lower) { return $true }
+    if ($lower.Split('/')[0] -in $privateDirs) { return $true }
+    if ($lower -in $protectedEmptyDirs) { return $true }
+    return $false
+}
+function Remove-EmptyManagedParents([string]$RelativeFile) {
+    $parts = $RelativeFile.Replace('\', '/').Trim('/').Split('/')
+    if ($parts.Length -le 1) { return }
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    for ($depth = $parts.Length - 1; $depth -ge 1; $depth--) {
+        $relDir = ($parts[0..($depth - 1)] -join '/')
+        if (Is-ProtectedDir $relDir) { break }
+        $fullDir = Target-Path $root $relDir
+        if (-not $fullDir.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+        if (-not [System.IO.Directory]::Exists($fullDir)) { continue }
+        if ([System.IO.File]::GetAttributes($fullDir) -band [System.IO.FileAttributes]::ReparsePoint) { break }
+        if (@([System.IO.Directory]::EnumerateFileSystemEntries($fullDir)).Count -gt 0) { break }
+        try { [System.IO.Directory]::Delete($fullDir, $false) } catch { break }
+    }
+}
+function Remove-EmptyDistInfo {
+    $sitePackages = Join-Path $root 'python/Lib/site-packages'
+    if (-not [System.IO.Directory]::Exists($sitePackages)) { return 0 }
+    if ([System.IO.File]::GetAttributes($sitePackages) -band [System.IO.FileAttributes]::ReparsePoint) { return 0 }
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $removed = 0
+    foreach ($dir in [System.IO.Directory]::GetDirectories($sitePackages, '*.dist-info')) {
+        $full = [System.IO.Path]::GetFullPath($dir)
+        if (-not $full.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ([System.IO.File]::GetAttributes($full) -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if (@([System.IO.Directory]::EnumerateFileSystemEntries($full)).Count -eq 0) {
+            try { [System.IO.Directory]::Delete($full, $false); $removed++ } catch { }
+        }
+    }
+    return $removed
+}
 function Hash-File([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $stream = [System.IO.File]::OpenRead($Path)
@@ -146,6 +191,39 @@ function Paint-Bar($Graphics, [int]$Width, [int]$Height) {
         $brush = [System.Drawing.SolidBrush]::new($ui.accent); $Graphics.FillPath($brush, $path); $brush.Dispose(); $path.Dispose()
     }
 }
+function Get-OperationDisplayVersions($Operation) {
+    $fromDisplay = if ($Operation.PSObject.Properties['from_display_version'] -and $Operation.from_display_version) {
+        [string]$Operation.from_display_version
+    } else {
+        [string]$Operation.from_version
+    }
+    $targetDisplay = if ($Operation.PSObject.Properties['display_version'] -and $Operation.display_version) {
+        [string]$Operation.display_version
+    } else {
+        [string]$Operation.version
+    }
+    return @($fromDisplay, $targetDisplay)
+}
+function Format-UpdateSummary($Operation) {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $hasBreakdown = $Operation.PSObject.Properties['replaced_files'] -or
+        $Operation.PSObject.Properties['removed_files'] -or
+        $Operation.PSObject.Properties['added_default_files']
+    if ($hasBreakdown) {
+        $replaced = if ($Operation.PSObject.Properties['replaced_files']) { [int]$Operation.replaced_files } else { 0 }
+        $removed = if ($Operation.PSObject.Properties['removed_files']) { [int]$Operation.removed_files } else { 0 }
+        $defaults = if ($Operation.PSObject.Properties['added_default_files']) { [int]$Operation.added_default_files } else { 0 }
+        if ($replaced -gt 0) { $parts.Add("替换 $replaced 个文件") }
+        if ($removed -gt 0) { $parts.Add("删除 $removed 个旧文件") }
+        if ($defaults -gt 0) { $parts.Add("补充 $defaults 个默认文件") }
+        if ($parts.Count -eq 0) { $parts.Add('无文件变更') }
+    } elseif ($null -ne $Operation.changed_files) {
+        $parts.Add("变更 $($Operation.changed_files) 个文件")
+    }
+    if ($null -ne $Operation.unchanged_files) { $parts.Add("$($Operation.unchanged_files) 个未变已跳过") }
+    if ($parts.Count -eq 0) { return '' }
+    return ($parts -join '，') + '。'
+}
 function Open-ProgressWindow {
     if (-not $ShowProgress) { return }
     Add-Type -AssemblyName System.Windows.Forms
@@ -176,12 +254,14 @@ function Open-ProgressWindow {
     $inner = [int](($width - 56) * $s)
     $left = [int](28 * $s)
 
+    $fromDisplay, $targetDisplay = Get-OperationDisplayVersions $op
+    $isReinstall = $fromDisplay -eq $targetDisplay
     $ui.title = New-ProgressLabel 15 '#1F2328' $true
     $ui.title.SetBounds($left, [int](20 * $s), $inner, [int](34 * $s))
-    $ui.title.Text = if ($Recover) { '正在恢复更新' } elseif ($op.from_version -eq $op.version) { '正在重新安装 HIF' } else { '正在更新 HIF' }
+    $ui.title.Text = if ($Recover) { '正在恢复更新' } elseif ($isReinstall) { '正在重新安装 HIF' } else { '正在更新 HIF' }
     $ui.version = New-ProgressLabel 9.5 '#6E7781'
     $ui.version.SetBounds($left, [int](54 * $s), $inner, [int](22 * $s))
-    $ui.version.Text = if ($op.from_version -eq $op.version) { [string]$op.version } else { "$($op.from_version)  →  $($op.version)" }
+    $ui.version.Text = if ($isReinstall) { $targetDisplay } else { "$fromDisplay  →  $targetDisplay" }
 
     $ui.stepPanel = [System.Windows.Forms.Panel]::new()
     $ui.stepPanel.SetBounds($left, [int](92 * $s), $inner, [int](48 * $s))
@@ -262,8 +342,9 @@ function Show-UpdateProgress([string]$Phase, [string]$Action, [string]$Detail = 
 function Close-ProgressWindow {
     if (-not $ui) { return }
     $s = $ui.scale
+    $null, $targetDisplay = Get-OperationDisplayVersions $op
     $result = switch ($op.state) {
-        'complete' { @('更新完成', "新版 $($op.version) 已启动，可以继续使用。", '#1F883D') }
+        'complete' { @('更新完成', "新版 $targetDisplay 已启动，可以继续使用。", '#1F883D') }
         'rolled_back' {
             if ($Recover) { @('已恢复旧版本', '旧版本程序文件和个人配置已恢复。', '#1F883D') }
             else { @('已恢复旧版本', '更新没有完成，程序文件和个人配置已还原，可稍后重试。', '#C47F00') }
@@ -283,7 +364,7 @@ function Close-ProgressWindow {
     $ui.action.Font = [System.Drawing.Font]::new('Microsoft YaHei UI', 10)
     $ui.percentText.ForeColor = $color
     $ui.percentText.Text = if ($complete) { '100%' } else { '' }
-    $ui.detail.Text = if ($complete -and $null -ne $op.changed_files) { "替换 $($op.changed_files) 个文件，$($op.unchanged_files) 个未变已跳过。" } else { '' }
+    $ui.detail.Text = if ($complete -and $null -ne $op.changed_files) { Format-UpdateSummary $op } else { '' }
     $ui.file.Text = ''
     $ui.hint.Text = '记录：temp\hif-updates\' + $op.id + '\operation.json'
     if ($op.error) {
@@ -335,13 +416,26 @@ function Commit-File([string]$Temporary, [string]$Destination) {
         }
     }
 }
+function Write-AtomicUtf8([string]$Destination, [string]$Text) {
+    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Destination)) | Out-Null
+    $temporary = $Destination + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $stream = [System.IO.File]::Open($temporary, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $data = $utf8.GetBytes($Text)
+            $stream.Write($data, 0, $data.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        Commit-File $temporary $Destination
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
+}
 function Save-State([string]$State, [string]$ErrorText = '') {
     $op.state = $State
     $op | Add-Member -Force NoteProperty error $ErrorText
     $text = $op | ConvertTo-Json -Depth 10
-    $temporary = $operationFile + '.tmp'
-    [System.IO.File]::WriteAllText($temporary, $text, $utf8)
-    Commit-File $temporary $operationFile
+    Write-AtomicUtf8 $operationFile $text
 }
 function Atomic-Copy([string]$Source, [string]$Destination) {
     [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Destination)) | Out-Null
@@ -362,9 +456,91 @@ function Record-Change([string]$Name, [bool]$Existed) {
     finally { $stream.Dispose() }
 }
 function Runtime-Processes {
-    return @(Get-Process -Name MaaGakumasu,MFAAvalonia -ErrorAction SilentlyContinue | Where-Object {
-        -not $_.HasExited -and (-not $_.Path -or [System.IO.Path]::GetDirectoryName($_.Path) -eq $root)
-    })
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $found = @{}
+    $cimOk = $false
+    try {
+        foreach ($proc in Get-CimInstance Win32_Process -Property ProcessId,Name,ExecutablePath -ErrorAction Stop) {
+            $pidValue = [int]$proc.ProcessId
+            if ($pidValue -eq $PID) { continue }
+            $exePath = [string]$proc.ExecutablePath
+            if ($exePath -and $exePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $found[$pidValue] = [pscustomobject]@{ Id = $pidValue; Name = [string]$proc.Name; Path = $exePath }
+            } elseif (-not $exePath -and $proc.Name -in @('MaaGakumasu.exe', 'MFAAvalonia.exe')) {
+                $found[$pidValue] = [pscustomobject]@{ Id = $pidValue; Name = [string]$proc.Name; Path = '' }
+            }
+        }
+        $cimOk = $true
+    } catch { }
+    $fallbackProcesses = if ($cimOk) {
+        Get-Process -Name MaaGakumasu,MFAAvalonia -ErrorAction SilentlyContinue
+    } else {
+        Get-Process -ErrorAction SilentlyContinue
+    }
+    foreach ($proc in $fallbackProcesses) {
+        if ($proc.Id -eq $PID -or $found.ContainsKey($proc.Id)) { continue }
+        try { if ($proc.HasExited) { continue } } catch { }
+        $exePath = $null
+        try { $exePath = $proc.Path } catch { $exePath = $null }
+        if ($exePath -and $exePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $found[$proc.Id] = [pscustomobject]@{ Id = $proc.Id; Name = $proc.ProcessName; Path = $exePath }
+        } elseif (-not $exePath -and $proc.ProcessName -in @('MaaGakumasu', 'MFAAvalonia')) {
+            $found[$proc.Id] = [pscustomobject]@{ Id = $proc.Id; Name = $proc.ProcessName; Path = '' }
+        }
+    }
+    return @($found.Values)
+}
+function Stop-RuntimeProcessTree($PrimaryProcess) {
+    $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $targets = [System.Collections.Generic.HashSet[int]]::new()
+    if ($null -ne $PrimaryProcess) {
+        try { [void]$targets.Add([int]$PrimaryProcess.Id) } catch { }
+    }
+    try {
+        $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath -ErrorAction Stop)
+        $childrenByParent = @{}
+        foreach ($proc in $all) {
+            $pidValue = [int]$proc.ProcessId
+            if ($pidValue -eq $PID) { continue }
+            $parentValue = [int]$proc.ParentProcessId
+            if (-not $childrenByParent.ContainsKey($parentValue)) {
+                $childrenByParent[$parentValue] = [System.Collections.Generic.List[int]]::new()
+            }
+            $childrenByParent[$parentValue].Add($pidValue)
+            $exePath = [string]$proc.ExecutablePath
+            if ($exePath -and $exePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [void]$targets.Add($pidValue)
+            }
+        }
+        $queue = [System.Collections.Generic.Queue[int]]::new()
+        foreach ($id in @($targets)) { $queue.Enqueue($id) }
+        while ($queue.Count -gt 0) {
+            $currentId = $queue.Dequeue()
+            if ($childrenByParent.ContainsKey($currentId)) {
+                foreach ($childId in $childrenByParent[$currentId]) {
+                    if ($childId -ne $PID -and $targets.Add($childId)) { $queue.Enqueue($childId) }
+                }
+            }
+        }
+    } catch { }
+    foreach ($targetId in $targets) {
+        try { Stop-Process -Id $targetId -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    if ($null -ne $PrimaryProcess) {
+        try {
+            if (-not $PrimaryProcess.HasExited) { $PrimaryProcess.Kill() }
+            $null = $PrimaryProcess.WaitForExit(5000)
+        } catch { }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $stillInRoot = @(Runtime-Processes | Where-Object { $_.Path -and $_.Path.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($stillInRoot.Count -eq 0) { break }
+        foreach ($proc in $stillInRoot) {
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Start-Sleep -Milliseconds 150
+    }
 }
 function Restore-Original {
     Show-UpdateProgress restore '正在恢复旧版本'
@@ -387,17 +563,23 @@ function Restore-Original {
             if ($record.existed) {
                 $saved = Target-Path (Join-Path $backup 'old') $record.name
                 if (-not (Test-Path -LiteralPath $target -PathType Leaf) -or (Hash-File $target) -ne (Hash-File $saved)) { Atomic-Copy $saved $target }
-            } elseif (Test-Path -LiteralPath $target -PathType Leaf) { Remove-Item -LiteralPath $target -Force }
+            } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+                Remove-Item -LiteralPath $target -Force
+                Remove-EmptyManagedParents $record.name
+            }
         }
     }
     if ($op.settings_backup -and (Test-Path -LiteralPath $op.settings_backup)) {
         # Remove config files created by the attempted version before restoring the complete snapshot.
         $zip = [System.IO.Compression.ZipFile]::OpenRead($op.settings_backup)
         try { $originalNames = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
-        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'config') -Recurse -File -Force) {
-            $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
-            $validated = Target-Path $root $relative
-            if ($relative -notin $originalNames) { Remove-Item -LiteralPath $validated -Force }
+        $configDir = Join-Path $root 'config'
+        if (Test-Path -LiteralPath $configDir -PathType Container) {
+            foreach ($file in Get-ChildItem -LiteralPath $configDir -Recurse -File -Force) {
+                $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+                $validated = Target-Path $root $relative
+                if ($relative -notin $originalNames) { Remove-Item -LiteralPath $validated -Force }
+            }
         }
         foreach ($name in @('appsettings.json', 'resource/mfa_layout.json')) {
             if ($name -notin $originalNames -and (Test-Path -LiteralPath (Target-Path $root $name))) { Remove-Item -LiteralPath (Target-Path $root $name) -Force }
@@ -498,16 +680,16 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $stage 'commit.ready'))) { throw 'The frontend did not authorize installation.' }
     }
     for ($attempt=0; $attempt -lt 20 -and (Runtime-Processes).Count; $attempt++) { Start-Sleep -Milliseconds 250 }
-    if ((Runtime-Processes).Count) {
-        $busy = Runtime-Processes | ForEach-Object { "$($_.Id):$($_.Path)" }
+    $remainingProcesses = @(Runtime-Processes)
+    if ($remainingProcesses.Count) {
+        $busy = $remainingProcesses | ForEach-Object { "$($_.Id):$($_.Path)" }
         throw "Another MaaGakumasu process is still using the installation: $($busy -join ', ')"
     }
     $manifest = Get-Content -LiteralPath (Join-Path $candidate 'hif-package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.format -ne 1 -or $manifest.version -ne $op.version -or $manifest.repository -ne 'miyu1019/MaaGakumasu') { throw 'Invalid package manifest.' }
-    $private = @('config','resource','appsettings.json','plugins','logs','debug','backup','temp','tests')
     $seen = @{}
     foreach ($name in $op.files) {
-        if ($name.Split('/')[0] -in $private -or $seen.ContainsKey($name)) { throw "Invalid program plan: $name" }
+        if ((Is-PrivatePath $name) -or $seen.ContainsKey($name)) { throw "Invalid program plan: $name" }
         $seen[$name] = $true
         $null = Target-Path $root $name
     }
@@ -518,7 +700,7 @@ try {
         $oldManifest = Get-Content -LiteralPath $oldManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($oldManifest.format -ne 1 -or $oldManifest.repository -ne 'miyu1019/MaaGakumasu' -or $oldManifest.version -ne $op.from_version) { throw 'Invalid installed program manifest.' }
         foreach ($property in $oldManifest.files.PSObject.Properties) {
-            if ($property.Name.Split('/')[0] -in $private) { throw 'Installed program manifest contains private files.' }
+            if (Is-PrivatePath $property.Name) { throw 'Installed program manifest contains private files.' }
             $allowed[$property.Name]=$true
         }
     }
@@ -544,39 +726,48 @@ try {
     $expected['hif-package-manifest.json'] = Hash-File (Target-Path $candidate 'hif-package-manifest.json')
     $plan = [System.Collections.Generic.List[string]]::new()
     $compared = 0
+    $replacedCount = 0
+    $removedCount = 0
+    $addedDefaultsCount = 0
     foreach ($name in $op.files) {
         $compared++
-        Show-UpdateProgress compare '正在比对已安装文件' "$compared / $($op.files.Count)，$($plan.Count) 个需要替换" $compared $op.files.Count $name
+        Show-UpdateProgress compare '正在比对已安装文件' "$compared / $($op.files.Count)，$($plan.Count) 个需要变更" $compared $op.files.Count $name
         $target = Target-Path $root $name
         $exists = Test-Path -LiteralPath $target -PathType Leaf
         if ($expected.ContainsKey($name)) {
-            if (-not $exists -or (Hash-Installed $target) -ne $expected[$name]) { $plan.Add($name) }
-        } elseif ($exists) { $plan.Add($name) }
+            if (-not $exists -or (Hash-Installed $target) -ne $expected[$name]) { $plan.Add($name); $replacedCount++ }
+        } elseif ($exists) { $plan.Add($name); $removedCount++ }
     }
     $unchanged = $op.files.Count - $plan.Count
     foreach ($name in $op.defaults) {
-        if (-not (Test-Path -LiteralPath (Target-Path $root $name))) { $plan.Add($name) }
+        if (-not (Test-Path -LiteralPath (Target-Path $root $name))) { $plan.Add($name); $addedDefaultsCount++ }
     }
     $op | Add-Member -Force NoteProperty changed_files $plan.Count
     $op | Add-Member -Force NoteProperty unchanged_files $unchanged
+    $op | Add-Member -Force NoteProperty replaced_files $replacedCount
+    $op | Add-Member -Force NoteProperty removed_files $removedCount
+    $op | Add-Member -Force NoteProperty added_default_files $addedDefaultsCount
     $op | Add-Member -Force NoteProperty cleaned_operations (Remove-ObsoleteUpdates)
     $requiredSpace = 64MB
     foreach ($name in $plan) {
         $target = Target-Path $root $name
         if (Test-Path -LiteralPath $target -PathType Leaf) { $requiredSpace += (Get-Item -LiteralPath $target).Length }
     }
-    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'config') -Recurse -File -Force) { $requiredSpace += $file.Length }
+    $configDir = Join-Path $root 'config'
+    if (Test-Path -LiteralPath $configDir -PathType Container) {
+        foreach ($file in Get-ChildItem -LiteralPath $configDir -Recurse -File -Force) { $requiredSpace += $file.Length }
+    }
     $drive = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root))
     if ($drive.AvailableFreeSpace -lt $requiredSpace) { throw 'Insufficient disk space; original installation retained.' }
     [System.IO.Directory]::CreateDirectory($backup) | Out-Null
-    Show-UpdateProgress backup '正在备份个人配置' "共 $($plan.Count) 个文件需要替换，$unchanged 个未变已跳过。"
+    Show-UpdateProgress backup '正在备份个人配置' (Format-UpdateSummary $op)
     $settingsBackup = & (Join-Path $stage 'export_settings.ps1') -Root $root -OutputDirectory $backup -PassThru
     $op | Add-Member -Force NoteProperty settings_backup ([string]$settingsBackup)
-    [System.IO.File]::WriteAllText((Join-Path $root 'backup/hif-update-last.json'), (@{ operation = $operationFile } | ConvertTo-Json), $utf8)
+    Write-AtomicUtf8 (Target-Path $root 'backup/hif-update-last.json') (@{ operation = $operationFile } | ConvertTo-Json)
     Save-State 'installing'
     $installed = 0
     foreach ($name in $plan) {
-        Show-UpdateProgress replace '正在替换文件' "$installed / $($plan.Count)，$unchanged 个未变已跳过" $installed $plan.Count $name
+        Show-UpdateProgress replace '正在应用文件变更' "$installed / $($plan.Count)，$unchanged 个未变已跳过" $installed $plan.Count $name
         $installed++
         $target = Target-Path $root $name
         $source = Target-Path $candidate $name
@@ -588,8 +779,12 @@ try {
         }
         Record-Change $name $existed
         if (Test-Path -LiteralPath $source -PathType Leaf) { Atomic-Copy $source $target }
-        elseif ($existed) { Remove-Item -LiteralPath $target -Force }
+        elseif ($existed) {
+            Remove-Item -LiteralPath $target -Force
+            Remove-EmptyManagedParents $name
+        }
     }
+    $null = Remove-EmptyDistInfo
     Show-UpdateProgress config '正在导回个人配置'
     & (Join-Path $stage 'import_settings.ps1') -Root $root -ArchivePath $op.settings_backup -UseExistingBackup
     Save-State 'starting'
@@ -606,7 +801,22 @@ try {
         Start-Sleep -Milliseconds 250
         Show-UpdateProgress start '正在启动新版' '文件已替换，等待新版启动确认。'
     }
-    if ([System.IO.File]::ReadAllText($ack).Trim() -ne ($op.id + ':' + $op.version)) { throw 'Invalid startup acknowledgement.' }
+    $expectedAck = $op.id + ':' + $op.version
+    $ackContent = ''
+    for ($ackAttempt = 0; $ackAttempt -lt 12; $ackAttempt++) {
+        try {
+            $stream = [System.IO.File]::Open($ack, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+            try {
+                $reader = [System.IO.StreamReader]::new($stream, $utf8, $true)
+                try { $ackContent = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            if ($ackContent -eq $expectedAck) { break }
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $ackContent = ''
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($ackContent -ne $expectedAck) { throw 'Invalid startup acknowledgement.' }
     Save-State 'complete'
     # Only remove files enumerated inside this operation's extracted candidate; retain the recovery journal and scripts.
     try {
@@ -625,7 +835,9 @@ try {
     Write-Host 'HIF update completed; configuration and previous program files retained in backup/.'
 } catch {
     $failure = $_.Exception.Message
-    if ($newProcess -and -not $newProcess.HasExited) { $newProcess.Kill(); $newProcess.WaitForExit() }
+    if ($newProcess -or $op.state -in @('installing', 'starting')) {
+        Stop-RuntimeProcessTree $newProcess
+    }
     if ($op.state -in @('installing', 'starting')) {
         try {
             Restore-Original

@@ -15,8 +15,12 @@ namespace MFAAvalonia.Helper;
 
 public static class LanguageHelper
 {
+    public static Avalonia.Data.BindingBase CreateI18nBinding(string key) =>
+        (Avalonia.Data.BindingBase)new Lang.Avalonia.MarkupExtensions.I18nBinding(key).ProvideValue(null!);
+
     public static event EventHandler<LanguageEventArgs>? LanguageChanged;
     private static readonly string[] SupportedLanguageKeys = ["zh-CN", "zh-Hant", "en-US", "ja-JP", "ko-KR"];
+    private static readonly string[] HifSupportedLanguageKeys = ["zh-CN"];
     private static readonly Dictionary<object, string> LegacyLanguageMappings = new()
     {
         ["zh-CN"] = "zh-CN",
@@ -45,36 +49,56 @@ public static class LanguageHelper
         new("ko-KR", "한국어"),
     ];
 
+    private static readonly List<SupportedLanguage> HifSupportedLanguages =
+    [
+        new("zh-CN", "简体中文"),
+    ];
+
+    public static IReadOnlyList<SupportedLanguage> AvailableLanguages =>
+        HifLayout.IsIndependent ? HifSupportedLanguages : SupportedLanguages;
+
+    private static string[] ActiveSupportedLanguageKeys =>
+        HifLayout.IsIndependent ? HifSupportedLanguageKeys : SupportedLanguageKeys;
+
+    public static string NormalizeConfiguredLanguage(string? key)
+    {
+        var active = ActiveSupportedLanguageKeys;
+        return !string.IsNullOrEmpty(key) && active.Contains(key) ? key : active[0];
+    }
+
     public static Dictionary<string, CultureInfo> Cultures { get; } = new();
 
-    public static SupportedLanguage GetLanguage(string key)
+    public static SupportedLanguage GetLanguage(string? key)
     {
-        return SupportedLanguages.FirstOrDefault(lang => lang.Key == key, SupportedLanguages[0]);
+        var languages = AvailableLanguages;
+        return languages.FirstOrDefault(lang => lang.Key == key, languages[0]);
     }
 
     public static void ChangeLanguage(SupportedLanguage language)
     {
+        var resolved = GetLanguage(language?.Key);
         // 设置应用程序的文化
-        I18nManager.Instance.Culture = Cultures.TryGetValue(language.Key, out var culture)
+        I18nManager.Instance.Culture = Cultures.TryGetValue(resolved.Key, out var culture)
             ? culture
-            : Cultures[language.Key] = new CultureInfo(language.Key);
-        _currentLanguage = language.Key;
+            : Cultures[resolved.Key] = new CultureInfo(resolved.Key);
+        _currentLanguage = resolved.Key;
         CultureInfo.CurrentCulture = I18nManager.Instance.Culture ?? CultureInfo.InvariantCulture;
         CultureInfo.CurrentUICulture = I18nManager.Instance.Culture ?? CultureInfo.InvariantCulture;
         SukiTheme.GetInstance().Locale = I18nManager.Instance.Culture;
-        LanguageChanged?.Invoke(null, new LanguageEventArgs(language));
+        LanguageChanged?.Invoke(null, new LanguageEventArgs(resolved));
     }
 
     public static void ChangeLanguage(string language)
     {
-        I18nManager.Instance.Culture = Cultures.TryGetValue(language, out var culture)
+        var resolved = GetLanguage(language);
+        I18nManager.Instance.Culture = Cultures.TryGetValue(resolved.Key, out var culture)
             ? culture
-            : Cultures[language] = new CultureInfo(language);
-        _currentLanguage = language;
+            : Cultures[resolved.Key] = new CultureInfo(resolved.Key);
+        _currentLanguage = resolved.Key;
         CultureInfo.CurrentCulture = I18nManager.Instance.Culture ?? CultureInfo.InvariantCulture;
         CultureInfo.CurrentUICulture = I18nManager.Instance.Culture ?? CultureInfo.InvariantCulture;
         SukiTheme.GetInstance().Locale = I18nManager.Instance.Culture;
-        LanguageChanged?.Invoke(null, new LanguageEventArgs(GetLanguage(language)));
+        LanguageChanged?.Invoke(null, new LanguageEventArgs(resolved));
     }
 
     // 存储语言的字典
@@ -105,18 +129,16 @@ public static class LanguageHelper
 
     private static string LoadConfiguredLanguage()
     {
-        return ConfigurationManager.Current.GetValue(
+        var raw = ConfigurationManager.Current.GetValue(
             ConfigurationKeys.CurrentLanguage,
-            SupportedLanguages[0].Key,
+            AvailableLanguages[0].Key,
             LegacyLanguageMappings);
+        return NormalizeConfiguredLanguage(raw);
     }
 
     private static void PersistNormalizedCurrentLanguage()
     {
-        var configuredLanguage = LoadConfiguredLanguage();
-        _currentLanguage = SupportedLanguageKeys.Contains(configuredLanguage)
-            ? configuredLanguage
-            : SupportedLanguages[0].Key;
+        _currentLanguage = LoadConfiguredLanguage();
         ConfigurationManager.Current.SetValue(ConfigurationKeys.CurrentLanguage, _currentLanguage);
     }
 
@@ -178,7 +200,7 @@ public static class LanguageHelper
                 {
                     // 标准化语言代码。未支持的语言不参与映射，避免覆盖现有语言资源。
                     var normalizedLangCode = NormalizeLangCode(langCode);
-                    if (normalizedLangCode == null)
+                    if (normalizedLangCode == null || !ActiveSupportedLanguageKeys.Contains(normalizedLangCode))
                     {
                         LoggerHelper.Warning($"跳过未支持的语言文件：语言={langCode}，文件={processedPath}");
                         continue;

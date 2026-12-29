@@ -1,7 +1,8 @@
 """HIF 日程行动：授业、训练、休息/支给/相谈入口、选项、道具、演出跳过与本战1再挑战。"""
 import re
 import time
-import random
+
+import numpy as np
 
 # opencv 为可选依赖。未安装时不让 agent 启动整体崩溃；
 # 饮料识别降级，授业定制标记未确认时按非定制卡处理。
@@ -10,7 +11,7 @@ try:
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
     cv2 = None
 
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from utils import logger
 from maa.context import Context
@@ -22,26 +23,38 @@ from extensions.hif.show_screen import unrotated_show
 
 from . import common
 from .deck import ProduceHIF__ProduceHIFCardSwapAuto
-from .shop import ProduceHIF__ProduceHIFConsultAuto
+from .shop import ProduceHIF__ProduceHIFConsultAuto, STAMINA_DAY_ROI, maybe_sample_stamina_max
 from .battle import ProduceHIF__ProduceCardsAuto
 from .common import _hif_date_interrupt
 
 
 class ProduceHIF__ProduceChooseEventBase(CustomAction):
-    """
-    HIF 行动页共用读取能力：SP 优先级、截图与 SP 课程徽章识别。
-
-    原培育事件选择逻辑只服务于上游通用培育流程，HIF 不再使用，已移除。
-    """
+    """HIF 行动页共用能力：SP 优先级读取、截图与 SP 课程徽章识别。"""
 
     PREFERENCE_LIST = ["Da", "Vi", "Vo"]
 
-    def _get_preference(self, context: Context) -> dict:
-        """获取偏好设置：读前台「SP第一优先级/第二优先级」选项，读不到时用默认 Da / Vo。
+    @staticmethod
+    def _v2_schedule(context: Context) -> Optional[dict]:
+        try:
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            return None
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        return view.get("schedule") if view is not None else None
 
-        前台 SP 优先级选项按**定制卡同款设计**：每个属性占位节点(ProduceHIF__ProduceHIFSPFirstDa/Vo/Vi 等)用 enabled
-        布尔承载选中值，代码读哪个节点 enabled(与 _item_enabled 一致)。别用非 enabled 字段(占位节点不落位)。
-        """
+    def _get_preference(self, context: Context) -> dict:
+        """获取 SP 偏好设置：优先读 Schema v2 schedule.sp_priority，未启用 v2 时回退读旧管线占位节点，兜底 Da / Vo。"""
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            sp = schedule.get("sp_priority")
+            first = sp[0] if isinstance(sp, list) and len(sp) >= 1 and sp[0] in self.PREFERENCE_LIST else "Da"
+            second = sp[1] if isinstance(sp, list) and len(sp) >= 2 and sp[1] in self.PREFERENCE_LIST else "Vo"
+            return {"first": first, "second": second}
+
         def _enabled_attr(prefix):
             for attr in ("Da", "Vo", "Vi"):
                 try:
@@ -58,11 +71,9 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
 
     @staticmethod
     def _get_screenshot(context: Context):
-        """获取屏幕截图"""
         return common._hif_nonbattle_screencap(context)
 
     def _get_sp_course(self, context: Context, image, sp_roi: List[int]) -> bool:
-        """获取SP课程选择"""
         reco_detail = context.run_recognition(
             "ProduceHIF__ProduceChooseEventSp",
             image,
@@ -74,203 +85,23 @@ class ProduceHIF__ProduceChooseEventBase(CustomAction):
         return False
 
 
-@AgentServer.custom_action("ProduceHIF__ProduceChooseOptionsAuto")
-@_hif_date_interrupt
-class ProduceHIF__ProduceChooseOptionsAuto(CustomAction):
-    """
-    处理选择选项的窗口
-
-    根据当前得分自动选择属性选项：
-    1. 获取第一、第二、第三属性的当前分数
-    2. THIRD_ATTR_PROBABILITY 概率选择第三属性，剩余概率选择第二属性
-    3. 在可用选项中执行双击选择
-    4. 若目标选项不可用，按优先级 fallback：null > 第二属性 > 第三属性 > 随机
-    """
-
-    OPTIONS_CONFIG = {
-        "Vo": "hif/produce/choose_Vo.png",
-        "Da": "hif/produce/choose_Da.png",
-        "Vi": "hif/produce/choose_Vi.png",
-        "null": "hif/produce/choose_null.png",
-    }
-    CLICK_DELAY = 0.5
-    THIRD_ATTR_PROBABILITY = 0.6  # 选择第三属性的概率，剩余概率选择第二属性
-
-    def __init__(self):
-        super().__init__()
-        self.first = "Vi"
-        self.second = "Da"
-
-    def run(
-        self,
-        context: Context,
-        argv: CustomAction.RunArg,
-    ) -> bool:
-        """
-        执行自动选择选项
-
-        Returns:
-            bool: 选择成功返回 True，否则返回 False
-        """
-        preference = (
-            context.get_node_data("ProduceHIF__ProduceChooseNIAEventFlag")
-            .get("action", {})
-            .get("param", {})
-            .get("custom_action_param", {"first": "Vo", "second": "Vi"})
-        )
-        self.first = preference["first"]
-        self.second = preference["second"]
-        image = common._hif_nonbattle_screencap(context)
-        score = self._get_current_score(context, image) or {"Vo": 0, "Da": 0, "Vi": 0, "max": 1}
-        options = self._get_available_options(context, image)
-
-        # 计算选择
-        first_score = score.get(self.first, 0)
-        second_score = score.get(self.second, 0)
-        # 计算第三属性（Vo、Da、Vi 中非 first/second 的那个）
-        all_attrs = ["Vo", "Da", "Vi"]
-        third = next(attr for attr in all_attrs if attr != self.first and attr != self.second)
-        third_score = score.get(third, 0)
-        logger.info(
-            f"HIF选项: 第一属性 {self.first}={first_score}, 第二属性 {self.second}={second_score}, 第三属性 {third}={third_score}"
-        )
-
-        # 判断逻辑：根据 THIRD_ATTR_PROBABILITY 概率选择第三属性，剩余概率选择第二属性
-        if random.random() < self.THIRD_ATTR_PROBABILITY:
-            choice = third
-            logger.debug(f"HIF选项: 随机数 < {self.THIRD_ATTR_PROBABILITY}，选择第三属性 {choice}")
-        else:
-            choice = self.second
-            logger.debug(f"HIF选项: 随机数 >= {self.THIRD_ATTR_PROBABILITY}，选择第二属性 {choice}")
-
-        # 找到目标选项
-        target_box = None
-        for opt in options:
-            if choice in opt:
-                target_box = opt[choice]
-                break
-
-        # 如果目标选项不可用，尝试 fallback（null 优先）
-        if target_box is None:
-            logger.debug(f"HIF选项: {choice} 不可用，按兜底顺序选择")
-            # 按 null > 第二属性 > 第三属性 > 随机的优先级选择
-            priority = ["null", self.second, third, None]
-            for p in priority:
-                if p is None:
-                    # 最后从所有可用选项中随机选择
-                    if options:
-                        random_opt = random.choice(options)
-                        choice = next(iter(random_opt.keys()))
-                        target_box = random_opt[choice]
-                        logger.debug(f"HIF选项: 兜底随机选择 {choice}")
-                    break
-                for opt in options:
-                    if p in opt:
-                        target_box = opt[p]
-                        choice = p
-                        logger.debug(f"HIF选项: 兜底选择 {p}")
-                        break
-                if target_box:
-                    break
-
-        # 执行双击
-        if target_box:
-            # box 格式为 [x, y, w, h]，计算中心点
-            center_x = target_box[0] + target_box[2] // 2
-            center_y = target_box[1] + target_box[3] // 2
-            self._double_click(context, center_x, center_y)
-            logger.info(f"HIF选项: 选择 {choice} @ ({center_x}, {center_y})")
-        else:
-            logger.warning("HIF选项: 没有可用选项，无法选择")
-            return True  # 没有选项可选时默认返回True，避免卡死在这里
-        return True
-
-    @staticmethod
-    def _get_current_score(context: Context, image) -> Optional[dict]:
-        """获取当前得分"""
-        score = {
-            "Vo": 0,
-            "Da": 0,
-            "Vi": 0,
-            "max": 0,
-        }
-        roi0_list = [[70 + i * 230, 430, 136, 80] for i in range(3)]
-        roi1_list = [[150 + i * 150, 325, 136, 80] for i in range(3)]
-        first_reco = context.run_recognition(
-            "ProduceHIF__ProduceRecognitionScore",
-            image,
-            pipeline_override={"ProduceHIF__ProduceRecognitionScore": {"roi": roi0_list[0]}},
-        )
-        use_roi_list = roi1_list if not (first_reco and first_reco.hit) else roi0_list
-
-        for i in range(3):
-            reco_detail = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionScore",
-                image,
-                pipeline_override={"ProduceHIF__ProduceRecognitionScore": {"roi": use_roi_list[i]}},
-            )
-            if reco_detail and reco_detail.hit and len(reco_detail.filtered_results) == 2:
-                current_score = int("".join(filter(lambda c: c.isdigit(), reco_detail.filtered_results[0].text)))
-                max_score = int("".join(filter(lambda c: c.isdigit(), reco_detail.filtered_results[1].text.replace("/", ""))))
-                logger.debug(f"HIF属性得分: 第{i + 1}列 {current_score}/{max_score}")
-                score[["Vo", "Da", "Vi"][i]] = current_score
-                score["max"] = max_score if score["max"] < max_score < 9999 else score["max"]
-        try:
-            logger.info(f"HIF属性得分: Vo={score['Vo']}, Da={score['Da']}, Vi={score['Vi']}, Max={score['max']}")
-            return score
-        except ValueError:
-            logger.warning("HIF属性得分: 积分数据解析失败")
-            return None
-
-    def _get_available_options(self, context: Context, image) -> List[Dict[str, Any]]:
-        """获取可用选项列表"""
-        available_options = []
-        available_options_name = ""
-
-        for option_name, option_img in self.OPTIONS_CONFIG.items():
-            reco_detail = context.run_recognition(
-                "ProduceHIF__ProduceRecognitionWorkOptions",
-                image,
-                pipeline_override={"ProduceHIF__ProduceRecognitionWorkOptions": {"template": option_img, "focus": None}},
-            )
-            if reco_detail and reco_detail.hit:
-                available_options.append({option_name: reco_detail.best_result.box})
-                available_options_name += f"{option_name}, "
-
-        logger.info(f"HIF选项: 可用选项 {available_options_name.rstrip(', ')}")
-        return available_options
-
-    def _double_click(self, context: Context, x: int, y: int):
-        """执行双击操作"""
-        context.tasker.controller.post_click(x, y).wait()
-        time.sleep(self.CLICK_DELAY)
-        context.tasker.controller.post_click(x, y).wait()
-
-
 class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
-    """
-    HIF剧本主界面行动基类。
-
-    复用 ProduceHIF__ProduceChooseEventBase 的 SP 优先级与截图能力，
-    提供点击、日期计数等行动页通用逻辑。
-    """
+    """HIF 主界面行动基类：提供点击与左上「N日」倒计时识别。"""
 
     ATTRS = ["Vo", "Da", "Vi"]
 
     @staticmethod
     def _click_pos(context: Context, x: int, y: int, delay: float = 0.5):
-        """单击指定坐标并等待。"""
         if common._hif_stopping(context):
             return
-        context.tasker.controller.post_click(x, y).wait()
-        time.sleep(delay)
+        common.click_running(context, x, y, delay=delay)
+
+    DAY_DIGIT_ONLY_REC_ROI = [75, 79, 38, 50]
+    DAY_DIGIT_ONLY_REC_MIN_SCORE = 0.9
 
     def _read_day_counter(self, context: Context, image) -> Optional[int]:
-        """OCR行动屏左上「N日」计数值（距本战天数），返回 int；识别失败返回 None。
-
-        「H.I.F本戦まで N日」是倒计时，用户天数 = 7 - 计数（第1天=6、第4天=3、第5天=2、第6天=1）。
-        子类需定义 DAY_COUNTER_ROI（左上「N日」文字区）。
-        """
+        """OCR 左上「N日」倒计时（用户天数 = 7 - 计数），失败返回 None。
+        主匹配 ``\\d+日`` 漏检时用 ``only_rec=True`` 兜底数字区 ``[75, 79, 38, 50]``。"""
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -288,6 +119,29 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
                     m = re.search(r"(\d+)", r.text or "")
                     if m:
                         return int(m.group(1))
+            digit_reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "expected": "^[1-6]$",
+                        "roi": list(self.DAY_DIGIT_ONLY_REC_ROI),
+                        "only_rec": True,
+                    }
+                },
+            )
+            if digit_reco and digit_reco.hit:
+                candidates = []
+                best = getattr(digit_reco, "best_result", None)
+                if best is not None:
+                    candidates.append(best)
+                candidates.extend(getattr(digit_reco, "filtered_results", None) or ())
+                for item in candidates:
+                    score = getattr(item, "score", 0.0)
+                    text = (getattr(item, "text", "") or "").strip()
+                    if score >= self.DAY_DIGIT_ONLY_REC_MIN_SCORE and re.fullmatch(r"[1-6]", text):
+                        return int(text)
         except Exception as e:  # 识别异常不阻塞，交由调用方按各自兜底
             logger.warning(f"HIF行动: 读日期计数异常 {e}")
         return None
@@ -296,21 +150,13 @@ class ProduceHIF__ProduceHIFHomeActionBase(ProduceHIF__ProduceChooseEventBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFLessonAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF授业：按左上「N日」计数固定选属性(由 HIF 路线决定)，不读属性得分。
-
-    授业屏顶部「H.I.F本戦まで N日」是倒计时（距本战天数），用户天数=7-计数。
-    计数6为第一次授业，计数3为第二次授业；属性由各次配置决定。日期或按钮未确认时不点击。
-    """
+    """HIF 授业：按左上「N日」倒计时（6=第1次，3=第2次）依策略选属性，日期或三列按钮未确认时不点击。"""
 
     # 实测：三个授業卡片中心(由彩色属性徽章定位) Vo/Da/Vi ≈ (202,/377,/533, y~1045)
     LESSON_BUTTONS = [(202, 1045), (377, 1045), (533, 1045)]
     # 授业屏左上「N日」计数文字区(x82-141,y85-125)
     DAY_COUNTER_ROI = [72, 80, 78, 50]
-    # 计数值 → 前台配置的属性选择; 未绑定天数按 IFN 路线默认选。max_hit编码: Vo=1, Da=2, Vi=3
-    # 属性经专用占位节点(ProduceHIF__ProduceHIFLesson1/2AttrFlag, enabled:false 不触发)的 max_hit 传递,
-    # 不能放在授业/训练 flag 上——否则 max_hit 同时被 MAA 当"最多触发几次"限制,
-    # 训练flag.max_hit=1 会在第2天用掉后拦掉第5天训练(日志 max_hit reached 实证)。
+    # 属性经专用占位节点(enabled:false)的 max_hit(Vo=1/Da=2/Vi=3) 传递，避免占用授业/训练 flag 的触发上限。
     MAXHIT_NODE = {"lesson1": "ProduceHIF__ProduceHIFLesson1AttrFlag", "lesson2": "ProduceHIF__ProduceHIFLesson2AttrFlag"}
     MAXHIT_TO_ATTR = {1: "Vo", 2: "Da", 3: "Vi"}
     DEFAULT_LESSON_ATTR = "Vo"   # 未绑定天数的路线兜底属性(授业不读属性)
@@ -350,7 +196,12 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
         return False
 
     def _read_lesson_attr(self, context, node: str) -> Optional[str]:
-        """读前台「授业选属性」下拉框选中的属性(经 max_hit 编码)。读不到返回 None。"""
+        """读取授业属性配置；优先读 Schema v2 schedule，未启用 v2 时回退读旧管线节点。"""
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_attr" if node == self.MAXHIT_NODE["lesson2"] else "lesson1_attr"
+            attr = schedule.get(key)
+            return attr if attr in self.ATTRS else None
         try:
             nd = context.get_node_data(node)
             if nd is not None and nd.get("max_hit"):
@@ -358,16 +209,22 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
                 if attr:
                     return attr
         except Exception as e:
-            logger.info(f"HIF授业: 读前台属性配置异常 {e!r}")
+            logger.info(f"HIF授业: 读取回退属性配置异常 {e!r}")
         return None
+
+    LESSON_LABEL_RE = re.compile(r"^授業$")
 
     @classmethod
     def _lesson_buttons_ready(cls, context: Context, image) -> bool:
         reco = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
             pipeline_override={'ProduceHIF__ProduceRecognitionScore': {
                 'recognition': 'OCR', 'roi': [0, 1000, 720, 150], 'expected': '授業'}})
-        columns = {min(range(3), key=lambda i: abs(r.box[0] + r.box[2] / 2 - cls.LESSON_BUTTONS[i][0]))
-                   for r in (reco.filtered_results if reco and reco.hit else [])}
+        columns = set()
+        for r in (reco.filtered_results if reco and reco.hit else []):
+            text = getattr(r, "text", None)
+            if text is not None and not cls.LESSON_LABEL_RE.fullmatch(str(text).strip()):
+                continue
+            columns.add(min(range(3), key=lambda i: abs(r.box[0] + r.box[2] / 2 - cls.LESSON_BUTTONS[i][0])))
         return columns == {0, 1, 2}
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
@@ -378,7 +235,8 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
         day = self._read_day_counter(context, image)
         if day not in (6, 3):
             return common._hif_defer(context, argv, f'HIF授业日期未确认(计数={day})')
-        time.sleep(0.25)
+        if not common.wait_running(context, 0.25):
+            return True
         image = self._get_screenshot(context)
         if self._read_day_counter(context, image) != day:
             return common._hif_defer(context, argv, 'HIF授业日期仍在转场变化')
@@ -386,27 +244,24 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
             return common._hif_defer(context, argv, 'HIF授业三列按钮未确认')
         if common._hif_stopping(context):
             return True
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
         ProduceHIF__ProduceHIFOptionAuto._lesson_index = 2 if day == 3 else 1
-        # 第1次授业=计数6, 第2次授业=计数3, 分别读前台配置的属性
         if day == 6:
-            # 每轮本战准备期都会从计数6重新开始；换卡 a/b 只能在本轮两次授业间共享，
-            # 不能沿用上一轮已完成的计数。重复识别本页时尚未产生 a，重复清空是安全的。
+            # 每轮从计数6重开，清空上一轮换卡 a/b 与再抽選状态。
             ProduceHIF__ProduceHIFCardSwapAuto.reset_delete_card_state()
             ProduceHIF__ProduceHIFCardSwapAuto.reset_redraw_state()
-            logger.info("HIF换卡记录: 新授业场次开始，已清空上一场换卡记录与再抽選状态")
             attr = self._read_lesson_attr(context, self.MAXHIT_NODE["lesson1"]) or self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 第1次授业(计数6)选{attr}")
+            desc = "第1次授业(计数6)，已清空上一场换卡与再抽選状态"
         elif day == 3:
             attr = self._read_lesson_attr(context, self.MAXHIT_NODE["lesson2"]) or self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 第2次授业(计数3)选{attr}")
+            desc = "第2次授业(计数3)"
         else:
-            # 其它授业天未绑定, 按 HIF 路线默认选
             attr = self.DEFAULT_LESSON_ATTR
-            logger.info(f"HIF授业: 计数={day}(未绑定授业日), 按路线默认选{attr}")
+            desc = f"计数={day}(未绑定授业日，默认)"
         idx = self.ATTRS.index(attr)
         x, y = self.LESSON_BUTTONS[idx]
-        logger.info(f"HIF授业: 点击第{idx + 1}个授業({attr}) @ ({x}, {y})")
+        logger.info(f"HIF授业: {desc} → 点击第{idx + 1}个授業({attr}) @ ({x}, {y})")
         self._arm_recognition_gate(image)
         self._click_pos(context, x, y)
         return True
@@ -415,15 +270,7 @@ class ProduceHIF__ProduceHIFLessonAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFTrainAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF训练：优先点击SP，否则按前台「SP第一优先级/第二优先级」排序点公开按钮。
-
-    底部三个公開按钮从左到右依次为 Vo/Da/Vi（对应属性显示顺序），
-    按钮可点击面（「公開レッスン」标签带）位于 y≈1080-1110。
-    SP 优先级由前台「SP第一优先级」「SP第二优先级」SELECT 配置(默认 Da>Vo)，
-    顺序=[第一,第二,剩余属性]；SP 徽章(sp.png)位于卡片顶部偏左(实测 Da 徽章中心约(290,950))，
-    依次检查各属性课的徽章区域，首个命中即点。都不含 SP 时按同一优先级选择普通课。
-    """
+    """HIF 训练：按策略 SP 优先级（默认 Da>Vo）依次点首个 SP 徽章，无 SP 时按同一顺序点普通公開レッスン。"""
 
     # 三个公开按钮中心（卡片可点击面），按实测坐标映射到点击坐标
     TRAIN_BUTTONS = {"Vo": (172, 1092), "Da": (362, 1092), "Vi": (548, 1092)}
@@ -480,34 +327,55 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
         cls._recognition_screen_snapshot = None
         cls._recognition_blocked_task_id = None
 
+    # 精确匹配公开课/训练按钮（兼容实机右列截断 Vi.公開/Vi.公開レッ/Vi.公開レッス 与 公開トレーニング），
+    # 同时严格拒判卡牌说明里的「レッスン中1回」及「SPレッスン終了時」。
+    COURSE_LABEL_EXPECTED = (
+        r"^(?:(?:Vo|Da|Vi)\s*[.．・]\s*)?"
+        r"(?:公開(?:レ(?:ッ(?:ス(?:ン)?)?)?|ト(?:レ(?:ー(?:ニ(?:ン(?:グ)?)?)?)?)?)?|レッスン|トレーニング)$|^公開$"
+    )
+    COURSE_LABEL_RE = re.compile(COURSE_LABEL_EXPECTED)
+
     @classmethod
     def _training_buttons_ready(cls, context: Context, image) -> bool:
         reco = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
             pipeline_override={'ProduceHIF__ProduceRecognitionScore': {
-                'recognition': 'OCR', 'roi': [0, 1000, 720, 150], 'expected': '公開'}})
+                'recognition': 'OCR', 'roi': [0, 1000, 720, 150], 'expected': cls.COURSE_LABEL_EXPECTED}})
         positions = list(cls.TRAIN_BUTTONS.values())
-        columns = {min(range(3), key=lambda i: abs(r.box[0] + r.box[2] / 2 - positions[i][0]))
-                   for r in (reco.filtered_results if reco and reco.hit else [])}
+        columns = set()
+        for r in (reco.filtered_results if reco and reco.hit else []):
+            text = getattr(r, "text", None)
+            if text is not None and not cls.COURSE_LABEL_RE.fullmatch(str(text).strip()):
+                continue
+            columns.add(min(range(3), key=lambda i: abs(r.box[0] + r.box[2] / 2 - positions[i][0])))
         return columns == {0, 1, 2}
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        if common._hif_stopping(context):
+            return True
         image = self._get_screenshot(context)
+        if common._hif_stopping(context):
+            return True
         day = self._read_day_counter(context, image)
         if day not in self.TRAIN_DAYS:
             logger.info(f'HIF训练: 非训练日或日期未确认(计数={day})，交回入口重新识别')
             return True
-        time.sleep(0.25)
+        if not common.wait_running(context, 0.25):
+            return True
         image = self._get_screenshot(context)
+        if common._hif_stopping(context):
+            return True
         if self._read_day_counter(context, image) != day or not self._training_buttons_ready(context, image):
             logger.info('HIF训练: 日期变化或三个训练按钮未齐全，不点击，交回入口重新识别')
             return True
-        # SP 优先级由前台「SP第一优先级/第二优先级」配置，顺序=[第一,第二,剩余属性]
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         pref = self._get_preference(context)
         order = [pref["first"], pref["second"]] + [
             a for a in self.ATTRS if a != pref["first"] and a != pref["second"]
         ]
-        logger.info(f"HIF训练: SP优先级顺序={order} (第一={pref['first']}, 第二={pref['second']})")
+        logger.debug(f"HIF训练: SP优先级顺序={order} (第一={pref['first']}, 第二={pref['second']})")
         for attr in order:
+            if common._hif_stopping(context):
+                return True
             roi = self.SP_ROIS[attr]
             if self._get_sp_course(context, image, roi):
                 pos = self.SP_POSITIONS[attr]
@@ -515,7 +383,9 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
                 self._arm_recognition_gate(day, image, argv.task_detail.task_id)
                 self._click_pos(context, pos[0], pos[1])
                 return True
-        # SP 不存在时仍沿用前台优先级，选择第一优先属性的普通课。
+        if common._hif_stopping(context):
+            return True
+        # 无 SP 时沿用同一优先级选第一优先普通课。
         attr = order[0]
         x, y = self.TRAIN_BUTTONS[attr]
         logger.info(f"HIF训练: 无SP，按属性优先级{order}点击{attr}公開レッスン @ ({x}, {y})")
@@ -527,37 +397,146 @@ class ProduceHIF__ProduceHIFTrainAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFRestAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
-    """
-    HIF第3天/第6天行动：按前台配置选择休息、支给或相谈。
-
-    第3天（计数4）可选「差し入れ」或「休む」；第6天（计数1）可选「相談」或「休む」。
-    本动作由 ProduceHIF__ProduceHIFRestFlag (OCR 休む) 触发，并根据左上计数限定各日的选项，
-    防止第3天误点相谈或第6天误点支给。
-    """
+    """HIF 第3/6天行动：按策略选择支给/外出/相谈或休息（第3天=计数4，第6天=计数1）。"""
 
     # 各天「休む」按钮中心（按左上计数区分；实测：第3天=计数4在 (638,861)，第6天=计数1在 (643,840)）
     REST_POS = {4: (638, 861), 1: (643, 840)}
     # 第3天「差し入れ」文字按钮搜索区；点击其识别框中心，与原 SupplyFlag 的识别范围一致。
     DAY3_SUPPLY_ROI = [0, 1000, 720, 150]
     DAY3_SUPPLY_EXPECT = "差し入れ"
+    # 第3天「おでかけ」外出图标与文字搜索区；文字命中时上偏 60px 落入图标中心。
+    DAY3_GO_OUT_TPL = "produce/NIA/go_out.png"
+    DAY3_GO_OUT_TPL_ROI = [0, 880, 720, 230]
+    DAY3_GO_OUT_OCR_ROI = [160, 1020, 240, 90]
+    DAY3_GO_OUT_EXPECT = "おでかけ"
+    DAY3_GO_OUT_OCR_Y_OFFSET = -60
+    # 第3天目标（支给/外出）未命中时的有界重识别与休息「あと0回」防呆。
+    DAY3_TARGET_RETRY_COUNT = 3
+    DAY3_TARGET_RETRY_INTERVAL = 0.25
+    REST_EXHAUSTED_ROI = [540, 760, 180, 160]
+    REST_EXHAUSTED_EXPECTED = r"(?:あと)?\s*[0０]\s*回"
+    REST_EXHAUSTED_RE = re.compile(r"(?<!\d)(?:あと)?\s*[0０]\s*回(?!\d)")
     # 行动屏左上「N日」计数文字区（与授业屏一致）
     DAY_COUNTER_ROI = [72, 80, 78, 50]
     # 休み確認门控：点击休む后此时间戳之前才允许 RestConfirm 确认。
     # 防止通信错误弹窗等界面底部按钮误匹配 hif_rest_confirm.png(模板无状态门控会误触发)。
     REST_CONFIRM_WINDOW = 8.0          # 点击休む后 8s 内才允许确认
     _confirm_until = 0.0               # 最近一次点击休む的确认截止时间戳(类属性,供 RestConfirmFlagAuto 读取)
+    # 第3/6天短点击门控：点击支给/外出/休む后的转场动画期内阻止 RestFlag 重复命中；
+    # 超过 3.5s 且点击前画面未变则自动解锁重试，最长 8s 兜底释放防跨局残留。
+    RECOGNITION_CLICK_GATE_SECONDS = 3.5
+    RECOGNITION_GATE_MAX_SECONDS = 8.0
+    RECOGNITION_GATE_ROI = [0, 750, 720, 400]
+    RECOGNITION_SAME_SCREEN_THRESHOLD = 0.82
+    _recognition_blocked_day = None
+    _recognition_block_until = 0.0
+    _recognition_block_expires = 0.0
+    _recognition_screen_snapshot = None
+    _recognition_blocked_task_id = None
+
+    @classmethod
+    def _arm_recognition_gate(cls, day: Optional[int], image, task_id: Optional[int]) -> None:
+        now = time.time()
+        cls._recognition_blocked_day = day
+        cls._recognition_block_until = now + cls.RECOGNITION_CLICK_GATE_SECONDS
+        cls._recognition_block_expires = now + cls.RECOGNITION_GATE_MAX_SECONDS
+        cls._recognition_blocked_task_id = task_id
+        cls._recognition_screen_snapshot = None
+        if cv2 is not None and image is not None:
+            shape = getattr(image, "shape", None)
+            x, y, w, h = cls.RECOGNITION_GATE_ROI
+            if (
+                isinstance(shape, tuple)
+                and len(shape) == 3
+                and shape[0] >= y + h
+                and shape[1] >= x + w
+                and shape[2] >= 3
+            ):
+                region = image[y:y + h, x:x + w]
+                if getattr(region, "size", 0):
+                    cls._recognition_screen_snapshot = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY).copy()
+
+    @classmethod
+    def _same_screen_as_before_click(cls, image) -> bool:
+        """判断第3/6天行动区是否仍与点击前一致；一致表示点击可能因卡顿未生效。"""
+        snapshot = cls._recognition_screen_snapshot
+        if cv2 is None or image is None or snapshot is None:
+            return False
+        shape = getattr(image, "shape", None)
+        x, y, w, h = cls.RECOGNITION_GATE_ROI
+        if not (
+            isinstance(shape, tuple)
+            and len(shape) == 3
+            and shape[0] >= y + h
+            and shape[1] >= x + w
+            and shape[2] >= 3
+        ):
+            return False
+        region = image[y:y + h, x:x + w]
+        if getattr(region, "size", 0) == 0 or region.shape[:2] != snapshot.shape[:2]:
+            return False
+        current = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+        score = float(cv2.matchTemplate(current, snapshot, cv2.TM_CCOEFF_NORMED)[0, 0])
+        return score >= cls.RECOGNITION_SAME_SCREEN_THRESHOLD
+
+    @classmethod
+    def _clear_recognition_gate(cls) -> None:
+        cls._recognition_blocked_day = None
+        cls._recognition_block_until = 0.0
+        cls._recognition_block_expires = 0.0
+        cls._recognition_screen_snapshot = None
+        cls._recognition_blocked_task_id = None
+
+    @classmethod
+    def _day_tag(cls, day: Optional[int]) -> str:
+        """将左上倒计时计数（4=第3天，1=第6天）映射为分天日志前缀。"""
+        if day in cls.REST_POS:
+            return f"HIF第{7 - day}天行动"
+        return "HIF第3/6天行动"
+
+    @classmethod
+    def _click_gate_active(cls, day: Optional[int], image, task_id: Optional[int]) -> bool:
+        """阻止点击支给/外出/休む后的转场动画期重复命中；若点击前画面仍存在则自动解锁重试。"""
+        if cls._recognition_block_expires <= 0.0:
+            return False
+        if task_id != cls._recognition_blocked_task_id:
+            cls._clear_recognition_gate()
+            return False
+        if day is not None and day not in cls.REST_POS:
+            cls._clear_recognition_gate()
+            return False
+        blocked_day = cls._recognition_blocked_day
+        if day is not None and blocked_day is not None and day != blocked_day:
+            cls._clear_recognition_gate()
+            return False
+        now = time.time()
+        if now >= cls._recognition_block_expires:
+            cls._clear_recognition_gate()
+            return False
+        if now < cls._recognition_block_until:
+            return True
+        if cls._same_screen_as_before_click(image):
+            gate_day = day if day in cls.REST_POS else blocked_day
+            logger.warning(f"{cls._day_tag(gate_day)}: 点击后仍停留在行动选择画面，判定点击未生效，解除门控重试")
+            cls._clear_recognition_gate()
+            return False
+        if day is None or blocked_day is None or day == blocked_day:
+            return True
+        return False
 
     @staticmethod
     def _enabled(context: Context, node_name: str) -> bool:
-        """读取前台动作选项；节点缺失或读取失败时保持默认休息。"""
+        """读取旧管线回退动作开关（仅在 Schema v2 未激活时使用）；缺失或读取失败时保持默认休息。"""
         try:
-            return bool(context.get_node_data(node_name).get("enabled"))
+            node = context.get_node_data(node_name)
+            return bool(node and node.get("enabled"))
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF行动: 读{node_name}选项异常 {e!r}")
+            logger.warning(f"HIF行动: 读取回退策略开关 {node_name} 异常 {e!r}")
             return False
 
-    def _click_day3_supply(self, context: Context, image) -> bool:
-        """识别并点击第3天「差し入れ」按钮；未命中交由调用方回退休息。"""
+    def _find_day3_supply_pos(self, context: Context, image) -> Optional[tuple[int, int]]:
+        if context is None or not callable(getattr(context, "run_recognition", None)):
+            return None
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -572,14 +551,140 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
             )
             if reco and reco.hit and reco.filtered_results:
                 box = reco.filtered_results[0].box
-                x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
-                logger.info(f"HIF第3天行动: 选支给(差し入れ) @ ({x}, {y})")
-                self._click_pos(context, x, y)
-                return True
+                return box[0] + box[2] // 2, box[1] + box[3] // 2
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF第3天行动: 识别支给按钮异常 {e!r}")
-        logger.warning("HIF第3天行动: 未识别支给按钮，回退休息")
+        return None
+
+    def _find_day3_go_out_pos(self, context: Context, image) -> Optional[tuple[int, int, str]]:
+        if context is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        try:
+            tpl_reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": self.DAY3_GO_OUT_TPL,
+                        "roi": self.DAY3_GO_OUT_TPL_ROI,
+                    }
+                },
+            )
+            if tpl_reco and tpl_reco.hit:
+                results = getattr(tpl_reco, "filtered_results", None) or ()
+                box = results[0].box if results else getattr(tpl_reco, "box", None)
+                if box:
+                    return box[0] + box[2] // 2, box[1] + box[3] // 2, "模板"
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF第3天行动: 模板识别外出按钮异常 {e!r}")
+        try:
+            ocr_reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "expected": self.DAY3_GO_OUT_EXPECT,
+                        "roi": self.DAY3_GO_OUT_OCR_ROI,
+                    }
+                },
+            )
+            if ocr_reco and ocr_reco.hit and ocr_reco.filtered_results:
+                box = ocr_reco.filtered_results[0].box
+                x = box[0] + box[2] // 2
+                y = max(0, box[1] + box[3] // 2 + self.DAY3_GO_OUT_OCR_Y_OFFSET)
+                return x, y, "OCR"
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF第3天行动: OCR识别外出按钮异常 {e!r}")
+        return None
+
+    def _click_day3_supply(self, context: Context, image) -> bool:
+        """识别并点击第3天「差し入れ」按钮；未命中交由调用方做有界重识别。"""
+        pos = self._find_day3_supply_pos(context, image)
+        if pos is not None:
+            logger.info(f"HIF第3天行动: 选支给(差し入れ) @ {pos}")
+            self._click_pos(context, pos[0], pos[1])
+            return True
         return False
+
+    def _click_day3_go_out(self, context: Context, image) -> bool:
+        """优先用图标模板识别第3天「おでかけ」外出，兜底 OCR 上偏 60px 点图标中心；未命中交由调用方重识别。"""
+        hit = self._find_day3_go_out_pos(context, image)
+        if hit is not None:
+            x, y, mode = hit
+            logger.info(f"HIF第3天行动: 选外出(おでかけ, {mode}) @ ({x}, {y})")
+            self._click_pos(context, x, y)
+            return True
+        return False
+
+    def _is_rest_exhausted(self, context: Context, image) -> bool:
+        """检查「休む」附近是否显示「あと0回」，防止无剩余次数时盲点休息。"""
+        if context is None or not callable(getattr(context, "run_recognition", None)):
+            return False
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "expected": self.REST_EXHAUSTED_EXPECTED,
+                        "roi": list(self.REST_EXHAUSTED_ROI),
+                    }
+                },
+            )
+            if reco and reco.hit:
+                items = list(getattr(reco, "filtered_results", None) or ())
+                if not items and getattr(reco, "best_result", None) is not None:
+                    items = [reco.best_result]
+                for item in items:
+                    text = getattr(item, "text", None)
+                    if text is None or self.REST_EXHAUSTED_RE.search(str(text)):
+                        return True
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF行动: 识别休息次数异常 {e!r}")
+        return False
+
+    def _has_day3_sibling(self, context: Context, image, target: str) -> bool:
+        """检测第3天兄弟槽位是否存在（目标为 go_out 时查差し入れ，反之查おでかけ）。"""
+        if target == "go_out":
+            return self._find_day3_supply_pos(context, image) is not None
+        return self._find_day3_go_out_pos(context, image) is not None
+
+    def _try_day3_target(
+        self, context: Context, argv: CustomAction.RunArg, image, target: str
+    ) -> tuple[str, object, bool]:
+        """执行第3天目标（supply/go_out）识别与有界多帧重采样，严禁在兄弟槽可见时静默回退休息。"""
+        click_fn = self._click_day3_supply if target == "supply" else self._click_day3_go_out
+        label = "支给" if target == "supply" else "外出"
+        if click_fn(context, image):
+            return "clicked", image, True
+
+        cur_image = image
+        sibling_seen = self._has_day3_sibling(context, cur_image, target)
+        for _ in range(self.DAY3_TARGET_RETRY_COUNT):
+            if common._hif_stopping(context):
+                return "stopped", cur_image, True
+            if not common.wait_running(context, self.DAY3_TARGET_RETRY_INTERVAL):
+                return "stopped", cur_image, True
+            cur_image = self._get_screenshot(context)
+            if common._hif_stopping(context):
+                return "stopped", cur_image, True
+            if self._read_day_counter(context, cur_image) != 4 or not self._rest_buttons_ready(context, cur_image):
+                ok = common._hif_defer(context, argv, f"HIF第3天{label}重识别期间画面已变化")
+                return "deferred", cur_image, ok
+            if click_fn(context, cur_image):
+                return "clicked", cur_image, True
+            if not sibling_seen and self._has_day3_sibling(context, cur_image, target):
+                sibling_seen = True
+
+        if sibling_seen:
+            logger.warning(f"HIF第3天行动: 未确认{label}按钮但兄弟槽位可见，拒绝静默改点休息，交回重识别")
+            ok = common._hif_defer(context, argv, f"HIF第3天{label}按钮未确认且兄弟槽可见")
+            return "deferred", cur_image, ok
+        logger.warning(f"HIF第3天行动: 多帧重识别后仍未见{label}及兄弟槽位，核验休息可用性后决定是否回退")
+        return "fallback_rest", cur_image, True
 
     @staticmethod
     def _rest_buttons_ready(context, image) -> bool:
@@ -595,33 +700,64 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         image = self._get_screenshot(context)
         day = self._read_day_counter(context, image)
         if day not in self.REST_POS:
-            return common._hif_defer(context, argv, f'HIF休息行动日期未确认(计数={day})')
-        time.sleep(0.25)
+            return common._hif_defer(context, argv, f'HIF第3/6天行动日期未确认(计数={day})')
+        day_tag = self._day_tag(day)
+        if not common.wait_running(context, 0.25):
+            return True
         image = self._get_screenshot(context)
         if self._read_day_counter(context, image) != day:
-            return common._hif_defer(context, argv, 'HIF休息行动日期仍在转场变化')
+            return common._hif_defer(context, argv, f'{day_tag}日期仍在转场变化')
         if not self._rest_buttons_ready(context, image):
-            return common._hif_defer(context, argv, 'HIF休息行动按钮未确认')
+            return common._hif_defer(context, argv, f'{day_tag}按钮未确认')
         if common._hif_stopping(context):
             return True
+        maybe_sample_stamina_max(context, image, STAMINA_DAY_ROI)
         _hif_recovery.bind(argv).progress(('行动日期', day))
-        n = 7 - day
-        # 第3天仅可支给/休息；支给按钮由 OCR 直接定位，未命中时安全回退休息。
-        if day == 4 and self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply"):
-            if self._click_day3_supply(context, image):
-                return True
-        # 第6天仅可相谈/休息，默认休息。
-        if day == 1 and self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult"):
+        # 第3天可选支给/外出/休息、第6天仅可相谈/休息；优先读 Schema v2 schedule，未启用 v2 时回退旧管线开关。
+        schedule = self._v2_schedule(context)
+        if isinstance(schedule, dict):
+            day3_action = schedule.get("day3_action")
+            day3_supply = day3_action == "supply"
+            day3_go_out = day3_action == "go_out"
+            day6_consult = schedule.get("day6_action") == "consult"
+        else:
+            day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply")
+            day3_go_out = False
+            day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult")
+        task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
+        fallback_from: Optional[str] = None
+        if day == 4 and day3_supply:
+            status, image, outcome = self._try_day3_target(context, argv, image, "supply")
+            if status == "clicked" and not common._hif_stopping(context):
+                self._arm_recognition_gate(day, image, task_id)
+            if status != "fallback_rest":
+                return outcome
+            fallback_from = "支给"
+        if day == 4 and day3_go_out:
+            status, image, outcome = self._try_day3_target(context, argv, image, "go_out")
+            if status == "clicked" and not common._hif_stopping(context):
+                self._arm_recognition_gate(day, image, task_id)
+            if status != "fallback_rest":
+                return outcome
+            fallback_from = "外出"
+        if day == 1 and day6_consult:
             # 相谈(仅第6天, 计数1)：由专用动作从行动页进入商店并在返回管线前完成购饮/终了。
             # 若只在这里点相談后返回，入口中的 ProduceHIF__ProduceHIFEndFlag 会在商店页抢先点終了。
-            logger.info(f"HIF第6天行动: 计数={day}，选择相谈并进入商店处理流程")
+            logger.info(f"{day_tag}: 选相谈(相談, 计数={day})，进入商店处理流程")
             return ProduceHIF__ProduceHIFConsultAuto().run(context, argv)
-        # 已确认的第3/6天：按配置或默认点休む。
+        if self._is_rest_exhausted(context, image):
+            logger.warning(f"{day_tag}: 检测到休むあと0回(计数={day})，拒绝点击休息并交回重识别")
+            return common._hif_defer(context, argv, f"{day_tag}休息显示あと0回(计数={day})")
+        # 已确认的第3/6天且休息可用：按配置或回退点休む。
         x, y = self.REST_POS[day]
-        logger.info(f"HIF休息: 计数={day}(第{n}天), 点击休む @ ({x}, {y})")
+        if fallback_from:
+            logger.info(f"{day_tag}: {fallback_from}未命中，回退选休息(休む, 计数={day}) @ ({x}, {y})")
+        else:
+            logger.info(f"{day_tag}: 选休息(休む, 计数={day}) @ ({x}, {y})")
         self._click_pos(context, x, y)
         if common._hif_stopping(context):
             return True
+        self._arm_recognition_gate(day, image, task_id)
         # 打开确认窗口: 让 RestConfirmFlagAuto 仅在随后短暂窗口内允许确认休み
         ProduceHIF__ProduceHIFRestAuto._confirm_until = time.time() + ProduceHIF__ProduceHIFRestAuto.REST_CONFIRM_WINDOW
         return True
@@ -630,14 +766,15 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
 @AgentServer.custom_action("ProduceHIF__ProduceHIFOptionAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
-    """HIF 授业后的三项选择，按前台配置选择好调、集中或不限对应的选项。"""
+    """HIF 授业后三选项：按策略选择好调、集中或不限。"""
 
-    # 720x1280 基线：图片中三个选项从上到下的可点击区域中心。
+    # 720x1280 基线：图片中三个选项从上到下的安全兜底点击坐标。
     OPTION_POSITIONS = {
         "好调": (250, 715),
         "集中": (250, 810),
         "不限": (250, 900),
     }
+    CATEGORY_ORDER = ("好调", "集中", "不限")
     CATEGORY_NODES = ("ProduceHIF__ProduceHIFLesson1CategoryFlag", "ProduceHIF__ProduceHIFLesson2CategoryFlag")
     _lesson_index = 1
     MAXHIT_TO_CATEGORY = {1: "好调", 2: "集中", 3: "不限"}
@@ -645,6 +782,12 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
     CATEGORY_LABELS = {"好调": "好调/好印象/強気", "集中": "集中/干劲/全力", "不限": "不限"}
     # 三选项先点选中、再点同一项确认；留出选中框显示时间，避免第二击落在动画前。
     OPTION_CONFIRM_DELAY = 0.4
+    STABLE_POLL_INTERVAL = 0.18
+    STABLE_MAX_POLLS = 4
+    EXIT_POLL_INTERVAL = 0.3
+    EXIT_CONFIRM_TIMEOUT = 4.5
+    EXIT_STABLE_FRAMES = 2
+    MAX_DYNAMIC_CLICKS = 3
     # 选项被点击后，原选项标题会短暂残留；与授业门控相同，超时后允许未生效的点击重试。
     RECOGNITION_GATE_MIN = 8.0
     RECOGNITION_GATE_ROI = [0, 250, 720, 800]
@@ -681,7 +824,12 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
         return False
 
     def _read_category(self, context: Context) -> str:
-        """读取本次授业的卡类别；无法确认次数时使用第一次配置。"""
+        """读取本次授业的卡类别；优先读 Schema v2 schedule，未启用 v2 时回退读旧管线节点。"""
+        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
+        if isinstance(schedule, dict):
+            key = "lesson2_category" if self._lesson_index == 2 else "lesson1_category"
+            category = schedule.get(key)
+            return category if category in self.OPTION_POSITIONS else self.DEFAULT_CATEGORY
         try:
             node = context.get_node_data(self.CATEGORY_NODES[1 if self._lesson_index == 2 else 0])
             if node is not None and node.get("max_hit"):
@@ -689,32 +837,345 @@ class ProduceHIF__ProduceHIFOptionAuto(CustomAction):
                 if category:
                     return category
         except Exception as e:  # pylint: disable=broad-except
-            logger.info(f"HIF授业选项: 读前台类别配置异常 {e!r}")
+            logger.info(f"HIF授业选项: 读取回退类别配置异常 {e!r}")
         return self.DEFAULT_CATEGORY
 
+    @staticmethod
+    def _np_ready(image) -> Optional[object]:
+        """校验真实 numpy 与 720×1280 三通道帧，测试桩环境安全返回 None。"""
+        if image is None or not all(hasattr(np, attr) for attr in ("int16", "int8", "float32", "diff", "r_", "flatnonzero")):
+            return None
+        frame = common.normalized_image(image)
+        if frame is None:
+            return None
+        shape = getattr(frame, "shape", None)
+        if not isinstance(shape, tuple) or len(shape) != 3 or shape[0] != 1280 or shape[1] != 720 or shape[2] < 3:
+            return None
+        return frame
+
+    @staticmethod
+    def _segments(mask) -> list[tuple[int, int]]:
+        edges = np.diff(np.r_[False, mask, False].astype(np.int8))
+        return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
+
+    @staticmethod
+    def _attribute_masks(pixels) -> dict:
+        b, g, r = pixels[:, :, 0], pixels[:, :, 1], pixels[:, :, 2]
+        return {
+            "Vo": (r >= 190) & (g <= 145) & (b >= 80) & (r - b >= 30),
+            "Da": (b >= 190) & (r <= 120) & (g >= 80),
+            "Vi": (r >= 210) & (g >= 140) & (b <= 140),
+        }
+
+    @classmethod
+    def _choice_bands(cls, fill) -> list[tuple[int, int]]:
+        mask = fill.mean(axis=1) >= 0.76
+        for start, end in cls._segments(~mask):
+            if start > 0 and end < len(mask) and end - start <= 3:
+                mask[start:end] = True
+        bands = [(int(620 + start), int(620 + end)) for start, end in cls._segments(mask) if 35 <= end - start <= 100]
+        if len(bands) != 3 or any(not 80 <= b[0] - a[0] <= 140 for a, b in zip(bands, bands[1:])):
+            return []
+        return bands
+
+    @classmethod
+    def _detect_choice_rows(cls, image) -> list[tuple[str, list[int], bool]]:
+        """动态检测授业/公开课三横条（兼容亮白条与紫幕预览态），返回 [(attr, [x,y,w,h], selected), ...]。"""
+        frame = cls._np_ready(image)
+        if frame is None:
+            return []
+        area = frame[620:970, 120:610, :3].astype(np.int16)
+        bright = (area.min(axis=2) >= 165) & (area.max(axis=2) >= 225) & (area.mean(axis=2) >= 205)
+        colors = cls._attribute_masks(area)
+        saturated = colors["Vo"] | colors["Da"] | colors["Vi"]
+        bands = cls._choice_bands(bright | saturated)
+        if not bands:
+            # 预览紫幕压暗未选两行，仅在伴随实色高亮已选条时放行较暗亮度阈值。
+            shaded = (area.min(axis=2) >= 160) & (area.max(axis=2) >= 210) & (area.mean(axis=2) >= 180)
+            bands = cls._choice_bands(shaded | saturated)
+            if not any(saturated[start - 620:end - 620].mean() >= 0.45 for start, end in bands):
+                return []
+        if not bands:
+            return []
+        preview = any(saturated[start - 620:end - 620].mean() >= 0.45 for start, end in bands)
+        rows: list[tuple[str, list[int], bool]] = []
+        for start, end in bands:
+            pixels = frame[start:end, 75:460, :3].astype(np.int16)
+            counts = {name: int(mask.sum()) for name, mask in cls._attribute_masks(pixels).items()}
+            ranked = sorted(counts, key=counts.get, reverse=True)
+            best, second = counts[ranked[0]], counts[ranked[1]]
+            if preview and best < 40:
+                b, g, r = pixels[:, :, 0], pixels[:, :, 1], pixels[:, :, 2]
+                tinted = {
+                    "Vo": (r >= 180) & (g <= 180) & (b - g >= 10) & (r - g >= 30) & (r - b >= 15),
+                    "Da": (b >= 190) & (r <= 180) & (g >= 110) & (b - r >= 30) & (g - r >= 15),
+                    "Vi": (r >= 200) & (g >= 150) & (b <= 200) & (r - b >= 30) & (g - b >= 10),
+                }
+                counts = {name: int(mask.sum()) for name, mask in tinted.items()}
+                ranked = sorted(counts, key=counts.get, reverse=True)
+                best, second = counts[ranked[0]], counts[ranked[1]]
+            if best < 40 or best < second * 2:
+                return []
+            is_selected = bool(saturated[start - 620:end - 620].mean() >= 0.45)
+            rows.append((ranked[0], [52, start, 616, end - start], is_selected))
+        return rows
+
+    @classmethod
+    def _observations_stable(cls, prev_rows, cur_rows, prev_image, cur_image) -> bool:
+        """校验三横条几何及按钮内部像素稳定（忽略边缘微光与已选行箭头动效）。"""
+        if not prev_rows or not cur_rows or len(prev_rows) != len(cur_rows):
+            return False
+        geometry_ok = all(
+            a[0] == b[0]
+            and all(abs(p - q) <= tol for p, q, tol in zip(a[1], b[1], (3, 3, 4, 4)))
+            for a, b in zip(prev_rows, cur_rows)
+        )
+        if not geometry_ok:
+            return False
+        before = cls._np_ready(prev_image)
+        after = cls._np_ready(cur_image)
+        if before is None or after is None or before.shape != after.shape:
+            return geometry_ok
+        for _, (x, y, w, h), _ in cur_rows:
+            old = before[y + 12:y + h - 12:3, x + 28:x + w - 28:3, :3].astype(np.float32)
+            new = after[y + 12:y + h - 12:3, x + 28:x + w - 28:3, :3].astype(np.float32)
+            if not old.size or float(np.mean(np.abs(old - new).mean(axis=2) > 12)) > 0.25:
+                return False
+        return True
+
+    @classmethod
+    def _is_lesson_header_present(cls, context: Context, image) -> bool:
+        """白底标题预筛 + OCR 确认左上「授業」仍在屏，防止行检测瞬漏被误判为离页。"""
+        frame = cls._np_ready(image)
+        if frame is None or context is None or not callable(getattr(context, "run_recognition", None)):
+            return False
+        panel = frame[40:155:2, 32:192:2, :3]
+        if float((panel.min(axis=2) >= 215).mean()) < 0.40:
+            return False
+        modal = frame[310:420:2, 180:540:2, :3]
+        if float((modal.min(axis=2) >= 215).mean()) > 0.85:
+            return False
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": [30, 35, 150, 115],
+                        "expected": r"^授業$",
+                    }
+                },
+            )
+            return bool(reco and reco.hit)
+        except Exception:  # pylint: disable=broad-except
+            return False
+
+    @classmethod
+    def _detect_ocr_choice_rows(cls, context: Context, image) -> list[tuple[str, list[int], bool]]:
+        """长文案切裂紫幕阴影条时的 OCR 三行兜底定位（需同时确认局部属性图标）。"""
+        frame = cls._np_ready(image)
+        if frame is None or context is None or not callable(getattr(context, "run_recognition", None)):
+            return []
+        try:
+            detail = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": [40, 650, 550, 300],
+                        "expected": r"[^\n]+",
+                    }
+                },
+            )
+        except Exception:  # pylint: disable=broad-except
+            return []
+        if not (detail and detail.hit):
+            return []
+        candidates = []
+        raw_rows = list(getattr(detail, "all_results", None) or getattr(detail, "filtered_results", None) or ())
+        for result in raw_rows:
+            box = getattr(result, "box", None)
+            if not box or len(box) != 4:
+                continue
+            x, y, w, h = map(int, box)
+            center = y + h // 2
+            score = getattr(result, "score", 1.0)
+            text = re.sub(r"\s+", "", str(getattr(result, "text", "") or ""))
+            if (
+                (score is None or float(score) >= 0.65)
+                and 45 <= x <= 180
+                and w >= 100
+                and 20 <= h <= 60
+                and 675 <= center <= 925
+                and len(text) >= 3
+                and not re.fullmatch(r"[\d+\-/]+", text)
+            ):
+                candidates.append((center, x, w))
+        groups = []
+        for row in sorted(candidates):
+            if groups and abs(row[0] - groups[-1][0]) <= 18:
+                if row[2] > groups[-1][2]:
+                    groups[-1] = row
+            else:
+                groups.append(row)
+        if len(groups) != 3 or any(not 80 <= b[0] - a[0] <= 125 for a, b in zip(groups, groups[1:])):
+            return []
+        rows: list[tuple[str, list[int], bool]] = []
+        for center, _, _ in groups:
+            pixels = frame[center - 25:center + 25, 75:460, :3].astype(np.int16)
+            b, g, r = pixels[:, :, 0], pixels[:, :, 1], pixels[:, :, 2]
+            masks = cls._attribute_masks(pixels)
+            tinted = {
+                "Vo": (r >= 180) & (g <= 180) & (b - g >= 10) & (r - g >= 30) & (r - b >= 15),
+                "Da": (b >= 190) & (r <= 180) & (g >= 110) & (b - r >= 30) & (g - r >= 15),
+                "Vi": (r >= 200) & (g >= 150) & (b <= 200) & (r - b >= 30) & (g - b >= 10),
+            }
+            counts = {name: int((masks[name] | tinted[name]).sum()) for name in masks}
+            ranked = sorted(counts, key=counts.get, reverse=True)
+            if counts[ranked[0]] < 40 or counts[ranked[0]] < 2 * counts[ranked[1]]:
+                return []
+            bar_pixels = frame[center - 25:center + 25, 120:610, :3].astype(np.int16)
+            sat = cls._attribute_masks(bar_pixels)
+            selected = bool((sat["Vo"] | sat["Da"] | sat["Vi"]).mean() >= 0.45)
+            rows.append((ranked[0], [52, center - 37, 616, 74], selected))
+        return rows
+
+    @classmethod
+    def _frame_region_changed(cls, before_image, after_image) -> bool:
+        before = cls._np_ready(before_image)
+        after = cls._np_ready(after_image)
+        if before is None or after is None or before.shape != after.shape:
+            return True
+        old = before[640:960:4, 20:700:4, :3].astype(np.float32)
+        new = after[640:960:4, 20:700:4, :3].astype(np.float32)
+        return bool(old.size and float(np.mean(np.abs(old - new))) > 8.0)
+
+    def _detect_option_rows(self, context: Context, image) -> list[tuple[str, list[int], bool]]:
+        rows = self._detect_choice_rows(image)
+        if not rows and self._is_lesson_header_present(context, image):
+            rows = self._detect_ocr_choice_rows(context, image)
+        return rows
+
+    def _run_dynamic_option(self, context: Context, category: str, initial_image, initial_rows) -> bool:
+        """动态三横条路径：内部像素稳定帧 -> 两步点击（兼容已选预览态）-> 双帧变化离页确认。"""
+        target_idx = self.CATEGORY_ORDER.index(category)
+        label = self.CATEGORY_LABELS[category]
+        prev_rows = initial_rows
+        prev_image = initial_image
+        cur_rows = initial_rows
+        cur_image = initial_image
+
+        # 1) 等待三横条内部像素稳定（同步兼容像素条与长文案 OCR 兜底行）
+        for _ in range(self.STABLE_MAX_POLLS):
+            if not common.wait_running(context, self.STABLE_POLL_INTERVAL):
+                common.check_stop(context)
+                return False
+            fresh = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+            fresh_rows = self._detect_option_rows(context, fresh)
+            if fresh_rows and self._observations_stable(prev_rows, fresh_rows, prev_image, fresh):
+                cur_rows, cur_image = fresh_rows, fresh
+                break
+            if fresh_rows:
+                prev_rows, prev_image = fresh_rows, fresh
+                cur_rows, cur_image = fresh_rows, fresh
+
+        box = cur_rows[target_idx][1]
+        already_selected = cur_rows[target_idx][2]
+        pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
+        logger.info(f"HIF授业选项: 动态三横条选择并确认{label} @ {pos}（已预览={already_selected}）")
+        self._arm_recognition_gate(cur_image)
+        clicked_image = cur_image.copy() if hasattr(cur_image, "copy") else cur_image
+        clicks = 0
+
+        # 2) 两步确认：未预览时先首击再次击；若重入时目标已处预览态，首击即提交。
+        if not common.click_running(context, pos[0], pos[1], delay=self.OPTION_CONFIRM_DELAY):
+            common.check_stop(context)
+            return False
+        clicks += 1
+        if not already_selected:
+            if not common.click_running(context, pos[0], pos[1], delay=self.EXIT_POLL_INTERVAL):
+                common.check_stop(context)
+                return False
+            clicks += 1
+
+        # 3) 双帧离页确认：需连续 2 帧无三横条且画面较点击前发生像素变化；若仍滞留则有界补点。
+        deadline = time.monotonic() + self.EXIT_CONFIRM_TIMEOUT
+        missing = 0
+        stable_prev_rows = None
+        stable_prev_img = None
+        while time.monotonic() < deadline:
+            common.check_stop(context)
+            frame = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+            rows = self._detect_choice_rows(frame)
+            if not rows and self._is_lesson_header_present(context, frame):
+                rows = self._detect_ocr_choice_rows(context, frame)
+                if not rows:
+                    missing = 0
+                    stable_prev_rows = None
+                    stable_prev_img = None
+                    if not common.wait_running(context, self.EXIT_POLL_INTERVAL):
+                        common.check_stop(context)
+                        return False
+                    continue
+            if not rows:
+                changed = self._frame_region_changed(clicked_image, frame)
+                missing = missing + 1 if changed else 0
+                stable_prev_rows = None
+                stable_prev_img = None
+                if missing >= self.EXIT_STABLE_FRAMES:
+                    return True
+            else:
+                missing = 0
+                if clicks < self.MAX_DYNAMIC_CLICKS and stable_prev_rows is not None and self._observations_stable(
+                    stable_prev_rows, rows, stable_prev_img, frame
+                ):
+                    retry_box = rows[target_idx][1]
+                    retry_pos = (retry_box[0] + retry_box[2] // 2, retry_box[1] + retry_box[3] // 2)
+                    logger.info(f"HIF授业选项: 三横条仍滞留，补点确认{label} @ {retry_pos}")
+                    clicked_image = frame.copy() if hasattr(frame, "copy") else frame
+                    if not common.click_running(context, retry_pos[0], retry_pos[1], delay=self.EXIT_POLL_INTERVAL):
+                        common.check_stop(context)
+                        return False
+                    clicks += 1
+                    stable_prev_rows = None
+                    stable_prev_img = None
+                    continue
+                stable_prev_rows = rows
+                stable_prev_img = frame
+            if not common.wait_running(context, self.EXIT_POLL_INTERVAL):
+                common.check_stop(context)
+                return False
+        return True
+
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
         category = self._read_category(context)
+        image = common._hif_nonbattle_screencap(context)
+        common.check_stop(context)
+        dynamic_rows = self._detect_option_rows(context, image)
+        if dynamic_rows:
+            return self._run_dynamic_option(context, category, image, dynamic_rows)
+
         pos = self.OPTION_POSITIONS[category]
         label = self.CATEGORY_LABELS[category]
-        logger.info(f"HIF授业选项: 选中{label} @ {pos}")
-        image = common._hif_nonbattle_screencap(context)
+        logger.info(f"HIF授业选项: 选择并确认{label} @ {pos}")
         self._arm_recognition_gate(image)
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(self.OPTION_CONFIRM_DELAY)
-        logger.info(f"HIF授业选项: 确认{label} @ {pos}")
-        context.tasker.controller.post_click(pos[0], pos[1]).wait()
-        time.sleep(0.5)
+        if not common.click_running(context, pos[0], pos[1], delay=self.OPTION_CONFIRM_DELAY):
+            common.check_stop(context)
+            return False
+        common.click_running(context, pos[0], pos[1], delay=0.5)
+        common.check_stop(context)
         return True
 
 
 # 基类不单独注册：流水线只使用下方两个子类，子类各自注册并包装日期中断。
 class ProduceHIF__ProduceUseItemClickAuto(CustomAction):
-    """使用道具界面(獲得量上昇アイテム)点道具本身。模板匹配命中框中心(抗漂移),未命中回退固定坐标。
-    供 ProduceHIF__ProduceUseNote/ProduceHIF__ProduceUsePt 节点调用(替代 JSON 纯坐标点击,增加点击日志)。
-
-    注意: MAA 无法把 custom_action_param 传给 action(读出来都是默认值),所以按道具拆成
-    两个独立注册的子类,各自只点一个道具,避免重复点击导致"使用"被取消。
-    """
+    """道具页点选指定道具（模板命中框中心，未命中回退固定坐标）。
+    因 MAA 无法传参 custom_action_param，按道具拆为独立子类防重复点击。"""
 
     # 道具卡片本体中心(实测720x1280校准): L票券(575,970)、S球(660,975)
     # 模板按卡片本体裁,命中中心=卡片中心(resource/base/image/produce/hif_item_*.png)
@@ -727,12 +1188,14 @@ class ProduceHIF__ProduceUseItemClickAuto(CustomAction):
     LABEL = ""          # 子类填充: 日志名
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
         # 由子类决定点哪个道具
         try:
             image = common._hif_nonbattle_screencap(context)
         except Exception as e:
             logger.error(f"HIF使用道具: {self.LABEL}截图失败 {e!r}")
             image = None
+        common.check_stop(context)
         hit = None
         box_str = ""
         if image is not None:
@@ -749,18 +1212,19 @@ class ProduceHIF__ProduceUseItemClickAuto(CustomAction):
                     box_str = f"（模板命中 box={list(b)}）"
             except Exception as e:
                 logger.error(f"HIF使用道具: {self.LABEL}模板匹配异常 {e!r}")
+        common.check_stop(context)
         click_pos = hit or self.FALLBACK
         logger.info(f"HIF使用道具: 点{self.LABEL} @ {click_pos}"
                     + (box_str if hit else "（模板未命中，用回退坐标）"))
-        context.tasker.controller.post_click(click_pos[0], click_pos[1]).wait()
-        time.sleep(self.CLICK_DELAY)
+        common.click_running(context, click_pos[0], click_pos[1], delay=self.CLICK_DELAY)
+        common.check_stop(context)
         return True
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceUseNoteClickAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceUseNoteClickAuto(ProduceHIF__ProduceUseItemClickAuto):
-    """点 L票券道具(ProduceHIF__ProduceUseNote)。只点节这个,避免重复。"""
+    """点 L票券道具(ProduceHIF__ProduceUseNote)。只点这个,避免重复。"""
     TPL = "hif/produce/hif_item_ticket.png"
     FALLBACK = (575, 970)
     LABEL = "L票券"
@@ -776,12 +1240,9 @@ class ProduceHIF__ProduceUsePtClickAuto(ProduceHIF__ProduceUseItemClickAuto):
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceSkipShowAuto")
+@_hif_date_interrupt
 class ProduceHIF__ProduceSkipShowAuto(CustomAction):
-    """跳过演出：右上两次、左上一次，仅在横屏时点击并限制坐标在当前画面内。
-
-    移植自上游 b3da0cb 的 ProduceSkipShowAuto。与上游不同：截图或点击失败时
-    不判节点失败，交还流水线，由演出切屏期间的截图恢复逻辑处理。
-    """
+    """跳过演出：横屏时点右上两次、左上一次（限坐标在画面内），异常直接交还流水线。"""
 
     TARGETS = ((1192, 80), (1192, 80), (20, 20))
     CLICK_INTERVAL = 0.3
@@ -805,32 +1266,69 @@ class ProduceHIF__ProduceSkipShowAuto(CustomAction):
             if height >= width:
                 if unrotated_show(image):
                     # 模拟器未转横屏：不点跳过，稍等后交还流水线，等演出自然放完。
-                    time.sleep(self.UNROTATED_WAIT)
+                    common.wait_running(context, self.UNROTATED_WAIT, step=self.UNROTATED_WAIT)
+                elif callable(getattr(context, "run_recognition", None)):
+                    common._hif_retry_network(context, image)
                 # 演出已结束或尚在切屏，交还流水线判断，避免误点结算页面。
+                return True
+            if common._hif_stopping(context):
                 return True
             x = max(0, min(width - 1, target_x))
             y = max(0, min(height - 1, target_y))
             if not controller.post_click(x, y).wait().succeeded:
                 logger.warning(f"{node}: 跳过演出点击失败 @ ({x}, {y})，交还流水线")
                 return True
-            time.sleep(self.CLICK_INTERVAL)
+            if not common.wait_running(context, self.CLICK_INTERVAL):
+                return True
         return True
 
 
 @AgentServer.custom_action("ProduceHIF__ProduceHIFClickRecoBoxAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
-    """点前序识别框中心，并打日志说明是哪个节点点击的。
-
-    供识别返回 box 的节点使用(如最终评价TAP、回忆照片次へ)：
-    读 argv.box(前序识别框) 点其中心, 日志标注 node_name + 点击坐标。
-    """
+    """点击前序识别框中心；结算生成节点在等待后重截重验，按钮仍在当前画面时才点击以防跨页误点。"""
 
     CLICK_DELAY = 0.3
+    SETTLEMENT_REVERIFY_NODES = frozenset({
+        "ProduceHIF__ProduceGeneration",
+        "ProduceHIF__ProduceHIFGenerateFlag",
+        "ProduceHIF__ProduceHIFDefeatGenerate",
+        "ProduceHIF__ProduceEndNext",
+    })
+
+    @staticmethod
+    def _reverify_node(context: Context, node: str, image):
+        """结算节点复验时屏蔽 focus，避免重复刷出「回忆已生成」等前置焦点日志。"""
+        try:
+            return context.run_recognition(node, image, pipeline_override={node: {"focus": None}})
+        except TypeError as exc:
+            if "pipeline_override" not in str(exc):
+                raise
+            return context.run_recognition(node, image)
+
+    @staticmethod
+    def _clear_click_1_hit_count(context: Context, node: str) -> None:
+        """结算成功点击后尽力清零 ProduceHIF__Click_1 计数，防止结算长链触及 max_hit 上限。"""
+        clear = getattr(context, "clear_hit_count", None)
+        if not callable(clear):
+            return
+        try:
+            clear("ProduceHIF__Click_1")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"{node}: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}")
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
         node = getattr(argv, "node_name", None) or "?"
         box = getattr(argv, "box", None)
+        if node in self.SETTLEMENT_REVERIFY_NODES:
+            image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+            detail = self._reverify_node(context, node, image)
+            if not detail or not getattr(detail, "hit", False):
+                logger.info(f"{node}: 结算等待后画面已切走，跳过点击防跨页误点")
+                return True
+            box = getattr(detail, "box", None) or box
         if box is not None:
             try:
                 cx = int(box[0]) + int(box[2]) // 2
@@ -841,9 +1339,10 @@ class ProduceHIF__ProduceHIFClickRecoBoxAuto(CustomAction):
         else:
             logger.warning(f"{node}: 无前序识别框，无法点击")
             return True
-        logger.info(f"{node}: 点击识别框中心 @ ({cx}, {cy})（box={list(box)}）")
-        context.tasker.controller.post_click(cx, cy).wait()
-        time.sleep(self.CLICK_DELAY)
+        logger.debug(f"{node}: 点击识别框中心 @ ({cx}, {cy})（box={list(box)}）")
+        if common.click_running(context, cx, cy, delay=self.CLICK_DELAY):
+            self._clear_click_1_hit_count(context, node)
+        common.check_stop(context)
         return True
 
 
@@ -853,11 +1352,14 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     """本战1结果页按玩家分数决定再挑战；用玩家行独有的「ログ」按钮定位。"""
 
     RE_CHALLENGE_POS = (134, 1131)   # 底部「再挑戦」按钮中心(230319实测,仅确认仍有次数时回退)
-    NEXT_POS         = (360, 1095)   # 「次へ」按钮中心(不处理时交NextFlag,此仅兜底)
-    RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 「再挑戦」按钮模板(抗坐标漂移)
-    RECHALLENGE_ROI  = [40, 1050, 280, 130]
-    # 「あとN回」徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
-    RECHALLENGE_COUNT_ROI = [40, 1050, 120, 55]
+    NEXT_POS         = (360, 1095)   # 「次へ」按钮中心(模板未命中时回退)
+    NEXT_TPL         = "hif/produce/hif_result_next.png"
+    NEXT_ROI         = [180, 1030, 400, 180]
+    NEXT_THRESHOLD   = 0.7
+    RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 纯白胶囊内「↺ 再挑戦」模板(156x42, 720x1280 基准)
+    RECHALLENGE_ROI  = [10, 1080, 220, 100]
+    # 「あとN回」与免费再挑战徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
+    RECHALLENGE_COUNT_ROI = [8, 1060, 182, 50]
     RECHALLENGE_COUNT_EXPECT = r"(?:あと)?\d+回"
     # 顶部「H.I.F本戦 ラウンド1結果」判定区
     # 用「ラウンド1結果」完整匹配: 不能带「本戦」(授业/训练行动屏顶部「H.I.F本戦まで N日」含「本戦」会误判,
@@ -869,6 +1371,43 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     SCORE_ROI = [0, 240, 720, 710]
     THRESHOLD = 700000   # 用户分数低于此分才再挑戦(70万)
     CLICK_DELAY = 0.5
+
+    def _find_next(self, context, image) -> Optional[tuple]:
+        """优先模板匹配「次へ」按钮，返回中心坐标；未命中返回 None。"""
+        if image is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        try:
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceIdentityMatch",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceIdentityMatch": {
+                        "recognition": "TemplateMatch",
+                        "template": self.NEXT_TPL,
+                        "roi": list(self.NEXT_ROI),
+                        "threshold": self.NEXT_THRESHOLD,
+                    }
+                },
+            )
+        except Exception:  # pylint: disable=broad-except
+            return None
+        if reco and reco.hit and reco.filtered_results:
+            b = reco.filtered_results[0].box
+            return (b[0] + b[2] // 2, b[1] + b[3] // 2)
+        return None
+
+    _active_run_getter = None
+
+    @classmethod
+    def _active_run(cls):
+        getter = cls._active_run_getter
+        if callable(getter):
+            return getter()
+        try:
+            from . import entry_recovery
+            return entry_recovery.get_active_run()
+        except Exception:  # pylint: disable=broad-except
+            return None
 
     def _find_rechallenge(self, context, image) -> Optional[tuple]:
         """模板匹配「再挑戦」按钮，返回中心坐标；匹配不到返回 None。"""
@@ -945,61 +1484,122 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         return None
 
     def _read_threshold(self, context) -> int:
-        """读 MAA 前台「重开分数线」输入值(存于 ReChallengeFlag.max_hit)；读不到回退 700000。"""
+        """读取本战1重开分数线（优先任务节点 max_hit，回退 v2 schedule，兜底 700000）。"""
         try:
             nd = context.get_node_data("ProduceHIF__ProduceHIFReChallengeFlag")
             if nd is not None and nd.get("max_hit"):
                 return int(nd["max_hit"])
         except Exception:
             pass
+        schedule = ProduceHIF__ProduceChooseEventBase._v2_schedule(context)
+        if isinstance(schedule, dict):
+            thr = schedule.get("exam1_retry_threshold")
+            if type(thr) is int and thr > 0:
+                return thr
         return self.THRESHOLD
 
+    RECHALLENGE_NEXT_NODES = (
+        "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+        "ProduceHIF__DateRecover",
+        "[JumpBack]ProduceHIF__ProduceHideNotice",
+        "[JumpBack]ProduceHIF__ProduceHIFRetryConfirm",
+        "ProduceHIF__ProduceHIFRetryBattleReady",
+    )
+    ROUND1_TRANSITION_NEXT_NODES = ("ProduceHIF__ProduceHIFRound1Transition",)
+
+    @staticmethod
+    def _set_next(context, node_name: str, targets: list[str], label: str) -> None:
+        override_next = getattr(context, "override_next", None)
+        if not callable(override_next):
+            return
+        try:
+            override_next(node_name, list(targets))
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战1再挑战: {label}覆写失败 {error!r}")
+
+    @classmethod
+    def _prepare_round1_transition(cls, context, node_name: str) -> None:
+        cls._set_next(context, node_name, list(cls.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+        clear = getattr(context, "clear_hit_count", None)
+        if not callable(clear):
+            return
+        try:
+            clear("ProduceHIF__Click_1")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战1再挑战: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}")
+
     def run(self, context, argv) -> bool:
+        common.check_stop(context)
+        node_name = getattr(argv, "node_name", None) or "ProduceHIF__ProduceHIFReChallengeFlag"
         image = common._hif_nonbattle_screencap(context)
-        # 前台「SKIP本战1」优先级高于「本战1再挑战」：即使该 action 因旧配置或
-        # 管线覆盖顺序被调用，也直接推进结果页，绝不点「再挑戦」。
-        if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 1):
-            logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {self.NEXT_POS}")
-            context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
-            time.sleep(self.CLICK_DELAY)
-            return True
+        common.check_stop(context)
         top = self._ocr(context, image, self.ROUND1_ROI, self.ROUND1_EXPECT)
+        # SKIP本战1 优先级高于本战1再挑战：若在结果页仍顺手记录本战1分数，直接推进结果页。
+        if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 1):
+            if top:
+                my_score = self._read_my_score(context, image)
+                run = self._active_run()
+                if run is not None and not run.finalized and my_score is not None:
+                    run.record_exam1_score(my_score)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {next_pos}")
+            self._prepare_round1_transition(context, node_name)
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
+            common.check_stop(context)
+            return True
         if not top:
             logger.info("HIF本战1再挑战: 非本战1结果界面,跳过")
+            self._set_next(context, node_name, ["ProduceHIF__ProduceEntryHIF"], "非结果页回退入口")
             return True
         my_score = self._read_my_score(context, image)
+        run = self._active_run()
+        if run is not None and not run.finalized and my_score is not None:
+            run.record_exam1_score(my_score)
         threshold = self._read_threshold(context)
         logger.info(f"HIF本战1再挑战: 顶部判定=[{top}] 用户分数={my_score} 阈值={threshold}")
-        # 分数 < 前台填的分数线才再挑战；达标/读不到 → 点「次へ」推进(否则ReChallengeFlag在NextFlag之前会死循环)
-        # 达标(读到且≥线)与读不到(None)分开记日志,便于排查分数识别
+        common.check_stop(context)
+        # 分数 < 配置分数线才再挑战；达标/读不到 → 优先模板点「次へ」推进，并显式还原次へ过渡链防持久污染。
+        did_rechallenge = False
         if my_score is not None and my_score < threshold:
             pos = self._find_rechallenge(context, image)
             remaining = self._read_rechallenge_count(context, image)
             # 模板可能因「あとN回」数字变化而不命中；有正数次数时仍允许安全地按坐标点击。
             if remaining == 0:
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战剩余0次 → 点次へ推进 @ {self.NEXT_POS}")
-                context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战剩余0次 → 点次へ推进 @ {target}")
             elif remaining is not None and remaining > 0:
-                pos = pos or self.RE_CHALLENGE_POS
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，剩余{remaining}次 → 点再挑戦 @ {pos}")
-                context.tasker.controller.post_click(pos[0], pos[1]).wait()
+                target = pos or self.RE_CHALLENGE_POS
+                did_rechallenge = True
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，剩余{remaining}次 → 点再挑戦 @ {target}")
             elif pos is not None and not self._rechallenge_enabled(image, pos):
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战按钮已置灰(次数用完) → 点次へ推进 @ {self.NEXT_POS}")
-                context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战按钮已置灰(次数用完) → 点次へ推进 @ {target}")
             elif pos is not None:
                 # OCR 可能漏读徽章；若已可靠识别到可点击的再挑战按钮，仍执行重开。
+                did_rechallenge = True
                 logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，次数OCR未读到但按钮可见 → 点再挑戦 @ {pos}")
-                context.tasker.controller.post_click(pos[0], pos[1]).wait()
+                target = pos
             else:
-                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战次数已用完或按钮不存在 → 点次へ推进 @ {self.NEXT_POS}")
-                context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+                target = self._find_next(context, image) or self.NEXT_POS
+                logger.info(f"HIF本战1再挑战: 分数{my_score}<{threshold}，再挑战次数已用完或按钮不存在 → 点次へ推进 @ {target}")
+            if did_rechallenge and run is not None and not run.finalized:
+                run.increment_exam1_retries(1)
+                run.record_event("exam1_retry", score=my_score, attempt=run.exam1_retries)
+            if did_rechallenge:
+                # 点「再挑戦」后显式接入再挑戦確認复核与进战就绪等待，不走本战1后过渡盲点。
+                self._set_next(context, node_name, list(self.RECHALLENGE_NEXT_NODES), "再挑戦確認链路")
+            else:
+                self._prepare_round1_transition(context, node_name)
+            common.click_running(context, target[0], target[1], delay=self.CLICK_DELAY)
         elif my_score is not None:
-            logger.info(f"HIF本战1再挑战: 分数{my_score}≥{threshold} 达标 → 点次へ推进 @ {self.NEXT_POS}")
-            context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: 分数{my_score}≥{threshold} 达标 → 点次へ推进 @ {next_pos}")
+            self._prepare_round1_transition(context, node_name)
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
         else:
-            logger.info(f"HIF本战1再挑战: 分数读不到(None) → 点次へ推进 @ {self.NEXT_POS}")
-            context.tasker.controller.post_click(self.NEXT_POS[0], self.NEXT_POS[1]).wait()
-            time.sleep(self.CLICK_DELAY)
+            next_pos = self._find_next(context, image) or self.NEXT_POS
+            logger.info(f"HIF本战1再挑战: 分数读不到(None) → 点次へ推进 @ {next_pos}")
+            self._prepare_round1_transition(context, node_name)
+            common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
+        common.check_stop(context)
         return True

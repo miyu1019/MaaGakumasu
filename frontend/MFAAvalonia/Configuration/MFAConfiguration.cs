@@ -20,6 +20,27 @@ public partial class MFAConfiguration(string name, string fileName, Dictionary<s
 
     [ObservableProperty] private Dictionary<string, object> _config = config;
 
+    public bool IsLoadedSuccessfully { get; internal set; } = true;
+
+    public bool TryCommitBackground(BackgroundDefaults.Change change)
+    {
+        if (!IsLoadedSuccessfully)
+        {
+            LoggerHelper.Warning("用户配置解析失败，未保存背景修改。");
+            return false;
+        }
+        if (!BackgroundConfigurationWriter.TryWrite(GetConfigFilePath(), change.Values, change.IsMigration,
+                out var error, new MaaInterfaceSelectAdvancedConverter(false), new MaaInterfaceSelectOptionConverter(false)))
+        {
+            LoggerHelper.Error($"背景配置保存失败，保留原设置：{error}");
+            return false;
+        }
+        Config = change.Values;
+        if (change.IsMigration)
+            LoggerHelper.Info($"背景默认值迁移已保存：删除字段=[{string.Join(", ", change.RemovedKeys)}]");
+        return true;
+    }
+
 
     [RelayCommand]
     private void DeleteConfiguration()
@@ -45,14 +66,28 @@ public partial class MFAConfiguration(string name, string fileName, Dictionary<s
             AppPaths.ConfigDirectory,
             $"{FileName}.json");
 
-        public void SetValue(string key, object? value)
-        {
-            if (Config == null || value == null) return;
-            // 移除配置切换时阻止 TaskItems 保存的逻辑
-            // 这会导致任务配置无法正确更新到新配置中
-            Config[key] = value;
-            JsonHelper.SaveConfig(FileName, Config, new MaaInterfaceSelectAdvancedConverter(false), new MaaInterfaceSelectOptionConverter(false));
-        }
+    private bool _savePending;
+
+    public void SetValue(string key, object? value)
+    {
+        if (Config == null || value == null) return;
+        var changed = ConfigurationValues.Apply(Config, key, value);
+        if (changed || _savePending || !File.Exists(GetConfigFilePath())) SaveValues();
+    }
+
+    public void SetValues(IReadOnlyDictionary<string, object> values)
+    {
+        if (values.Count == 0) return;
+        var changed = ConfigurationValues.Apply(Config, values);
+        if (changed || _savePending || !File.Exists(GetConfigFilePath())) SaveValues();
+    }
+
+    private void SaveValues()
+    {
+        AppPaths.Initialize();
+        _savePending = !JsonHelper.TrySaveJson(GetConfigFilePath(), Config,
+            new MaaInterfaceSelectAdvancedConverter(false), new MaaInterfaceSelectOptionConverter(false));
+    }
 
     public bool ContainsKey(string key) => Config.ContainsKey(key);
     public T GetValue<T>(string key, T defaultValue, List<T> whitelist)
@@ -230,9 +265,10 @@ public partial class MFAConfiguration(string name, string fileName, Dictionary<s
         return this;
     }
 
-    public MFAConfiguration SetConfig(Dictionary<string, object> config)
+    public MFAConfiguration SetConfig(Dictionary<string, object> config, bool loadedSuccessfully = true)
     {
         Config = config;
+        IsLoadedSuccessfully = loadedSuccessfully;
         return this;
     }
 }

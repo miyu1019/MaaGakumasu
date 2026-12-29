@@ -35,27 +35,85 @@ jobs:
           key: hif-downloads-${{ hashFiles('hif-release.json') }}
       - name: Validate release tag
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
           $version = (Get-Content hif-release.json -Raw | ConvertFrom-Json).version
           if ($version -notmatch '^v\d{6}\.\d+$') { throw 'Expected date version vYYMMDD.sequence' }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $version) {
             throw 'Tag does not match hif-release.json'
           }
+          $publishing = ($env:GITHUB_REF_TYPE -eq 'tag') -or ($env:PUBLISH_INPUT -eq 'true')
+          if ($env:PUBLISH_INPUT -eq 'true') {
+            if ($env:GITHUB_REF -ne 'refs/heads/hif-independent') {
+              throw "Publishing via workflow_dispatch requires refs/heads/hif-independent, got: $env:GITHUB_REF"
+            }
+            $remoteTag = (& git ls-remote --tags origin "refs/tags/$version")
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query remote tags for $version" }
+            if ($remoteTag) {
+              throw "Remote tag $version already exists; refusing to overwrite a published release."
+            }
+          }
+          if ($publishing) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $releaseCheck = (& gh release view $version 2>&1 | Out-String)
+            $releaseExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($releaseExit -eq 0) {
+              throw "GitHub Release $version already exists; refusing to overwrite a published release."
+            }
+            if ($releaseCheck -notmatch '(?i)release not found') {
+              throw "Failed to verify whether GitHub Release $version exists: $releaseCheck"
+            }
+          }
           "HIF_VERSION=$version" >> $env:GITHUB_ENV
       - name: Build pinned HIF runtime
         run: python tools/hif_build.py build
       - name: Verify before packaging
         run: python tools/hif_verify.py
-      - name: Package and checksum
-        run: python tools/hif_build.py package
+      - name: Package, audit and checksum
+        shell: pwsh
+        run: |
+          python tools/hif_build.py package
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          python tools/hif_audit.py --archive "dist/MaaGakumasu-HIF-win-x64-$env:HIF_VERSION.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Package audit failed' }
       - uses: actions/upload-artifact@v6
         with:
           name: HIF-win-x64
           path: |
             dist/*.zip
             dist/*.sha256
+      - name: Verify release target before publishing
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/hif-independent')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          $version = $env:HIF_VERSION
+          if ($env:PUBLISH_INPUT -eq 'true') {
+            $remoteTag = (& git ls-remote --tags origin "refs/tags/$version")
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query remote tags for $version" }
+            if ($remoteTag) {
+              throw "Remote tag $version already exists; refusing to overwrite a published release."
+            }
+          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $releaseCheck = (& gh release view $version 2>&1 | Out-String)
+          $releaseExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($releaseExit -eq 0) {
+            throw "GitHub Release $version already exists; refusing to overwrite a published release."
+          }
+          if ($releaseCheck -notmatch '(?i)release not found') {
+            throw "Failed to verify whether GitHub Release $version exists: $releaseCheck"
+          }
       - uses: softprops/action-gh-release@v3
-        if: github.ref_type == 'tag' || inputs.publish
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/hif-independent')
         with:
           tag_name: ${{ env.HIF_VERSION }}
           target_commitish: ${{ github.sha }}

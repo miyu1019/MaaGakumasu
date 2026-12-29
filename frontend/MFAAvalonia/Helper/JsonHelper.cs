@@ -1,4 +1,4 @@
-﻿using Avalonia.Threading;
+using Avalonia.Threading;
 using MFAAvalonia.Extensions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -34,7 +34,7 @@ public static class JsonHelper
             // Newtonsoft.Json 反序列化到实体类时会自动忽略注释，支持 JSONC 格式
             return TryDeserialize<T>(json, converters) ?? defaultValue;
         }
-        catch (Exception ex) when (IsThreadAccessException(ex))
+        catch (Exception ex) when (IsThreadAccessException(ex) && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
             // 线程错误：切换到UI线程重试
             return DispatcherHelper.RunOnMainThread(() => LoadJson(filePath, defaultValue, errorHandle, converters));
@@ -48,34 +48,17 @@ public static class JsonHelper
     }
 
     // 保存JSON配置（自动处理线程问题）
-    public static void SaveJson<T>(string filePath, T config, params JsonConverter[] converters)
+    public static void SaveJson<T>(string filePath, T config, params JsonConverter[] converters) =>
+        TrySaveJson(filePath, config, converters);
+
+    internal static bool TrySaveJson<T>(string filePath, T config, params JsonConverter[] converters)
     {
         try
         {
-            EnsureDirectory(filePath);
-            lock (FileLock(filePath))
-            {
-                var json = TrySerialize(config, converters);
-                var temporary = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    File.WriteAllText(temporary, json);
-                    for (var attempt = 1; ; attempt++)
-                    {
-                        try { File.Move(temporary, filePath, true); break; }
-                        catch (Exception ex) when (attempt < 3 && ex is IOException or UnauthorizedAccessException)
-                        {
-                            Thread.Sleep(attempt * 100);
-                        }
-                    }
-                }
-                finally
-                {
-                    if (File.Exists(temporary)) File.Delete(temporary);
-                }
-            }
+            WriteAtomic(filePath, TrySerialize(config, converters));
+            return true;
         }
-        catch (Exception ex) when (IsThreadAccessException(ex))
+        catch (Exception ex) when (IsThreadAccessException(ex) && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
             // 线程错误：切换到UI线程重试
             if (HifUpdateService.IsCommitting) { Interlocked.Increment(ref _saveFailureCount); throw; }
@@ -88,6 +71,36 @@ public static class JsonHelper
             LoggerHelper.Error($"配置保存失败：{Path.GetFileName(filePath)}", ex);
             DispatcherHelper.PostOnMainThread(() => ToastHelper.Error(
                 $"配置保存失败：{Path.GetFileName(filePath)}", "原文件已保留，请解除文件占用后重新保存。"));
+        }
+        return false;
+    }
+
+    // Concurrent saves must never share a temporary file. Only serialize the rename.
+    internal static void WriteAtomic(string filePath, string json)
+    {
+        EnsureDirectory(filePath);
+        var temporary = filePath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporary, json);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    lock (FileLock(filePath)) File.Move(temporary, filePath, true);
+                    return;
+                }
+                catch (Exception ex) when (attempt < 7 && (ex is IOException or UnauthorizedAccessException))
+                {
+                    Thread.Sleep(10 * (attempt + 1));
+                }
+            }
+        }
+        catch
+        {
+            try { File.Delete(temporary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            throw;
         }
     }
 

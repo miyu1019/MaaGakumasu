@@ -1,41 +1,40 @@
 # HIF 新卡更新流程
 
-用户说「更新新卡」即授权完成本项目 HIF 的新卡增量更新；不必让用户先提供卡名、ID 或单独批准每个可逆的本地修改。主动查找最新上游数据、完成配置与资源、运行静态检查，再列出需用户实机验证的项目。只改 HIF；保留用户当前的职业优先级、优先获取卡名单和技能卡定制选择，不自动把所有新卡加入这些个人配置。
+用户说「更新新卡」即授权完成本地 HIF 增量更新（查上游、更目录与卡图、跑静态检查、列实机待验项）；推送与发布仍需确认。只改 HIF 目录与资源，严禁修改 `defaults/strategy_v2.json` 与用户 `config/hif/strategy_v2.json`。
 
 ## 1. 查增量并固定来源
 
-1. 读取当前目录、`sync_hif_customization_catalog.py` 和 `extensions/hif/catalog/hif_card_icon_sources.json` 中记录的修订。查 `gakumas-tools/gakumas-tools` 最新 `packages/gakumas-data/csv/skill_cards.csv`、`customizations.csv`（2026-10-21 起上游不再提交 `json/` 生成文件），以及 `gakumas-tools/gk-img` 最新卡图；记录本次使用的提交 SHA，勿让运行包依赖浮动的 `master`。
-2. 以卡牌 ID 与完整正式名称比较新旧数据，核对是否已存在于其他目录。同名卡只保留一个目录条目；不同目录引用同一张卡的相同 ID 是正常共享，目录内部的重复 ID 或一张图映射多个不同名称须先查清并修正。
-3. 区分强化卡、没有强化版的 LR 卡和不能定制的卡。不要把普通未强化版误标为强化版，也不要假设每张新卡都能技能卡定制。
+1. 查看 `tools/sync_hif_catalog.py`、`tools/sync_hif_customization_catalog.py` 与 `extensions/hif/catalog/hif_card_icon_sources.json` 当前修订，拉取上游最新完整 40 位 SHA（禁用浮动 `master`）：
+   - 数据：`gakumas-tools/gakumas-tools` 的 `packages/gakumas-data/csv/skill_cards.csv`、`customizations.csv`（上游不再提交 `json/`）；
+   - 卡图：`gakumas-tools/gk-img` 的 `docs/skill_cards/icons/`；
+   - 定制上限核对（可选）：`vertesan/gakumasu-diff` 的 `ProduceCustomizeItem.yaml`。
+2. 用 `python tools/sync_hif_catalog.py --skill-cards <csv> --customizations <csv>` 离线比对，用 `--check --report-ocr-conflicts` 校验三源目录、SHA-256 与 OCR 前缀冲突。
+3. 按 ID 与正式名核对增量：排查目录内重复 ID 或单图多卡名；区分强化卡、无强化版 LR 卡与不可定制卡；预览数据或缺同 ID 图暂不入库并记待补。
 
 ## 2. 更新 HIF 目录与识别
 
-- `extensions/hif/catalog/hif_target_card_catalog.json`：卡库可加入的强化卡，以及无强化版的 LR 卡；保留稀有度、计划、分类和来源字段。
-- `extensions/hif/catalog/hif_priority_card_catalog.json` 与 `extensions/hif/catalog/hif_priority_card_images.json`：加入同名键、去掉末尾 `+` 的完整卡名 OCR 名称与准确卡牌 ID；战斗手牌识别已改用卡名 OCR 与详情补认，不再制作 `extensions/hif/resource/base/image/hif/cards/` 手牌识别模板，`template` 字段留空以保持配置格式兼容，并检查 OCR 前缀冲突。展示图仅用于前台面板与定制缩略图，不作为游戏识别模板。
-- `extensions/hif/catalog/hif_customization_catalog.json`：仅收录在上游 `customizations.csv` 中有定制项目的强化卡。同步脚本不会增删卡牌：新卡条目（卡牌 ID、名称、筛选字段、按游戏菜单顺序的项目 ID 与名称）需手工加入，再更新 `sync_hif_customization_catalog.py` 的固定修订并运行脚本写入逐项 `max`，保持定制项目的上游 ID 与顺序。当前通用 HIF 菜单只验证过 2～3 项；若新卡项目数或布局不同，先标出并补充界面证据，不能直接套用现有坐标。
-- `extensions/hif/catalog/hif_card_renames.json`：上游修正已收录卡的名称时，在此登记「旧名 → 正式名」（目录键名，含末尾 `+`）。Agent 读取 `cards_priority.json`、`hif_drink_profiles.json` 时，以及优先级面板、饮料面板、职业配置导入时按此表把旧名换成正式名，面板保存时写回新名；新旧名并存时保留已有的正式名条目。不登记时，引用旧名的个人配置会失去优先级与使用限制，出牌编排中的旧名会使该职业的编排被忽略。正式名不能再出现在表的旧名一侧，OCR 词也不能与旧名相同。
-- 只更新卡库目录与识别资料；`config/hif/cards_priority.json` 的 `priority_profiles`、`recognition_profiles`、`preferred_acquisition_profiles`、`swap_out_priority_profiles`、`use_condition_profiles` 和 `config/hif/hif_custom_card_selection.json` 中的用户选择按原样保留。卡库复用优先获取卡及优先级目录（含「眠気」），新卡会自动成为候选，不自动加入职业名单。新增卡由用户在「卡库」加入、设置并保存。
+- `hif_target_card_catalog.json`：强化卡与无强化版 LR 卡（按 `id` 升序），补全 `rarity`/`type`/`sourceType`/`plan`/`id`。
+- `hif_priority_card_catalog.json` & `hif_priority_card_images.json`：同名键、去末尾 `+` 完整卡名 OCR 词、准确 ID，`template` 留空（手牌走 OCR + 详情补认，展示图仅用于前台），核查 OCR 冲突。
+- `hif_customization_catalog.json`：仅收 `customizations.csv` 中有项目的强化卡（按 `id` 升序）。手工按游戏菜单顺序加入新卡，更新 `sync_hif_customization_catalog.py` 的 `REVISION` 并运行（或 `sync_hif_catalog.py --sync-maxima`）写 `max` 与修订号。通用菜单仅验证过 2～3 项，不同布局须先标出并补界面证据。
+- `hif_card_renames.json`：改名登记「旧名 → 正式名」（含末尾 `+`）；正式名不得在旧名侧，OCR 词不得等于旧名。v2 按整数 `card_id`/`drink_id` 存储，改名不影响已存策略。
+- 不改动 `defaults/` 与用户配置，新卡自动出现在「HIF 策略 → 卡库」供用户按需加入。
 
 ### 卡库排序与筛选
 
-前台卡库（`HifCardPicker`）按卡牌字段筛选和排序，目录 JSON 的原始顺序不决定显示位置。更新新卡时必须核对 `rarity`、`type`、`sourceType`、`plan` 和 `id`，不能留空或用未知值，否则新卡会落在筛选结果之外或排到末尾：
+`HifCardPicker` 依赖 `rarity`/`type`/`sourceType`/`plan`/`id`（不得留空）：
 
-1. 排序：卡库中同计划另一职业已在用的卡排在最前（出牌编排的选择区则是出牌卡表中的卡），其次按稀有度 `L(LR) → SSR → SR → R → N`、分类 `A(active) → M(mental) → T(trouble)`，最后按数字 ID 升序。上游 LR 的字段值为 `L`，前台也兼容 `LR`。只存在于优先级目录的负面卡「眠気」在优先级目录中标明 `type: trouble`。
-2. 筛选：稀有度、类型、来源（偶像卡 `pIdol`、支援卡 `support`、其他为 `default/produce`）和计划；默认只看当前职业计划（`sense`/`logic`/`anomaly`）与不限 `free`。
-3. 卡库选「获取与定制」时列出可获取的全部卡；只有定制目录中的可定制强化卡带定制项目，不向定制目录加入 T 卡或无强化版 LR 卡。
-4. 更新后在「卡库」核对新卡出现在正确的筛选结果中；筛选条件只缩小结果，不改变排序。若上游出现新稀有度或分类，先更新前台排序映射与校验，再交付目录。
+- **排序**：同计划另一职业已用卡置顶（出牌编排区为当前卡表）→ 稀有度 `L(LR) → SSR → SR → R → N` → 分类 `A(active) → M(mental) → T(trouble)`（`眠気` 标 `type: trouble`）→ `id` 升序。
+- **筛选**：稀有度、类型、来源（`pIdol`/`support`/`default|produce`）、计划（默认当前计划 `sense`/`logic`/`anomaly` + `free`）。「获取与定制」列全部可获取卡，定制目录不收 T 卡或无强化版 LR 卡；上游新增稀有度/分类须先更新前台映射。
 
 ## 3. 选择共享缩略图
 
-每张卡使用准确的同 ID 图源。优先 `gk-img/docs/skill_cards/icons/<id>.webp`；只有同 ID 无后缀图不存在、该 ID 仅有 `_1`～`_13` 等人物变体时，才选 `<id>_8.webp`。不要任取其他人物变体，也不要把 `details/<id>.webp` 当作缩略图。两种文件同时存在时必须用无后缀图，它们的角标数值和画面可能不同。若两者均无合适图，查用户指定的 game8 等补充来源并核对卡名、强化状态和画面；仍找不到时报告缺图，不伪造映射。
-
-把源文件名、固定 `gk-img` 修订及 SHA-256 写入 `extensions/hif/catalog/hif_card_icon_sources.json`，本地统一保存为 `extensions/hif/resource/base/image/hif/hif_card_icons/<id>.webp`。保持 `extensions/hif/catalog/hif_priority_card_images.json` 与图源清单 ID 完全一致（由 `tests/test_hif_card_catalogs.py` 检查）；将缺少无后缀图的卡更新到 `extensions/hif/docs/hif_icons_without_plain_source.md`。增量操作前后核对重复 ID、WebP 内容及哈希。
+- 优先 `icons/<id>.webp`；仅当无后缀图缺失且仅有 `_1`～`_13` 人物变体时选 `<id>_8.webp`（禁用其他人物变体与 `details/<id>.webp`；共存时必用无后缀图；均缺失查指定补充源或报缺图，不伪造映射）。
+- 存为 `assets/resource/base/image/hif/hif_card_icons/<id>.webp`（运行包 `resource/base/image/hif/hif_card_icons/<id>.webp`），在 `hif_card_icon_sources.json` 记录源文件名、固定修订与 SHA-256（与 `hif_priority_card_images.json` ID 一致）。提修订前核对原有本地图逐字节一致；`_8` 卡同步更新 `extensions/hif/docs/hif_icons_without_plain_source.md`。
 
 ## 4. 验证和交付
 
-按新增卡调整有意义的目录测试和说明，运行 JSON/AST、目录同步检查及 `git diff --check`，构建后执行 `python tools/hif_verify.py`。需要修改前台时，直接编辑开发仓库的 `frontend/`，再用 `python tools/hif_build.py build` 生成新运行包；构建及前台升级流程见仓库根目录的 `docs/hif/使用与构建.md`。
-
-最后列出新增卡、图源与修订、未解决的缺图或 OCR 冲突、静态检查结果，并明确哪些识别或界面行为尚待用户 MuMu 实机验证。用户只说「更新新卡」时，依本流程自行完成能做的工作；只有缺少必要实机证据或上游身份确实无法判断时才请用户补充截图。
+- 更新目录测试与文档（本文台账、`hif_native_priority_panel.md`、`hif_custom_card_panel.md`），运行 `python tools/sync_hif_catalog.py --check`、`python -m unittest tests/test_hif_card_catalogs.py tests/test_hif_customization_catalog.py`、`git diff --check` 与 `python tools/hif_verify.py`（改前台直接改 `frontend/` 并 `hif_build.py build`，见 `docs/hif/使用与构建.md`）。
+- 交付汇总新增卡、修订与图源、缺图/OCR 冲突、静态检查结果及待 MuMu 实机验证项。
 
 ## 2026-11-11 加入ガラクタロード 后四张强化卡
 

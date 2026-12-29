@@ -475,6 +475,7 @@ extensions/hif/first-run/config/instances/*
 # Vendored frontend source and source-only Windows dependency installer.
 !frontend/**/*.bat
 !/clear_logs_清除日志.bat
+!/convert_legacy_config_转换旧版配置.bat
 !/export_settings_导出设置.bat
 !/import_settings_导入设置.bat
 !/recover_update_恢复更新.bat

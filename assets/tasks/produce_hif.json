@@ -1,0 +1,417 @@
+{
+  "task": [
+    {
+      "name": "HIF本战",
+      "entry": "ProduceHIF",
+      "option": [
+        "HIF.培育次数",
+        "HIF.使用体力药",
+        "HIF.使用道具",
+        "HIF.跳过准备阶段",
+        "HIF.选拔回忆",
+        "HIF.角色职业",
+        "HIF.HIF战斗出牌优先级配置",
+        "HIF.SKIP本战1",
+        "HIF.SKIP本战2",
+        "HIF.本战1再挑战",
+        "HIF.重开分数线",
+        "HIF.本战2败退处理"
+      ],
+      "resource": [
+        "官服",
+        "DMM"
+      ],
+      "default_check": false,
+      "doc": "$HIF本战说明",
+      "label": "$HIF本战",
+      "pipeline_override": {
+        "ProduceHIF__ProduceLackAPCancel": {
+          "next": [
+            "ProduceHIF__ProduceHIFLackAPStop"
+          ]
+        },
+        "ProduceHIF__ProduceChooseScenario": {
+          "recognition": {
+            "param": {
+              "template": [
+                "hif/produce/produce_mainpage_hif.png"
+              ]
+            }
+          }
+        },
+        "ProduceHIF__ProduceChooseDifficulty": {
+          "recognition": {
+            "param": {
+              "roi": [
+                523,
+                860,
+                95,
+                58
+              ],
+              "expected": "本[戦战戰]?"
+            }
+          },
+          "next": [
+            "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+            "ProduceHIF__DateRecover",
+            "ProduceHIF__ProduceLackAP",
+            "ProduceHIF__RecallSwapPause",
+            "ProduceHIF__ProduceChooseIdolNext"
+          ]
+        },
+        "ProduceHIF__ProduceChooseIdolNext": {
+          "next": [
+            "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+            "ProduceHIF__DateRecover",
+            "ProduceHIF__ProduceUseItem"
+          ]
+        }
+      }
+    }
+  ],
+  "option": {
+    "HIF.重开分数线": {
+      "type": "input",
+      "label": "​",
+      "inputs": [
+        {
+          "name": "rechallenge_threshold",
+          "label": "本战1再挑战分数线",
+          "description": "分数低于此则重开本战1",
+          "default": "700000",
+          "pipeline_type": "int",
+          "verify": "^\\d{6,}$",
+          "pattern_msg": "请输入6位以上数字(如700000)"
+        }
+      ],
+      "pipeline_override": {
+        "ProduceHIF__ProduceHIFReChallengeFlag": {
+          "max_hit": "{rechallenge_threshold}"
+        }
+      }
+    },
+    "HIF.本战1再挑战": {
+      "type": "switch",
+      "default_case": "No",
+      "description": "本战1分数低于「重开分数线」时自动再挑战",
+      "label": "本战1再挑战",
+      "cases": [
+        {
+          "name": "Yes",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFReChallengeFlag": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No"
+        }
+      ]
+    },
+    "HIF.SKIP本战2": {
+      "type": "switch",
+      "default_case": "No",
+      "label": "SKIP本战2",
+      "description": "开启后本战2每回合直接 SKIP，不出牌。",
+      "cases": [
+        {
+          "name": "Yes",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFBattle2Skip": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No"
+        }
+      ]
+    },
+    "HIF.SKIP本战1": {
+      "type": "switch",
+      "default_case": "No",
+      "label": "SKIP本战1",
+      "description": "开启后本战1每回合直接 SKIP，不出牌。",
+      "cases": [
+        {
+          "name": "Yes",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFBattle1Skip": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No"
+        }
+      ]
+    },
+    "HIF.HIF战斗出牌优先级配置": {
+      "type": "select",
+      "label": "HIF战斗出牌优先级配置",
+      "default_case": "打开原生面板",
+      "description": "打开左侧「HIF 策略」页编辑当前职业策略；保存后下次启动任务生效。",
+      "cases": [
+        {
+          "name": "打开原生面板"
+        }
+      ]
+    },
+    "HIF.角色职业": {
+      "type": "select",
+      "default_case": "集中",
+      "label": "角色职业",
+      "description": "选择当前培育对应的职业，自动套用「HIF 策略」页中该职业的策略（六职业独立保存）。",
+      "cases": [
+        {
+          "name": "好调",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 1
+            }
+          }
+        },
+        {
+          "name": "集中",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 2
+            }
+          }
+        },
+        {
+          "name": "好印象",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 3
+            }
+          }
+        },
+        {
+          "name": "元気",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 4
+            }
+          }
+        },
+        {
+          "name": "全力",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 5
+            }
+          }
+        },
+        {
+          "name": "強気",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFProfessionFlag": {
+              "max_hit": 6
+            }
+          }
+        }
+      ]
+    },
+    "HIF.跳过准备阶段": {
+      "type": "switch",
+      "default_case": "No",
+      "description": "$跳过准备阶段说明",
+      "cases": [
+        {
+          "name": "Yes",
+          "pipeline_override": {
+            "ProduceHIF__ProduceSkipPreparation": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No"
+        }
+      ],
+      "label": "$跳过准备阶段"
+    },
+    "HIF.使用道具": {
+      "type": "checkbox",
+      "description": "$使用道具说明",
+      "default_case": [],
+      "cases": [
+        {
+          "name": "支援强化Pt提升",
+          "description": "![](resource/base/image/items/support_point_increased.png)",
+          "pipeline_override": {
+            "ProduceHIF__ProduceUsePt": {
+              "enabled": true
+            }
+          },
+          "label": "$支援强化Pt提升"
+        },
+        {
+          "name": "笔记数量提升",
+          "description": "![](resource/base/image/items/note_increased.png)",
+          "pipeline_override": {
+            "ProduceHIF__ProduceUseNote": {
+              "enabled": true
+            }
+          },
+          "label": "$笔记数量提升"
+        }
+      ],
+      "label": "$使用道具"
+    },
+    "HIF.使用体力药": {
+      "type": "switch",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "pipeline_override": {
+            "ProduceHIF__ProduceLackAP": {
+              "next": "ProduceHIF__ProduceLackAPRestore"
+            }
+          }
+        },
+        {
+          "name": "No",
+          "pipeline_override": {
+            "ProduceHIF__ProduceLackAP": {
+              "next": "ProduceHIF__ProduceLackAPCancel"
+            }
+          }
+        }
+      ],
+      "label": "$使用体力药"
+    },
+    "HIF.培育次数": {
+      "label": "$培育次数",
+      "type": "input",
+      "description": "$培育次数说明",
+      "inputs": [
+        {
+          "name": "produce_times",
+          "label": "$培育次数",
+          "default": "1",
+          "pipeline_type": "string",
+          "verify": "^(?:[1-9]\\d{0,2}|∞)$",
+          "pattern_msg": "$培育次数说明"
+        }
+      ],
+      "pipeline_override": {}
+    },
+    "HIF.选拔回忆": {
+      "type": "select",
+      "default_case": "不更换",
+      "label": "$选拔回忆",
+      "description": "$选拔回忆说明",
+      "cases": [
+        {
+          "name": "不更换",
+          "label": "$选拔回忆_不更换",
+          "pipeline_override": {
+            "ProduceHIF__RecallSwapPause": {
+              "enabled": false
+            },
+            "ProduceHIF__ProduceHIFRecallSwapModeFlag": {
+              "max_hit": 0
+            }
+          }
+        },
+        {
+          "name": "首局暂停手动更换",
+          "label": "$选拔回忆_首局暂停手动更换",
+          "pipeline_override": {
+            "ProduceHIF__RecallSwapPause": {
+              "enabled": true,
+              "max_hit": 1
+            },
+            "ProduceHIF__ProduceHIFRecallSwapModeFlag": {
+              "max_hit": 1
+            }
+          }
+        },
+        {
+          "name": "每次暂停手动更换",
+          "label": "$选拔回忆_每次暂停手动更换",
+          "pipeline_override": {
+            "ProduceHIF__ProduceChooseDifficulty": {
+              "next": [
+                "[JumpBack]ProduceHIF__ProduceNetworkRetry",
+                "ProduceHIF__DateRecover",
+                "ProduceHIF__ProduceLackAP",
+                "ProduceHIF__RecallSwapPause"
+              ]
+            },
+            "ProduceHIF__RecallSwapPause": {
+              "enabled": true
+            },
+            "ProduceHIF__ProduceHIFRecallSwapModeFlag": {
+              "max_hit": 2
+            }
+          }
+        }
+      ]
+    },
+    "HIF.本战2败退处理": {
+      "type": "select",
+      "default_case": "停止任务",
+      "label": "$本战2败退处理",
+      "description": "$本战2败退处理说明",
+      "cases": [
+        {
+          "name": "停止任务",
+          "label": "$本战2败退处理_停止任务",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFFinalDefeatPolicyFlag": {
+              "max_hit": 1
+            },
+            "ProduceHIF__ProduceHIFDefeatRetry": {
+              "enabled": false
+            },
+            "ProduceHIF__ProduceHIFFinalDefeatHome": {
+              "next": [
+                "ProduceHIF__ProduceHIFFinalDefeatStop"
+              ]
+            }
+          }
+        },
+        {
+          "name": "自动再挑战",
+          "label": "$本战2败退处理_自动再挑战",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFFinalDefeatPolicyFlag": {
+              "max_hit": 2
+            },
+            "ProduceHIF__ProduceHIFDefeatRetry": {
+              "enabled": true
+            },
+            "ProduceHIF__ProduceHIFFinalDefeatHome": {
+              "next": [
+                "ProduceHIF__ProduceHIFFinalDefeatStop"
+              ]
+            }
+          }
+        },
+        {
+          "name": "继续下一局",
+          "label": "$本战2败退处理_继续下一局",
+          "pipeline_override": {
+            "ProduceHIF__ProduceHIFFinalDefeatPolicyFlag": {
+              "max_hit": 3
+            },
+            "ProduceHIF__ProduceHIFDefeatRetry": {
+              "enabled": false
+            },
+            "ProduceHIF__ProduceHIFFinalDefeatHome": {
+              "next": [
+                "ProduceHIF__ProduceLoop",
+                "ProduceHIF__TaskFinished"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

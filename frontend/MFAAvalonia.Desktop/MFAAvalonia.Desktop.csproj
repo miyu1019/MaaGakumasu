@@ -1,8 +1,15 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>WinExe</OutputType>
         <AssemblyName>MFAAvalonia</AssemblyName>
         <OutputName>MFAAvalonia</OutputName>
+        <Product>MaaGakumasu-HIF</Product>
+        <AssemblyTitle>MaaGakumasu-HIF</AssemblyTitle>
+        <FileDescription>MaaGakumasu-HIF</FileDescription>
+        <Version>2.17.0</Version>
+        <FileVersion>2.17.0.0</FileVersion>
+        <AssemblyVersion>2.17.0.0</AssemblyVersion>
+        <InformationalVersion>2.17.0</InformationalVersion>
         <TargetFramework>net10.0</TargetFramework>
         <Nullable>enable</Nullable>
         <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
@@ -19,7 +26,7 @@
         <MaaFrameworkPlatform>$(RuntimeIdentifier)</MaaFrameworkPlatform>
         <OutputPath>../bin/$(Platform)/$(Configuration)/</OutputPath>
         <IntermediateOutputPath>obj/$(Platform)/$(Configuration)/$(TargetFramework)/</IntermediateOutputPath>
-        <PublishReadyToRun>false</PublishReadyToRun>
+        <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' == 'win-x64'">true</PublishReadyToRun>
         <PublishSingleFile>false</PublishSingleFile>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <PublishTrimmed>false</PublishTrimmed>
@@ -35,9 +42,12 @@
         <DebugSymbols>false</DebugSymbols>
     </PropertyGroup>
 
+    <!-- Keep large dependencies used after startup in IL to limit package growth. -->
+    <ItemGroup Condition="'$(PublishReadyToRun)' == 'true'">
+        <PublishReadyToRunExclude Include="Microsoft.CodeAnalysis.dll;Microsoft.CodeAnalysis.CSharp.dll;BouncyCastle.Cryptography.dll;MimeKit.dll;MailKit.dll;SoundFlow.dll;SharpCompress.dll" />
+    </ItemGroup>
     <ItemGroup>
-        <PackageReference Include="Avalonia.Desktop" Version="11.3.12"/>
-        <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="Avalonia.Diagnostics" Version="11.3.12"/>
+        <PackageReference Include="Avalonia.Desktop" Version="$(MfaAvaloniaVersion)"/>
         <PackageReference Include="nulastudio.NetBeauty" Version="2.1.5" />
     </ItemGroup>
 
@@ -74,12 +84,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <Content Include="..\MFAAvalonia\DependencySetup_依赖库安装_win.bat"
-                 Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))"
-                 CopyToPublishDirectory="PreserveNewest">
-            <Link>DependencySetup_依赖库安装_win.bat</Link>
-        </Content>
-
         <Content Include="..\MFAAvalonia\DependencySetup_依赖库安装_linux.sh"
                  Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux'))"
                  CopyToPublishDirectory="PreserveNewest">
@@ -100,7 +104,7 @@
 
         <ItemGroup>
             <PdbFilesToDelete Include="$(MainPublishDir)**\*.pdb"/>
-            <XmlFilesToDelete Include="$(MainPublishDir)SukiUI.xml"/>
+            <XmlFilesToDelete Include="$(MainPublishDir)SukiUI.xml;$(MainPublishDir)libs\SukiUI.xml;$(PublishDir)SukiUI.xml;$(PublishDir)libs\SukiUI.xml"/>
         </ItemGroup>
 
         <Delete Files="@(PdbFilesToDelete);@(XmlFilesToDelete);@(RuntimeConfigFilesToDelete)" ContinueOnError="true"/>

@@ -130,16 +130,18 @@ class RewardSceneTest(unittest.TestCase):
         self.assertIsNone(choose(['low'] * 4, 'unknown', ['a']))
         self.assertIsNone(choose(['low', '', 'low', 'a'], 'a', ['a']))
 
-    def test_inventory_replacement_reads_purchase_protection_including_disabled(self):
+    def test_inventory_replacement_reads_purchase_protection_excluding_disabled(self):
         action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
         held = iter(['bad', 'a', 'b', 'a'])
         action._inventory_detail = lambda *_: {'name': next(held)}
         action._cancel_inventory_detail = lambda *_: True
-        action._discard_inventory_drink = lambda _c, _pos, name: name == 'a'
+        discarded = []
+        action._discard_inventory_drink = lambda _c, _pos, name: discarded.append(name) or True
         context = object()
-        with hif_patch('_hif_drink_priority_names', return_value=['bad', 'b']) as names:
+        with hif_patch('_hif_drink_priority_names', return_value=['b']) as names:
             self.assertTrue(action._make_inventory_room(context, 'b', ['a', 'b'], ['bad']))
-        names.assert_called_once_with(context, purchase_only=True, include_disabled=True)
+        names.assert_called_once_with(context, purchase_only=True, include_disabled=False)
+        self.assertEqual(discarded, ['bad'])
 
     def test_full_inventory_run_discards_then_reselects_target_before_receive(self):
         action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
@@ -165,13 +167,51 @@ class RewardSceneTest(unittest.TestCase):
         action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
         action.INVENTORY_ACTION_TIMEOUT = 0
         action._inventory_detail = lambda *_: {'name': 'low', 'discard': [560, 900, 80, 30]}
-        clicks, stops = [], []
+        clicks, stops, errors = [], [], []
         action._click = lambda _c, pos, **_k: clicks.append(pos)
         context = SimpleNamespace(tasker=SimpleNamespace(post_stop=lambda: stops.append(True)))
-        with self.assertRaises(PRODUCE.HifDrinkFlowError):
-            action._discard_inventory_drink(context, (146, 1210), 'low')
+        with patch.object(COMMON.logger, 'error', create=True, side_effect=errors.append):
+            with self.assertRaises(PRODUCE.HifDrinkFlowError):
+                action._discard_inventory_drink(context, (146, 1210), 'low')
         self.assertEqual(clicks, [(600, 915)])
-        self.assertEqual(stops, [True])
+        self.assertEqual(stops, [])
+        self.assertTrue(any('HIF安全停止' in msg for msg in errors))
+
+        PRODUCE._hif_recovery.reset(None)
+        run_action = PRODUCE.ProduceHIF__ProduceHIFDrinkAuto()
+        run_action.INVENTORY_ACTION_TIMEOUT = 0
+        run_clicks, run_stops, run_errors = [], [], []
+        image = object()
+        run_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(
+                stopping=False,
+                post_stop=lambda: run_stops.append(True),
+                controller=SimpleNamespace(
+                    post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: image))
+                ),
+            )
+        )
+        run_action._is_receive_drink_screen = lambda *_: True
+        run_action._wait_for_bar_stable = lambda *_: (image, 4)
+
+        def _select(*_):
+            run_action._supply_target_name = 'target'
+            return (360, 885)
+
+        run_action._select_priority_supply_drink = _select
+        held = iter(['low', 'a', 'b', 'a'])
+        run_action._inventory_detail = lambda *_: {'name': next(held, 'low'), 'discard': [560, 900, 80, 30]}
+        run_action._cancel_inventory_detail = lambda *_: True
+        run_action._click = lambda _c, pos, **_k: run_clicks.append(pos)
+        run_action._wait_for_receive_button = lambda *_: self.fail('Must not click receive after failed discard')
+        with hif_patch('_hif_drink_priority_names', side_effect=[['target', 'a', 'b'], [], []]), \
+                patch.object(COMMON, '_hif_observe_result', return_value=False), \
+                patch.object(COMMON.logger, 'error', create=True, side_effect=run_errors.append):
+            self.assertFalse(run_action.run(run_ctx, None))
+        self.assertEqual(run_clicks, [(600, 915)])
+        self.assertEqual(run_stops, [])
+        self.assertTrue(any('HIF安全停止' in msg for msg in run_errors))
+        self.assertTrue(any('HIF饮料领取页' in msg for msg in run_errors))
 
 
 if __name__ == '__main__':

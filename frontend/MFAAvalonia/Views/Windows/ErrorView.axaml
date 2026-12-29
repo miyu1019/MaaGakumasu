@@ -91,7 +91,7 @@
                         <Button
                             Classes="Basic"
                             Command="{x:Static utilities:UrlUtilities.OpenLink}"
-                            CommandParameter="{x:Static helper:MFAUrls.NewIssueUri}"
+                            CommandParameter="{x:Static helper:MFAUrls.FeedbackNewIssueUri}"
                             Content="{markup:I18n {x:Static helper:LangKeys.ErrorFeedbackLinkText}}"
                             Margin="12,0,0,0" />
                     </StackPanel>
