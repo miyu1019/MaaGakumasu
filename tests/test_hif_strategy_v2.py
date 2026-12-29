@@ -1262,5 +1262,200 @@ class TestScheduleRevertOptionalFlags(unittest.TestCase):
                             )
 
 
+class TestPriorityValuesSchemaV2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = strategy_v2.load_catalog()
+
+    def test_defaults_and_blank_omit_priority_values_and_save_roundtrip_unchanged(self):
+        for prof in strategy_v2.PROFESSIONS:
+            self.assertNotIn("priority_values", strategy_v2.blank_profession_strategy(prof)["battle"], msg=prof)
+
+        defaults_path = ROOT / "extensions" / "hif" / "defaults" / "strategy_v2.json"
+        defaults_data = json.loads(defaults_path.read_text(encoding="utf-8"))
+        self.assertEqual(strategy_v2.validate_strategy_v2(defaults_data, catalog=self.catalog), [])
+        for prof, prof_cfg in defaults_data["professions"].items():
+            self.assertNotIn("priority_values", prof_cfg["battle"], msg=prof)
+            view = strategy_v2.project_profession_view(prof_cfg, prof, catalog=self.catalog)
+            self.assertEqual(view["battle"]["priority_values"], {}, msg=prof)
+            self.assertEqual(
+                [e["priority"] for e in view["battle"]["priority_entries"]],
+                list(range(len(view["battle"]["priority_entries"]))),
+                msg=prof,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt_path = Path(tmp) / "defaults_rt.json"
+            saved = strategy_v2.save_strategy_v2(tmp, defaults_data, path=rt_path, catalog=self.catalog)
+            self.assertEqual(saved, defaults_data)
+            self.assertEqual(strategy_v2.load_strategy_v2(tmp, path=rt_path, catalog=self.catalog), defaults_data)
+
+    def test_validate_priority_values_valid_and_exact_error_messages(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        battle = cfg["professions"]["集中"]["battle"]
+        battle["priority_card_ids"] = [816, 762, 163]
+        battle["unknown_priority"] = 11.0
+        # 支持空对象、跳号、小数、并列、大于 unknown_priority、容差内浮点整数及合法孤儿 card_id
+        for valid_pvals in (
+            {},
+            {"816": 0, "762": 2.5, "163": 2.5},
+            {"816": 2.0, "762": 15, "117": 3},
+            {"816": 0.0, "762": 1.0, "163": 2.0},
+        ):
+            battle["priority_values"] = valid_pvals
+            self.assertEqual(strategy_v2.validate_strategy_v2(cfg, catalog=self.catalog), [], msg=valid_pvals)
+
+        prefix = "professions.集中.battle"
+        # 非对象
+        for bad_obj in ([], None, 123, "816", True):
+            bad_cfg = copy.deepcopy(cfg)
+            bad_cfg["professions"]["集中"]["battle"]["priority_values"] = bad_obj
+            errs = strategy_v2.validate_strategy_v2(bad_cfg, catalog=self.catalog)
+            self.assertIn(f"{prefix}.priority_values: 必须是对象", errs, msg=bad_obj)
+
+        # 非规范正整数键（含 "0" / 负数 / 前导零 / +号 / 空白 / 全角 / 非数字 / int键 / 超Int32）
+        for bad_key in ("0", "00", "-1", "+816", "0816", " 816", "816 ", "８１６", "abc", "", 816, "2147483648", "1" * 5000):
+            bad_cfg = copy.deepcopy(cfg)
+            bad_cfg["professions"]["集中"]["battle"]["priority_values"] = {bad_key: 1}
+            errs = strategy_v2.validate_strategy_v2(bad_cfg, catalog=self.catalog)
+            self.assertIn(f"{prefix}.priority_values.{bad_key}: 键必须是整数 card_id", errs, msg=bad_key)
+
+        # 规范正整数但不在目录中
+        bad_id_cfg = copy.deepcopy(cfg)
+        bad_id_cfg["professions"]["集中"]["battle"]["priority_values"] = {"999999": 1}
+        self.assertIn(
+            f"{prefix}.priority_values.999999: 无效 card_id",
+            strategy_v2.validate_strategy_v2(bad_id_cfg, catalog=self.catalog),
+        )
+
+        # 值非有限非负数字
+        for bad_val in (-0.1, -1, True, False, None, "1", [], {}, float("nan"), float("inf"), float("-inf")):
+            bad_cfg = copy.deepcopy(cfg)
+            bad_cfg["professions"]["集中"]["battle"]["priority_values"] = {"816": bad_val}
+            errs = strategy_v2.validate_strategy_v2(bad_cfg, catalog=self.catalog)
+            self.assertIn(f"{prefix}.priority_values.816: 必须是非负数字", errs, msg=bad_val)
+
+    def test_normalize_and_sort_priority_values_contract(self):
+        # 1. 空表与连续 0..N-1（含浮点整数、1e-9 容差与仅孤儿键）均省略 priority_values
+        for battle_in in (
+            {"priority_card_ids": [], "priority_values": {"816": 5}},
+            {"priority_card_ids": [816, 762], "priority_values": {}},
+            {"priority_card_ids": [816, 762], "priority_values": {"816": 0.0, "762": 1.0}},
+            {"priority_card_ids": [816, 762], "priority_values": {"816": 1e-10, "762": 1.0 + 5e-10}},
+            {"priority_card_ids": [816, 762], "priority_values": {"163": 99}},
+        ):
+            out = strategy_v2.normalize_priority_values(battle_in)
+            self.assertEqual(out, {})
+            self.assertNotIn("priority_values", battle_in)
+
+        # 2. 任一卡偏离 idx -> 为全部卡写入显式归一化值（2.0->int 2，2.5->float 2.5，孤儿键剥离）
+        battle_custom = {
+            "priority_card_ids": [816, 762, 163],
+            "priority_values": {"762": 2.0, "163": 2.5, "117": 99},
+        }
+        out_custom = strategy_v2.normalize_priority_values(battle_custom)
+        self.assertEqual(out_custom, {"816": 0, "762": 2, "163": 2.5})
+        self.assertIs(type(out_custom["816"]), int)
+        self.assertIs(type(out_custom["762"]), int)
+        self.assertIs(type(out_custom["163"]), float)
+        self.assertEqual(battle_custom["priority_values"], {"816": 0, "762": 2, "163": 2.5})
+
+        # 3. 非法非 dict 不在 normalize 中被静默吞掉
+        raw_bad = {"priority_card_ids": [816], "priority_values": "not_a_dict"}
+        self.assertEqual(strategy_v2.normalize_priority_values(raw_bad), {})
+        self.assertEqual(raw_bad["priority_values"], "not_a_dict")
+
+        # 4. sort_priority_cards_by_values：按 (effective, origIdx) 稳定排序，并列保序、局部缺键不漂移、重排后成 0..N-1 则省略
+        b_ties = {
+            "priority_card_ids": [816, 762, 163, 117],
+            "priority_values": {"816": 5, "762": 2.5, "163": 2.5, "117": 0.0},
+        }
+        sorted_ties = strategy_v2.sort_priority_cards_by_values(b_ties)
+        self.assertEqual(b_ties["priority_card_ids"], [117, 762, 163, 816])
+        self.assertEqual(sorted_ties, {"117": 0, "762": 2.5, "163": 2.5, "816": 5})
+        self.assertEqual(list(b_ties["priority_values"].keys()), ["117", "762", "163", "816"])
+
+        b_partial = {"priority_card_ids": [816, 762], "priority_values": {"816": 5}}
+        strategy_v2.sort_priority_cards_by_values(b_partial)
+        self.assertEqual(b_partial["priority_card_ids"], [762, 816])
+        self.assertEqual(b_partial["priority_values"], {"762": 1, "816": 5})
+
+        b_becomes_seq = {"priority_card_ids": [816, 762], "priority_values": {"816": 1, "762": 0}}
+        self.assertEqual(strategy_v2.sort_priority_cards_by_values(b_becomes_seq), {})
+        self.assertEqual(b_becomes_seq["priority_card_ids"], [762, 816])
+        self.assertNotIn("priority_values", b_becomes_seq)
+
+    def test_project_save_and_share_roundtrip_with_priority_values(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        battle = cfg["professions"]["集中"]["battle"]
+        battle["priority_card_ids"] = [816, 762, 163]
+        battle["priority_values"] = {"816": 15.0, "762": 2.5, "163": 2.5, "117": 99}
+        battle["unknown_priority"] = 11.0
+        cfg_snapshot = copy.deepcopy(cfg)
+
+        # project_profession_view 读取自定义优先级写入 priority_entries 与归一化 priority_values，不污染入参
+        view = strategy_v2.project_profession_view(cfg["professions"]["集中"], "集中", catalog=self.catalog)
+        self.assertEqual(cfg, cfg_snapshot)
+        self.assertEqual(view["battle"]["priority_values"], {"816": 15, "762": 2.5, "163": 2.5})
+        self.assertEqual(
+            [(e["card_id"], e["priority"]) for e in view["battle"]["priority_entries"]],
+            [(816, 15), (762, 2.5), (163, 2.5)],
+        )
+
+        # save_strategy_v2 校验通过后排序并归一化，写盘后重载一致且不污染入参
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = strategy_v2.save_strategy_v2(tmp, cfg, catalog=self.catalog)
+            self.assertEqual(cfg, cfg_snapshot)
+            self.assertEqual(saved["professions"]["集中"]["battle"]["priority_card_ids"], [762, 163, 816])
+            self.assertEqual(
+                saved["professions"]["集中"]["battle"]["priority_values"],
+                {"762": 2.5, "163": 2.5, "816": 15},
+            )
+            reloaded = strategy_v2.load_strategy_v2(tmp, catalog=self.catalog)
+            self.assertEqual(reloaded, saved)
+            reloaded_view = strategy_v2.load_profession_view(tmp, "集中", catalog=self.catalog)
+            self.assertEqual(
+                [(e["card_id"], e["priority"]) for e in reloaded_view["battle"]["priority_entries"]],
+                [(762, 2.5), (163, 2.5), (816, 15)],
+            )
+
+            # 非法 priority_values 拒绝落盘
+            bad_cfg = copy.deepcopy(cfg)
+            bad_cfg["professions"]["集中"]["battle"]["priority_values"] = {"816": -1}
+            bad_path = Path(tmp) / "bad.json"
+            with self.assertRaises(ValueError):
+                strategy_v2.save_strategy_v2(tmp, bad_cfg, path=bad_path, catalog=self.catalog)
+            self.assertFalse(bad_path.exists())
+
+        # 分享包导出/校验/导入无损保留并归一化 priority_values，非法分享包被拒收
+        pkg = strategy_v2.export_share_package(cfg, "集中", catalog=self.catalog)
+        self.assertEqual(cfg, cfg_snapshot)
+        self.assertEqual(pkg["data"]["battle"]["priority_values"], {"816": 15, "762": 2.5, "163": 2.5})
+        self.assertEqual(strategy_v2.validate_share_package(pkg, expected_profession="集中", catalog=self.catalog), [])
+
+        imported = strategy_v2.import_share_package(
+            strategy_v2.blank_strategy_v2(), pkg, target_profession="集中", catalog=self.catalog,
+        )
+        self.assertEqual(
+            imported["professions"]["集中"]["battle"]["priority_values"],
+            {"816": 15, "762": 2.5, "163": 2.5},
+        )
+
+        # 全连号 0..N-1 分享包导入导出自动省略 priority_values
+        seq_pkg = copy.deepcopy(pkg)
+        seq_pkg["data"]["battle"]["priority_values"] = {"816": 0.0, "762": 1.0, "163": 2.0}
+        self.assertEqual(strategy_v2.validate_share_package(seq_pkg, expected_profession="集中", catalog=self.catalog), [])
+        imported_seq = strategy_v2.import_share_package(
+            strategy_v2.blank_strategy_v2(), seq_pkg, target_profession="集中", catalog=self.catalog,
+        )
+        self.assertNotIn("priority_values", imported_seq["professions"]["集中"]["battle"])
+
+        bad_pkg = copy.deepcopy(pkg)
+        bad_pkg["data"]["battle"]["priority_values"] = {"0": 1}
+        self.assertTrue(
+            any("priority_values.0: 键必须是整数 card_id" in e for e in strategy_v2.validate_share_package(bad_pkg, catalog=self.catalog))
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -98,16 +98,33 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
-def _parse_canonical_drink_id_key(key: Any) -> Optional[int]:
-    """解析规范正十进制整数字符串键（拒前导零/空白/+号/非 ASCII 数字/超 Int32）。"""
+_PRIORITY_VALUE_EPS = 1e-9
+
+
+def _parse_canonical_positive_int_key(key: Any) -> Optional[int]:
+    """解析规范正十进制整数字符串键（拒 0/负/前导零/空白/+号/非 ASCII 数字/超 Int32）。"""
     if not isinstance(key, str) or not key or not key.isascii() or not key.isdigit():
         return None
     if len(key) > 10 or key[0] == "0":
         return None
-    did = int(key)
-    if did <= 0 or did > 2147483647 or str(did) != key:
+    val = int(key)
+    if val <= 0 or val > 2147483647 or str(val) != key:
         return None
-    return did
+    return val
+
+
+_parse_canonical_drink_id_key = _parse_canonical_positive_int_key
+
+
+def _normalize_priority_number(value: int | float) -> int | float:
+    """将有限非负优先级数字归一化：整数（含容差内浮点整数）转为 int，其余保留 float。"""
+    if _is_int(value):
+        return value
+    fv = float(value)
+    rounded = round(fv)
+    if abs(fv - rounded) <= _PRIORITY_VALUE_EPS:
+        return int(rounded)
+    return fv
 
 
 def canonical_card_base_name(name_text: str) -> str:
@@ -748,6 +765,21 @@ def _validate_battle(battle: Any, catalog: StrategyCatalog, *, path: str) -> lis
         errors.append(f"{path}.priority_card_ids: 缺少必填字段")
     else:
         errors.extend(_validate_id_list(battle["priority_card_ids"], catalog.card_ids, path=f"{path}.priority_card_ids", label="card_id"))
+    if "priority_values" in battle:
+        raw_pvals = battle["priority_values"]
+        if not isinstance(raw_pvals, dict):
+            errors.append(f"{path}.priority_values: 必须是对象")
+        else:
+            for key, val in raw_pvals.items():
+                cid = _parse_canonical_positive_int_key(key)
+                if cid is None:
+                    errors.append(f"{path}.priority_values.{key}: 键必须是整数 card_id")
+                    continue
+                if cid not in catalog.card_ids:
+                    errors.append(f"{path}.priority_values.{key}: 无效 card_id")
+                    continue
+                if not _is_number(val) or float(val) < 0:
+                    errors.append(f"{path}.priority_values.{key}: 必须是非负数字")
     if "unknown_priority" in battle and (not _is_number(battle["unknown_priority"]) or float(battle["unknown_priority"]) < 0):
         errors.append(f"{path}.unknown_priority: 必须是非负数字")
     if "unconfigured_card_policy" in battle and battle["unconfigured_card_policy"] not in VALID_UNCONFIGURED_POLICIES:
@@ -1216,6 +1248,67 @@ def _normalize_share_modules(modules: Iterable[str]) -> list[str]:
     return [m for m in ALL_SHARE_MODULES if m in chosen]
 
 
+def read_priority_value(battle: Any, card_id: int, fallback_index: int) -> int | float:
+    """读取单张卡的有效基础优先级；priority_values 命中有效非负数时返回归一化值，否则回退 fallback_index。"""
+    if isinstance(battle, dict) and _is_int(card_id):
+        raw_pvals = battle.get("priority_values")
+        if isinstance(raw_pvals, dict):
+            raw_val = raw_pvals.get(str(card_id))
+            if _is_number(raw_val) and float(raw_val) >= 0:
+                return _normalize_priority_number(raw_val)
+    return fallback_index
+
+
+def normalize_priority_values(battle: Any) -> dict[str, int | float]:
+    """归一化 battle.priority_values：仅保留 priority_card_ids 键；全等于 0..N-1（容差 1e-9）时省略，否则全量显式写出。"""
+    if not isinstance(battle, dict):
+        return {}
+    if "priority_values" in battle and not isinstance(battle["priority_values"], dict):
+        return {}
+    raw_ids = battle.get("priority_card_ids")
+    if not isinstance(raw_ids, list):
+        battle.pop("priority_values", None)
+        return {}
+    resolved: list[tuple[int, int, int | float]] = []
+    seen: set[int] = set()
+    for idx, cid in enumerate(raw_ids):
+        if not _is_int(cid) or cid in seen:
+            continue
+        seen.add(cid)
+        resolved.append((idx, cid, read_priority_value(battle, cid, idx)))
+    if not resolved or all(abs(float(val) - idx) <= _PRIORITY_VALUE_EPS for idx, _cid, val in resolved):
+        battle.pop("priority_values", None)
+        return {}
+    cleaned = {str(cid): val for _idx, cid, val in resolved}
+    battle["priority_values"] = cleaned
+    return cleaned
+
+
+def sort_priority_cards_by_values(battle: Any) -> dict[str, int | float]:
+    """按 (有效基础优先级, 原出现顺序) 稳定升序重排 battle.priority_card_ids 并归一化 priority_values。"""
+    if not isinstance(battle, dict):
+        return {}
+    if "priority_values" in battle and not isinstance(battle["priority_values"], dict):
+        return {}
+    raw_ids = battle.get("priority_card_ids")
+    if not isinstance(raw_ids, list):
+        battle.pop("priority_values", None)
+        return {}
+    indexed: list[tuple[float, int, int, int | float]] = []
+    seen: set[int] = set()
+    for orig_idx, cid in enumerate(raw_ids):
+        if not _is_int(cid) or cid in seen:
+            continue
+        seen.add(cid)
+        val = read_priority_value(battle, cid, orig_idx)
+        indexed.append((float(val), orig_idx, cid, val))
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    battle["priority_card_ids"] = [cid for _fval, _orig_idx, cid, _val in indexed]
+    if indexed:
+        battle["priority_values"] = {str(cid): val for _fval, _orig_idx, cid, val in indexed}
+    return normalize_priority_values(battle)
+
+
 def normalize_drink_limits(drinks: Any) -> dict[str, Any]:
     """清理 drinks.drink_limits 中的 null 子字段与空条目；若整体为空则省略该键。"""
     if not isinstance(drinks, dict) or "drink_limits" not in drinks:
@@ -1272,6 +1365,7 @@ def export_share_package(
     battle_copy = copy.deepcopy(prof_cfg["battle"])
     if battle_copy.get("unconfigured_card_policy") == "smart":
         battle_copy["unconfigured_card_policy"] = "default"
+    normalize_priority_values(battle_copy)
     sequences_copy = battle_copy.pop("play_sequences", [])
     data_payload["battle"] = battle_copy
     data_payload["sequences"] = sequences_copy
@@ -1381,6 +1475,7 @@ def import_share_package(
     battle_merged = copy.deepcopy(payload["battle"])
     if battle_merged.get("unconfigured_card_policy") == "smart":
         battle_merged["unconfigured_card_policy"] = "default"
+    normalize_priority_values(battle_merged)
     battle_merged["play_sequences"] = copy.deepcopy(payload["sequences"])
     target["battle"] = battle_merged
     for opt_mod in OPTIONAL_SHARE_MODULES:
@@ -1527,6 +1622,10 @@ def project_profession_view(
     raw_battle = profession_cfg.get("battle") if isinstance(profession_cfg, dict) else {}
     raw_battle = raw_battle if isinstance(raw_battle, dict) else {}
     priority_card_ids = [cid for cid in raw_battle.get("priority_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
+    pv_probe: dict[str, Any] = {"priority_card_ids": priority_card_ids}
+    if isinstance(raw_battle.get("priority_values"), dict):
+        pv_probe["priority_values"] = raw_battle["priority_values"]
+    priority_values = normalize_priority_values(pv_probe)
     priority_entries = []
     priority_card_names = []
     for idx, cid in enumerate(priority_card_ids):
@@ -1534,7 +1633,12 @@ def project_profession_view(
         ocr_term = cat.card_ocr_term(cid)
         if name:
             priority_card_names.append(name)
-            priority_entries.append({"card_id": cid, "key": name, "name": ocr_term or name, "priority": idx})
+            priority_entries.append({
+                "card_id": cid,
+                "key": name,
+                "name": ocr_term or name,
+                "priority": priority_values.get(str(cid), idx),
+            })
 
     no_extra_ids = [cid for cid in raw_battle.get("no_extra_turn_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
     hold_ids = [cid for cid in raw_battle.get("hold_priority_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
@@ -1686,6 +1790,7 @@ def project_profession_view(
             "priority_card_ids": priority_card_ids,
             "priority_card_names": priority_card_names,
             "priority_entries": priority_entries,
+            "priority_values": priority_values,
             "unknown_priority": raw_battle.get("unknown_priority", defaults["battle"]["unknown_priority"]),
             "unconfigured_card_policy": raw_unconfigured_policy,
             "unconfigured_card_preference": copy.deepcopy(
@@ -1790,13 +1895,15 @@ def resolve_drink_owned_limit(
 
 
 def normalize_strategy_v2(data: dict[str, Any]) -> dict[str, Any]:
-    """返回归一化后的 Schema v2 副本（清理 drink_limits 与可选布尔开关，并同步 rest_days）。"""
+    """返回归一化后的 Schema v2 副本（清理 priority_values、drink_limits 与可选布尔开关，并同步 rest_days）。"""
     normalized = copy.deepcopy(data)
     professions = normalized.get("professions")
     if isinstance(professions, dict):
         for prof_cfg in professions.values():
             if not isinstance(prof_cfg, dict):
                 continue
+            if isinstance(prof_cfg.get("battle"), dict):
+                sort_priority_cards_by_values(prof_cfg["battle"])
             if isinstance(prof_cfg.get("drinks"), dict):
                 normalize_drink_limits(prof_cfg["drinks"])
             if isinstance(prof_cfg.get("schedule"), dict):

@@ -199,18 +199,8 @@ public static class HifDefaultStrategyDiff
     {
         if (defaultBattle == null) return;
 
-        // 1. 出牌优先级（顺序敏感：LIS 判定相对顺序）
-        DiffOrderedIdList(
-            ReadIntIds(userBattle?["priority_card_ids"]),
-            ReadIntIds(defaultBattle["priority_card_ids"]),
-            PrefixPriorityCards,
-            SectionPriorityCards,
-            ordered: true,
-            id => ResolveCardName(id, cardNameResolver),
-            "未加入",
-            r => $"当前顺位 #{r}",
-            r => $"内置顺位 #{r}",
-            addEntry);
+        // 1. 出牌优先级（顺序敏感：LIS 判定相对顺序，兼容自定义 priority_values）
+        DiffPriorityCards(userBattle, defaultBattle, cardNameResolver, addEntry);
 
         // 2. 单卡条件规则（按 card_id 分组）
         var defCardRules = ReadObjects(defaultBattle["card_rules"]);
@@ -349,16 +339,50 @@ public static class HifDefaultStrategyDiff
         if (userBattle["priority_card_ids"] == null)
             userBattle["priority_card_ids"] = new JArray();
 
-        // 1. priority_card_ids
+        // 1. priority_card_ids（保护用户自定义 priority_values，按需合入内置自定义数值）
         var selectedPriorityIds = ExtractSelectedIntIds(activeKeys, PrefixPriorityCards);
         if (selectedPriorityIds.Count > 0)
         {
-            var merged = MergeOrderedIds(
-                ReadIntIds(userBattle["priority_card_ids"]),
-                ReadIntIds(defaultBattle["priority_card_ids"]),
-                selectedPriorityIds,
-                ordered: true);
+            var origUserIds = ReadIntIds(userBattle["priority_card_ids"]);
+            var defIds = ReadIntIds(defaultBattle["priority_card_ids"]);
+            var defIndex = BuildIndexMap(defIds);
+            var userHasCustom = HasCustomPriorityValues(userBattle, origUserIds);
+            var defHasCustom = HasCustomPriorityValues(defaultBattle, defIds);
+
+            var origValues = new Dictionary<int, double>(origUserIds.Count);
+            for (var i = 0; i < origUserIds.Count; i++)
+                origValues[origUserIds[i]] = ReadPriorityValue(userBattle, origUserIds[i], i);
+
+            var merged = MergeOrderedIds(origUserIds, defIds, selectedPriorityIds, ordered: true);
             userBattle["priority_card_ids"] = new JArray(merged);
+
+            if (!userHasCustom && !defHasCustom)
+            {
+                userBattle.Remove("priority_values");
+            }
+            else if (defHasCustom)
+            {
+                var updatedValues = new JObject();
+                for (var i = 0; i < merged.Count; i++)
+                {
+                    var cid = merged[i];
+                    var val = selectedPriorityIds.Contains(cid) && defIndex.TryGetValue(cid, out var dIdx)
+                        ? ReadPriorityValue(defaultBattle, cid, dIdx)
+                        : origValues.GetValueOrDefault(cid, i);
+                    updatedValues[cid.ToString(CultureInfo.InvariantCulture)] = ToCanonicalPriorityToken(val);
+                }
+                userBattle["priority_values"] = updatedValues;
+                NormalizePriorityValues(userBattle);
+            }
+            else
+            {
+                var assigned = AssignMonotonicPriorityValues(merged, origValues, selectedPriorityIds);
+                var updatedValues = new JObject();
+                for (var i = 0; i < merged.Count; i++)
+                    updatedValues[merged[i].ToString(CultureInfo.InvariantCulture)] = ToCanonicalPriorityToken(assigned[i]);
+                userBattle["priority_values"] = updatedValues;
+                NormalizePriorityValues(userBattle);
+            }
         }
 
         // 2. card_rules
@@ -444,6 +468,252 @@ public static class HifDefaultStrategyDiff
                 throw new InvalidOperationException("合入所选出牌编排后将与现有编排形成循环引用，请取消冲突项或先调整已有编排。");
             userBattle["play_sequences"] = userSeqs;
         }
+    }
+
+    private static void DiffPriorityCards(
+        JObject? userBattle,
+        JObject defaultBattle,
+        Func<int, string>? cardNameResolver,
+        Action<HifDefaultDiffEntry> addEntry)
+    {
+        var defaultIds = ReadIntIds(defaultBattle["priority_card_ids"]);
+        if (defaultIds.Count == 0) return;
+
+        var userIds = ReadIntIds(userBattle?["priority_card_ids"]);
+        var userRank = BuildIndexMap(userIds);
+        var inLis = ComputeCanonicalLis(userIds, defaultIds);
+        var userHasCustom = HasCustomPriorityValues(userBattle, userIds);
+        var defHasCustom = HasCustomPriorityValues(defaultBattle, defaultIds);
+
+        for (var i = 0; i < defaultIds.Count; i++)
+        {
+            var id = defaultIds[i];
+            var defRank = i + 1;
+            var defVal = ReadPriorityValue(defaultBattle, id, i);
+            var defSummary = defHasCustom
+                ? $"内置顺位 #{defRank}（优先级 {FormatPriorityValue(defVal)}）"
+                : $"内置顺位 #{defRank}";
+
+            if (!userRank.TryGetValue(id, out var uIdx))
+            {
+                addEntry(new HifDefaultDiffEntry(
+                    $"{PrefixPriorityCards}{id}",
+                    SectionPriorityCards,
+                    ResolveCardName(id, cardNameResolver),
+                    HifDefaultDiffKind.Added,
+                    DefaultSelected: true,
+                    "未加入",
+                    defSummary));
+                continue;
+            }
+
+            var userVal = ReadPriorityValue(userBattle, id, uIdx);
+            var orderMatches = inLis.Contains(id);
+            var valueMatches = !defHasCustom || Math.Abs(userVal - defVal) <= 1e-9;
+            if (!orderMatches || !valueMatches)
+            {
+                var userSummary = userHasCustom || defHasCustom
+                    ? $"当前顺位 #{uIdx + 1}（优先级 {FormatPriorityValue(userVal)}）"
+                    : $"当前顺位 #{uIdx + 1}";
+                addEntry(new HifDefaultDiffEntry(
+                    $"{PrefixPriorityCards}{id}",
+                    SectionPriorityCards,
+                    ResolveCardName(id, cardNameResolver),
+                    HifDefaultDiffKind.Modified,
+                    DefaultSelected: false,
+                    userSummary,
+                    defSummary));
+            }
+        }
+    }
+
+    private static double ReadPriorityValue(JObject? battle, int cardId, int fallbackIndex)
+    {
+        if (battle?["priority_values"] is JObject pv)
+        {
+            var key = cardId.ToString(CultureInfo.InvariantCulture);
+            if (TryGetFiniteNumber(pv[key], out var val) && val >= 0)
+                return val == 0 ? 0.0 : val;
+        }
+        return fallbackIndex;
+    }
+
+    private static bool HasCustomPriorityValues(JObject? battle, List<int> cardIds)
+    {
+        if (battle?["priority_values"] is not JObject || cardIds.Count == 0)
+            return false;
+        for (var i = 0; i < cardIds.Count; i++)
+        {
+            if (Math.Abs(ReadPriorityValue(battle, cardIds[i], i) - i) > 1e-9)
+                return true;
+        }
+        return false;
+    }
+
+    private static void NormalizePriorityValues(JObject battle)
+    {
+        if (battle["priority_values"] is not JObject) return;
+        var cardIds = ReadIntIds(battle["priority_card_ids"]);
+        if (cardIds.Count == 0)
+        {
+            battle.Remove("priority_values");
+            return;
+        }
+        var effective = new double[cardIds.Count];
+        var allDefault = true;
+        for (var i = 0; i < cardIds.Count; i++)
+        {
+            var val = ReadPriorityValue(battle, cardIds[i], i);
+            effective[i] = val;
+            if (Math.Abs(val - i) > 1e-9)
+                allDefault = false;
+        }
+        if (allDefault)
+        {
+            battle.Remove("priority_values");
+            return;
+        }
+        var normalized = new JObject();
+        for (var i = 0; i < cardIds.Count; i++)
+            normalized[cardIds[i].ToString(CultureInfo.InvariantCulture)] = ToCanonicalPriorityToken(effective[i]);
+        battle["priority_values"] = normalized;
+    }
+
+    // 未选中的用户卡保持原自定义数值不变；选中新增/调序的卡在相邻锚点之间单调插值，确保保存按值重排后不回滚且一步收敛。
+    private static double[] AssignMonotonicPriorityValues(
+        IReadOnlyList<int> merged,
+        IReadOnlyDictionary<int, double> origValues,
+        HashSet<int> selectedPriorityIds)
+    {
+        var count = merged.Count;
+        var result = new double[count];
+        var isAnchor = new bool[count];
+        for (var i = 0; i < count; i++)
+        {
+            if (!selectedPriorityIds.Contains(merged[i]) && origValues.TryGetValue(merged[i], out var existing))
+            {
+                isAnchor[i] = true;
+                result[i] = existing;
+            }
+        }
+
+        var idx = 0;
+        while (idx < count)
+        {
+            if (isAnchor[idx])
+            {
+                idx++;
+                continue;
+            }
+            var start = idx;
+            while (idx < count && !isAnchor[idx])
+                idx++;
+            var runLen = idx - start;
+            var hasLeft = start > 0;
+            var hasRight = idx < count;
+
+            if (hasLeft && hasRight)
+            {
+                var left = result[start - 1];
+                var right = result[idx];
+                if (right <= left + 1e-9)
+                {
+                    for (var j = 0; j < runLen; j++)
+                        result[start + j] = left;
+                }
+                else
+                {
+                    var firstInt = Math.Floor(left) + 1.0;
+                    var firstHalf = Math.Floor(left * 2.0 + 1e-9) / 2.0 + 0.5;
+                    if (firstInt + (runLen - 1) < right - 1e-9)
+                    {
+                        for (var j = 0; j < runLen; j++)
+                            result[start + j] = Math.Min(9999.0, firstInt + j);
+                    }
+                    else if (firstHalf + (runLen - 1) * 0.5 < right - 1e-9)
+                    {
+                        for (var j = 0; j < runLen; j++)
+                            result[start + j] = Math.Min(9999.0, firstHalf + j * 0.5);
+                    }
+                    else
+                    {
+                        var prev = left;
+                        for (var j = 0; j < runLen; j++)
+                        {
+                            var raw = left + (right - left) * (j + 1) / (runLen + 1);
+                            var rounded = Math.Round(raw * 100.0, MidpointRounding.AwayFromZero) / 100.0;
+                            var clamped = Math.Clamp(rounded, prev, right);
+                            result[start + j] = clamped;
+                            prev = clamped;
+                        }
+                    }
+                }
+            }
+            else if (hasRight)
+            {
+                var right = result[idx];
+                if (right >= runLen)
+                {
+                    var first = Math.Max(0.0, Math.Ceiling(right) - runLen);
+                    for (var j = 0; j < runLen; j++)
+                        result[start + j] = first + j;
+                }
+                else if (right * 2.0 >= runLen)
+                {
+                    var first = Math.Max(0.0, Math.Ceiling(right * 2.0) / 2.0 - runLen * 0.5);
+                    for (var j = 0; j < runLen; j++)
+                        result[start + j] = first + j * 0.5;
+                }
+                else
+                {
+                    for (var j = 0; j < runLen; j++)
+                        result[start + j] = 0.0;
+                }
+            }
+            else if (hasLeft)
+            {
+                var baseVal = Math.Floor(result[start - 1]) + 1.0;
+                for (var j = 0; j < runLen; j++)
+                    result[start + j] = Math.Min(9999.0, baseVal + j);
+            }
+            else
+            {
+                for (var j = 0; j < runLen; j++)
+                    result[start + j] = j;
+            }
+        }
+
+        return result;
+    }
+
+    private static JValue ToCanonicalPriorityToken(double value)
+    {
+        if (Math.Abs(value) <= 1e-9)
+            return new JValue(0L);
+        var rounded = Math.Round(value);
+        if (Math.Abs(value - rounded) <= 1e-9 && rounded >= 0 && rounded <= 9007199254740992.0)
+            return new JValue((long)rounded);
+        return new JValue(value);
+    }
+
+    private static string FormatPriorityValue(double value)
+    {
+        if (Math.Abs(value) <= 1e-9) return "0";
+        var rounded = Math.Round(value);
+        if (Math.Abs(value - rounded) <= 1e-9 && rounded >= 0 && rounded <= 9007199254740992.0)
+            return ((long)rounded).ToString(CultureInfo.InvariantCulture);
+        return value.ToString("0.########", CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryGetFiniteNumber(JToken? token, out double value)
+    {
+        if (token?.Type is JTokenType.Integer or JTokenType.Float)
+        {
+            value = (double)token!;
+            return double.IsFinite(value);
+        }
+        value = 0;
+        return false;
     }
 
     #endregion
@@ -1470,6 +1740,13 @@ public static class HifDefaultStrategyDiff
                         && bObj.ContainsKey("battle_rules")
                         && prop.Value is JObject limitsObj
                         && IsBlankDrinkLimits(limitsObj))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(prop.Name, "priority_values", StringComparison.Ordinal)
+                        && bObj.ContainsKey("priority_card_ids")
+                        && prop.Value is JObject pvObj
+                        && pvObj.Count == 0)
                     {
                         continue;
                     }

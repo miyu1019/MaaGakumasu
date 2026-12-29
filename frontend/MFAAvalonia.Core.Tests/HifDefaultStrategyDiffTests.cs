@@ -1384,6 +1384,234 @@ public class HifDefaultStrategyDiffTests
     }
 
     [Fact]
+    public void PriorityValues_UserCustomValuesProtectedAndNewDefaultCardsIncremented()
+    {
+        var defaultDoc = BuildRichDefaultDoc("集中"); // priority_card_ids: [816, 762, 818, 117], 无自定义 priority_values
+        var userDoc = CreateBlankStrategyV2();
+        var userBattle = (JObject)userDoc["professions"]!["集中"]!["battle"]!;
+        userBattle["priority_card_ids"] = new JArray(9001, 816, 9002);
+        userBattle["priority_values"] = new JObject
+        {
+            ["9001"] = 0,
+            ["816"] = 5.5,
+            ["9002"] = 20.5,
+            ["9999"] = 99 // 孤儿键，合入后应顺带清理
+        };
+
+        var userSnapshot = userDoc.ToString();
+        var report = HifDefaultStrategyDiff.BuildDiff(
+            userDoc, defaultDoc, "集中", cardNameResolver: id => $"卡{id}");
+
+        // 816 相对顺位正确且内置无自定义数值，不误报 Modified；缺失卡 762/818/117 报 Added
+        Assert.DoesNotContain(report.Entries, e => e.Key == "priority_cards:816");
+        Assert.Equal(
+            ["priority_cards:117", "priority_cards:762", "priority_cards:818"],
+            report.Entries
+                .Where(e => e.Key.StartsWith("priority_cards:", StringComparison.Ordinal))
+                .Select(e => e.Key)
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList());
+
+        var selected = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "priority_cards:762",
+            "priority_cards:818",
+            "priority_cards:117"
+        };
+        var applied = HifDefaultStrategyDiff.ApplySelected(userDoc, defaultDoc, "集中", selected);
+        Assert.Equal(userSnapshot, userDoc.ToString());
+
+        var appliedBattle = (JObject)applied["professions"]!["集中"]!["battle"]!;
+        var mergedIds = ((JArray)appliedBattle["priority_card_ids"]!).Select(t => (int)t!).ToList();
+        Assert.Equal([9001, 816, 762, 818, 117, 9002], mergedIds);
+
+        var pv = Assert.IsType<JObject>(appliedBattle["priority_values"]);
+        // 既有用户自定义值严格不漂移；孤儿键清理；新增默认卡在 816(5.5) 与 9002(20.5) 间单调插值为 6/7/8，保存按值重排零倒序
+        Assert.Null(pv["9999"]);
+        Assert.Equal(JTokenType.Integer, pv["9001"]!.Type);
+        Assert.Equal(0L, (long)pv["9001"]!);
+        Assert.Equal(5.5, (double)pv["816"]!, 9);
+        Assert.Equal(6L, (long)pv["762"]!);
+        Assert.Equal(7L, (long)pv["818"]!);
+        Assert.Equal(8L, (long)pv["117"]!);
+        Assert.Equal(20.5, (double)pv["9002"]!, 9);
+
+        // 模拟顶部保存（SortPriorityCardsByValues）：顺位与数值保持单调，完全不回滚
+        HifStrategyV2Store.SortPriorityCardsByValues(appliedBattle);
+        Assert.Equal([9001, 816, 762, 818, 117, 9002], ((JArray)appliedBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+
+        // 收敛且严格幂等
+        var next = HifDefaultStrategyDiff.BuildDiff(applied, defaultDoc, "集中");
+        Assert.DoesNotContain(next.Entries, e => e.Key.StartsWith("priority_cards:", StringComparison.Ordinal));
+        var twice = HifDefaultStrategyDiff.ApplySelected(applied, defaultDoc, "集中", selected);
+        Assert.True(JToken.DeepEquals(applied, twice));
+    }
+
+    [Fact]
+    public void PriorityValues_FrontInsertAndReorder_MonotonicAfterSaveSortAndConverges()
+    {
+        var defaultDoc = CreateBlankStrategyV2();
+        defaultDoc["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(816, 762);
+
+        // 1a) Modified 后移：用户 [762(2), 816(5)] vs 内置 [816, 762]，BuildDiff 报 762 Modified -> 762 升至 6 (> 816=5)，保存不回滚且一步收敛
+        var reorderUser = CreateBlankStrategyV2();
+        var reorderBattle = (JObject)reorderUser["professions"]!["集中"]!["battle"]!;
+        reorderBattle["priority_card_ids"] = new JArray(762, 816);
+        reorderBattle["priority_values"] = new JObject { ["762"] = 2, ["816"] = 5 };
+
+        var reorderReport = HifDefaultStrategyDiff.BuildDiff(reorderUser, defaultDoc, "集中");
+        Assert.Contains(reorderReport.Entries, e => e.Key == "priority_cards:762" && e.Kind == HifDefaultDiffKind.Modified);
+
+        var appliedReorder = HifDefaultStrategyDiff.ApplySelected(
+            reorderUser, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:762" });
+        var appliedReorderBattle = (JObject)appliedReorder["professions"]!["集中"]!["battle"]!;
+        Assert.Equal([816, 762], ((JArray)appliedReorderBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.Equal(5L, (long)appliedReorderBattle["priority_values"]!["816"]!);
+        Assert.Equal(6L, (long)appliedReorderBattle["priority_values"]!["762"]!);
+        HifStrategyV2Store.SortPriorityCardsByValues(appliedReorderBattle);
+        Assert.Equal([816, 762], ((JArray)appliedReorderBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(appliedReorder, defaultDoc, "集中").HasChanges);
+
+        // 1b) Modified 前移：内置 [816, 762, 818]，用户 [762(2), 818(3), 816(5)]，BuildDiff 报 816 Modified -> 816 降至 1 (< 762=2)，保存不回滚且一步收敛
+        var defaultDoc3 = CreateBlankStrategyV2();
+        defaultDoc3["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(816, 762, 818);
+        var moveFrontUser = CreateBlankStrategyV2();
+        var moveFrontBattle = (JObject)moveFrontUser["professions"]!["集中"]!["battle"]!;
+        moveFrontBattle["priority_card_ids"] = new JArray(762, 818, 816);
+        moveFrontBattle["priority_values"] = new JObject { ["762"] = 2, ["818"] = 3, ["816"] = 5 };
+
+        var moveFrontReport = HifDefaultStrategyDiff.BuildDiff(moveFrontUser, defaultDoc3, "集中");
+        Assert.Contains(moveFrontReport.Entries, e => e.Key == "priority_cards:816" && e.Kind == HifDefaultDiffKind.Modified);
+        var appliedMoveFront = HifDefaultStrategyDiff.ApplySelected(
+            moveFrontUser, defaultDoc3, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:816" });
+        var appliedMoveFrontBattle = (JObject)appliedMoveFront["professions"]!["集中"]!["battle"]!;
+        Assert.Equal([816, 762, 818], ((JArray)appliedMoveFrontBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.Equal(1L, (long)appliedMoveFrontBattle["priority_values"]!["816"]!);
+        Assert.Equal(2L, (long)appliedMoveFrontBattle["priority_values"]!["762"]!);
+        Assert.Equal(3L, (long)appliedMoveFrontBattle["priority_values"]!["818"]!);
+        HifStrategyV2Store.SortPriorityCardsByValues(appliedMoveFrontBattle);
+        Assert.Equal([816, 762, 818], ((JArray)appliedMoveFrontBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(appliedMoveFront, defaultDoc3, "集中").HasChanges);
+
+        // 2) Added 前插：用户仅有 [762(5)]，勾选新增内置首位 816 -> 816 得 4 (< 762=5)，保存不倒置且一步收敛
+        var frontUser = CreateBlankStrategyV2();
+        var frontBattle = (JObject)frontUser["professions"]!["集中"]!["battle"]!;
+        frontBattle["priority_card_ids"] = new JArray(762);
+        frontBattle["priority_values"] = new JObject { ["762"] = 5 };
+
+        var appliedFront = HifDefaultStrategyDiff.ApplySelected(
+            frontUser, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:816" });
+        var appliedFrontBattle = (JObject)appliedFront["professions"]!["集中"]!["battle"]!;
+        Assert.Equal([816, 762], ((JArray)appliedFrontBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.Equal(4L, (long)appliedFrontBattle["priority_values"]!["816"]!);
+        Assert.Equal(5L, (long)appliedFrontBattle["priority_values"]!["762"]!);
+        HifStrategyV2Store.SortPriorityCardsByValues(appliedFrontBattle);
+        Assert.Equal([816, 762], ((JArray)appliedFrontBattle["priority_card_ids"]!).Select(t => (int)t!).ToList());
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(appliedFront, defaultDoc, "集中").HasChanges);
+    }
+
+    [Fact]
+    public void PriorityValues_NewDefaultCardIncrementClampsAt9999()
+    {
+        var defaultDoc = CreateBlankStrategyV2();
+        defaultDoc["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(816, 762, 818);
+
+        var userDoc = CreateBlankStrategyV2();
+        var userBattle = (JObject)userDoc["professions"]!["集中"]!["battle"]!;
+        userBattle["priority_card_ids"] = new JArray(816);
+        userBattle["priority_values"] = new JObject { ["816"] = 9999 };
+
+        var applied = HifDefaultStrategyDiff.ApplySelected(
+            userDoc,
+            defaultDoc,
+            "集中",
+            new HashSet<string>(StringComparer.Ordinal) { "priority_cards:762", "priority_cards:818" });
+
+        var pv = Assert.IsType<JObject>(applied["professions"]!["集中"]!["battle"]!["priority_values"]);
+        Assert.Equal(9999L, (long)pv["816"]!);
+        Assert.Equal(9999L, (long)pv["762"]!);
+        Assert.Equal(9999L, (long)pv["818"]!);
+    }
+
+    [Fact]
+    public void PriorityValues_DefaultWithCustomValues_DiffsSelectivelyAndConverges()
+    {
+        var defaultDoc = CreateBlankStrategyV2();
+        var defBattle = (JObject)defaultDoc["professions"]!["集中"]!["battle"]!;
+        defBattle["priority_card_ids"] = new JArray(816, 762, 117);
+        defBattle["priority_values"] = new JObject
+        {
+            ["816"] = 0,
+            ["762"] = 2.5,
+            ["117"] = 20
+        };
+
+        var userDoc = CreateBlankStrategyV2();
+        var userBattle = (JObject)userDoc["professions"]!["集中"]!["battle"]!;
+        userBattle["priority_card_ids"] = new JArray(9001, 816, 762);
+        userBattle["priority_values"] = new JObject
+        {
+            ["9001"] = 0,
+            ["816"] = 5,
+            ["762"] = 2.5
+        };
+
+        var report = HifDefaultStrategyDiff.BuildDiff(
+            userDoc, defaultDoc, "集中", cardNameResolver: id => $"卡{id}");
+
+        // 762 顺位与数值均匹配 -> 无差异；816 数值 5 != 0 -> Modified；117 缺失 -> Added
+        Assert.DoesNotContain(report.Entries, e => e.Key == "priority_cards:762");
+        var mod816 = Assert.Single(report.Entries, e => e.Key == "priority_cards:816");
+        Assert.Equal(HifDefaultDiffKind.Modified, mod816.Kind);
+        Assert.False(mod816.DefaultSelected);
+        Assert.Contains("优先级 5", mod816.UserSummary);
+        Assert.Contains("优先级 0", mod816.DefaultSummary);
+
+        var add117 = Assert.Single(report.Entries, e => e.Key == "priority_cards:117");
+        Assert.Equal(HifDefaultDiffKind.Added, add117.Kind);
+        Assert.True(add117.DefaultSelected);
+        Assert.Contains("优先级 20", add117.DefaultSummary);
+
+        // 先仅合入默认勾选（117）：9001 与 816 均保留原值，117 写入 20
+        var appliedAdded = HifDefaultStrategyDiff.ApplySelected(userDoc, defaultDoc, "集中", report.DefaultSelectedKeys);
+        var pv1 = Assert.IsType<JObject>(appliedAdded["professions"]!["集中"]!["battle"]!["priority_values"]);
+        Assert.Equal(0L, (long)pv1["9001"]!);
+        Assert.Equal(5L, (long)pv1["816"]!);
+        Assert.Equal(2.5, (double)pv1["762"]!, 9);
+        Assert.Equal(20L, (long)pv1["117"]!);
+
+        // 再合入 816：全部收敛无差异且 9001 保留
+        var appliedAll = HifDefaultStrategyDiff.ApplySelected(
+            appliedAdded, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:816" });
+        var pv2 = Assert.IsType<JObject>(appliedAll["professions"]!["集中"]!["battle"]!["priority_values"]);
+        Assert.Equal(0L, (long)pv2["9001"]!);
+        Assert.Equal(0L, (long)pv2["816"]!);
+        Assert.Equal(2.5, (double)pv2["762"]!, 9);
+        Assert.Equal(20L, (long)pv2["117"]!);
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(appliedAll, defaultDoc, "集中").HasChanges);
+    }
+
+    [Fact]
+    public void PriorityValues_BlankProfessionWithEmptyObjectRemainsBlank_AndTrivialValuesRemovedOnMerge()
+    {
+        var blankWithEmptyPv = CreateBlankStrategyV2();
+        blankWithEmptyPv["professions"]!["好调"]!["battle"]!["priority_values"] = new JObject();
+        Assert.True(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)blankWithEmptyPv["professions"]!["好调"]!, "好调"));
+
+        // 用户与默认均为连续 0..N-1（用户带冗余 priority_values），合并后省略 priority_values
+        var defaultDoc = CreateBlankStrategyV2();
+        defaultDoc["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(816, 762);
+        var userDoc = CreateBlankStrategyV2();
+        userDoc["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(816);
+        userDoc["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject { ["816"] = 0 };
+
+        var applied = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:762" });
+        Assert.Null(applied["professions"]!["集中"]!["battle"]!["priority_values"]);
+    }
+
+    [Fact]
     public void ArgumentValidation_RejectsNullInputs()
     {
         var doc = CreateBlankStrategyV2();

@@ -442,10 +442,10 @@ def _convert_priority_list(
     renames: dict[str, str],
     base_renames: dict[str, str],
     issues: list[dict[str, str]],
-) -> list[int]:
+) -> tuple[list[int], dict[str, int | float]]:
     if not isinstance(raw_entries, list):
         _add_issue(issues, "warning", "invalid_value", path, "优先级列表不是数组，已按空表处理")
-        return []
+        return [], {}
 
     indexed: list[tuple[float, int, dict[str, Any]]] = []
     dropped_meta_count = 0
@@ -478,25 +478,10 @@ def _convert_priority_list(
 
     indexed.sort(key=lambda item: (item[0], item[1]))
 
-    # 检查并列 priority 值（v2 严格按数组顺序 0, 1, 2... 决定优先级）
-    tie_groups: dict[float, list[str]] = {}
-    for prio, _idx, entry in indexed:
-        label = entry.get("key") if isinstance(entry.get("key"), str) and entry.get("key") else "?"
-        tie_groups.setdefault(prio, []).append(label)
-    for prio, labels in tie_groups.items():
-        if len(labels) >= 2:
-            prio_text = str(int(prio)) if prio.is_integer() else f"{prio:g}"
-            _add_issue(
-                issues,
-                "warning",
-                "priority_tie",
-                path,
-                f"存在并列优先级 {prio_text}（{'、'.join(labels)}），v2 已按原出现顺序转为严格顺位",
-            )
-
     result: list[int] = []
+    raw_values: dict[str, int | float] = {}
     seen: set[int] = set()
-    for _prio, orig_idx, entry in indexed:
+    for prio, orig_idx, entry in indexed:
         raw_key = entry.get("key")
         if not isinstance(raw_key, str) or not raw_key.strip():
             _add_issue(issues, "warning", "invalid_value", f"{path}[{orig_idx}].key", "优先级条目缺少有效卡名 key，已跳过")
@@ -510,7 +495,13 @@ def _convert_priority_list(
             continue
         seen.add(cid)
         result.append(cid)
-    return result
+        raw_values[str(cid)] = prio
+
+    priority_values = strategy_v2.normalize_priority_values({
+        "priority_card_ids": result,
+        "priority_values": raw_values,
+    })
+    return result, priority_values
 
 
 def _convert_card_name_list(
@@ -2033,7 +2024,7 @@ def convert_legacy_strategy_data(
         if write_cards:
             battle_cfg = blank_profession_strategy(prof)["battle"]
             if prof in cards_sections["priority_profiles"]:
-                battle_cfg["priority_card_ids"] = _convert_priority_list(
+                prio_ids, prio_values = _convert_priority_list(
                     cards_sections["priority_profiles"][prof],
                     path=f"cards_priority.priority_profiles.{prof}",
                     catalog=cat,
@@ -2041,6 +2032,9 @@ def convert_legacy_strategy_data(
                     base_renames=base_renames,
                     issues=issues,
                 )
+                battle_cfg["priority_card_ids"] = prio_ids
+                if prio_values:
+                    battle_cfg["priority_values"] = prio_values
 
             if prof in cards_sections["unknown_priority_profiles"]:
                 raw_unk = cards_sections["unknown_priority_profiles"][prof]

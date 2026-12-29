@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import pathlib
 import unicodedata
 from typing import TYPE_CHECKING, Optional
@@ -172,13 +173,28 @@ class BattleDecisionMixin:
             default_legacy_name=default_legacy_name,
         )
 
+    @staticmethod
+    def _parse_priority_number(raw_val) -> Optional[int | float]:
+        if (
+            isinstance(raw_val, (int, float))
+            and not isinstance(raw_val, bool)
+            and math.isfinite(float(raw_val))
+            and raw_val >= 0
+        ):
+            if type(raw_val) is int:
+                return raw_val
+            fv = float(raw_val)
+            rounded = round(fv)
+            return int(rounded) if abs(fv - rounded) <= 1e-9 else fv
+        return None
+
     def _apply_strategy_v2_battle(
         self,
         battle_cfg: dict,
         *,
         card_id_to_key: Optional[dict[int, str]] = None,
     ) -> None:
-        """应用 strategy_v2 的 battle 配置或投影视图（支持 card_name/card_id、priority_boost/override 与编排条件）。"""
+        """应用 strategy_v2 的 battle 配置或投影视图（支持 card_name/card_id、priority_values、priority_boost/override 与编排条件）。"""
         if not isinstance(battle_cfg, dict):
             raise HifConfigError("HIF strategy_v2 战斗策略不是对象")
         id_map = card_id_to_key if card_id_to_key is not None else (getattr(self, "_card_id_to_key", None) or {})
@@ -192,8 +208,8 @@ class BattleDecisionMixin:
                     continue
                 key = entry.get("key") or entry.get("card_name") or id_map.get(entry.get("card_id"))
                 if key and key not in new_priority:
-                    pr = entry.get("priority", idx)
-                    new_priority[key] = pr if isinstance(pr, (int, float)) and not isinstance(pr, bool) else idx
+                    pr = self._parse_priority_number(entry.get("priority"))
+                    new_priority[key] = pr if pr is not None else idx
             self.priority_index = new_priority
         elif isinstance(battle_cfg.get("priority_card_names"), list):
             self.priority_index = {
@@ -204,17 +220,20 @@ class BattleDecisionMixin:
             raw_ids = battle_cfg["priority_card_ids"]
             if not isinstance(raw_ids, list):
                 raise HifConfigError("HIF strategy_v2 priority_card_ids 必须为数组")
+            raw_pvals = battle_cfg.get("priority_values")
+            pvals = raw_pvals if isinstance(raw_pvals, dict) else {}
             new_priority = {}
             for idx, cid in enumerate(raw_ids):
                 key = id_map.get(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
                 if key and key not in new_priority:
-                    new_priority[key] = idx
+                    pr = self._parse_priority_number(pvals.get(str(cid)))
+                    new_priority[key] = pr if pr is not None else idx
             self.priority_index = new_priority
 
         default_unknown = 8 if self.profession == "全力" else 11
         if "unknown_priority" in battle_cfg:
             unknown = battle_cfg["unknown_priority"]
-            if isinstance(unknown, (int, float)) and not isinstance(unknown, bool) and unknown >= 0:
+            if isinstance(unknown, (int, float)) and not isinstance(unknown, bool) and math.isfinite(float(unknown)) and unknown >= 0:
                 self.unknown_priority = unknown
             else:
                 self.unknown_priority = default_unknown

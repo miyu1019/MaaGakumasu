@@ -197,6 +197,7 @@ public sealed partial class HifPriorityPanel
     private void RenderSequenceDetail()
     {
         _detail.Children.Clear();
+        _detailSubtitle = null;
         var profession = _profession;
         if (_pick?.Kind == PickKind.NewStart)
         {
@@ -222,10 +223,12 @@ public sealed partial class HifPriorityPanel
         title.Children.Add(new TextBlock { Text = name, FontSize = 16, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
         var prioIdx = ReadIntIds(PriorityIds(profession)).IndexOf(sourceId);
         var targets = HifPlaySequenceConfig.Targets(rule);
+        var prioText = prioIdx >= 0
+            ? $"卡表第 {prioIdx + 1} 位 · 基础优先级 {FormatPriority(ReadPriorityValue(Battle(profession), sourceId, prioIdx))}"
+            : "按兜底优先级";
         title.Children.Add(new TextBlock
         {
-            Text = (targets.Count > 0 ? $"组合 · {targets.Count} 张后续" : "单卡用饮") + " · " +
-                   (prioIdx >= 0 ? $"卡表第 {prioIdx + 1} 位" : "按兜底优先级"),
+            Text = (targets.Count > 0 ? $"组合 · {targets.Count} 张后续" : "单卡用饮") + " · " + prioText,
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap

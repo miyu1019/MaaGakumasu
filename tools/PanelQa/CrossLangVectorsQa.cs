@@ -476,6 +476,13 @@ internal static class CrossLangVectorsQa
         kouinsho["battle"] = new JObject
         {
             ["priority_card_ids"] = new JArray(39, 41, 43),
+            ["priority_values"] = new JObject
+            {
+                ["39"] = 0,
+                ["41"] = 1.0,
+                ["43"] = 2,
+                ["295"] = 7
+            },
             ["unknown_priority"] = 11.0,
             ["unconfigured_card_policy"] = "mental",
             ["unconfigured_card_preference"] = new JObject
@@ -798,7 +805,14 @@ internal static class CrossLangVectorsQa
         };
         tsuyoki["battle"] = new JObject
         {
-            ["priority_card_ids"] = new JArray(383, 385, 381),
+            ["priority_card_ids"] = new JArray(381, 383, 385),
+            ["priority_values"] = new JObject
+            {
+                ["381"] = 12.0,
+                ["383"] = 0.5,
+                ["385"] = 2.5,
+                ["295"] = 99
+            },
             ["unknown_priority"] = 9.5,
             ["unconfigured_card_policy"] = "default",
             ["unconfigured_card_preference"] = new JObject
@@ -1144,6 +1158,119 @@ internal static class CrossLangVectorsQa
             ["normalized"] = normScheduleFlags
         });
 
+        // NormalizePriorityValues：清理孤儿键、物化全卡并规范整数/小数类型；全连号 0..N-1 省略
+        var rawPrioPrune = new JObject
+        {
+            ["priority_card_ids"] = new JArray(816, 762, 163),
+            ["priority_values"] = new JObject
+            {
+                ["762"] = 2.5,
+                ["163"] = 5.0,
+                ["111"] = 99
+            }
+        };
+        var normPrioPrune = (JObject)rawPrioPrune.DeepClone();
+        HifStrategyV2Store.NormalizePriorityValues(normPrioPrune);
+        Check(JToken.DeepEquals(normPrioPrune, new JObject
+        {
+            ["priority_card_ids"] = new JArray(816, 762, 163),
+            ["priority_values"] = new JObject
+            {
+                ["816"] = 0L,
+                ["762"] = 2.5,
+                ["163"] = 5L
+            }
+        }), "priority_values_normalize_prune_and_materialize failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "priority_values_normalize_prune_and_materialize",
+            ["kind"] = "priority_values",
+            ["input"] = rawPrioPrune,
+            ["normalized"] = normPrioPrune
+        });
+
+        var rawPrioSeq = new JObject
+        {
+            ["priority_card_ids"] = new JArray(816, 762, 163),
+            ["priority_values"] = new JObject
+            {
+                ["816"] = 0,
+                ["762"] = 1.0,
+                ["163"] = 2,
+                ["111"] = 99
+            }
+        };
+        var normPrioSeq = (JObject)rawPrioSeq.DeepClone();
+        HifStrategyV2Store.NormalizePriorityValues(normPrioSeq);
+        Check(normPrioSeq["priority_values"] == null
+            && JToken.DeepEquals(normPrioSeq["priority_card_ids"], new JArray(816, 762, 163)),
+            "priority_values_normalize_omit_when_sequential failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "priority_values_normalize_omit_when_sequential",
+            ["kind"] = "priority_values",
+            ["input"] = rawPrioSeq,
+            ["normalized"] = normPrioSeq
+        });
+
+        // SortPriorityCardsByValues：稳定升序重排（并列保原序）、删孤儿键；排成 0..N-1 时省略
+        var rawPrioSort = new JObject
+        {
+            ["priority_card_ids"] = new JArray(816, 762, 163, 111),
+            ["priority_values"] = new JObject
+            {
+                ["816"] = 15.0,
+                ["762"] = 2,
+                ["163"] = 2.0,
+                ["111"] = 0.5,
+                ["752"] = 8
+            }
+        };
+        var normPrioSort = (JObject)rawPrioSort.DeepClone();
+        HifStrategyV2Store.SortPriorityCardsByValues(normPrioSort);
+        Check(JToken.DeepEquals(normPrioSort, new JObject
+        {
+            ["priority_card_ids"] = new JArray(111, 762, 163, 816),
+            ["priority_values"] = new JObject
+            {
+                ["111"] = 0.5,
+                ["762"] = 2L,
+                ["163"] = 2L,
+                ["816"] = 15L
+            }
+        }), "priority_values_sort_stable_and_normalize failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "priority_values_sort_stable_and_normalize",
+            ["kind"] = "priority_values_sort",
+            ["input"] = rawPrioSort,
+            ["normalized"] = normPrioSort
+        });
+
+        var rawPrioSortSeq = new JObject
+        {
+            ["priority_card_ids"] = new JArray(816, 762, 163),
+            ["priority_values"] = new JObject
+            {
+                ["816"] = 2,
+                ["762"] = 0.0,
+                ["163"] = 1,
+                ["111"] = 5
+            }
+        };
+        var normPrioSortSeq = (JObject)rawPrioSortSeq.DeepClone();
+        HifStrategyV2Store.SortPriorityCardsByValues(normPrioSortSeq);
+        Check(normPrioSortSeq["priority_values"] == null
+            && JToken.DeepEquals(normPrioSortSeq["priority_card_ids"], new JArray(762, 163, 816)),
+            "priority_values_sort_omit_when_sorted_sequential failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "priority_values_sort_omit_when_sorted_sequential",
+            ["kind"] = "priority_values_sort",
+            ["input"] = rawPrioSortSeq,
+            ["normalized"] = normPrioSortSeq
+        });
+
         return cases;
     }
 
@@ -1320,6 +1447,52 @@ internal static class CrossLangVectorsQa
         {
             ["22"] = new JObject { ["pre_battle2_max"] = 1.5 }
         });
+        AddStrategyInvalid("priority_values_not_object", "必须是对象", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JArray());
+        AddStrategyInvalid("priority_values_null", "必须是对象", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = JValue.CreateNull());
+        AddStrategyInvalid("priority_values_key_leading_zero", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["0816"] = 1
+        });
+        AddStrategyInvalid("priority_values_key_plus", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["+816"] = 1
+        });
+        AddStrategyInvalid("priority_values_key_space", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            [" 816"] = 1
+        });
+        AddStrategyInvalid("priority_values_key_negative", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["-1"] = 1
+        });
+        AddStrategyInvalid("priority_values_key_zero", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["0"] = 1
+        });
+        AddStrategyInvalid("priority_values_key_alpha", "键必须是整数 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["abc"] = 1
+        });
+        AddStrategyInvalid("priority_values_unknown_card_id", "无效 card_id", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["999999"] = 1
+        });
+        AddStrategyInvalid("priority_values_val_negative", "必须是非负数字", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["816"] = -0.5
+        });
+        AddStrategyInvalid("priority_values_val_bool", "必须是非负数字", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["816"] = true
+        });
+        AddStrategyInvalid("priority_values_val_null", "必须是非负数字", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["816"] = JValue.CreateNull()
+        });
+        AddStrategyInvalid("priority_values_val_string", "必须是非负数字", d => d["professions"]!["集中"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["816"] = "2"
+        });
 
         AddHudInvalid("failsafe_left_buff_eq_zero", "Fail-Safe", new JObject { ["metric"] = "buff:concentration", ["op"] = "==", ["value"] = 0 });
         AddHudInvalid("failsafe_left_buff_neq_zero", "Fail-Safe", new JObject { ["metric"] = "buff:enthusiasm", ["op"] = "!=", ["value"] = 0 });
@@ -1334,6 +1507,10 @@ internal static class CrossLangVectorsQa
         AddShareInvalid("share_invalid_drink_limits", "好调", "max", p => p["data"]!["drinks"]!["drink_limits"] = new JObject
         {
             ["22"] = new JObject { ["max"] = 0 }
+        });
+        AddShareInvalid("share_invalid_priority_values", "好调", "必须是非负数字", p => p["data"]!["battle"]!["priority_values"] = new JObject
+        {
+            ["295"] = -1
         });
         AddShareInvalid("share_profession_mismatch", "集中", "好调", _ => { });
 
@@ -1440,6 +1617,21 @@ internal static class CrossLangVectorsQa
                 && complexReloaded.Schedule("強気")["revert_random_upgrade"] == null
                 && complexReloaded.Schedule("強気")["revert_random_change"] == null,
                 "Unconfigured schedule optional flags unexpectedly appeared on Save");
+            // 校验 priority_values 保存排序与归一化：強気重排+删孤儿+12.0->12，好印象连号省略，其余未配置保持缺省
+            Check(JToken.DeepEquals(complexReloaded.Battle("強気")["priority_card_ids"], new JArray(383, 385, 381))
+                && JToken.DeepEquals(complexReloaded.Battle("強気")["priority_values"], new JObject
+                {
+                    ["383"] = 0.5,
+                    ["385"] = 2.5,
+                    ["381"] = 12L
+                }), "強気 priority_values sort/normalize mismatch on Save");
+            Check(complexReloaded.Battle("好印象")["priority_values"] == null,
+                "好印象 sequential priority_values was not omitted on Save");
+            Check(complexReloaded.Battle("好调")["priority_values"] == null
+                && complexReloaded.Battle("集中")["priority_values"] == null
+                && complexReloaded.Battle("元気")["priority_values"] == null
+                && complexReloaded.Battle("全力")["priority_values"] == null,
+                "Unconfigured priority_values key unexpectedly appeared on Save");
 
             // 验证未保存的空/null drink_limits 与显式 false 随机撤回开关在 Export 时同样归一化且不污染源文档，且非法键在 Save 时拒写盘
             var exportSeed = (JObject)complexSeed.DeepClone();
@@ -1460,6 +1652,10 @@ internal static class CrossLangVectorsQa
             var exportedRawKouinsho = HifPriorityShare.Export(exportSeed, "好印象", HifPriorityShare.AllModules, catalog);
             Check(exportedRawKouinsho["data"]!["drinks"]!["drink_limits"] == null,
                 "HifPriorityShare.Export did not omit empty drink_limits");
+            Check(exportedRawKouinsho["data"]!["battle"]!["priority_values"] == null,
+                "HifPriorityShare.Export did not omit sequential priority_values");
+            Check(exportSeed["professions"]!["好印象"]!["battle"]!["priority_values"]!["295"] != null,
+                "HifPriorityShare.Export mutated source document priority_values");
             Check(exportedRawKouinsho["data"]!["schedule"]!["revert_random_upgrade"] == null
                 && exportedRawKouinsho["data"]!["schedule"]!["revert_random_change"] == null,
                 "HifPriorityShare.Export did not omit false schedule optional flags");
@@ -1562,6 +1758,22 @@ internal static class CrossLangVectorsQa
             }
             Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
                 "Rejected revert_random_upgrade Save mutated strategy_v2.json on disk");
+
+            // 非法 priority_values 必须被 Save 先校验拦截，不得被归一化吞掉或改写磁盘
+            var complexFifth = HifStrategyV2Store.Load();
+            complexFifth.Battle("集中")["priority_values"] = new JObject { ["999999"] = 1 };
+            try
+            {
+                complexFifth.Save();
+                throw new Exception("HifStrategyV2Store.Save unexpectedly accepted unknown card_id in priority_values");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.Contains("无效 card_id", StringComparison.Ordinal),
+                    "Unexpected priority_values Save rejection: " + ex.Message);
+            }
+            Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
+                "Rejected priority_values Save mutated strategy_v2.json on disk");
 
             var complexNormalized = (JObject)complexReloaded.Document.DeepClone();
 

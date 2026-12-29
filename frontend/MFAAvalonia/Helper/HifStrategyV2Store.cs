@@ -512,6 +512,7 @@ public sealed class HifStrategyV2Store
             var schedule = Schedule(prof);
             SyncScheduleRestDays(schedule);
             NormalizeScheduleOptionalFlags(schedule);
+            SortPriorityCardsByValues(Battle(prof));
             NormalizeDrinkLimits(Drinks(prof));
         }
 
@@ -746,6 +747,95 @@ public sealed class HifStrategyV2Store
         }
         if (limits.Count == 0)
             drinks.Remove("drink_limits");
+    }
+
+    public static double ReadPriorityValue(JObject? battle, int cardId, int fallbackIndex)
+    {
+        if (battle?["priority_values"] is JObject pv)
+        {
+            var key = cardId.ToString(CultureInfo.InvariantCulture);
+            if (IsFiniteNumber(pv[key], out var val) && val >= 0)
+                return val == 0 ? 0.0 : val;
+        }
+        return fallbackIndex;
+    }
+
+    public static void NormalizePriorityValues(JObject battle)
+    {
+        if (battle["priority_values"] is not JObject) return;
+
+        var cardIds = (battle["priority_card_ids"] as JArray)
+            ?.Where(t => IsInt(t, out _))
+            .Select(t => (int)t!)
+            .ToList() ?? [];
+        if (cardIds.Count == 0)
+        {
+            battle.Remove("priority_values");
+            return;
+        }
+
+        var effective = new double[cardIds.Count];
+        var allDefault = true;
+        for (var i = 0; i < cardIds.Count; i++)
+        {
+            var val = ReadPriorityValue(battle, cardIds[i], i);
+            effective[i] = val;
+            if (Math.Abs(val - i) > 1e-9)
+                allDefault = false;
+        }
+
+        if (allDefault)
+        {
+            battle.Remove("priority_values");
+            return;
+        }
+
+        var normalized = new JObject();
+        for (var i = 0; i < cardIds.Count; i++)
+            normalized[cardIds[i].ToString(CultureInfo.InvariantCulture)] = ToCanonicalPriorityToken(effective[i]);
+        battle["priority_values"] = normalized;
+    }
+
+    public static void SortPriorityCardsByValues(JObject battle)
+    {
+        if (battle["priority_values"] is not JObject) return;
+
+        var cardIds = (battle["priority_card_ids"] as JArray)
+            ?.Where(t => IsInt(t, out _))
+            .Select(t => (int)t!)
+            .ToList() ?? [];
+        if (cardIds.Count == 0)
+        {
+            battle.Remove("priority_values");
+            return;
+        }
+
+        var items = new List<(int CardId, int OriginalIndex, double Priority)>(cardIds.Count);
+        for (var i = 0; i < cardIds.Count; i++)
+            items.Add((cardIds[i], i, ReadPriorityValue(battle, cardIds[i], i)));
+
+        items.Sort((a, b) =>
+        {
+            var cmp = a.Priority.CompareTo(b.Priority);
+            return cmp != 0 ? cmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
+        });
+
+        battle["priority_card_ids"] = new JArray(items.Select(x => x.CardId));
+        var materialized = new JObject();
+        foreach (var item in items)
+            materialized[item.CardId.ToString(CultureInfo.InvariantCulture)] = ToCanonicalPriorityToken(item.Priority);
+        battle["priority_values"] = materialized;
+        NormalizePriorityValues(battle);
+    }
+
+    private static JValue ToCanonicalPriorityToken(double value)
+    {
+        if (Math.Abs(value) <= 1e-9)
+            return new JValue(0L);
+        var rounded = Math.Round(value);
+        if (Math.Abs(value - rounded) <= 1e-9 && rounded >= 0 && rounded <= 9007199254740992.0)
+            return new JValue((long)rounded);
+        return new JValue(value);
     }
 
     private static bool IsCanonicalPositiveIntKey(string key, out int value) =>
@@ -1213,6 +1303,33 @@ public sealed class HifStrategyV2Store
             errors.Add($"{path}.priority_card_ids: 缺少必填字段");
         else
             errors.AddRange(ValidateIdList(battle["priority_card_ids"], catalog.HasCard, $"{path}.priority_card_ids", "card_id"));
+
+        if (battle["priority_values"] is { } pvToken)
+        {
+            if (pvToken is not JObject prioValues)
+            {
+                errors.Add($"{path}.priority_values: 必须是对象");
+            }
+            else
+            {
+                foreach (var prop in prioValues.Properties())
+                {
+                    var pvp = $"{path}.priority_values.{prop.Name}";
+                    if (!IsCanonicalPositiveIntKey(prop.Name, out var cid))
+                    {
+                        errors.Add($"{pvp}: 键必须是整数 card_id");
+                        continue;
+                    }
+                    if (!catalog.HasCard(cid))
+                    {
+                        errors.Add($"{pvp}: 无效 card_id");
+                        continue;
+                    }
+                    if (!IsFiniteNumber(prop.Value, out var prioVal) || prioVal < 0)
+                        errors.Add($"{pvp}: 必须是非负数字");
+                }
+            }
+        }
 
         if (battle["unknown_priority"] != null && (!IsFiniteNumber(battle["unknown_priority"], out var up) || up < 0))
             errors.Add($"{path}.unknown_priority: 必须是非负数字");

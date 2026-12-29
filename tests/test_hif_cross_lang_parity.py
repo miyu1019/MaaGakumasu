@@ -784,6 +784,7 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
         },
         "battle": {
             "priority_card_ids": [383, 385, 381],
+            "priority_values": {"383": 0.5, "385": 2.5, "381": 12},
             "unknown_priority": 9.5,
             "unconfigured_card_policy": "default",
             "unconfigured_card_preference": {
@@ -1009,6 +1010,52 @@ def _build_golden_vector_bundle() -> dict:
                 "day6_action": "rest",
                 "rest_days": [3, 6],
                 "revert_random_upgrade": True,
+            },
+        },
+        {
+            "case_id": "priority_values_normalize_prune_and_materialize",
+            "kind": "priority_values",
+            "input": {
+                "priority_card_ids": [816, 762, 163],
+                "priority_values": {"762": 2.5, "163": 5.0, "111": 99},
+            },
+            "normalized": {
+                "priority_card_ids": [816, 762, 163],
+                "priority_values": {"816": 0, "762": 2.5, "163": 5},
+            },
+        },
+        {
+            "case_id": "priority_values_normalize_omit_when_sequential",
+            "kind": "priority_values",
+            "input": {
+                "priority_card_ids": [816, 762, 163],
+                "priority_values": {"816": 0, "762": 1.0, "163": 2, "111": 99},
+            },
+            "normalized": {
+                "priority_card_ids": [816, 762, 163],
+            },
+        },
+        {
+            "case_id": "priority_values_sort_stable_and_normalize",
+            "kind": "priority_values_sort",
+            "input": {
+                "priority_card_ids": [816, 762, 163, 111],
+                "priority_values": {"816": 15.0, "762": 2, "163": 2.0, "111": 0.5, "752": 8},
+            },
+            "normalized": {
+                "priority_card_ids": [111, 762, 163, 816],
+                "priority_values": {"111": 0.5, "762": 2, "163": 2, "816": 15},
+            },
+        },
+        {
+            "case_id": "priority_values_sort_omit_when_sorted_sequential",
+            "kind": "priority_values_sort",
+            "input": {
+                "priority_card_ids": [816, 762, 163],
+                "priority_values": {"816": 2, "762": 0.0, "163": 1, "111": 5},
+            },
+            "normalized": {
+                "priority_card_ids": [762, 163, 816],
             },
         },
     ]
@@ -1246,6 +1293,58 @@ def _build_golden_vector_bundle() -> dict:
         "drink_limits_pre_battle2_max_float", "pre_battle2_max",
         lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"pre_battle2_max": 1.5}}),
     )
+    add_strat_invalid(
+        "priority_values_not_object", "必须是对象",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", []),
+    )
+    add_strat_invalid(
+        "priority_values_null", "必须是对象",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", None),
+    )
+    add_strat_invalid(
+        "priority_values_key_leading_zero", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"0816": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_key_plus", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"+816": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_key_space", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {" 816": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_key_negative", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"-1": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_key_zero", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"0": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_key_alpha", "键必须是整数 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"abc": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_unknown_card_id", "无效 card_id",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"999999": 1}),
+    )
+    add_strat_invalid(
+        "priority_values_val_negative", "必须是非负数字",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"816": -0.5}),
+    )
+    add_strat_invalid(
+        "priority_values_val_bool", "必须是非负数字",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"816": True}),
+    )
+    add_strat_invalid(
+        "priority_values_val_null", "必须是非负数字",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"816": None}),
+    )
+    add_strat_invalid(
+        "priority_values_val_string", "必须是非负数字",
+        lambda d: d["professions"]["集中"]["battle"].__setitem__("priority_values", {"816": "2"}),
+    )
 
     add_hud_invalid("failsafe_left_buff_eq_zero", "Fail-Safe", {"metric": "buff:concentration", "op": "==", "value": 0})
     add_hud_invalid("failsafe_left_buff_neq_zero", "Fail-Safe", {"metric": "buff:enthusiasm", "op": "!=", "value": 0})
@@ -1266,6 +1365,10 @@ def _build_golden_vector_bundle() -> dict:
     add_share_invalid(
         "share_invalid_drink_limits", "好调", "max",
         lambda p: p["data"]["drinks"].__setitem__("drink_limits", {"22": {"max": 0}}),
+    )
+    add_share_invalid(
+        "share_invalid_priority_values", "好调", "必须是非负数字",
+        lambda p: p["data"]["battle"].__setitem__("priority_values", {"295": -1}),
     )
     add_share_invalid("share_profession_mismatch", "集中", "好调", lambda _p: None)
 
@@ -1483,6 +1586,19 @@ class _VectorParityMixin:
                 raw_seed["professions"]["好印象"]["schedule"]["revert_random_upgrade"] = False
                 raw_seed["professions"]["好印象"]["schedule"]["revert_random_change"] = False
                 raw_seed["professions"]["全力"]["schedule"]["revert_random_change"] = True
+                raw_seed["professions"]["好印象"]["battle"]["priority_values"] = {
+                    "39": 0,
+                    "41": 1.0,
+                    "43": 2,
+                    "295": 7,
+                }
+                raw_seed["professions"]["強気"]["battle"]["priority_card_ids"] = [381, 383, 385]
+                raw_seed["professions"]["強気"]["battle"]["priority_values"] = {
+                    "381": 12.0,
+                    "383": 0.5,
+                    "385": 2.5,
+                    "295": 99,
+                }
                 raw_seed_snapshot = copy.deepcopy(raw_seed)
                 self.assertEqual(strategy_v2.validate_strategy_v2(raw_seed, catalog=cat), [], f"{label}:raw_seed")
                 raw_v2_path = Path(tmp) / "raw_seed_strategy_v2.json"
@@ -1519,6 +1635,11 @@ class _VectorParityMixin:
                 with self.assertRaisesRegex(ValueError, "revert_random_upgrade"):
                     strategy_v2.save_strategy_v2(tmp, bad_revert, path=raw_v2_path, catalog=cat)
                 self.assertEqual(raw_v2_path.read_bytes(), raw_saved_bytes, f"{label}:rejected_revert_save_mutated_disk")
+                bad_prio = copy.deepcopy(complex_doc)
+                bad_prio["professions"]["集中"]["battle"]["priority_values"] = {"999999": 1}
+                with self.assertRaisesRegex(ValueError, "无效 card_id"):
+                    strategy_v2.save_strategy_v2(tmp, bad_prio, path=raw_v2_path, catalog=cat)
+                self.assertEqual(raw_v2_path.read_bytes(), raw_saved_bytes, f"{label}:rejected_prio_save_mutated_disk")
                 for prof in ("好调", "集中", "好印象", "全力"):
                     raw_pkg = strategy_v2.export_share_package(
                         raw_seed, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat
@@ -1739,9 +1860,19 @@ class _VectorParityMixin:
                 dec_z_free = probe_z._decide(None, [_hand_card("羽ばたけ！+", 0), _hand_card("アイドルになります+", 1)])
                 self.assertEqual((dec_z_free["type"], dec_z_free["key"]), ("play", "羽ばたけ！+"))
 
-                # 6. 強気视图与决策验证
+                # 6. 強気视图与决策验证（含自定义 priority_values：0.5 / 2.5 / 12 > unknown_priority=9.5）
                 vt = views["強気"]
                 self.assertEqual(vt["drinks"]["drink_limits_by_id"], {}, f"{label}:tsuyoki_limits")
+                self.assertEqual(
+                    complex_doc["professions"]["強気"]["battle"].get("priority_values"),
+                    {"383": 0.5, "385": 2.5, "381": 12},
+                    f"{label}:tsuyoki_priority_values",
+                )
+                self.assertEqual(
+                    [e["priority"] for e in vt["battle"]["priority_entries"]],
+                    [0.5, 2.5, 12],
+                    f"{label}:tsuyoki_priority_entries",
+                )
                 self.assertEqual(
                     (vt["schedule"]["day3_action"], vt["schedule"]["day6_action"], vt["schedule"]["rest_days"]),
                     ("go_out", "rest", [6]),
@@ -1755,6 +1886,16 @@ class _VectorParityMixin:
                 probe_t = _DecisionProbe("強気")
                 self.assertEqual(probe_t.hold_priority_keys, ["一歩+", "スターライト+"])
                 self.assertFalse(probe_t.hold_priority_ordered)
+                # priority_values["381"]=12 > unknown_priority=9.5 -> 未配置卡 精神統一+ 先于 ジャストアピール+ 出牌
+                self.assertEqual(
+                    probe_t._decide(None, [_hand_card("ジャストアピール+", 0), _hand_card("精神統一+", 1)])["key"],
+                    "精神統一+",
+                )
+                # priority_values["385"]=2.5 < unknown_priority=9.5 -> 一歩+ 先于未配置卡出牌
+                self.assertEqual(
+                    probe_t._decide(None, [_hand_card("精神統一+", 0), _hand_card("一歩+", 1)])["key"],
+                    "一歩+",
+                )
                 probe_t._active_pointer_state = "強気"
                 probe_t._hud_snapshot = hud_vision.BattleHudSnapshot(
                     remaining_turns=4, pointer_state="strong", buffs={"enthusiastic": 2, "great_condition": 1}
@@ -1816,7 +1957,7 @@ class _VectorParityMixin:
         self.assertGreaterEqual(len(seen_share_ids), 6, label)
 
         # 规范化用例对账
-        self.assertGreaterEqual(len(bundle["normalization_cases"]), 9, label)
+        self.assertGreaterEqual(len(bundle["normalization_cases"]), 13, label)
         seen_norm_ids = set()
         for item in bundle["normalization_cases"]:
             cid = item["case_id"]
@@ -1949,14 +2090,77 @@ class _VectorParityMixin:
                         )
                     else:
                         self.assertNotIn(flag_key, imp_sched, f"{label}:{cid}:share_import:{flag_key}")
+            elif kind == "priority_values":
+                battle_in = copy.deepcopy(item["input"])
+                strategy_v2.normalize_priority_values(battle_in)
+                self.assertEqual(battle_in, item["normalized"], f"{label}:{cid}:normalize")
+
+                doc = strategy_v2.blank_strategy_v2()
+                doc["professions"]["集中"]["battle"]["priority_card_ids"] = list(item["input"]["priority_card_ids"])
+                doc["professions"]["集中"]["battle"]["priority_values"] = copy.deepcopy(item["input"]["priority_values"])
+                self.assertEqual(strategy_v2.validate_strategy_v2(doc, catalog=cat), [], f"{label}:{cid}:validate")
+
+                doc_before_export = copy.deepcopy(doc)
+                pkg = strategy_v2.export_share_package(doc, "集中", modules=strategy_v2.REQUIRED_SHARE_MODULES, catalog=cat)
+                self.assertEqual(doc, doc_before_export, f"{label}:{cid}:export_mutated_source")
+                expected_pv = item["normalized"].get("priority_values")
+                if expected_pv is None:
+                    self.assertNotIn("priority_values", pkg["data"]["battle"], f"{label}:{cid}:share_export")
+                else:
+                    self.assertEqual(pkg["data"]["battle"].get("priority_values"), expected_pv, f"{label}:{cid}:share_export")
+
+                raw_pkg = copy.deepcopy(pkg)
+                raw_pkg["data"]["battle"]["priority_values"] = copy.deepcopy(item["input"]["priority_values"])
+                raw_pkg_snapshot = copy.deepcopy(raw_pkg)
+                imported_doc = strategy_v2.import_share_package(
+                    strategy_v2.blank_strategy_v2(),
+                    raw_pkg,
+                    target_profession="集中",
+                    modules=strategy_v2.REQUIRED_SHARE_MODULES,
+                    catalog=cat,
+                )
+                self.assertEqual(raw_pkg, raw_pkg_snapshot, f"{label}:{cid}:import_mutated_pkg")
+                imp_battle = imported_doc["professions"]["集中"]["battle"]
+                if expected_pv is None:
+                    self.assertNotIn("priority_values", imp_battle, f"{label}:{cid}:share_import")
+                else:
+                    self.assertEqual(imp_battle.get("priority_values"), expected_pv, f"{label}:{cid}:share_import")
+            elif kind == "priority_values_sort":
+                battle_in = copy.deepcopy(item["input"])
+                strategy_v2.sort_priority_cards_by_values(battle_in)
+                self.assertEqual(battle_in, item["normalized"], f"{label}:{cid}:sort")
+
+                doc = strategy_v2.blank_strategy_v2()
+                doc["professions"]["集中"]["battle"]["priority_card_ids"] = list(item["input"]["priority_card_ids"])
+                doc["professions"]["集中"]["battle"]["priority_values"] = copy.deepcopy(item["input"]["priority_values"])
+                self.assertEqual(strategy_v2.validate_strategy_v2(doc, catalog=cat), [], f"{label}:{cid}:validate")
+                doc_before_save = copy.deepcopy(doc)
+                with tempfile.TemporaryDirectory() as tmp:
+                    saved_path = Path(tmp) / "strategy_v2.json"
+                    saved_doc = strategy_v2.save_strategy_v2(tmp, doc, path=saved_path, catalog=cat)
+                    reloaded_doc = json.loads(saved_path.read_text(encoding="utf-8"))
+                self.assertEqual(doc, doc_before_save, f"{label}:{cid}:save_mutated_source")
+                expected_ids = item["normalized"]["priority_card_ids"]
+                expected_pv = item["normalized"].get("priority_values")
+                for step_label, target_doc in (("save", saved_doc), ("reload", reloaded_doc)):
+                    tb = target_doc["professions"]["集中"]["battle"]
+                    self.assertEqual(tb["priority_card_ids"], expected_ids, f"{label}:{cid}:{step_label}:ids")
+                    if expected_pv is None:
+                        self.assertNotIn("priority_values", tb, f"{label}:{cid}:{step_label}:pv")
+                    else:
+                        self.assertEqual(tb.get("priority_values"), expected_pv, f"{label}:{cid}:{step_label}:pv")
             else:
                 self.fail(f"Unknown normalization case kind: {kind}")
         self.assertIn("drink_limits_normalize_prune_null_and_empty", seen_norm_ids, label)
         self.assertIn("drink_limits_normalize_omit_when_empty", seen_norm_ids, label)
         self.assertIn("schedule_optional_flags_omit_false_keep_true", seen_norm_ids, label)
+        self.assertIn("priority_values_normalize_prune_and_materialize", seen_norm_ids, label)
+        self.assertIn("priority_values_normalize_omit_when_sequential", seen_norm_ids, label)
+        self.assertIn("priority_values_sort_stable_and_normalize", seen_norm_ids, label)
+        self.assertIn("priority_values_sort_omit_when_sorted_sequential", seen_norm_ids, label)
 
         # 边界非法输入对账：C# 与 Python 必须全部拒绝并命中同类关键原因
-        self.assertGreaterEqual(len(bundle["invalid_cases"]), 54, label)
+        self.assertGreaterEqual(len(bundle["invalid_cases"]), 68, label)
         for item in bundle["invalid_cases"]:
             cid = item["case_id"]
             target = item["target"]
@@ -2057,6 +2261,17 @@ class TestStaticCSharpSourceParity(unittest.TestCase):
             self.assertIn(f'"{flag_key}"', share_src, f"HifPriorityShare.cs missing schedule flag: {flag_key}")
         for token in ("，随机撤回=强化/换卡", "，随机撤回=强化", "，随机撤回=换卡"):
             self.assertIn(token, share_src, f"HifPriorityShare.cs missing revert summary token: {token}")
+        for token in (
+            "ReadPriorityValue(",
+            "NormalizePriorityValues(",
+            "SortPriorityCardsByValues(",
+            "priority_values: 必须是对象",
+            "键必须是整数 card_id",
+            "无效 card_id",
+            "必须是非负数字",
+        ):
+            self.assertIn(token, store_src, f"HifStrategyV2Store.cs missing priority_values token: {token}")
+        self.assertIn("NormalizePriorityValues(", share_src, "HifPriorityShare.cs missing NormalizePriorityValues call")
 
         # 核对 HifPlaySequenceConfig.Policies
         self.assertEqual(tuple(_extract_cs_array(seq_src, "Policies")), followups.POLICIES)
@@ -2286,7 +2501,7 @@ class TestLiveCSharpExportParity(_VectorParityMixin, unittest.TestCase):
         )
         for live_norm, golden_norm in zip(live_bundle["normalization_cases"], golden["normalization_cases"]):
             self.assertEqual(live_norm["kind"], golden_norm["kind"], live_norm["case_id"])
-            if live_norm["kind"] in ("drink_limits", "schedule_optional_flags"):
+            if live_norm["kind"] in ("drink_limits", "schedule_optional_flags", "priority_values", "priority_values_sort"):
                 self.assertEqual(live_norm["input"], golden_norm["input"], live_norm["case_id"])
             if "normalized" in golden_norm:
                 self.assertEqual(live_norm["normalized"], golden_norm["normalized"], live_norm["case_id"])

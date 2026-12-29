@@ -7,6 +7,7 @@ using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using MFAAvalonia.Helper;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -43,6 +44,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     private string _profession = "集中";
     private int? _dragIndex;
     private int? _selectedCardId;
+    private TextBlock? _detailSubtitle;
     private readonly StackPanel _detail = new() { Spacing = 12, Margin = new Thickness(0, 0, 8, 0) };
     private readonly ScrollViewer _detailScroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private readonly Grid _body = new() { ColumnDefinitions = new ColumnDefinitions("*,0,0") };
@@ -109,14 +111,77 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         else if (!present && existing != null) existing.Remove();
     }
 
+    private static double ReadPriorityValue(JObject battle, int cardId, int fallbackIndex) =>
+        HifStrategyV2Store.ReadPriorityValue(battle, cardId, fallbackIndex);
+
+    private static JValue ToPriorityToken(double value)
+    {
+        var normalized = Math.Abs(value) <= 1e-9 ? 0.0 : value;
+        var rounded = Math.Round(normalized);
+        return Math.Abs(normalized - rounded) <= 1e-9
+            ? new JValue((long)rounded)
+            : new JValue(normalized);
+    }
+
+    private static bool HasCustomPriorityValues(JObject battle, IReadOnlyList<int> ids)
+    {
+        for (var i = 0; i < ids.Count; i++)
+        {
+            if (Math.Abs(ReadPriorityValue(battle, ids[i], i) - i) > 1e-9)
+                return true;
+        }
+        return false;
+    }
+
+    private static JObject MaterializePriorityValues(JObject battle, IReadOnlyList<int> ids)
+    {
+        var map = new JObject();
+        for (var i = 0; i < ids.Count; i++)
+            map[ids[i].ToString(CultureInfo.InvariantCulture)] = ToPriorityToken(ReadPriorityValue(battle, ids[i], i));
+        battle["priority_values"] = map;
+        return map;
+    }
+
+    private static void NormalizePriorityValues(JObject battle) =>
+        HifStrategyV2Store.NormalizePriorityValues(battle);
+
+    private static string FormatPriority(double value)
+    {
+        var normalized = Math.Abs(value) <= 1e-9 ? 0.0 : value;
+        var rounded = Math.Round(normalized);
+        if (Math.Abs(normalized - rounded) <= 1e-9)
+            return ((long)rounded).ToString(CultureInfo.InvariantCulture);
+        return normalized.ToString("0.####", CultureInfo.InvariantCulture);
+    }
+
+    private static string DetailSubtitleText(int index, double priority) =>
+        $"第 {index + 1} 位 · 基础优先级 {FormatPriority(priority)}";
+
+    private static bool IsDescendantOf(Visual? source, Visual ancestor)
+    {
+        for (var current = source; current != null; current = current.GetVisualParent())
+        {
+            if (ReferenceEquals(current, ancestor))
+                return true;
+        }
+        return false;
+    }
+
     private void BuildLayout()
     {
         var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         _copy.Click += (_, _) =>
         {
             if (!_loaded || _store == null) return;
+            var srcBattle = Battle("集中");
+            var dstBattle = Battle();
             var srcIds = ReadIntIds(PriorityIds("集中"));
-            Battle()["priority_card_ids"] = new JArray(srcIds);
+            dstBattle["priority_card_ids"] = new JArray(srcIds);
+            if (srcBattle["priority_values"] is JObject srcValues)
+                dstBattle["priority_values"] = srcValues.DeepClone();
+            else
+                dstBattle.Remove("priority_values");
+            NormalizePriorityValues(dstBattle);
             var validSet = srcIds.ToHashSet();
             var rules = CardRules();
             for (var i = rules.Count - 1; i >= 0; i--)
@@ -177,6 +242,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     public override void OnStoreSaved(string? message = null)
     {
         base.OnStoreSaved(message);
+        if (_loaded && _store != null) RenderCards();
         _status.Text = message ?? $"{_profession}：策略已保存，下次开始培育生效。";
     }
 
@@ -435,7 +501,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     public override string HelpText => _sequenceMode ? SequenceHelp : (_swapOutMode
         ? "换出顺序\n按卡片顺序优先换出，数字越小越优先；空名单沿用基本卡规则。\n\n" +
           "定制版选项\n可按卡控制是否优先换出未定制版，及是否允许换出定制版。\n\n"
-        : "基础优先级\n列表自上而下依次优先，数字越小越先打出；拖动 ⋮⋮ 或点 ↑/↓ 排序。\n\n" +
+        : "基础优先级\n数字越小越先打出；可直接填写数字（0~9999，支持 0.5 小数、同优先级及大于兜底优先级），也支持拖动 ⋮⋮ 或点 ↑/↓ 调整，保存时按数值排序。\n\n" +
           "未配置卡策略\n未在卡表中的卡牌按兜底优先级排序，可设类型偏好、按剩余回合切换与优先强化卡。\n\n" +
           "条件规则\n单卡可设多条规则，条内条件全满足时生效；「使用限制」为条件放行门控，也可覆写/增减优先级或限用次数。\n\n" +
           "额外回合与保留\n可设定有待兑现 +N 额外回合时不出牌；全力/強気可勾选保留页优先保留。\n\n") +
@@ -459,7 +525,11 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         }
         _splitter.IsVisible = show;
         _detailScroll.IsVisible = show;
-        if (!show) _detail.Children.Clear();
+        if (!show)
+        {
+            _detail.Children.Clear();
+            _detailSubtitle = null;
+        }
     }
 
     private void RenderCards()
@@ -499,11 +569,13 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         if (_selectedCardId is not { } sel || !ids.Contains(sel))
             _selectedCardId = ids[0];
 
+        var rowProfession = _profession;
+        var battle = Battle(rowProfession);
         for (var index = 0; index < ids.Count; index++)
         {
             var cardId = ids[index];
             var cardName = Catalog.CardName(cardId);
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("28,58,*,Auto"), Margin = new Thickness(2) };
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("28,58,*,96"), Margin = new Thickness(2) };
             var handle = new TextBlock
             {
                 Text = "⋮⋮",
@@ -549,18 +621,40 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             Grid.SetColumn(label, 2);
             row.Children.Add(label);
 
-            var rankBadge = new TextBlock
+            var effectivePrio = ReadPriorityValue(battle, cardId, index);
+            var rank = new NumericUpDown
             {
-                Text = $"#{index + 1}",
-                FontWeight = FontWeight.SemiBold,
-                FontSize = 13,
-                Opacity = HifTheme.SecondaryOpacity,
+                Minimum = 0,
+                Maximum = 9999,
+                Increment = 0.5m,
+                ClipValueToMinMax = true,
+                Value = (decimal)Math.Clamp(effectivePrio, 0.0, 9999.0),
+                Width = 92,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 8, 0)
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Tag = cardId
             };
-            ToolTip.SetTip(rankBadge, $"基础优先级 {index}（越小越先出）");
-            Grid.SetColumn(rankBadge, 3);
-            row.Children.Add(rankBadge);
+            ToolTip.SetTip(rank, "基础优先级，数字越小越先出；保存时按数值排序");
+            rank.ValueChanged += (_, _) =>
+            {
+                if (rank.Value is not { } value) return;
+                var nextVal = Math.Clamp((double)value, 0.0, 9999.0);
+                var curBattle = Battle(rowProfession);
+                var currentIds = ReadIntIds(PriorityIds(rowProfession));
+                var currentIdx = currentIds.IndexOf(cardId);
+                if (currentIdx < 0) return;
+                var prevVal = ReadPriorityValue(curBattle, cardId, currentIdx);
+                if (Math.Abs(nextVal - prevVal) <= 1e-9) return;
+                // 先物化整表有效优先级再改单卡，防止邻卡索引漂移；不在输入中重排避免控件失焦跳行。
+                var map = MaterializePriorityValues(curBattle, currentIds);
+                map[cardId.ToString(CultureInfo.InvariantCulture)] = ToPriorityToken(nextVal);
+                NormalizePriorityValues(curBattle);
+                if (rowProfession == _profession && cardId == _selectedCardId && _detailSubtitle != null)
+                    _detailSubtitle.Text = DetailSubtitleText(currentIdx, nextVal);
+                MarkProfessionChanged("battle", rowProfession);
+            };
+            Grid.SetColumn(rank, 3);
+            row.Children.Add(rank);
 
             var selected = cardId == _selectedCardId;
             var border = new Border
@@ -581,7 +675,8 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
 
             border.PointerPressed += (_, e) =>
             {
-                if (ReferenceEquals(e.Source, handle) || cardId == _selectedCardId) return;
+                // 点击数字框子控件树时不得重建行，否则会立刻销毁未选中行的输入框导致丢焦点。
+                if (IsDescendantOf(e.Source as Visual, handle) || IsDescendantOf(e.Source as Visual, rank) || cardId == _selectedCardId) return;
                 _selectedCardId = cardId;
                 Dispatcher.UIThread.Post(RenderCards);
             };
@@ -604,6 +699,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
     private void RenderDetail(List<int> ids)
     {
         _detail.Children.Clear();
+        _detailSubtitle = null;
         if (_selectedCardId is not { } cardId)
         {
             _detail.Children.Add(new TextBlock
@@ -618,18 +714,20 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         if (index < 0) return;
         var cardName = Catalog.CardName(cardId);
         var profession = _profession;
+        var effectivePrio = ReadPriorityValue(Battle(profession), cardId, index);
 
         var identity = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(0, 0, 16, 6) };
         if (CardIconControl(cardId, 60) is { } icon) identity.Children.Add(icon);
         var title = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 320 };
         title.Children.Add(new TextBlock { Text = cardName, FontSize = 16, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
-        title.Children.Add(new TextBlock
+        _detailSubtitle = new TextBlock
         {
-            Text = $"第 {index + 1} 位 · 基础优先级 {index}",
+            Text = DetailSubtitleText(index, effectivePrio),
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap
-        });
+        };
+        title.Children.Add(_detailSubtitle);
         identity.Children.Add(title);
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
@@ -695,7 +793,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             BorderThickness = new Thickness(1)
         });
 
-        _detail.Children.Add(BuildCardRulesSection(cardId, index));
+        _detail.Children.Add(BuildCardRulesSection(cardId, effectivePrio));
 
         var hasSeq = HifPlaySequenceConfig.FindBySource(PlaySequences(), cardId) != null;
         var seqBtn = new Button
@@ -724,7 +822,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
         });
     }
 
-    private Border BuildCardRulesSection(int cardId, int baseRank)
+    private Border BuildCardRulesSection(int cardId, double basePriority)
     {
         var allRules = CardRules();
         var cardRules = allRules.OfType<JObject>()
@@ -845,7 +943,7 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 Maximum = 9999,
                 Increment = 0.5m,
                 Width = 96,
-                Value = hasOverride ? (decimal)(double)rule["priority_override"]! : Math.Max(0, baseRank - 1)
+                Value = hasOverride ? (decimal)(double)rule["priority_override"]! : (decimal)Math.Clamp(Math.Max(0.0, basePriority - 1.0), 0.0, 9999.0)
             };
             overrideNum.ValueChanged += (_, _) =>
             {
@@ -1300,11 +1398,72 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
 
     private void MoveCard(int from, int to)
     {
+        var battle = Battle();
         var arr = PriorityIds();
-        if (from < 0 || to < 0 || from >= arr.Count || to >= arr.Count || from == to) return;
-        var item = arr[from].DeepClone();
+        var ids = ReadIntIds(arr);
+        if (from < 0 || to < 0 || from >= ids.Count || to >= ids.Count || from == to) return;
+
+        if (!HasCustomPriorityValues(battle, ids))
+        {
+            var item = arr[from].DeepClone();
+            arr.RemoveAt(from);
+            arr.Insert(to, item);
+            battle.Remove("priority_values");
+            MarkChanged("battle");
+            RenderCards();
+            return;
+        }
+
+        var valueById = new Dictionary<int, double>(ids.Count);
+        for (var i = 0; i < ids.Count; i++)
+            valueById[ids[i]] = ReadPriorityValue(battle, ids[i], i);
+
+        var movedId = ids[from];
+        var movedItem = arr[from].DeepClone();
         arr.RemoveAt(from);
-        arr.Insert(to, item);
+        arr.Insert(to, movedItem);
+
+        if (Math.Abs(from - to) == 1)
+        {
+            var otherId = ids[to];
+            (valueById[movedId], valueById[otherId]) = (valueById[otherId], valueById[movedId]);
+        }
+        else
+        {
+            ids.RemoveAt(from);
+            ids.Insert(to, movedId);
+            double newVal;
+            if (to == 0)
+            {
+                var nextVal = valueById[ids[1]];
+                newVal = nextVal >= 1.0 ? nextVal - 1.0 : 0.0;
+            }
+            else if (to == ids.Count - 1)
+            {
+                var prevVal = valueById[ids[to - 1]];
+                newVal = Math.Min(9999.0, prevVal + 1.0);
+            }
+            else
+            {
+                var prevVal = valueById[ids[to - 1]];
+                var nextVal = valueById[ids[to + 1]];
+                if (Math.Abs(prevVal - nextVal) <= 1e-9)
+                    newVal = prevVal;
+                else if (nextVal - prevVal >= 2.0 - 1e-9)
+                    newVal = Math.Floor(prevVal) + 1.0;
+                else if (nextVal - prevVal >= 0.5 - 1e-9)
+                    newVal = Math.Round(prevVal + nextVal, MidpointRounding.AwayFromZero) / 2.0;
+                else
+                    newVal = nextVal;
+            }
+            valueById[movedId] = Math.Clamp(newVal, 0.0, 9999.0);
+        }
+
+        var updatedMap = new JObject();
+        foreach (var id in ReadIntIds(arr))
+            updatedMap[id.ToString(CultureInfo.InvariantCulture)] = ToPriorityToken(valueById[id]);
+        battle["priority_values"] = updatedMap;
+        NormalizePriorityValues(battle);
         MarkChanged("battle");
         RenderCards();
     }
@@ -1366,11 +1525,35 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
             HifLibraryTarget.SwapOut => SwapOutIds(profession),
             _ => PriorityIds(profession)
         };
-        SetIntId(arr, cardId, include);
-        if (!include)
+        if (list == HifLibraryTarget.Priority)
         {
-            if (list == HifLibraryTarget.Priority)
+            var battle = Battle(profession);
+            var existingIds = ReadIntIds(arr);
+            var hadCustom = HasCustomPriorityValues(battle, existingIds);
+            if (include)
             {
+                double? appendedPrio = null;
+                if (hadCustom && existingIds.Count > 0)
+                {
+                    var maxPrio = 0.0;
+                    for (var i = 0; i < existingIds.Count; i++)
+                        maxPrio = Math.Max(maxPrio, ReadPriorityValue(battle, existingIds[i], i));
+                    MaterializePriorityValues(battle, existingIds);
+                    appendedPrio = Math.Min(9999.0, Math.Floor(maxPrio) + 1.0);
+                }
+                SetIntId(arr, cardId, true);
+                if (appendedPrio is { } prio)
+                    ((JObject)battle["priority_values"]!)[cardId.ToString(CultureInfo.InvariantCulture)] = ToPriorityToken(prio);
+                NormalizePriorityValues(battle);
+            }
+            else
+            {
+                if (hadCustom)
+                    MaterializePriorityValues(battle, existingIds);
+                SetIntId(arr, cardId, false);
+                if (battle["priority_values"] is JObject pv)
+                    pv.Remove(cardId.ToString(CultureInfo.InvariantCulture));
+                NormalizePriorityValues(battle);
                 var rules = CardRules(profession);
                 for (var i = rules.Count - 1; i >= 0; i--)
                     if (rules[i] is JObject r && HifStrategyV2Store.IsInt(r["card_id"], out var cid) && cid == cardId)
@@ -1378,10 +1561,12 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
                 SetIntId(HoldIds(profession), cardId, false);
                 SetIntId(NoExtraIds(profession), cardId, false);
             }
-            else if (list == HifLibraryTarget.SwapOut)
-            {
+        }
+        else
+        {
+            SetIntId(arr, cardId, include);
+            if (!include && list == HifLibraryTarget.SwapOut)
                 SwapOutOptions(profession).Remove(cardId.ToString(CultureInfo.InvariantCulture));
-            }
         }
         var section = list switch
         {
@@ -1399,10 +1584,12 @@ public sealed partial class HifPriorityPanel : HifStrategyPanel
 
     public string Status => _status.Text ?? "";
 
-    private void MarkChanged(string section = "battle")
+    private void MarkChanged(string section = "battle") => MarkProfessionChanged(section, _profession);
+
+    private void MarkProfessionChanged(string section, string profession)
     {
         if (_store == null) return;
-        _store.MarkDirty(section, _profession);
+        _store.MarkDirty(section, profession);
         _save.IsEnabled = true;
         _status.Text = $"未保存：{string.Join("、", _store.DirtyProfessions.OrderBy(p => Array.IndexOf(Professions, p)))}";
     }

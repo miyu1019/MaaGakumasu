@@ -96,6 +96,127 @@ class DecisionStandaloneTest(unittest.TestCase):
                 {"key": None, "box": [380, 884, 180, 250], "conf": 0.99}]
         self.assertEqual(Probe()._decide(None, hand), {"type": "play", "box": [190, 884, 180, 250], "combo": None, "key": "B"})
 
+    def test_priority_values_gaps_decimals_ties_and_above_unknown_without_maa(self):
+        from extensions.hif import hud_vision as hv, strategy_v2
+
+        decision = self.load()
+
+        class Probe(decision.BattleDecisionMixin):
+            def __init__(self, profession="集中"):
+                self.profession = profession
+                self._last_turn_count = 5
+                self._active_pointer_state = None
+                self._full_power_value = None
+                self._extra_turn_read_confirmed = True
+                self._pending_extra_turns = 0
+                self._hif_card_types = {"眠気": "trouble"}
+                self._followups = None
+                self._paired_card = None
+                self.unconfigured_card_preference = {}
+                self.no_extra_turn_keys = set()
+                self.use_conditions = {}
+                self.conditional_priority_rules = {}
+                self.card_hud_rules = {}
+                self._sequence_conditions = {}
+                self._hud_snapshot = None
+                self.priority_index = {}
+                self.unknown_priority = 8 if profession == "全力" else 11
+
+        id_map = {1: "A+", 2: "B+", 3: "C+", 4: "D+"}
+        # 1. priority_card_ids + priority_values 分支：跳号、小数、并列、> unknown_priority、非法值安全回退 idx
+        probe = Probe("集中")
+        probe._apply_strategy_v2_battle(
+            {
+                "priority_card_ids": [1, 2, 3, 4],
+                "priority_values": {"1": 2.0, "2": 2.5, "3": 15, "4": float("nan")},
+                "unknown_priority": 11,
+            },
+            card_id_to_key=id_map,
+        )
+        self.assertEqual(probe.priority_index, {"A+": 2, "B+": 2.5, "C+": 15, "D+": 3})
+        self.assertIs(type(probe.priority_index["A+"]), int)
+
+        # 小数排序：A+(2) < B+(2.5) < D+(3)
+        hand_frac = [
+            {"key": "D+", "box": [0, 884, 160, 240], "conf": 0.99},
+            {"key": "B+", "box": [170, 884, 160, 240], "conf": 0.90},
+        ]
+        self.assertEqual(probe._decide(None, hand_frac)["key"], "B+")
+
+        # > unknown_priority：未配置普通卡(11)与未识别卡(11)均先于 C+(15) 出牌；未配置障碍卡 眠気 仍严格沉底
+        hand_vs_unconf = [
+            {"key": "C+", "box": [0, 884, 160, 240], "conf": 0.99},
+            {"key": "Unconf+", "box": [170, 884, 160, 240], "conf": 0.70},
+        ]
+        self.assertEqual(probe._decide(None, hand_vs_unconf)["key"], "Unconf+")
+
+        hand_vs_unknown = [
+            {"key": "C+", "box": [0, 884, 160, 240], "conf": 0.99},
+            {"key": None, "box": [170, 884, 160, 240], "conf": 0.60},
+        ]
+        self.assertIsNone(probe._decide(None, hand_vs_unknown)["key"])
+
+        hand_vs_trouble = [
+            {"key": "C+", "box": [0, 884, 160, 240], "conf": 0.70},
+            {"key": "眠気", "box": [170, 884, 160, 240], "conf": 0.99},
+        ]
+        self.assertEqual(probe._decide(None, hand_vs_trouble)["key"], "C+")
+
+        # 2. 并列优先级在普通职业与全力职业中均为确定性选牌（高 conf 胜出，同 conf 保持手牌先出现者）
+        for prof in ("集中", "全力"):
+            tie_probe = Probe(prof)
+            tie_probe._apply_strategy_v2_battle(
+                {
+                    "priority_card_ids": [1, 2],
+                    "priority_values": {"1": 2.5, "2": 2.5},
+                    "unknown_priority": 8 if prof == "全力" else 11,
+                },
+                card_id_to_key=id_map,
+            )
+            hand_diff_conf = [
+                {"key": "A+", "box": [0, 884, 160, 240], "conf": 0.85},
+                {"key": "B+", "box": [170, 884, 160, 240], "conf": 0.95},
+            ]
+            self.assertEqual(tie_probe._decide(None, hand_diff_conf)["key"], "B+", msg=prof)
+
+            hand_same_conf = [
+                {"key": "A+", "box": [0, 884, 160, 240], "conf": 0.90},
+                {"key": "B+", "box": [170, 884, 160, 240], "conf": 0.90},
+            ]
+            self.assertEqual(tie_probe._decide(None, hand_same_conf)["key"], "A+", msg=prof)
+
+        # 3. 经 project_profession_view(priority_entries) 联调与 HUD card_rules 叠加
+        cat = strategy_v2.load_catalog()
+        prof_cfg = strategy_v2.blank_profession_strategy("集中")
+        prof_cfg["battle"]["priority_card_ids"] = [816, 762, 163]
+        prof_cfg["battle"]["priority_values"] = {"816": 2, "762": 2.5, "163": 15}
+        prof_cfg["battle"]["unknown_priority"] = 11
+        prof_cfg["battle"]["card_rules"] = [
+            {
+                "card_id": 163,
+                "gate": False,
+                "priority_override": 0.5,
+                "conditions": [{"metric": "remaining_turns", "op": "<=", "value": 2}],
+            }
+        ]
+        view = strategy_v2.project_profession_view(prof_cfg, "集中", catalog=cat)
+        e2e = Probe("集中")
+        e2e._apply_strategy_v2_battle(view["battle"], card_id_to_key=cat.card_id_to_name)
+        self.assertEqual(
+            e2e.priority_index,
+            {"わたしだけの思い出+": 2, "脚光+": 2.5, "国民的アイドル+": 15},
+        )
+        hand_e2e = [
+            {"key": "国民的アイドル+", "box": [0, 884, 160, 240], "conf": 0.98},
+            {"key": "Unconf+", "box": [170, 884, 160, 240], "conf": 0.80},
+        ]
+        e2e._last_turn_count = 5
+        e2e._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=5)
+        self.assertEqual(e2e._decide(None, hand_e2e)["key"], "Unconf+")
+        e2e._last_turn_count = 2
+        e2e._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=2)
+        self.assertEqual(e2e._decide(None, hand_e2e)["key"], "国民的アイドル+")
+
     def test_all_pure_python_hif_helpers_import_without_maa_or_cv2(self):
         discovered = tuple(sorted(p.stem for p in HIF_HELPERS_DIR.glob("*.py") if p.stem != "__init__"))
         self.assertEqual(discovered, EXPECTED_PURE_HELPER_MODULES)

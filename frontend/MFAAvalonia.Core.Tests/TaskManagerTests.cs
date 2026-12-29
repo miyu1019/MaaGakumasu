@@ -88,6 +88,7 @@ namespace MFAAvalonia.Helper
     {
         internal static readonly AsyncLocal<List<string>> Messages = new();
         public static void Info(string message) => Messages.Value?.Add(message);
+        public static void Warning(string message) => Messages.Value?.Add(message);
         public static void Error(string message, Exception exception) => Messages.Value?.Add(message);
     }
 }

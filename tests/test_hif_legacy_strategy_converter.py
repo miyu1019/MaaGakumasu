@@ -173,14 +173,119 @@ class TestPriorityUnknownAndNoExtraTurn(unittest.TestCase):
         # 排序期望：(0, 1) わたしだけの思い出+(816) -> (1, 4) 未知跳过 -> (2, 0) 脚光+(762)
         # -> (2, 2) あなたがくれた夢+(818) -> (5, 3) 脚光+ 去重 -> (5, 5) 存在感+(117, 负值按 idx=5 排)
         # -> (6, 6) 夏夜に咲く思い出+(585, 缺 priority 按 idx=6 排)
-        ids = res["strategy"]["professions"]["集中"]["battle"]["priority_card_ids"]
-        self.assertEqual(ids, [816, 762, 818, 117, 585])
+        battle = res["strategy"]["professions"]["集中"]["battle"]
+        self.assertEqual(battle["priority_card_ids"], [816, 762, 818, 117, 585])
+        self.assertEqual(battle["priority_values"], {"816": 0, "762": 2, "818": 2, "117": 5, "585": 6})
+        self.assertTrue(all(type(v) is int for v in battle["priority_values"].values()))
 
-        self.assertTrue(_issues_by_category(res["issues"], "priority_tie", level="warning"))
+        # v2 已原生支持并列优先级，不再产生 priority_tie 降级告警
+        self.assertEqual(_issues_by_category(res["issues"], "priority_tie"), [])
         self.assertTrue(_issues_by_category(res["issues"], "unknown_card", level="warning"))
         self.assertTrue(_issues_by_category(res["issues"], "duplicate_card", level="info"))
         self.assertTrue(_issues_by_category(res["issues"], "deprecated_field", level="info"))
         self.assertTrue(_issues_by_category(res["issues"], "invalid_value", level="warning"))
+
+    def test_priority_values_lossless_preservation_and_contiguous_omission(self):
+        cards_priority = {
+            "unknown_priority_profiles": {"集中": 11, "好调": 11},
+            "priority_profiles": {
+                # 跳号 + 小数 + 并列 + 大于 unknown_priority（20 > 11）
+                "集中": [
+                    {"key": "わたしだけの思い出+", "priority": 0.5},
+                    {"key": "脚光+", "priority": 2.0},
+                    {"key": "あなたがくれた夢+", "priority": 2},
+                    {"key": "存在感+", "priority": 20},
+                ],
+                # 非 0 起步（1, 2）
+                "好调": [
+                    {"key": "軽い足取り+", "priority": 1},
+                    {"key": "愛嬌+", "priority": 2},
+                ],
+                # 连续 0..N-1（含乱序输入与浮点整数）-> 排序后省略 priority_values
+                "好印象": [
+                    {"key": "脚光+", "priority": 1.0},
+                    {"key": "わたしだけの思い出+", "priority": 0.0},
+                ],
+                # 空表 -> 省略 priority_values
+                "元気": [],
+            },
+        }
+        res = conv.convert_legacy_strategy_data(
+            cards_priority=cards_priority,
+            merge_mode="overwrite",
+            catalog=self.cat,
+        )
+        self.assertEqual(strategy_v2.validate_strategy_v2(res["strategy"], catalog=self.cat), [])
+        self.assertEqual(_issues_by_category(res["issues"], "priority_tie"), [])
+
+        conc_battle = res["strategy"]["professions"]["集中"]["battle"]
+        self.assertEqual(conc_battle["priority_card_ids"], [816, 762, 818, 117])
+        self.assertEqual(conc_battle["priority_values"], {"816": 0.5, "762": 2, "818": 2, "117": 20})
+        self.assertIs(type(conc_battle["priority_values"]["816"]), float)
+        self.assertIs(type(conc_battle["priority_values"]["762"]), int)
+
+        kd_battle = res["strategy"]["professions"]["好调"]["battle"]
+        self.assertEqual(kd_battle["priority_card_ids"], [25, 27])
+        self.assertEqual(kd_battle["priority_values"], {"25": 1, "27": 2})
+
+        hi_battle = res["strategy"]["professions"]["好印象"]["battle"]
+        self.assertEqual(hi_battle["priority_card_ids"], [816, 762])
+        self.assertNotIn("priority_values", hi_battle)
+
+        self.assertNotIn("priority_values", res["strategy"]["professions"]["元気"]["battle"])
+
+        # 投影视图完整透传无损自定义数值
+        conc_view = strategy_v2.project_profession_view(res["strategy"]["professions"]["集中"], "集中", catalog=self.cat)
+        self.assertEqual(
+            [(e["card_id"], e["priority"]) for e in conc_view["battle"]["priority_entries"]],
+            [(816, 0.5), (762, 2), (818, 2), (117, 20)],
+        )
+
+        # merge 模式将原本有自定义 priority_values 的职业覆盖为连续 0..N-1 时不得残留旧 priority_values
+        merged_reset = conv.convert_legacy_strategy_data(
+            cards_priority={
+                "priority_profiles": {
+                    "集中": [
+                        {"key": "わたしだけの思い出+", "priority": 0},
+                        {"key": "脚光+", "priority": 1},
+                    ]
+                }
+            },
+            base_strategy=res["strategy"],
+            merge_mode="merge",
+            catalog=self.cat,
+        )
+        self.assertEqual(strategy_v2.validate_strategy_v2(merged_reset["strategy"], catalog=self.cat), [])
+        self.assertNotIn("priority_values", merged_reset["strategy"]["professions"]["集中"]["battle"])
+        # 未涉及的 好调 保留其原有 priority_values
+        self.assertEqual(merged_reset["strategy"]["professions"]["好调"]["battle"]["priority_values"], {"25": 1, "27": 2})
+
+        # 旧版单职业分享 JSON 转换往返无损保留 priority_values（含并列、小数与 > unknown_priority）
+        legacy_share = {
+            "format": "MaaGakumasu-HIF-priority",
+            "version": 1,
+            "profession": "集中",
+            "unknown_priority": 11,
+            "priority": [
+                {"key": "わたしだけの思い出+", "priority": 0.5},
+                {"key": "脚光+", "priority": 2},
+                {"key": "あなたがくれた夢+", "priority": 2},
+                {"key": "存在感+", "priority": 15},
+            ],
+        }
+        share_res = conv.convert_legacy_share_to_v2(legacy_share, profession="集中", catalog=self.cat)
+        self.assertEqual(_issues_by_category(share_res["issues"], "priority_tie"), [])
+        self.assertEqual(
+            share_res["share"]["data"]["battle"]["priority_values"],
+            {"816": 0.5, "762": 2, "818": 2, "117": 15},
+        )
+        imported = strategy_v2.import_share_package(
+            strategy_v2.blank_strategy_v2(), share_res["share"], target_profession="集中", catalog=self.cat,
+        )
+        self.assertEqual(
+            imported["professions"]["集中"]["battle"]["priority_values"],
+            {"816": 0.5, "762": 2, "818": 2, "117": 15},
+        )
 
     def test_unknown_priority_profiles_valid_and_invalid_fallbacks(self):
         cards_priority = {
