@@ -154,6 +154,8 @@ internal static class CrossLangVectorsQa
             ["teacher_event"] = true,
             ["lesson_redraw"] = true,
             ["supply_redraw"] = false,
+            ["revert_random_upgrade"] = true,
+            ["revert_random_change"] = false,
             ["second_swap_mode"] = "prefer_first_out",
             ["exam1_retry_threshold"] = 700000,
             ["exam2_fail_policy"] = "retry_then_continue",
@@ -307,6 +309,8 @@ internal static class CrossLangVectorsQa
             ["teacher_event"] = false,
             ["lesson_redraw"] = false,
             ["supply_redraw"] = true,
+            ["revert_random_upgrade"] = true,
+            ["revert_random_change"] = true,
             ["second_swap_mode"] = "consult_delete",
             ["exam1_retry_threshold"] = 850000,
             ["exam2_fail_policy"] = "retry",
@@ -450,6 +454,8 @@ internal static class CrossLangVectorsQa
             ["teacher_event"] = false,
             ["lesson_redraw"] = false,
             ["supply_redraw"] = false,
+            ["revert_random_upgrade"] = false,
+            ["revert_random_change"] = false,
             ["second_swap_mode"] = "none",
             ["exam1_retry_threshold"] = 0,
             ["exam2_fail_policy"] = "continue",
@@ -644,6 +650,7 @@ internal static class CrossLangVectorsQa
             ["teacher_event"] = false,
             ["lesson_redraw"] = true,
             ["supply_redraw"] = true,
+            ["revert_random_change"] = true,
             ["second_swap_mode"] = "prefer_first_out",
             ["exam1_retry_threshold"] = 900000,
             ["exam2_fail_policy"] = "stop",
@@ -861,7 +868,12 @@ internal static class CrossLangVectorsQa
     {
         var results = new JArray();
 
-        JObject BuildFullRoundtrip(string caseId, string profession, string expectedScheduleToken, string? expectedDrinksToken = null)
+        JObject BuildFullRoundtrip(
+            string caseId,
+            string profession,
+            string expectedScheduleToken,
+            string? expectedDrinksToken = null,
+            string? expectedScheduleRevertToken = null)
         {
             var exported = HifPriorityShare.Export(complexDoc, profession, HifPriorityShare.AllModules, catalog);
             var validateErrors = HifPriorityShare.ValidateErrors(exported, profession, catalog);
@@ -877,6 +889,12 @@ internal static class CrossLangVectorsQa
             var schedSummary = (string)summaries["schedule"]!;
             Check(schedSummary.Contains(expectedScheduleToken, StringComparison.Ordinal),
                 $"{caseId}: schedule summary '{schedSummary}' missing '{expectedScheduleToken}'");
+            if (expectedScheduleRevertToken != null)
+                Check(schedSummary.EndsWith(expectedScheduleRevertToken, StringComparison.Ordinal),
+                    $"{caseId}: schedule summary '{schedSummary}' missing suffix '{expectedScheduleRevertToken}'");
+            else
+                Check(!schedSummary.Contains("随机撤回", StringComparison.Ordinal),
+                    $"{caseId}: schedule summary '{schedSummary}' unexpectedly contained '随机撤回'");
             var drinksSummary = (string)summaries["drinks"]!;
             if (expectedDrinksToken != null)
                 Check(drinksSummary.Contains(expectedDrinksToken, StringComparison.Ordinal),
@@ -902,10 +920,10 @@ internal static class CrossLangVectorsQa
             };
         }
 
-        results.Add(BuildFullRoundtrip("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种"));
+        results.Add(BuildFullRoundtrip("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种", "，随机撤回=强化"));
         results.Add(BuildFullRoundtrip("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈"));
         results.Add(BuildFullRoundtrip("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈"));
-        results.Add(BuildFullRoundtrip("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种"));
+        results.Add(BuildFullRoundtrip("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种", "，随机撤回=换卡"));
         results.Add(BuildFullRoundtrip("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息"));
 
         // 必选模块（battle+sequences）导入隔离：未选 schedule/acquisition/drinks 保持原样
@@ -1103,6 +1121,29 @@ internal static class CrossLangVectorsQa
             ["normalized"] = normLimitsEmpty
         });
 
+        // NormalizeScheduleOptionalFlags：显式 false 省略，仅保留 true
+        var rawScheduleFlags = new JObject
+        {
+            ["day3_action"] = "rest",
+            ["day6_action"] = "rest",
+            ["rest_days"] = new JArray(3, 6),
+            ["revert_random_upgrade"] = true,
+            ["revert_random_change"] = false
+        };
+        var normScheduleFlags = (JObject)rawScheduleFlags.DeepClone();
+        HifStrategyV2Store.NormalizeScheduleOptionalFlags(normScheduleFlags);
+        Check(normScheduleFlags["revert_random_upgrade"]?.Type == JTokenType.Boolean
+            && (bool)normScheduleFlags["revert_random_upgrade"]!
+            && normScheduleFlags["revert_random_change"] == null,
+            "schedule_optional_flags_omit_false_keep_true failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "schedule_optional_flags_omit_false_keep_true",
+            ["kind"] = "schedule_optional_flags",
+            ["input"] = rawScheduleFlags,
+            ["normalized"] = normScheduleFlags
+        });
+
         return cases;
     }
 
@@ -1178,6 +1219,10 @@ internal static class CrossLangVectorsQa
         AddStrategyInvalid("missing_profession", "缺少必需职业", d => ((JObject)d["professions"]!).Remove("強気"));
         AddStrategyInvalid("invalid_day3_action_string", "day3_action", d => d["professions"]!["集中"]!["schedule"]!["day3_action"] = "invalid_out");
         AddStrategyInvalid("invalid_day3_action_bool", "day3_action", d => d["professions"]!["集中"]!["schedule"]!["day3_action"] = true);
+        AddStrategyInvalid("invalid_revert_random_upgrade_int", "revert_random_upgrade", d => d["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = 1);
+        AddStrategyInvalid("invalid_revert_random_upgrade_null", "revert_random_upgrade", d => d["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = JValue.CreateNull());
+        AddStrategyInvalid("invalid_revert_random_change_string", "revert_random_change", d => d["professions"]!["集中"]!["schedule"]!["revert_random_change"] = "false");
+        AddStrategyInvalid("invalid_revert_random_change_zero", "revert_random_change", d => d["professions"]!["集中"]!["schedule"]!["revert_random_change"] = 0);
         AddStrategyInvalid("negative_heal_reserve", "heal_reserve", d => d["professions"]!["集中"]!["schedule"]!["custom_shop"]!["heal_reserve"] = -1);
         AddStrategyInvalid("negative_drink_reserve", "drink_reserve", d => d["professions"]!["集中"]!["schedule"]!["custom_shop"]!["drink_reserve"] = -10);
         AddStrategyInvalid("fractional_heal_reserve", "heal_reserve", d => d["professions"]!["集中"]!["schedule"]!["custom_shop"]!["heal_reserve"] = 50.5);
@@ -1285,6 +1330,7 @@ internal static class CrossLangVectorsQa
 
         AddShareInvalid("share_missing_required_module", "好调", "必选模块", p => p["modules"] = new JArray("battle"));
         AddShareInvalid("share_invalid_day3_action", "好调", "day3_action", p => p["data"]!["schedule"]!["day3_action"] = "invalid_action");
+        AddShareInvalid("share_invalid_revert_random_upgrade", "好调", "revert_random_upgrade", p => p["data"]!["schedule"]!["revert_random_upgrade"] = "true");
         AddShareInvalid("share_invalid_drink_limits", "好调", "max", p => p["data"]!["drinks"]!["drink_limits"] = new JObject
         {
             ["22"] = new JObject { ["max"] = 0 }
@@ -1372,8 +1418,30 @@ internal static class CrossLangVectorsQa
             Check(complexReloaded.Drinks("元気")["drink_limits"] == null
                 && complexReloaded.Drinks("強気")["drink_limits"] == null,
                 "Unconfigured drink_limits key unexpectedly appeared on Save");
+            // 校验 schedule 随机撤回双开关正例保留 true、省略 false
+            Check(complexReloaded.Schedule("好调")["revert_random_upgrade"]?.Type == JTokenType.Boolean
+                && (bool)complexReloaded.Schedule("好调")["revert_random_upgrade"]!
+                && complexReloaded.Schedule("好调")["revert_random_change"] == null,
+                "好调 schedule optional flags normalization mismatch on Save");
+            Check(complexReloaded.Schedule("集中")["revert_random_upgrade"]?.Type == JTokenType.Boolean
+                && (bool)complexReloaded.Schedule("集中")["revert_random_upgrade"]!
+                && complexReloaded.Schedule("集中")["revert_random_change"]?.Type == JTokenType.Boolean
+                && (bool)complexReloaded.Schedule("集中")["revert_random_change"]!,
+                "集中 schedule optional flags mismatch after Save");
+            Check(complexReloaded.Schedule("全力")["revert_random_upgrade"] == null
+                && complexReloaded.Schedule("全力")["revert_random_change"]?.Type == JTokenType.Boolean
+                && (bool)complexReloaded.Schedule("全力")["revert_random_change"]!,
+                "全力 schedule optional flags mismatch after Save");
+            Check(complexReloaded.Schedule("好印象")["revert_random_upgrade"] == null
+                && complexReloaded.Schedule("好印象")["revert_random_change"] == null,
+                "好印象 false schedule optional flags were not omitted on Save");
+            Check(complexReloaded.Schedule("元気")["revert_random_upgrade"] == null
+                && complexReloaded.Schedule("元気")["revert_random_change"] == null
+                && complexReloaded.Schedule("強気")["revert_random_upgrade"] == null
+                && complexReloaded.Schedule("強気")["revert_random_change"] == null,
+                "Unconfigured schedule optional flags unexpectedly appeared on Save");
 
-            // 验证未保存的空/null drink_limits 在 Export 时同样归一化且不污染源文档，且非法键在 Save 时拒写盘
+            // 验证未保存的空/null drink_limits 与显式 false 随机撤回开关在 Export 时同样归一化且不污染源文档，且非法键在 Save 时拒写盘
             var exportSeed = (JObject)complexSeed.DeepClone();
             var exportedRawKouchou = HifPriorityShare.Export(exportSeed, "好调", HifPriorityShare.AllModules, catalog);
             Check(JToken.DeepEquals(exportedRawKouchou["data"]!["drinks"]!["drink_limits"], new JObject
@@ -1382,12 +1450,39 @@ internal static class CrossLangVectorsQa
                 }), "HifPriorityShare.Export did not normalize drink_limits null/empty entries");
             Check(exportSeed["professions"]!["好调"]!["drinks"]!["drink_limits"]!["12"] != null,
                 "HifPriorityShare.Export mutated source document drink_limits");
+            Check(exportedRawKouchou["data"]!["schedule"]!["revert_random_upgrade"]?.Type == JTokenType.Boolean
+                && (bool)exportedRawKouchou["data"]!["schedule"]!["revert_random_upgrade"]!
+                && exportedRawKouchou["data"]!["schedule"]!["revert_random_change"] == null,
+                "HifPriorityShare.Export did not normalize 好调 schedule optional flags");
+            Check(exportSeed["professions"]!["好调"]!["schedule"]!["revert_random_change"]?.Type == JTokenType.Boolean
+                && !(bool)exportSeed["professions"]!["好调"]!["schedule"]!["revert_random_change"]!,
+                "HifPriorityShare.Export mutated source document schedule optional flags");
             var exportedRawKouinsho = HifPriorityShare.Export(exportSeed, "好印象", HifPriorityShare.AllModules, catalog);
             Check(exportedRawKouinsho["data"]!["drinks"]!["drink_limits"] == null,
                 "HifPriorityShare.Export did not omit empty drink_limits");
+            Check(exportedRawKouinsho["data"]!["schedule"]!["revert_random_upgrade"] == null
+                && exportedRawKouinsho["data"]!["schedule"]!["revert_random_change"] == null,
+                "HifPriorityShare.Export did not omit false schedule optional flags");
+            Check(exportSeed["professions"]!["好印象"]!["schedule"]!["revert_random_upgrade"]?.Type == JTokenType.Boolean
+                && !(bool)exportSeed["professions"]!["好印象"]!["schedule"]!["revert_random_upgrade"]!,
+                "HifPriorityShare.Export mutated source document 好印象 schedule optional flags");
             var exportedShuchuFull = HifPriorityShare.Export(complexReloaded.Document, "集中", HifPriorityShare.AllModules, catalog);
             Check(HifPriorityShare.SummarizeModule(exportedShuchuFull, "drinks", catalog).Contains("，持有上限 1 种", StringComparison.Ordinal),
                 "集中 drinks share summary missing drink_limits count");
+            Check(HifPriorityShare.SummarizeModule(exportedShuchuFull, "schedule", catalog).EndsWith("，随机撤回=强化/换卡", StringComparison.Ordinal),
+                "集中 schedule share summary missing revert_random_upgrade/revert_random_change suffix");
+            // 验证手写含显式 false 的合法分享包在 Import 时同样归一化省略 false 且不污染输入包
+            var rawImportPkg = (JObject)exportedRawKouchou.DeepClone();
+            rawImportPkg["data"]!["schedule"]!["revert_random_change"] = false;
+            var importedFromRawPkg = HifPriorityShare.Import(
+                HifStrategyV2Store.BlankStrategyV2(), rawImportPkg, "好调", HifPriorityShare.AllModules, catalog);
+            Check(importedFromRawPkg["professions"]!["好调"]!["schedule"]!["revert_random_upgrade"]?.Type == JTokenType.Boolean
+                && (bool)importedFromRawPkg["professions"]!["好调"]!["schedule"]!["revert_random_upgrade"]!
+                && importedFromRawPkg["professions"]!["好调"]!["schedule"]!["revert_random_change"] == null,
+                "HifPriorityShare.Import did not normalize false schedule optional flags");
+            Check(rawImportPkg["data"]!["schedule"]!["revert_random_change"]?.Type == JTokenType.Boolean
+                && !(bool)rawImportPkg["data"]!["schedule"]!["revert_random_change"]!,
+                "HifPriorityShare.Import mutated input share package");
 
             // 验证非法空条目（未知 drink_id / 未知 null 字段）与空白键拒过，且非优先饮料及 pre_battle2_max > max 合法
             var invalidEmptyLimit = HifStrategyV2Store.BlankStrategyV2();
@@ -1451,6 +1546,22 @@ internal static class CrossLangVectorsQa
             }
             Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
                 "Rejected drink_limits Save mutated strategy_v2.json on disk");
+
+            // 非法非布尔随机撤回开关必须被 Save 先校验拦截，不得被归一化吞掉或改写磁盘
+            var complexFourth = HifStrategyV2Store.Load();
+            complexFourth.Schedule("集中")["revert_random_upgrade"] = JValue.CreateNull();
+            try
+            {
+                complexFourth.Save();
+                throw new Exception("HifStrategyV2Store.Save unexpectedly accepted null revert_random_upgrade");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.Contains("revert_random_upgrade", StringComparison.Ordinal),
+                    "Unexpected revert_random_upgrade Save rejection: " + ex.Message);
+            }
+            Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
+                "Rejected revert_random_upgrade Save mutated strategy_v2.json on disk");
 
             var complexNormalized = (JObject)complexReloaded.Document.DeepClone();
 

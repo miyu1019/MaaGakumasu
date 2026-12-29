@@ -1207,7 +1207,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
 
     OVERLAY_CHECKS = (
         ("スター性獲得", [80, 320, 560, 170], "スター性獲得"),
-        ("卡片结果浮层", [65, 920, 585, 140], "を(?:強化|削除|獲得)(?:しました|されました)"),
+        ("卡片结果浮层", [65, 920, 585, 140], r"を(?:強化|削除|獲得)(?:しました|されました)|を戻しました"),
         ("点击继续提示", [200, 1140, 320, 85], "タップして次へ"),
         ("山札22枚说明", [60, 900, 600, 170], "山札にあるスキルカードが22枚になるよう"),
     )
@@ -1272,7 +1272,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
         "ProduceHIF__ProduceSkipChatFlag",
         "ProduceHIF__ProduceHIFButton",
     )
-    SAFE_TAP_BOX = [360, 640, 1, 1]
+    SAFE_TAP_BOX = [120, 320, 1, 1]
 
     @staticmethod
     def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:

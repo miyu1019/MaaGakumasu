@@ -948,6 +948,38 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     CHANGE_RESULT_EXPECTED = r"にチェンジしました|を(?:獲得|削除|強化|コピー)(?:しました|されました)"
     CHANGE_CARD_GET_ROI = [60, 480, 600, 260]
     CHANGE_CARD_GET_EXPECTED = r"受け取る.+を選"
+    ACTIVE_EXCHANGE_GUARD_SECONDS = 20.0
+    _active_exchange_task_id = None
+    _active_exchange_until = 0.0
+
+    @classmethod
+    def _arm_active_exchange_guard(cls, task_id=None) -> None:
+        """授业主动点击チェンジ并确认离页后开启同任务 20s 保护窗，抑制随机换卡撤回误伤。"""
+        if task_id is None:
+            task_id = common._CURRENT_TASK_ID.get()
+        if task_id is None or isinstance(task_id, bool):
+            return
+        cls._active_exchange_task_id = task_id
+        cls._active_exchange_until = time.monotonic() + float(cls.ACTIVE_EXCHANGE_GUARD_SECONDS)
+
+    @classmethod
+    def _clear_active_exchange_guard(cls) -> None:
+        """清空授业主动换卡时间窗护栏。"""
+        cls._active_exchange_task_id = None
+        cls._active_exchange_until = 0.0
+
+    @classmethod
+    def is_active_exchange_guard_active(cls, task_id) -> bool:
+        """纯只读查询指定 task_id 是否处于授业主动换卡 20s 护栏内（拒 None/bool，精确支持 task_id=0）。"""
+        if task_id is None or isinstance(task_id, bool):
+            return False
+        recorded = cls._active_exchange_task_id
+        if recorded is None or isinstance(recorded, bool) or task_id != recorded:
+            return False
+        try:
+            return time.monotonic() < float(cls._active_exchange_until)
+        except (TypeError, ValueError):
+            return False
 
     @classmethod
     def _has_exchange_icon(cls, context: Context, image) -> Optional[bool]:
@@ -1181,6 +1213,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                                            still_there=lambda frame: self._exchange_page_visible(context, frame)):
                     return False
         _hif_recovery.pending = None
+        self.__class__._arm_active_exchange_guard(getattr(self, "_active_run_task_id", None))
         ProduceHIF__ProduceHIFCardSwapAuto.finish_delete_card_exchange(
             ProduceHIF__ProduceHIFCardSwapAuto._tracked_swap_enabled(context)
         )
@@ -1349,11 +1382,14 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         return self._list_offset == 0
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        self._active_run_task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
         try:
             return self._run_exchange(context)
         except _ExchangeStopped:
             logger.info("HIF交换: 任务已停止，保留交换页现场，不再点卡或チェンジ")
             return False
+        finally:
+            self._active_run_task_id = None
 
     def _run_exchange(self, context: Context) -> bool:
         entry_image = self._list_image(context)

@@ -194,6 +194,7 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "teacher_event": True,
             "lesson_redraw": True,
             "supply_redraw": False,
+            "revert_random_upgrade": True,
             "second_swap_mode": "prefer_first_out",
             "exam1_retry_threshold": 700000,
             "exam2_fail_policy": "retry_then_continue",
@@ -330,6 +331,8 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "teacher_event": False,
             "lesson_redraw": False,
             "supply_redraw": True,
+            "revert_random_upgrade": True,
+            "revert_random_change": True,
             "second_swap_mode": "consult_delete",
             "exam1_retry_threshold": 850000,
             "exam2_fail_policy": "retry",
@@ -643,6 +646,7 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "teacher_event": False,
             "lesson_redraw": True,
             "supply_redraw": True,
+            "revert_random_change": True,
             "second_swap_mode": "prefer_first_out",
             "exam1_retry_threshold": 900000,
             "exam2_fail_policy": "stop",
@@ -851,13 +855,13 @@ def _build_golden_vector_bundle() -> dict:
 
     share_roundtrips = []
     full_specs = [
-        ("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种"),
-        ("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈", ""),
-        ("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈", ""),
-        ("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种"),
-        ("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息", ""),
+        ("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种", "，随机撤回=强化"),
+        ("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈", "", ""),
+        ("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈", "", ""),
+        ("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种", "，随机撤回=换卡"),
+        ("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息", "", ""),
     ]
-    for case_id, prof, sched_token, drinks_token in full_specs:
+    for case_id, prof, sched_token, drinks_token, revert_token in full_specs:
         pkg = strategy_v2.export_share_package(complex_doc, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=catalog)
         imported = strategy_v2.import_share_package(
             strategy_v2.blank_strategy_v2(), pkg, target_profession=prof, catalog=catalog
@@ -867,7 +871,7 @@ def _build_golden_vector_bundle() -> dict:
             "profession": prof,
             "modules": list(strategy_v2.ALL_SHARE_MODULES),
             "package": pkg,
-            "module_summaries": {"schedule": sched_token, "drinks": drinks_token},
+            "module_summaries": {"schedule": f"{sched_token}{revert_token}", "drinks": drinks_token},
             "imported_profession": imported["professions"][prof],
             "roundtrip_equal": True,
         })
@@ -990,6 +994,23 @@ def _build_golden_vector_bundle() -> dict:
             },
             "normalized": {},
         },
+        {
+            "case_id": "schedule_optional_flags_omit_false_keep_true",
+            "kind": "schedule_optional_flags",
+            "input": {
+                "day3_action": "rest",
+                "day6_action": "rest",
+                "rest_days": [3, 6],
+                "revert_random_upgrade": True,
+                "revert_random_change": False,
+            },
+            "normalized": {
+                "day3_action": "rest",
+                "day6_action": "rest",
+                "rest_days": [3, 6],
+                "revert_random_upgrade": True,
+            },
+        },
     ]
 
     invalid_cases = []
@@ -1040,6 +1061,22 @@ def _build_golden_vector_bundle() -> dict:
     add_strat_invalid(
         "invalid_day3_action_bool", "day3_action",
         lambda d: d["professions"]["集中"]["schedule"].__setitem__("day3_action", True),
+    )
+    add_strat_invalid(
+        "invalid_revert_random_upgrade_int", "revert_random_upgrade",
+        lambda d: d["professions"]["集中"]["schedule"].__setitem__("revert_random_upgrade", 1),
+    )
+    add_strat_invalid(
+        "invalid_revert_random_upgrade_null", "revert_random_upgrade",
+        lambda d: d["professions"]["集中"]["schedule"].__setitem__("revert_random_upgrade", None),
+    )
+    add_strat_invalid(
+        "invalid_revert_random_change_string", "revert_random_change",
+        lambda d: d["professions"]["集中"]["schedule"].__setitem__("revert_random_change", "false"),
+    )
+    add_strat_invalid(
+        "invalid_revert_random_change_zero", "revert_random_change",
+        lambda d: d["professions"]["集中"]["schedule"].__setitem__("revert_random_change", 0),
     )
     add_strat_invalid(
         "negative_heal_reserve", "heal_reserve",
@@ -1223,6 +1260,10 @@ def _build_golden_vector_bundle() -> dict:
         lambda p: p["data"]["schedule"].__setitem__("day3_action", "invalid_action"),
     )
     add_share_invalid(
+        "share_invalid_revert_random_upgrade", "好调", "revert_random_upgrade",
+        lambda p: p["data"]["schedule"].__setitem__("revert_random_upgrade", "true"),
+    )
+    add_share_invalid(
         "share_invalid_drink_limits", "好调", "max",
         lambda p: p["data"]["drinks"].__setitem__("drink_limits", {"22": {"max": 0}}),
     )
@@ -1372,6 +1413,8 @@ class _VectorParityMixin:
                     via_common = COMMON.load_profession_view(prof)
                     via_core = strategy_v2.project_profession_view(default_doc["professions"][prof], prof, catalog=cat)
                     self.assertEqual(via_common, via_core, f"{label}:{prof}")
+                    self.assertIs(via_core["schedule"]["revert_random_upgrade"], False, f"{label}:{prof}")
+                    self.assertIs(via_core["schedule"]["revert_random_change"], False, f"{label}:{prof}")
 
                 probe = _DecisionProbe("集中")
                 self.assertEqual(probe.priority_index["わたしだけの思い出+"], 0)
@@ -1420,7 +1463,7 @@ class _VectorParityMixin:
                     rules, _state = followups.followups_from_v2(complex_doc["professions"][prof]["battle"]["play_sequences"], catalog=cat)
                     self.assertEqual(set(rules), set(via_common["battle"]["followup_rules"]), f"{label}:{prof}:seq")
 
-                # 0. 与 CrossLangVectorsQa.BuildComplexStrategySeed 一致的原始 drink_limits 种子经 Python 保存/分享归一化逐字对账
+                # 0. 与 CrossLangVectorsQa.BuildComplexStrategySeed 一致的原始 drink_limits 与随机撤回开关种子经 Python 归一化对账
                 raw_seed = copy.deepcopy(complex_doc)
                 raw_seed["professions"]["好调"]["drinks"]["drink_limits"] = {
                     "21": {"max": 1, "pre_battle2_max": None},
@@ -1433,6 +1476,13 @@ class _VectorParityMixin:
                 raw_seed["professions"]["全力"]["drinks"]["drink_limits"] = {
                     "28": {"pre_battle2_max": 0},
                 }
+                raw_seed["professions"]["好调"]["schedule"]["revert_random_upgrade"] = True
+                raw_seed["professions"]["好调"]["schedule"]["revert_random_change"] = False
+                raw_seed["professions"]["集中"]["schedule"]["revert_random_upgrade"] = True
+                raw_seed["professions"]["集中"]["schedule"]["revert_random_change"] = True
+                raw_seed["professions"]["好印象"]["schedule"]["revert_random_upgrade"] = False
+                raw_seed["professions"]["好印象"]["schedule"]["revert_random_change"] = False
+                raw_seed["professions"]["全力"]["schedule"]["revert_random_change"] = True
                 raw_seed_snapshot = copy.deepcopy(raw_seed)
                 self.assertEqual(strategy_v2.validate_strategy_v2(raw_seed, catalog=cat), [], f"{label}:raw_seed")
                 raw_v2_path = Path(tmp) / "raw_seed_strategy_v2.json"
@@ -1444,12 +1494,31 @@ class _VectorParityMixin:
                     _canonical_sha256(saved_from_raw), bundle["complex_strategy"]["sha256"], f"{label}:raw_seed_sha256"
                 )
                 self.assertEqual(raw_seed, raw_seed_snapshot, f"{label}:raw_seed_save_mutated")
+                # 验证 complex_doc 本身已严格归一化（仅保留 True、省略 False）
+                self.assertIs(complex_doc["professions"]["好调"]["schedule"].get("revert_random_upgrade"), True)
+                self.assertNotIn("revert_random_change", complex_doc["professions"]["好调"]["schedule"])
+                self.assertIs(complex_doc["professions"]["集中"]["schedule"].get("revert_random_upgrade"), True)
+                self.assertIs(complex_doc["professions"]["集中"]["schedule"].get("revert_random_change"), True)
+                self.assertNotIn("revert_random_upgrade", complex_doc["professions"]["全力"]["schedule"])
+                self.assertIs(complex_doc["professions"]["全力"]["schedule"].get("revert_random_change"), True)
+                for omit_prof in ("好印象", "元気", "強気"):
+                    for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+                        self.assertNotIn(
+                            flag_key,
+                            complex_doc["professions"][omit_prof]["schedule"],
+                            f"{label}:{omit_prof}:{flag_key}",
+                        )
                 raw_saved_bytes = raw_v2_path.read_bytes()
                 bad_empty = copy.deepcopy(complex_doc)
                 bad_empty["professions"]["集中"]["drinks"]["drink_limits"] = {"999": {}}
                 with self.assertRaisesRegex(ValueError, "drink_limits"):
                     strategy_v2.save_strategy_v2(tmp, bad_empty, path=raw_v2_path, catalog=cat)
                 self.assertEqual(raw_v2_path.read_bytes(), raw_saved_bytes, f"{label}:rejected_save_mutated_disk")
+                bad_revert = copy.deepcopy(complex_doc)
+                bad_revert["professions"]["集中"]["schedule"]["revert_random_upgrade"] = None
+                with self.assertRaisesRegex(ValueError, "revert_random_upgrade"):
+                    strategy_v2.save_strategy_v2(tmp, bad_revert, path=raw_v2_path, catalog=cat)
+                self.assertEqual(raw_v2_path.read_bytes(), raw_saved_bytes, f"{label}:rejected_revert_save_mutated_disk")
                 for prof in ("好调", "集中", "好印象", "全力"):
                     raw_pkg = strategy_v2.export_share_package(
                         raw_seed, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat
@@ -1459,6 +1528,31 @@ class _VectorParityMixin:
                     )
                     self.assertEqual(raw_pkg, norm_pkg, f"{label}:{prof}:raw_seed_share")
                 self.assertEqual(raw_seed, raw_seed_snapshot, f"{label}:raw_seed_export_mutated")
+                raw_import_pkg = copy.deepcopy(
+                    strategy_v2.export_share_package(
+                        complex_doc, "好调", modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat
+                    )
+                )
+                raw_import_pkg["data"]["schedule"]["revert_random_change"] = False
+                raw_import_snapshot = copy.deepcopy(raw_import_pkg)
+                imported_raw_kouchou = strategy_v2.import_share_package(
+                    strategy_v2.blank_strategy_v2(),
+                    raw_import_pkg,
+                    target_profession="好调",
+                    modules=strategy_v2.ALL_SHARE_MODULES,
+                    catalog=cat,
+                )
+                self.assertIs(
+                    imported_raw_kouchou["professions"]["好调"]["schedule"].get("revert_random_upgrade"),
+                    True,
+                    f"{label}:raw_import_keep_true",
+                )
+                self.assertNotIn(
+                    "revert_random_change",
+                    imported_raw_kouchou["professions"]["好调"]["schedule"],
+                    f"{label}:raw_import_omit_false",
+                )
+                self.assertEqual(raw_import_pkg, raw_import_snapshot, f"{label}:raw_import_mutated_pkg")
 
                 # 1. 好调视图与决策验证
                 vk = views["好调"]
@@ -1470,6 +1564,8 @@ class _VectorParityMixin:
                 self.assertEqual(strategy_v2.resolve_drink_owned_limit(vk, 21, is_pre_battle2=True), 1)
                 self.assertEqual(vk["schedule"]["day3_action"], "go_out")
                 self.assertEqual(vk["schedule"]["rest_days"], [2, 6])
+                self.assertIs(vk["schedule"]["revert_random_upgrade"], True)
+                self.assertIs(vk["schedule"]["revert_random_change"], False)
                 self.assertEqual(vk["schedule"]["custom_shop"]["heal_reserve"], 150)
                 self.assertEqual(vk["schedule"]["custom_shop"]["drink_reserve"], 100)
                 self.assertEqual(vk["acquisition"]["swap_out_options"]["軽い足取り"], (False, False))
@@ -1536,6 +1632,8 @@ class _VectorParityMixin:
                     (vs["schedule"]["day3_action"], vs["schedule"]["day6_action"], vs["schedule"]["rest_days"]),
                     ("supply", "consult", []),
                 )
+                self.assertIs(vs["schedule"]["revert_random_upgrade"], True)
+                self.assertIs(vs["schedule"]["revert_random_change"], True)
                 self.assertEqual(vs["battle"]["unconfigured_card_policy"], "default")
                 self.assertEqual(vs["drinks"]["disabled_drink_ids"], [19, 14])
                 self.assertEqual(vs["drinks"]["disabled_drink_names"], ["初星スペシャル青汁", "センブリソーダ"])
@@ -1567,6 +1665,8 @@ class _VectorParityMixin:
                     (vi["schedule"]["day3_action"], vi["schedule"]["day6_action"], vi["schedule"]["rest_days"]),
                     ("rest", "consult", [3]),
                 )
+                self.assertIs(vi["schedule"]["revert_random_upgrade"], False)
+                self.assertIs(vi["schedule"]["revert_random_change"], False)
                 self.assertEqual(vi["battle"]["unconfigured_card_policy"], "mental")
                 self.assertEqual(vi["required_hud_metrics"], {"buff:good_impression", "genki", "stamina"})
                 probe_i = _DecisionProbe("好印象")
@@ -1588,6 +1688,8 @@ class _VectorParityMixin:
                     (vg["schedule"]["day3_action"], vg["schedule"]["day6_action"], vg["schedule"]["rest_days"]),
                     ("go_out", "consult", [1]),
                 )
+                self.assertIs(vg["schedule"]["revert_random_upgrade"], False)
+                self.assertIs(vg["schedule"]["revert_random_change"], False)
                 self.assertEqual(vg["acquisition"]["swap_out_card_names"], ["眠気"])
                 self.assertEqual(vg["battle"]["unconfigured_card_policy"], "active")
                 self.assertEqual(vg["required_hud_metrics"], {"buff:enthusiasm", "stamina_max"})
@@ -1606,6 +1708,8 @@ class _VectorParityMixin:
                     (vz["schedule"]["day3_action"], vz["schedule"]["day6_action"], vz["schedule"]["rest_days"]),
                     ("supply", "rest", [6]),
                 )
+                self.assertIs(vz["schedule"]["revert_random_upgrade"], False)
+                self.assertIs(vz["schedule"]["revert_random_change"], True)
                 self.assertEqual(vz["battle"]["unknown_priority"], 8.0)
                 self.assertEqual(vz["battle"]["hold_priority_names"], ["セッティング+", "ジャストアピール+"])
                 self.assertTrue(vz["battle"]["hold_priority_ordered"])
@@ -1642,6 +1746,8 @@ class _VectorParityMixin:
                     (vt["schedule"]["day3_action"], vt["schedule"]["day6_action"], vt["schedule"]["rest_days"]),
                     ("go_out", "rest", [6]),
                 )
+                self.assertIs(vt["schedule"]["revert_random_upgrade"], False)
+                self.assertIs(vt["schedule"]["revert_random_change"], False)
                 self.assertEqual(vt["battle"]["hold_priority_names"], ["一歩+", "スターライト+"])
                 self.assertFalse(vt["battle"]["hold_priority_ordered"])
                 self.assertEqual(vt["drinks"]["battle_rules"][0]["retrieve_card_names"], ["スターライト+", "一歩+"])
@@ -1686,20 +1792,31 @@ class _VectorParityMixin:
 
             if cid == "kouchou_full_go_out":
                 self.assertIn("外出", item["module_summaries"]["schedule"], f"{label}:{cid}")
+                self.assertTrue(
+                    item["module_summaries"]["schedule"].endswith("，随机撤回=强化"),
+                    f"{label}:{cid}:schedule_revert",
+                )
                 self.assertIn("，持有上限 1 种", item["module_summaries"]["drinks"], f"{label}:{cid}")
             elif cid == "genki_full_go_out_consult":
                 self.assertIn("外出/相谈", item["module_summaries"]["schedule"], f"{label}:{cid}")
+                self.assertNotIn("随机撤回", item["module_summaries"]["schedule"], f"{label}:{cid}")
                 self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
             elif cid == "kouinsho_full_all_modules":
+                self.assertNotIn("随机撤回", item["module_summaries"]["schedule"], f"{label}:{cid}")
                 self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
             elif cid == "zenryoku_full_all_modules":
+                self.assertTrue(
+                    item["module_summaries"]["schedule"].endswith("，随机撤回=换卡"),
+                    f"{label}:{cid}:schedule_revert",
+                )
                 self.assertIn("，持有上限 1 种", item["module_summaries"]["drinks"], f"{label}:{cid}")
             elif cid == "tsuyoki_full_all_modules":
+                self.assertNotIn("随机撤回", item["module_summaries"]["schedule"], f"{label}:{cid}")
                 self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
         self.assertGreaterEqual(len(seen_share_ids), 6, label)
 
         # 规范化用例对账
-        self.assertGreaterEqual(len(bundle["normalization_cases"]), 8, label)
+        self.assertGreaterEqual(len(bundle["normalization_cases"]), 9, label)
         seen_norm_ids = set()
         for item in bundle["normalization_cases"]:
             cid = item["case_id"]
@@ -1769,13 +1886,77 @@ class _VectorParityMixin:
                     self.assertNotIn("drink_limits", imp_drinks, f"{label}:{cid}:share_import")
                 else:
                     self.assertEqual(imp_drinks.get("drink_limits"), expected_limits, f"{label}:{cid}:share_import")
+            elif kind == "schedule_optional_flags":
+                sched_in = copy.deepcopy(item["input"])
+                strategy_v2.normalize_schedule_optional_flags(sched_in)
+                self.assertEqual(sched_in, item["normalized"], f"{label}:{cid}:normalize")
+
+                doc = strategy_v2.blank_strategy_v2()
+                doc["professions"]["集中"]["schedule"].update(copy.deepcopy(item["input"]))
+                self.assertEqual(strategy_v2.validate_strategy_v2(doc, catalog=cat), [], f"{label}:{cid}:validate")
+                doc_before_save = copy.deepcopy(doc)
+                with tempfile.TemporaryDirectory() as tmp:
+                    saved_path = Path(tmp) / "strategy_v2.json"
+                    saved_doc = strategy_v2.save_strategy_v2(tmp, doc, path=saved_path, catalog=cat)
+                    reloaded_doc = json.loads(saved_path.read_text(encoding="utf-8"))
+                self.assertEqual(doc, doc_before_save, f"{label}:{cid}:save_mutated_source")
+                for step_label, target_doc in (("save", saved_doc), ("reload", reloaded_doc)):
+                    target_sched = target_doc["professions"]["集中"]["schedule"]
+                    for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+                        if flag_key in item["normalized"]:
+                            self.assertIs(
+                                target_sched.get(flag_key),
+                                item["normalized"][flag_key],
+                                f"{label}:{cid}:{step_label}:{flag_key}",
+                            )
+                        else:
+                            self.assertNotIn(flag_key, target_sched, f"{label}:{cid}:{step_label}:{flag_key}")
+
+                doc_before_export = copy.deepcopy(doc)
+                pkg = strategy_v2.export_share_package(doc, "集中", modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat)
+                self.assertEqual(doc, doc_before_export, f"{label}:{cid}:export_mutated_source")
+                pkg_sched = pkg["data"]["schedule"]
+                for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+                    if flag_key in item["normalized"]:
+                        self.assertIs(
+                            pkg_sched.get(flag_key),
+                            item["normalized"][flag_key],
+                            f"{label}:{cid}:share_export:{flag_key}",
+                        )
+                    else:
+                        self.assertNotIn(flag_key, pkg_sched, f"{label}:{cid}:share_export:{flag_key}")
+
+                raw_pkg = copy.deepcopy(pkg)
+                for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+                    if flag_key in item["input"]:
+                        raw_pkg["data"]["schedule"][flag_key] = item["input"][flag_key]
+                raw_pkg_before_import = copy.deepcopy(raw_pkg)
+                imported_doc = strategy_v2.import_share_package(
+                    strategy_v2.blank_strategy_v2(),
+                    raw_pkg,
+                    target_profession="集中",
+                    modules=strategy_v2.ALL_SHARE_MODULES,
+                    catalog=cat,
+                )
+                self.assertEqual(raw_pkg, raw_pkg_before_import, f"{label}:{cid}:import_mutated_pkg")
+                imp_sched = imported_doc["professions"]["集中"]["schedule"]
+                for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+                    if flag_key in item["normalized"]:
+                        self.assertIs(
+                            imp_sched.get(flag_key),
+                            item["normalized"][flag_key],
+                            f"{label}:{cid}:share_import:{flag_key}",
+                        )
+                    else:
+                        self.assertNotIn(flag_key, imp_sched, f"{label}:{cid}:share_import:{flag_key}")
             else:
                 self.fail(f"Unknown normalization case kind: {kind}")
         self.assertIn("drink_limits_normalize_prune_null_and_empty", seen_norm_ids, label)
         self.assertIn("drink_limits_normalize_omit_when_empty", seen_norm_ids, label)
+        self.assertIn("schedule_optional_flags_omit_false_keep_true", seen_norm_ids, label)
 
         # 边界非法输入对账：C# 与 Python 必须全部拒绝并命中同类关键原因
-        self.assertGreaterEqual(len(bundle["invalid_cases"]), 49, label)
+        self.assertGreaterEqual(len(bundle["invalid_cases"]), 54, label)
         for item in bundle["invalid_cases"]:
             cid = item["case_id"]
             target = item["target"]
@@ -1871,6 +2052,11 @@ class TestStaticCSharpSourceParity(unittest.TestCase):
         self.assertEqual(tuple(_extract_cs_array(share_src, "AllModules")), strategy_v2.ALL_SHARE_MODULES)
         for token in ('"go_out" => "外出"', '"supply" => "支给"', '"rest" => "休息"', '"consult" => "相谈"'):
             self.assertIn(token, share_src, f"HifPriorityShare.cs missing label mapping: {token}")
+        for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
+            self.assertIn(f'"{flag_key}"', store_src, f"HifStrategyV2Store.cs missing schedule flag: {flag_key}")
+            self.assertIn(f'"{flag_key}"', share_src, f"HifPriorityShare.cs missing schedule flag: {flag_key}")
+        for token in ("，随机撤回=强化/换卡", "，随机撤回=强化", "，随机撤回=换卡"):
+            self.assertIn(token, share_src, f"HifPriorityShare.cs missing revert summary token: {token}")
 
         # 核对 HifPlaySequenceConfig.Policies
         self.assertEqual(tuple(_extract_cs_array(seq_src, "Policies")), followups.POLICIES)
@@ -2100,7 +2286,7 @@ class TestLiveCSharpExportParity(_VectorParityMixin, unittest.TestCase):
         )
         for live_norm, golden_norm in zip(live_bundle["normalization_cases"], golden["normalization_cases"]):
             self.assertEqual(live_norm["kind"], golden_norm["kind"], live_norm["case_id"])
-            if live_norm["kind"] == "drink_limits":
+            if live_norm["kind"] in ("drink_limits", "schedule_optional_flags"):
                 self.assertEqual(live_norm["input"], golden_norm["input"], live_norm["case_id"])
             if "normalized" in golden_norm:
                 self.assertEqual(live_norm["normalized"], golden_norm["normalized"], live_norm["case_id"])

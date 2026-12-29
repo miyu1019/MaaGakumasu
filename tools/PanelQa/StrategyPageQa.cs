@@ -100,6 +100,9 @@ internal static class StrategyPageQa
             var scheduleCards = ((StackPanel)Field(schedulePanel, "_content")).Children.OfType<Border>().ToList();
             Check(scheduleCards.Count == 3, $"Expected 3 profession cards in HifSchedulePanel, got {scheduleCards.Count}");
             var scheduleTexts = schedulePanel.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+            Check(scheduleTexts.Contains("日程行动、事件与重抽")
+                  && scheduleTexts.Contains("设置第 3/6 天行动、再抽选、二次换卡及随机事件撤回。"),
+                "Card 2 header/subtitle missing random revert wording");
             foreach (var removedText in new[] { "本战与选拔回忆", "携带培育道具", "本战 1 再挑战分数线", "本战 2 败退处理", "选拔回忆切换", "买饮兜底购买", "当前休息日" })
                 Check(!scheduleTexts.Any(t => t.Contains(removedText, StringComparison.Ordinal)),
                     "Removed schedule UI text still rendered: " + removedText);
@@ -107,6 +110,79 @@ internal static class StrategyPageQa
                 "Removed exam1_retry_threshold NumericUpDown still rendered");
             Check(!schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>().Any(t => (string?)t.Tag is "买饮兜底购买" or "支援点数道具 (support_point)" or "笔记道具 (note)"),
                 "Removed schedule ToggleSwitch still rendered");
+
+            var card2 = scheduleCards[1];
+            var revertUpgradeToggle = card2.GetLogicalDescendants().OfType<ToggleSwitch>()
+                .Single(t => t.Name == "revert_random_upgrade");
+            var revertChangeToggle = card2.GetLogicalDescendants().OfType<ToggleSwitch>()
+                .Single(t => t.Name == "revert_random_change");
+            Check((string?)revertUpgradeToggle.Tag == "随机强化事件自动撤回"
+                  && (string?)revertChangeToggle.Tag == "随机换卡事件自动撤回"
+                  && revertUpgradeToggle.IsChecked == false
+                  && revertChangeToggle.IsChecked == false
+                  && !Store(view).Schedule("全力").ContainsKey("revert_random_upgrade")
+                  && !Store(view).Schedule("全力").ContainsKey("revert_random_change"),
+                "Random revert toggles missing expected Tag/Name or default off state");
+            Check((ToolTip.GetTip(revertUpgradeToggle) as string ?? "") == "开启后，随机强化卡事件结果页出现右上角「戻す」时自动点击撤回（取消强化）；默认关闭。",
+                "revert_random_upgrade tooltip mismatch: " + ToolTip.GetTip(revertUpgradeToggle));
+            Check((ToolTip.GetTip(revertChangeToggle) as string ?? "") == "开启后，随机换卡事件结果页出现右上角「戻す」时自动点击撤回（取消换卡，不影响授业主动换卡）；默认关闭。",
+                "revert_random_change tooltip mismatch: " + ToolTip.GetTip(revertChangeToggle));
+
+            // 标准宽 (1100px)、窄宽 (800px)、最小宽 (700px) 及开说明抽屉折行下两开关及其标签容器 TranslatePoint 零越界、零折叠、零重叠。
+            var revertUpgradeRow = (StackPanel)revertUpgradeToggle.Parent!;
+            var revertChangeRow = (StackPanel)revertChangeToggle.Parent!;
+            var scheduleScroll = schedulePanel.GetLogicalDescendants().OfType<ScrollViewer>().First();
+            void VerifyRevertSwitchesBounds(int width, string label)
+            {
+                host.Width = width;
+                Run();
+                var card2Bounds = card2.Bounds;
+                Check(card2Bounds.Width > 0 && card2Bounds.Height > 0, $"Card 2 collapsed at {label} ({width}px)");
+                Rect MeasureInCard2(Control ctrl, string desc)
+                {
+                    Check(ctrl.Bounds.Width > 0 && ctrl.Bounds.Height > 0, $"{desc} collapsed at {label} ({width}px)");
+                    var tl = ctrl.TranslatePoint(new Point(0, 0), card2);
+                    var br = ctrl.TranslatePoint(new Point(ctrl.Bounds.Width, ctrl.Bounds.Height), card2);
+                    Check(tl is { } p0 && br is { } p1
+                          && p0.X >= -0.5 && p0.Y >= -0.5
+                          && p1.X <= card2Bounds.Width + 0.5 && p1.Y <= card2Bounds.Height + 0.5,
+                        $"{desc} overflowed Card 2 at {label} ({width}px): tl={tl}, br={br}, card2={card2Bounds.Size}");
+                    return new Rect(tl!.Value, br!.Value);
+                }
+                var r1 = MeasureInCard2(revertUpgradeRow, "revert_random_upgrade row");
+                var r2 = MeasureInCard2(revertChangeRow, "revert_random_change row");
+                MeasureInCard2(revertUpgradeToggle, "revert_random_upgrade toggle");
+                MeasureInCard2(revertChangeToggle, "revert_random_change toggle");
+                foreach (var lbl in revertUpgradeRow.Children.OfType<TextBlock>().Concat(revertChangeRow.Children.OfType<TextBlock>()))
+                    MeasureInCard2(lbl, $"label '{lbl.Text}'");
+                Check(!r1.Intersects(r2), $"Random revert switch rows overlapped at {label} ({width}px): {r1} vs {r2}");
+            }
+            VerifyRevertSwitchesBounds(1100, "standard");
+            VerifyRevertSwitchesBounds(800, "min-width");
+            VerifyRevertSwitchesBounds(700, "root-min-width");
+            ((ToggleButton)Field(view, "_helpToggle")).IsChecked = true;
+            VerifyRevertSwitchesBounds(800, "wrapped-with-help-drawer");
+            card2.BringIntoView();
+            Run();
+            Snapshot(host, Path.Combine(root, "strategy-page-schedule-min-width.png"));
+            ((ToggleButton)Field(view, "_helpToggle")).IsChecked = false;
+            scheduleScroll.Offset = default;
+            host.Width = 1100;
+            Run();
+
+            // 两独立开关切换：打开写 true、关闭删键，互不干扰。
+            revertUpgradeToggle.IsChecked = true; Run();
+            Check((bool?)Store(view).Schedule("全力")["revert_random_upgrade"] == true
+                  && !Store(view).Schedule("全力").ContainsKey("revert_random_change"),
+                "Turning on revert_random_upgrade failed or affected revert_random_change");
+            revertChangeToggle.IsChecked = true; Run();
+            Check((bool?)Store(view).Schedule("全力")["revert_random_change"] == true,
+                "Turning on revert_random_change failed");
+            revertUpgradeToggle.IsChecked = false;
+            revertChangeToggle.IsChecked = false; Run();
+            Check(!Store(view).Schedule("全力").ContainsKey("revert_random_upgrade")
+                  && !Store(view).Schedule("全力").ContainsKey("revert_random_change"),
+                "Turning off random revert switches did not omit keys from schedule");
 
             var day3Combo = schedulePanel.GetLogicalDescendants().OfType<StackPanel>()
                 .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == "第 3 天行动"))
@@ -354,7 +430,9 @@ internal static class StrategyPageQa
             Click(Tab(view, "本战流程"));
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("本战流程") && sections.Children.Count >= 6, "Schedule help drawer missing");
             var scheduleHelpJoined = string.Join("\n", sections.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? ""));
-            Check(scheduleHelpJoined.Contains("任务设置") && !scheduleHelpJoined.Contains("兜底购买"),
+            Check(scheduleHelpJoined.Contains("任务设置") && !scheduleHelpJoined.Contains("兜底购买")
+                  && scheduleHelpJoined.Contains("随机强化") && scheduleHelpJoined.Contains("随机换卡")
+                  && scheduleHelpJoined.Contains("不影响授业主动换卡"),
                 "Schedule help drawer wording out of sync");
             Click(Tab(view, "出牌编排"));
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("出牌编排") && sections.Children.Count >= 4, "Help drawer did not follow sequence tab");

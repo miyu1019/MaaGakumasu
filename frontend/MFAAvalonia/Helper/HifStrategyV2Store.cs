@@ -509,7 +509,9 @@ public sealed class HifStrategyV2Store
 
         foreach (var prof in Professions)
         {
-            SyncScheduleRestDays(Schedule(prof));
+            var schedule = Schedule(prof);
+            SyncScheduleRestDays(schedule);
+            NormalizeScheduleOptionalFlags(schedule);
             NormalizeDrinkLimits(Drinks(prof));
         }
 
@@ -699,6 +701,15 @@ public sealed class HifStrategyV2Store
         var updated = new JArray(days);
         if (schedule["rest_days"] is not JArray current || !JToken.DeepEquals(current, updated))
             schedule["rest_days"] = updated;
+    }
+
+    public static void NormalizeScheduleOptionalFlags(JObject schedule)
+    {
+        foreach (var key in new[] { "revert_random_upgrade", "revert_random_change" })
+        {
+            if (schedule[key] is { Type: JTokenType.Boolean } token && !(bool)token!)
+                schedule.Remove(key);
+        }
     }
 
     public static void SyncFollowDefaultDrinkRules(JObject drinks)
@@ -961,7 +972,7 @@ public sealed class HifStrategyV2Store
             errors.Add($"{path}.day6_action: 无效第6天行动 {d6}");
         if (schedule["second_swap_mode"] is { } ssm && (ssm.Type != JTokenType.String || !ValidSecondSwapModes.Contains((string)ssm!)))
             errors.Add($"{path}.second_swap_mode: 无效二次换卡模式 {ssm}");
-        foreach (var bk in new[] { "teacher_event", "lesson_redraw", "supply_redraw" })
+        foreach (var bk in new[] { "teacher_event", "lesson_redraw", "supply_redraw", "revert_random_upgrade", "revert_random_change" })
             if (schedule[bk] != null && schedule[bk]!.Type != JTokenType.Boolean)
                 errors.Add($"{path}.{bk}: 必须是布尔值");
         return errors;

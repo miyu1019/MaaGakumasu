@@ -436,12 +436,41 @@ void Panels()
 
         var schedule = new HifSchedulePanel("集中");
         Loaded(schedule);
+        var initialScheduleCards = ((StackPanel)Field(schedule, "_content")).Children.OfType<Border>().ToList();
+        if (initialScheduleCards.Count != 3)
+            throw new Exception($"Expected 3 cards in HifSchedulePanel, got {initialScheduleCards.Count}");
         if (schedule.GetLogicalDescendants().OfType<NumericUpDown>().Any(n => n.Name == "exam1_retry_threshold")
             || schedule.GetLogicalDescendants().OfType<ToggleSwitch>().Any(t => (string?)t.Tag is "买饮兜底购买" or "支援点数道具 (support_point)" or "笔记道具 (note)")
             || schedule.GetLogicalDescendants().OfType<TextBlock>().Any(t => (t.Text ?? "").Contains("当前休息日") || (t.Text ?? "").Contains("本战与选拔回忆") || (t.Text ?? "").Contains("携带培育道具")))
             throw new Exception("HifSchedulePanel still renders removed duplicate or unwired controls");
 
+        ToggleSwitch FindRevertSwitch(HifSchedulePanel panel, string name, string tag)
+        {
+            var toggle = panel.GetLogicalDescendants().OfType<ToggleSwitch>().Single(t => t.Name == name);
+            if ((string?)toggle.Tag != tag)
+                throw new Exception($"Unexpected Tag for {name}: {toggle.Tag}");
+            return toggle;
+        }
+
         var schedStore = (HifStrategyV2Store)Field(schedule, "_store");
+        var revertUpgrade = FindRevertSwitch(schedule, "revert_random_upgrade", "随机强化事件自动撤回");
+        var revertChange = FindRevertSwitch(schedule, "revert_random_change", "随机换卡事件自动撤回");
+        if (revertUpgrade.IsChecked != false || revertChange.IsChecked != false
+            || schedStore.Schedule("集中").ContainsKey("revert_random_upgrade")
+            || schedStore.Schedule("集中").ContainsKey("revert_random_change"))
+            throw new Exception("Random revert switches must default off and omit keys from schedule");
+
+        // 独立开启开关 1，不得影响开关 2；再开启开关 2 并保存。
+        revertUpgrade.IsChecked = true;
+        if (schedStore.Schedule("集中")["revert_random_upgrade"]?.Type != JTokenType.Boolean
+            || (bool)schedStore.Schedule("集中")["revert_random_upgrade"]! != true
+            || schedStore.Schedule("集中").ContainsKey("revert_random_change"))
+            throw new Exception("Toggling revert_random_upgrade on failed or affected revert_random_change");
+        revertChange.IsChecked = true;
+        if (schedStore.Schedule("集中")["revert_random_change"]?.Type != JTokenType.Boolean
+            || (bool)schedStore.Schedule("集中")["revert_random_change"]! != true)
+            throw new Exception("Toggling revert_random_change on failed");
+
         var healInput = schedule.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "heal_reserve");
         var drinkInput = schedule.GetLogicalDescendants().OfType<NumericUpDown>().Single(n => n.Name == "drink_reserve");
         healInput.Value = 150;
@@ -454,16 +483,27 @@ void Panels()
         Loaded(scheduleAgain);
         var schedAgainStore = (HifStrategyV2Store)Field(scheduleAgain, "_store");
         var savedShop = (JObject)schedAgainStore.Schedule("集中")["custom_shop"]!;
+        var revertUpgradeAgain = FindRevertSwitch(scheduleAgain, "revert_random_upgrade", "随机强化事件自动撤回");
+        var revertChangeAgain = FindRevertSwitch(scheduleAgain, "revert_random_change", "随机换卡事件自动撤回");
         if ((string?)schedAgainStore.Schedule("集中")["day3_action"] != "supply"
             || (int?)savedShop["heal_reserve"] != 150
             || (int?)savedShop["drink_reserve"] != 120
+            || (bool?)schedAgainStore.Schedule("集中")["revert_random_upgrade"] != true
+            || (bool?)schedAgainStore.Schedule("集中")["revert_random_change"] != true
+            || revertUpgradeAgain.IsChecked != true
+            || revertChangeAgain.IsChecked != true
             || (int?)schedAgainStore.Schedule("集中")["exam1_retry_threshold"] != 720000
             || (string?)schedAgainStore.Schedule("集中")["exam2_fail_policy"] != "retry_then_continue"
             || (string?)schedAgainStore.Schedule("集中")["recall_swap_mode"] != "manual_first"
             || (bool?)schedAgainStore.Schedule("集中")["use_items"]?["support_point"] != true
             || (bool?)savedShop["drink_fallback_buy"] != true
             || (bool?)schedAgainStore.Acquisition("集中")["auto_clear_trouble"] != false)
-            throw new Exception("Schedule save/reopen or legacy optional field preservation failed");
+            throw new Exception("Schedule save/reopen, random revert persistence, or legacy optional field preservation failed");
+        // 关闭开关 1（保持开关 2 开启）并保存，验证开关 1 从 schedule 省略而开关 2 独立保留。
+        revertUpgradeAgain.IsChecked = false;
+        if (schedAgainStore.Schedule("集中").ContainsKey("revert_random_upgrade")
+            || (bool?)schedAgainStore.Schedule("集中")["revert_random_change"] != true)
+            throw new Exception("Turning off revert_random_upgrade did not remove key or mutated revert_random_change");
         ComboBox FindDay3Combo(HifSchedulePanel panel) => panel.GetLogicalDescendants().OfType<StackPanel>()
             .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == "第 3 天行动"))
             .Children.OfType<ComboBox>().Single();
@@ -474,26 +514,46 @@ void Panels()
             throw new Exception("Selecting go_out in HifSchedulePanel did not sync day3_action / rest_days");
         Save(scheduleAgain);
 
+        var diskAfterPartialOff = (JObject)JObject.Parse(File.ReadAllText(strategyPath))["professions"]!["集中"]!["schedule"]!;
+        if (diskAfterPartialOff.ContainsKey("revert_random_upgrade")
+            || (bool?)diskAfterPartialOff["revert_random_change"] != true)
+            throw new Exception("Disk schedule after turning off revert_random_upgrade should omit it and preserve revert_random_change");
+
         var scheduleGoOut = new HifSchedulePanel("集中");
         Loaded(scheduleGoOut);
         var goOutStore = (HifStrategyV2Store)Field(scheduleGoOut, "_store");
+        var revertUpgradeGoOut = FindRevertSwitch(scheduleGoOut, "revert_random_upgrade", "随机强化事件自动撤回");
+        var revertChangeGoOut = FindRevertSwitch(scheduleGoOut, "revert_random_change", "随机换卡事件自动撤回");
         var goOutBox = FindDay3Combo(scheduleGoOut);
         if ((string?)goOutStore.Schedule("集中")["day3_action"] != "go_out"
             || goOutBox.SelectedIndex != 2
+            || revertUpgradeGoOut.IsChecked != false
+            || revertChangeGoOut.IsChecked != true
             || !((JArray)goOutStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 6 }))
-            throw new Exception("go_out save/reopen failed in HifSchedulePanel");
+            throw new Exception("go_out or partial revert switch save/reopen failed in HifSchedulePanel");
+        revertChangeGoOut.IsChecked = false;
+        if (goOutStore.Schedule("集中").ContainsKey("revert_random_change"))
+            throw new Exception("Turning off revert_random_change did not remove key from schedule");
         goOutBox.SelectedIndex = 0; // rest
         if ((string?)goOutStore.Schedule("集中")["day3_action"] != "rest"
             || !((JArray)goOutStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 3, 6 }))
             throw new Exception("Restoring rest in HifSchedulePanel did not restore 3 in rest_days");
         Save(scheduleGoOut);
 
+        var diskAfterBothOff = (JObject)JObject.Parse(File.ReadAllText(strategyPath))["professions"]!["集中"]!["schedule"]!;
+        if (diskAfterBothOff.ContainsKey("revert_random_upgrade") || diskAfterBothOff.ContainsKey("revert_random_change"))
+            throw new Exception("Disk schedule must omit both random revert keys after both switches are turned off");
+
         var scheduleRestored = new HifSchedulePanel("集中");
         Loaded(scheduleRestored);
         var restoredSchedStore = (HifStrategyV2Store)Field(scheduleRestored, "_store");
         if ((string?)restoredSchedStore.Schedule("集中")["day3_action"] != "rest"
+            || restoredSchedStore.Schedule("集中").ContainsKey("revert_random_upgrade")
+            || restoredSchedStore.Schedule("集中").ContainsKey("revert_random_change")
+            || FindRevertSwitch(scheduleRestored, "revert_random_upgrade", "随机强化事件自动撤回").IsChecked != false
+            || FindRevertSwitch(scheduleRestored, "revert_random_change", "随机换卡事件自动撤回").IsChecked != false
             || !((JArray)restoredSchedStore.Schedule("集中")["rest_days"]!).Select(t => (int)t!).SequenceEqual(new[] { 3, 6 }))
-            throw new Exception("Restoring rest save/reopen failed in HifSchedulePanel");
+            throw new Exception("Restoring rest or omitting random revert keys failed in HifSchedulePanel");
         Snapshot(scheduleRestored);
 
         // 2. 出牌优先级面板 (HifPriorityPanel)

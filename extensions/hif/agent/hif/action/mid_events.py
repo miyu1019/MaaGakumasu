@@ -25,7 +25,7 @@ from maa.agent.agent_server import AgentServer
 
 from extensions.hif import card_fallback
 
-from . import common
+from . import common, deck
 from .common import _hif_date_interrupt
 
 SCORE_NODE = "ProduceHIF__ProduceRecognitionScore"
@@ -1550,8 +1550,8 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
             ):
                 # 出现「強化しました」结果浮层：无「戻す」禁区时轻点中性区关闭，有「戻す」则立即交由安全确认节点。
                 if not _find_revert_boxes(context, image, log_label=self.LOG_LABEL):
-                    logger.info(f"{self.LOG_LABEL}: 检测到強化しました浮层，点击中性区关闭")
-                    common.click_running(context, 360, 640, delay=0.4)
+                    logger.info(f"{self.LOG_LABEL}: 检测到強化しました浮层，点击安全空白区关闭")
+                    common.click_running(context, 120, 320, delay=0.4)
                 return True
 
             if not self._is_strengthen_page_visible(context, image):
@@ -2546,10 +2546,193 @@ class ProduceHIFRevertSafeConfirmAuto(CustomAction):
         return False
 
 
+@AgentServer.custom_action("ProduceHIF__ProduceHIFCardOverlayDismissAuto")
+@_hif_date_interrupt
+class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
+    """卡片结果浮层统一离场：默认避卡点击 (120, 320)；开启对应开关且见右上角「戻す」时先撤回再离场。"""
+
+    LOG_LABEL = "HIF卡片结果浮层"
+    CHANGE_RESULT_NODE = "ProduceHIF__ProduceChangeResult"
+    MID_OVERLAY_NODE = "ProduceHIF__ProduceHIFMidOverlayTap"
+    CARD_OVERLAY_REVERT_ROI = [480, 420, 190, 110]
+    CARD_OVERLAY_REVERT_EXPECTED = r"戻す|もどす"
+    CARD_OVERLAY_REVERT_MIN_SCORE = 0.8
+    SAFE_DISMISS_POS = (120, 320)
+    UPGRADE_TEXT_ROI = [65, 920, 585, 140]
+    UPGRADE_TEXT_EXPECTED = r"を強化(?:しました|されました)"
+    REVERTED_TEXT_EXPECTED = r"を戻しました"
+    DISMISS_DELAY = 0.3
+    REVERT_CLICK_DELAY = 0.5
+    POST_REVERT_DISMISS_DELAY = 0.4
+    REVERT_WAIT_TIMEOUT = 2.5
+    REVERT_RETRY_AFTER = 1.2
+    REVERT_POLL_INTERVAL = 0.3
+
+    @staticmethod
+    def _load_revert_flags(context: Context) -> tuple[bool, bool]:
+        profession = _load_profession(context)
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.CARDS_PRIORITY_CONFIG_PATH,
+            default_legacy_name="cards_priority.json",
+        )
+        if not isinstance(view, dict):
+            return False, False
+        schedule = view.get("schedule") or {}
+        if not isinstance(schedule, dict):
+            return False, False
+        return (
+            bool(schedule.get("revert_random_upgrade", False)),
+            bool(schedule.get("revert_random_change", False)),
+        )
+
+    def _dismiss_safe(self, context: Context, *, delay: Optional[float] = None) -> bool:
+        common.click_running(
+            context,
+            self.SAFE_DISMISS_POS[0],
+            self.SAFE_DISMISS_POS[1],
+            delay=self.DISMISS_DELAY if delay is None else delay,
+        )
+        common.check_stop(context)
+        return True
+
+    def _read_bottom_overlay_text(self, context: Context, image) -> str:
+        results = _run_ocr_results(
+            context,
+            image,
+            self.UPGRADE_TEXT_ROI,
+            r"[^\n]+",
+            log_label=self.LOG_LABEL,
+        )
+        if not results:
+            return ""
+        indexed = []
+        for idx, item in enumerate(results):
+            box = _box_tuple(getattr(item, "box", None))
+            order = (box[1], box[0], idx) if box is not None else (10**9, 10**9, idx)
+            indexed.append((order, _compact_ocr(getattr(item, "text", "") or "")))
+        indexed.sort(key=lambda pair: pair[0])
+        return "".join(text for _, text in indexed)
+
+    def _find_top_right_revert(self, context: Context, image) -> Optional[tuple[int, int]]:
+        hits = _run_ocr_results(
+            context,
+            image,
+            self.CARD_OVERLAY_REVERT_ROI,
+            self.CARD_OVERLAY_REVERT_EXPECTED,
+            log_label=self.LOG_LABEL,
+        )
+        valid = []
+        for item in hits:
+            score = getattr(item, "score", 1.0)
+            if score is not None and float(score) < self.CARD_OVERLAY_REVERT_MIN_SCORE:
+                continue
+            box = _box_tuple(getattr(item, "box", None))
+            if box is None or not _point_in_box(_box_center(box), self.CARD_OVERLAY_REVERT_ROI):
+                continue
+            text = getattr(item, "text", None)
+            if text is not None and not re.search(self.CARD_OVERLAY_REVERT_EXPECTED, _compact_ocr(text)):
+                continue
+            valid.append((float(score) if score is not None else 1.0, box))
+        if not valid:
+            return None
+        valid.sort(key=lambda pair: pair[0], reverse=True)
+        return _box_center(valid[0][1])
+
+    def _has_reverted_text(self, context: Context, image) -> bool:
+        return bool(re.search(self.REVERTED_TEXT_EXPECTED, self._read_bottom_overlay_text(context, image)))
+
+    def _execute_revert(self, context: Context, revert_pos: tuple[int, int], *, source_label: str) -> bool:
+        logger.info(f"{self.LOG_LABEL}: {source_label}命中右上角戻す @ {revert_pos}，自动撤回")
+        common.click_running(context, revert_pos[0], revert_pos[1], delay=self.REVERT_CLICK_DELAY)
+        common.check_stop(context)
+
+        started = time.monotonic()
+        elapsed_logical = 0.0
+        retried = False
+        while True:
+            common.check_stop(context)
+            frame = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+
+            if frame is not None:
+                cur_revert = self._find_top_right_revert(context, frame)
+                if cur_revert is None or self._has_reverted_text(context, frame):
+                    logger.info(f"{self.LOG_LABEL}: 撤回完成，点击安全空白区 {self.SAFE_DISMISS_POS} 离场")
+                    return self._dismiss_safe(context, delay=self.POST_REVERT_DISMISS_DELAY)
+            else:
+                cur_revert = None
+
+            elapsed = max(time.monotonic() - started, elapsed_logical)
+            if not retried and cur_revert is not None and elapsed + 1e-9 >= self.REVERT_RETRY_AFTER:
+                retried = True
+                logger.info(f"{self.LOG_LABEL}: 戻す仍在场，补点一次 @ {cur_revert}")
+                common.click_running(context, cur_revert[0], cur_revert[1], delay=self.REVERT_CLICK_DELAY)
+                common.check_stop(context)
+                elapsed_logical += self.REVERT_CLICK_DELAY
+                continue
+
+            if elapsed + 1e-9 >= self.REVERT_WAIT_TIMEOUT:
+                break
+
+            step_wait = min(self.REVERT_POLL_INTERVAL, max(0.0, self.REVERT_WAIT_TIMEOUT - elapsed))
+            if step_wait <= 0.0:
+                break
+            if not common.wait_running(context, step_wait):
+                raise common.HifTaskStopped()
+            elapsed_logical += step_wait
+
+        logger.warning(f"{self.LOG_LABEL}: 撤回等待超时({self.REVERT_WAIT_TIMEOUT:.1f}s)，安全交回上层")
+        return True
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        common.check_stop(context)
+        node_name = getattr(argv, "node_name", "") or ""
+        if node_name not in (self.CHANGE_RESULT_NODE, self.MID_OVERLAY_NODE):
+            return self._dismiss_safe(context)
+
+        revert_random_upgrade, revert_random_change = self._load_revert_flags(context)
+        if node_name == self.CHANGE_RESULT_NODE:
+            if not revert_random_change:
+                return self._dismiss_safe(context)
+            task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
+            if task_id is None:
+                task_id = common._CURRENT_TASK_ID.get()
+            if deck.ProduceHIF__ProduceHIFExchangeAuto.is_active_exchange_guard_active(task_id):
+                logger.info(f"{self.LOG_LABEL}: 授业主动换卡护栏生效(task_id={task_id})，跳过随机换卡撤回")
+                return self._dismiss_safe(context)
+            image = common._hif_nonbattle_screencap(context)
+            common.check_stop(context)
+            if image is None:
+                return self._dismiss_safe(context)
+            revert_pos = self._find_top_right_revert(context, image)
+            if revert_pos is None:
+                return self._dismiss_safe(context)
+            return self._execute_revert(context, revert_pos, source_label="随机换卡")
+
+        if not revert_random_upgrade:
+            return self._dismiss_safe(context)
+        image = common._hif_nonbattle_screencap(context)
+        common.check_stop(context)
+        if image is None:
+            return self._dismiss_safe(context)
+        bottom_text = self._read_bottom_overlay_text(context, image)
+        if (
+            not re.search(self.UPGRADE_TEXT_EXPECTED, bottom_text)
+            or re.search(self.REVERTED_TEXT_EXPECTED, bottom_text)
+        ):
+            return self._dismiss_safe(context)
+        revert_pos = self._find_top_right_revert(context, image)
+        if revert_pos is None:
+            return self._dismiss_safe(context)
+        return self._execute_revert(context, revert_pos, source_label="随机强化")
+
+
 __all__ = (
     "ProduceHIFCardGetAuto",
     "ProduceHIFCardStrengthenAuto",
     "ProduceHIFGenericOptionsAuto",
     "ProduceHIFSupportOKAuto",
     "ProduceHIFRevertSafeConfirmAuto",
+    "ProduceHIF__ProduceHIFCardOverlayDismissAuto",
 )

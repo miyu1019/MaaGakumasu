@@ -82,6 +82,12 @@ public static class HifDefaultStrategyDiff
     private const string PrefixCustomCards = "custom_cards:";
     private const string PrefixDrinkRules = "drink_rules:";
 
+    private static readonly string[] OptionalScheduleBoolFlags = ["revert_random_upgrade", "revert_random_change"];
+
+    private static bool IsOptionalScheduleBoolFlag(string name) =>
+        string.Equals(name, "revert_random_upgrade", StringComparison.Ordinal)
+        || string.Equals(name, "revert_random_change", StringComparison.Ordinal);
+
     /// <summary>判断内置默认中指定职业是否留空（缺省、空对象或与空白职业模板完全一致）。</summary>
     public static bool IsBlankDefaultProfession(JObject? defaultProf, string profession)
     {
@@ -989,6 +995,8 @@ public static class HifDefaultStrategyDiff
             .ToList();
         if (defSchedProps.Count > 0)
         {
+            var userHasSchedule = userSchedule != null
+                && userSchedule.Properties().Any(p => !string.Equals(p.Name, "custom_shop", StringComparison.Ordinal));
             var defSchedObj = new JObject();
             var userSchedObj = new JObject();
             foreach (var prop in defSchedProps)
@@ -996,18 +1004,25 @@ public static class HifDefaultStrategyDiff
                 defSchedObj[prop.Name] = prop.Value.DeepClone();
                 if (userSchedule?[prop.Name] is { } userVal)
                     userSchedObj[prop.Name] = userVal.DeepClone();
+                else if (userHasSchedule && IsOptionalScheduleBoolFlag(prop.Name))
+                    userSchedObj[prop.Name] = new JValue(false);
             }
 
             if (userSchedObj.Count == 0)
             {
-                addEntry(new HifDefaultDiffEntry(
-                    KeySchedule,
-                    SectionScheduleAndShop,
-                    "本战日程与事件",
-                    HifDefaultDiffKind.Added,
-                    DefaultSelected: true,
-                    "未配置",
-                    SummarizeScheduleCore(defSchedObj)));
+                var allOptionalFalse = defSchedProps.All(p =>
+                    IsOptionalScheduleBoolFlag(p.Name) && p.Value.Type == JTokenType.Boolean && !(bool)p.Value!);
+                if (!allOptionalFalse)
+                {
+                    addEntry(new HifDefaultDiffEntry(
+                        KeySchedule,
+                        SectionScheduleAndShop,
+                        "本战日程与事件",
+                        HifDefaultDiffKind.Added,
+                        DefaultSelected: true,
+                        "未配置",
+                        SummarizeScheduleCore(defSchedObj)));
+                }
             }
             else if (!TokensEquivalent(userSchedObj, defSchedObj))
             {
@@ -1079,6 +1094,7 @@ public static class HifDefaultStrategyDiff
                 if (string.Equals(prop.Name, "custom_shop", StringComparison.Ordinal)) continue;
                 userSchedule[prop.Name] = prop.Value.DeepClone();
             }
+            NormalizeScheduleOptionalFlags(userSchedule);
 
             // 部分默认改动第 3/6 天行动但未显式给出 rest_days 时，按 Schema v2 规则同步 rest_days
             if (defaultSchedule["rest_days"] == null
@@ -1115,6 +1131,15 @@ public static class HifDefaultStrategyDiff
         var updated = new JArray(days);
         if (schedule["rest_days"] is not JArray current || !JToken.DeepEquals(current, updated))
             schedule["rest_days"] = updated;
+    }
+
+    private static void NormalizeScheduleOptionalFlags(JObject schedule)
+    {
+        foreach (var key in OptionalScheduleBoolFlags)
+        {
+            if (schedule[key] is { Type: JTokenType.Boolean } token && !(bool)token!)
+                schedule.Remove(key);
+        }
     }
 
     #endregion
@@ -1445,6 +1470,13 @@ public static class HifDefaultStrategyDiff
                         && bObj.ContainsKey("battle_rules")
                         && prop.Value is JObject limitsObj
                         && IsBlankDrinkLimits(limitsObj))
+                    {
+                        continue;
+                    }
+                    if (IsOptionalScheduleBoolFlag(prop.Name)
+                        && bObj.ContainsKey("day3_action")
+                        && prop.Value.Type == JTokenType.Boolean
+                        && !(bool)prop.Value!)
                     {
                         continue;
                     }
@@ -2141,7 +2173,16 @@ public static class HifDefaultStrategyDiff
         var d3 = FormatDay3Action((string?)sch["day3_action"]);
         var d6 = FormatDay6Action((string?)sch["day6_action"]);
         var swap = FormatSecondSwapMode((string?)sch["second_swap_mode"]);
-        return $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
+        var summary = $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
+        var revertUpgrade = sch["revert_random_upgrade"]?.Type == JTokenType.Boolean && (bool)sch["revert_random_upgrade"]!;
+        var revertChange = sch["revert_random_change"]?.Type == JTokenType.Boolean && (bool)sch["revert_random_change"]!;
+        if (revertUpgrade && revertChange)
+            return $"{summary}，随机撤回=强化/换卡";
+        if (revertUpgrade)
+            return $"{summary}，随机撤回=强化";
+        if (revertChange)
+            return $"{summary}，随机撤回=换卡";
+        return summary;
     }
 
     private static string FormatScheduleField(string field, JToken? val) => field switch
@@ -2157,6 +2198,8 @@ public static class HifDefaultStrategyDiff
         "teacher_event" => $"教师事件={FormatBool(val)}",
         "lesson_redraw" => $"授业重抽={FormatBool(val)}",
         "supply_redraw" => $"支给重抽={FormatBool(val)}",
+        "revert_random_upgrade" => $"随机强化撤回={FormatBool(val)}",
+        "revert_random_change" => $"随机换卡撤回={FormatBool(val)}",
         "second_swap_mode" => $"二次换卡={FormatSecondSwapMode((string?)val)}",
         "exam1_retry_threshold" => $"一战重试阈值={val?.ToString() ?? "0"}",
         "exam2_fail_policy" => $"二战败退={FormatExam2FailPolicy((string?)val)}",

@@ -1192,6 +1192,198 @@ public class HifDefaultStrategyDiffTests
     }
 
     [Fact]
+    public void ScheduleOptionalRevertFlags_DefaultFalseVsUserOmitted_NoFalseModifiedAndCleanApply()
+    {
+        // 1. default 显式 false vs user 缺省：视为等价，不误报 Modified
+        var defaultDoc = BuildRichDefaultDoc("集中");
+        var userDoc = (JObject)defaultDoc.DeepClone();
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = false;
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_change"] = false;
+
+        var report = HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中");
+        Assert.False(report.HasChanges);
+        Assert.Empty(report.Entries);
+
+        // 2. 其他日程键不同且 default 含显式 false 时，仅报其他键差异且合入后不写回 false 键
+        userDoc["professions"]!["集中"]!["schedule"]!["day3_action"] = "rest";
+        userDoc["professions"]!["集中"]!["schedule"]!["rest_days"] = new JArray(3, 6);
+        var diff = HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中");
+        var schedEntry = Assert.Single(diff.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
+        Assert.DoesNotContain("随机强化撤回", schedEntry.UserSummary);
+        Assert.DoesNotContain("随机换卡撤回", schedEntry.UserSummary);
+        Assert.DoesNotContain("随机强化撤回", schedEntry.DefaultSummary);
+        Assert.DoesNotContain("随机换卡撤回", schedEntry.DefaultSummary);
+
+        var applied = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeySchedule });
+        var appliedSched = (JObject)applied["professions"]!["集中"]!["schedule"]!;
+        Assert.Equal("go_out", (string?)appliedSched["day3_action"]);
+        Assert.Null(appliedSched["revert_random_upgrade"]);
+        Assert.Null(appliedSched["revert_random_change"]);
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(applied, defaultDoc, "集中").HasChanges);
+    }
+
+    [Fact]
+    public void ScheduleOptionalRevertFlags_DefaultTrueVsUserOmitted_ShowsOffToOnAndSelectiveApply()
+    {
+        var defaultDoc = BuildRichDefaultDoc("集中");
+        var userDoc = (JObject)defaultDoc.DeepClone();
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = true;
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_change"] = true;
+        ((JObject)defaultDoc["professions"]!["集中"]!["schedule"]!["custom_shop"]!)["heal_reserve"] = 200;
+
+        var report = HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中");
+        var schedEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
+        Assert.False(schedEntry.DefaultSelected);
+        Assert.Contains("随机强化撤回=关", schedEntry.UserSummary);
+        Assert.Contains("随机换卡撤回=关", schedEntry.UserSummary);
+        Assert.DoesNotContain("未设置", schedEntry.UserSummary);
+        Assert.Contains("随机强化撤回=开", schedEntry.DefaultSummary);
+        Assert.Contains("随机换卡撤回=开", schedEntry.DefaultSummary);
+
+        // 仅勾选 schedule，不勾 shop：两开关落盘为 true，custom_shop.heal_reserve 维持原值 120
+        var appliedSchedOnly = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeySchedule });
+        var appliedSched = (JObject)appliedSchedOnly["professions"]!["集中"]!["schedule"]!;
+        Assert.True((bool)appliedSched["revert_random_upgrade"]!);
+        Assert.True((bool)appliedSched["revert_random_change"]!);
+        Assert.Equal(120, (int)appliedSched["custom_shop"]!["heal_reserve"]!);
+        var afterSchedOnly = HifDefaultStrategyDiff.BuildDiff(appliedSchedOnly, defaultDoc, "集中");
+        var remaining = Assert.Single(afterSchedOnly.Entries);
+        Assert.Equal(HifDefaultStrategyDiff.KeyShop, remaining.Key);
+
+        // 仅勾选 shop，不勾 schedule：两开关保持缺省
+        var appliedShopOnly = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeyShop });
+        var shopOnlySched = (JObject)appliedShopOnly["professions"]!["集中"]!["schedule"]!;
+        Assert.Null(shopOnlySched["revert_random_upgrade"]);
+        Assert.Null(shopOnlySched["revert_random_change"]);
+        Assert.Equal(200, (int)shopOnlySched["custom_shop"]!["heal_reserve"]!);
+    }
+
+    [Fact]
+    public void ScheduleOptionalRevertFlags_DefaultFalseVsUserTrue_NormalizesByRemovingKeyOnApply()
+    {
+        var defaultDoc = BuildRichDefaultDoc("集中");
+        var userDoc = (JObject)defaultDoc.DeepClone();
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = false;
+        defaultDoc["professions"]!["集中"]!["schedule"]!["revert_random_change"] = true;
+        userDoc["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = true;
+        userDoc["professions"]!["集中"]!["schedule"]!["revert_random_change"] = false;
+
+        var userSnapshot = userDoc.ToString();
+        var report = HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中");
+        var schedEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
+        Assert.False(schedEntry.DefaultSelected);
+        Assert.Contains("随机强化撤回=开", schedEntry.UserSummary);
+        Assert.Contains("随机换卡撤回=关", schedEntry.UserSummary);
+        Assert.Contains("随机强化撤回=关", schedEntry.DefaultSummary);
+        Assert.Contains("随机换卡撤回=开", schedEntry.DefaultSummary);
+
+        var applied = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeySchedule });
+        var appliedSched = (JObject)applied["professions"]!["集中"]!["schedule"]!;
+        // 合入 false 规范化移除键，合入 true 保留
+        Assert.Null(appliedSched["revert_random_upgrade"]);
+        Assert.True((bool)appliedSched["revert_random_change"]!);
+        Assert.Equal(userSnapshot, userDoc.ToString());
+
+        // 再次比对收敛无差异
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(applied, defaultDoc, "集中").HasChanges);
+    }
+
+    [Fact]
+    public void ScheduleOptionalRevertFlags_MatchesBlankSubset_ExplicitFalseIsBlankAndTrueIsNonBlank()
+    {
+        // 1. 空白职业含显式 false 时仍视为空白默认职业
+        var blankWithFalse = CreateBlankStrategyV2();
+        blankWithFalse["professions"]!["好调"]!["schedule"]!["revert_random_upgrade"] = false;
+        blankWithFalse["professions"]!["好调"]!["schedule"]!["revert_random_change"] = false;
+        Assert.True(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)blankWithFalse["professions"]!["好调"]!, "好调"));
+        var blankReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), blankWithFalse, "好调");
+        Assert.True(blankReport.IsDefaultEmpty);
+        Assert.False(blankReport.HasChanges);
+
+        // 2. 仅开启 revert_random_upgrade = true 不再视为空白，正常检出 Modified（关 → 开）
+        var upgradeOnlyDefault = CreateBlankStrategyV2();
+        upgradeOnlyDefault["professions"]!["好调"]!["schedule"]!["revert_random_upgrade"] = true;
+        Assert.False(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)upgradeOnlyDefault["professions"]!["好调"]!, "好调"));
+        var upgradeReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), upgradeOnlyDefault, "好调");
+        Assert.False(upgradeReport.IsDefaultEmpty);
+        var upgradeEntry = Assert.Single(upgradeReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Equal(HifDefaultDiffKind.Modified, upgradeEntry.Kind);
+        Assert.Equal("随机强化撤回=关", upgradeEntry.UserSummary);
+        Assert.Equal("随机强化撤回=开", upgradeEntry.DefaultSummary);
+
+        // 3. 仅开启 revert_random_change = true 同样非空白
+        var changeOnlyDefault = CreateBlankStrategyV2();
+        changeOnlyDefault["professions"]!["好调"]!["schedule"]!["revert_random_change"] = true;
+        Assert.False(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)changeOnlyDefault["professions"]!["好调"]!, "好调"));
+        var changeReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), changeOnlyDefault, "好调");
+        var changeEntry = Assert.Single(changeReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Equal("随机换卡撤回=关", changeEntry.UserSummary);
+        Assert.Equal("随机换卡撤回=开", changeEntry.DefaultSummary);
+
+        // 4. 非 schedule 对象（如 battle）中出现的同名键不享受空白豁免
+        var nonScheduleFalse = CreateBlankStrategyV2();
+        nonScheduleFalse["professions"]!["好调"]!["battle"]!["revert_random_upgrade"] = false;
+        Assert.False(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)nonScheduleFalse["professions"]!["好调"]!, "好调"));
+    }
+
+    [Fact]
+    public void ScheduleOptionalRevertFlags_SummarizeScheduleCore_AppendsOnlyWhenEnabled()
+    {
+        var sparseUserDoc = new JObject
+        {
+            ["schema_version"] = 2,
+            ["professions"] = new JObject()
+        };
+
+        string GetAddedScheduleSummary(bool? upgrade, bool? change)
+        {
+            var defaultDoc = BuildRichDefaultDoc("集中");
+            var sch = (JObject)defaultDoc["professions"]!["集中"]!["schedule"]!;
+            if (upgrade.HasValue) sch["revert_random_upgrade"] = upgrade.Value;
+            if (change.HasValue) sch["revert_random_change"] = change.Value;
+            var report = HifDefaultStrategyDiff.BuildDiff(sparseUserDoc, defaultDoc, "集中");
+            var entry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+            Assert.Equal(HifDefaultDiffKind.Added, entry.Kind);
+            return entry.DefaultSummary;
+        }
+
+        Assert.DoesNotContain("随机撤回", GetAddedScheduleSummary(null, null));
+        Assert.DoesNotContain("随机撤回", GetAddedScheduleSummary(false, false));
+        Assert.EndsWith("，随机撤回=强化", GetAddedScheduleSummary(true, null));
+        Assert.EndsWith("，随机撤回=强化", GetAddedScheduleSummary(true, false));
+        Assert.EndsWith("，随机撤回=换卡", GetAddedScheduleSummary(null, true));
+        Assert.EndsWith("，随机撤回=换卡", GetAddedScheduleSummary(false, true));
+        Assert.EndsWith("，随机撤回=强化/换卡", GetAddedScheduleSummary(true, true));
+
+        // 稀疏用户 + 仅含显式 false 可选键的部分日程默认：不产生误报 Added
+        var partialFalseDefault = new JObject
+        {
+            ["schema_version"] = 2,
+            ["professions"] = new JObject
+            {
+                ["集中"] = new JObject
+                {
+                    ["battle"] = new JObject { ["priority_card_ids"] = new JArray(816) },
+                    ["schedule"] = new JObject { ["revert_random_upgrade"] = false }
+                }
+            }
+        };
+        var partialReport = HifDefaultStrategyDiff.BuildDiff(sparseUserDoc, partialFalseDefault, "集中");
+        Assert.DoesNotContain(partialReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+    }
+
+    [Fact]
     public void ArgumentValidation_RejectsNullInputs()
     {
         var doc = CreateBlankStrategyV2();

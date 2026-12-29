@@ -85,6 +85,7 @@ VALID_UNCONFIGURED_POLICIES: frozenset[str] = frozenset({"default", "smart", "me
 VALID_DRINK_TRIGGERS: frozenset[str] = frozenset({"first_turn", "remaining_turn", "combo_only", "never", "hud_condition"})
 VALID_TARGET_POLICIES: frozenset[str] = frozenset({"normal", "reserve_first", "combo_only"})
 VALID_DRINK_LIMIT_FIELDS: frozenset[str] = frozenset({"max", "pre_battle2_max"})
+SCHEDULE_OPTIONAL_BOOL_FLAGS: tuple[str, ...] = ("revert_random_upgrade", "revert_random_change")
 
 _EXT_DIR = Path(__file__).resolve().parent
 
@@ -566,7 +567,7 @@ def _validate_schedule(schedule: Any, *, path: str) -> list[str]:
         errors.append(f"{path}.day6_action: 无效第6天行动 {schedule['day6_action']!r}")
     if "second_swap_mode" in schedule and schedule["second_swap_mode"] not in VALID_SECOND_SWAP_MODES:
         errors.append(f"{path}.second_swap_mode: 无效二次换卡模式 {schedule['second_swap_mode']!r}")
-    for bkey in ("teacher_event", "lesson_redraw", "supply_redraw"):
+    for bkey in ("teacher_event", "lesson_redraw", "supply_redraw", *SCHEDULE_OPTIONAL_BOOL_FLAGS):
         if bkey in schedule and type(schedule[bkey]) is not bool:
             errors.append(f"{path}.{bkey}: 必须是布尔值")
     return errors
@@ -1241,6 +1242,16 @@ def normalize_drink_limits(drinks: Any) -> dict[str, Any]:
     return cleaned_map
 
 
+def normalize_schedule_optional_flags(schedule: Any) -> dict[str, Any]:
+    """移除 schedule 中值为严格 False 的可选布尔开关（仅保留 True，绝不吞掉非布尔值）。"""
+    if not isinstance(schedule, dict):
+        return {}
+    for key in SCHEDULE_OPTIONAL_BOOL_FLAGS:
+        if schedule.get(key) is False:
+            schedule.pop(key, None)
+    return schedule
+
+
 def export_share_package(
     strategy_data: dict[str, Any],
     profession: str,
@@ -1269,6 +1280,8 @@ def export_share_package(
             mod_copy = copy.deepcopy(prof_cfg[opt_mod])
             if opt_mod == "drinks":
                 normalize_drink_limits(mod_copy)
+            elif opt_mod == "schedule":
+                normalize_schedule_optional_flags(mod_copy)
             data_payload[opt_mod] = mod_copy
     return {
         "format": SHARE_FORMAT,
@@ -1375,6 +1388,8 @@ def import_share_package(
             mod_copy = copy.deepcopy(payload[opt_mod])
             if opt_mod == "drinks":
                 normalize_drink_limits(mod_copy)
+            elif opt_mod == "schedule":
+                normalize_schedule_optional_flags(mod_copy)
             target[opt_mod] = mod_copy
     return result
 
@@ -1506,6 +1521,8 @@ def project_profession_view(
         else:
             schedule[key] = copy.deepcopy(val)
     sync_schedule_rest_days(schedule)
+    for flag_key in SCHEDULE_OPTIONAL_BOOL_FLAGS:
+        schedule[flag_key] = bool(raw_schedule.get(flag_key, False))
 
     raw_battle = profession_cfg.get("battle") if isinstance(profession_cfg, dict) else {}
     raw_battle = raw_battle if isinstance(raw_battle, dict) else {}
@@ -1773,7 +1790,7 @@ def resolve_drink_owned_limit(
 
 
 def normalize_strategy_v2(data: dict[str, Any]) -> dict[str, Any]:
-    """返回归一化后的 Schema v2 副本（清理 drink_limits 的 null/空条目并同步 rest_days）。"""
+    """返回归一化后的 Schema v2 副本（清理 drink_limits 与可选布尔开关，并同步 rest_days）。"""
     normalized = copy.deepcopy(data)
     professions = normalized.get("professions")
     if isinstance(professions, dict):
@@ -1784,6 +1801,7 @@ def normalize_strategy_v2(data: dict[str, Any]) -> dict[str, Any]:
                 normalize_drink_limits(prof_cfg["drinks"])
             if isinstance(prof_cfg.get("schedule"), dict):
                 sync_schedule_rest_days(prof_cfg["schedule"])
+                normalize_schedule_optional_flags(prof_cfg["schedule"])
     return normalized
 
 

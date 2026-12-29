@@ -34,7 +34,7 @@ _RecoServer = AgentServer if callable(getattr(AgentServer, 'custom_recognition',
 from extensions.hif import run_history
 from extensions.hif.recovery import state as _hif_recovery
 
-from . import common
+from . import common, deck
 from .battle import ProduceHIF__ProduceCardsAuto
 from .shop import ProduceHIF__ProduceHIFConsultAuto
 from .common import _hif_date_interrupt
@@ -897,6 +897,7 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
             cls._recognition_gate_until = 0.0
             cls._recognition_screen_snapshot = None
         ProduceHIF__ProduceHIFConsultAuto._shop_finished_until = 0.0
+        deck.ProduceHIF__ProduceHIFExchangeAuto._clear_active_exchange_guard()
         logger.warning('HIF日期变更: 返回标题并登录；从主界面正常继续育成，不跳过准备入口')
 
         def hit(node, image):

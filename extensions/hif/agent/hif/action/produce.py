@@ -12,6 +12,7 @@ from .mid_events import (  # noqa: F401
     ProduceHIFGenericOptionsAuto,
     ProduceHIFSupportOKAuto,
     ProduceHIFRevertSafeConfirmAuto,
+    ProduceHIF__ProduceHIFCardOverlayDismissAuto,
 )
 from .shop import (  # noqa: F401
     ProduceHIF__ProduceHIFConsultAuto,

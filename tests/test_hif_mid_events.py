@@ -253,7 +253,7 @@ class MidEventsRecognizerTest(unittest.TestCase):
                 )
             )
             res = reco.analyze(ctx, NS(image=frame))
-            self.assertEqual(res.box, [360, 640, 1, 1], f"应命中实机浮层: {text}")
+            self.assertEqual(res.box, [120, 320, 1, 1], f"应命中实机浮层: {text}")
 
         # 明确拒绝最终评价页的「TAPで次へ」
         tap_entries = [
@@ -1010,7 +1010,7 @@ class ProduceHIFCardStrengthenAutoTest(unittest.TestCase):
             self.assertFalse(action._safe_cancel_without_revert(ctx_revert, frame))
         self.assertEqual(clicks, [])
 
-        # 2) 结果浮层「強化しました」：含戻す时不点中性区，无戻す时点 (360, 640)
+        # 2) 结果浮层「強化しました」：含戻す时不点安全空白区，无戻す时点 (120, 320)
         overlay_with_revert = [
             ("静かな意志を強化しました", [140, 960, 420, 46], 0.97),
             ("戻す", [120, 1120, 90, 40], 0.98),
@@ -1050,7 +1050,7 @@ class ProduceHIFCardStrengthenAutoTest(unittest.TestCase):
         )
         with _virtual_clock():
             self.assertTrue(action._confirm_and_wait_closed(ctx_ov_clean, (360, 1138)))
-        self.assertEqual(clicks, [(360, 1138), (360, 640)])
+        self.assertEqual(clicks, [(360, 1138), (120, 320)])
 
 
 class ProduceHIFGenericOptionsAutoTest(unittest.TestCase):

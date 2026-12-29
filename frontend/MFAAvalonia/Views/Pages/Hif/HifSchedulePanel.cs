@@ -17,6 +17,8 @@ public sealed class HifSchedulePanel : HifStrategyPanel
 {
     private const string HealReserveTip = "当前 P 点低于或等于此值（或读取失败）时跳过回血；0 表示不限。";
     private const string DrinkReserveTip = "买饮时确保购买后剩余 P 点不低于此值（读取失败则跳过）；0 表示不限。";
+    private const string RevertRandomUpgradeTip = "开启后，随机强化卡事件结果页出现右上角「戻す」时自动点击撤回（取消强化）；默认关闭。";
+    private const string RevertRandomChangeTip = "开启后，随机换卡事件结果页出现右上角「戻す」时自动点击撤回（取消换卡，不影响授业主动换卡）；默认关闭。";
 
     private static readonly string[] Attrs = ["Vo", "Da", "Vi"];
     private static readonly string[] AttrLabels = ["Vo（ボーカル）", "Da（ダンス）", "Vi（ビジュアル）"];
@@ -99,7 +101,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     public override string HelpText =>
         "按职业生效\n本页设置仅作用于当前所选职业，各职业互不影响。\n\n" +
         "授业与 SP 训练\n设置两次授业的属性与分类，以及 SP 训练的三维优先顺位。\n\n" +
-        "日程行动与重抽\n配置第 3/6 天行动、老师事件、授业/支给再抽选及二次换卡方式。\n\n" +
+        "日程行动、事件与重抽\n配置第 3/6 天行动、老师事件、授业/支给再抽选、二次换卡，以及随机强化/随机换卡事件结果页的右上角「戻す」自动撤回（默认关闭，不影响授业主动换卡）。\n\n" +
         "相谈与中场定制商店\n定制开关仅控制定制队列；回血、买饮、满槽留饮及 P 点下限（0 表示不限）均独立生效。\n\n" +
         "其他局级选项\n培育次数、道具、回忆与本战重试/败退等请在「HIF本战」任务设置中调整。";
 
@@ -216,7 +218,7 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private Border BuildDailyActionCard(JObject schedule)
     {
         var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(CardHeader("日程行动、重抽与二次换卡", "设置第 3/6 天行动、再抽选与二次换卡。"));
+        body.Children.Add(CardHeader("日程行动、事件与重抽", "设置第 3/6 天行动、再抽选、二次换卡及随机事件撤回。"));
 
         var day3 = (string?)schedule["day3_action"] ?? "rest";
         var day6 = (string?)schedule["day6_action"] ?? "rest";
@@ -238,6 +240,31 @@ public sealed class HifSchedulePanel : HifStrategyPanel
         var swapRow = new WrapPanel { Orientation = Orientation.Horizontal };
         swapRow.Children.Add(LabeledOptionCombo("二次换卡模式", SecondSwapOptions, (string?)schedule["second_swap_mode"] ?? "none", v => { schedule["second_swap_mode"] = v; MarkChanged(); }, 215));
         body.Children.Add(swapRow);
+
+        var revertRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        revertRow.Children.Add(LabeledSwitch(
+            "随机强化事件自动撤回",
+            (bool?)schedule["revert_random_upgrade"] == true,
+            v =>
+            {
+                if (v) schedule["revert_random_upgrade"] = true;
+                else schedule.Remove("revert_random_upgrade");
+                MarkChanged();
+            },
+            RevertRandomUpgradeTip,
+            "revert_random_upgrade"));
+        revertRow.Children.Add(LabeledSwitch(
+            "随机换卡事件自动撤回",
+            (bool?)schedule["revert_random_change"] == true,
+            v =>
+            {
+                if (v) schedule["revert_random_change"] = true;
+                else schedule.Remove("revert_random_change");
+                MarkChanged();
+            },
+            RevertRandomChangeTip,
+            "revert_random_change"));
+        body.Children.Add(revertRow);
 
         return SectionCard(body);
     }
@@ -310,14 +337,19 @@ public sealed class HifSchedulePanel : HifStrategyPanel
     private static StackPanel LabeledOptionCombo(string label, (string Value, string Label)[] options, string current, Action<string> onChanged, double width) =>
         LabeledCombo(label, options.Select(o => o.Label).ToArray(), options.Select(o => o.Value).ToArray(), current, onChanged, width);
 
-    private static StackPanel LabeledSwitch(string label, bool value, Action<bool> onChanged, string? tip = null)
+    private static StackPanel LabeledSwitch(string label, bool value, Action<bool> onChanged, string? tip = null, string? name = null)
     {
         var toggle = new ToggleSwitch { IsChecked = value, Tag = label, VerticalAlignment = VerticalAlignment.Center };
+        if (!string.IsNullOrEmpty(name)) toggle.Name = name;
         toggle.IsCheckedChanged += (_, _) => onChanged(toggle.IsChecked == true);
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 22, 6) };
         panel.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
         panel.Children.Add(toggle);
-        if (!string.IsNullOrEmpty(tip)) ToolTip.SetTip(panel, tip);
+        if (!string.IsNullOrEmpty(tip))
+        {
+            ToolTip.SetTip(panel, tip);
+            ToolTip.SetTip(toggle, tip);
+        }
         return panel;
     }
 

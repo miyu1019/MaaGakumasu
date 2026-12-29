@@ -66,7 +66,9 @@ public static class HifPriorityShare
             if (selected.Contains(optMod))
             {
                 var cloned = profCfg[optMod]!.DeepClone();
-                if (optMod == "drinks" && cloned is JObject drinksClone)
+                if (optMod == "schedule" && cloned is JObject scheduleClone)
+                    HifStrategyV2Store.NormalizeScheduleOptionalFlags(scheduleClone);
+                else if (optMod == "drinks" && cloned is JObject drinksClone)
                     HifStrategyV2Store.NormalizeDrinkLimits(drinksClone);
                 payload[optMod] = cloned;
             }
@@ -193,7 +195,14 @@ public static class HifPriorityShare
         foreach (var optMod in OptionalModules)
         {
             if (applyModules.Contains(optMod))
-                target[optMod] = payload[optMod]!.DeepClone();
+            {
+                var cloned = payload[optMod]!.DeepClone();
+                if (optMod == "schedule" && cloned is JObject scheduleClone)
+                    HifStrategyV2Store.NormalizeScheduleOptionalFlags(scheduleClone);
+                else if (optMod == "drinks" && cloned is JObject drinksClone)
+                    HifStrategyV2Store.NormalizeDrinkLimits(drinksClone);
+                target[optMod] = cloned;
+            }
         }
         return result;
     }
@@ -251,7 +260,16 @@ public static class HifPriorityShare
                     "none" => "无",
                     var other => other ?? "无"
                 };
-                return $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
+                var summary = $"授业1={l1}，授业2={l2}，第3/6天={d3}/{d6}，二次换卡={swap}";
+                var revertUpgrade = sch?["revert_random_upgrade"]?.Type == JTokenType.Boolean && (bool)sch!["revert_random_upgrade"]!;
+                var revertChange = sch?["revert_random_change"]?.Type == JTokenType.Boolean && (bool)sch!["revert_random_change"]!;
+                if (revertUpgrade && revertChange)
+                    return $"{summary}，随机撤回=强化/换卡";
+                if (revertUpgrade)
+                    return $"{summary}，随机撤回=强化";
+                if (revertChange)
+                    return $"{summary}，随机撤回=换卡";
+                return summary;
             }
             case "acquisition":
             {

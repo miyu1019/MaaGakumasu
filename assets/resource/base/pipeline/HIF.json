@@ -2790,6 +2790,9 @@
     ]
   },
   "ProduceHIF__ProduceHIFMidOverlayTap": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "Custom",
       "param": {
@@ -2798,17 +2801,11 @@
     },
     "pre_wait_freezes": 200,
     "action": {
-      "type": "Click",
+      "type": "Custom",
       "param": {
-        "target": [
-          360,
-          640,
-          1,
-          1
-        ]
+        "custom_action": "ProduceHIF__ProduceHIFCardOverlayDismissAuto"
       }
     },
-    "post_delay": 300,
     "focus": {
       "Node.Recognition.Succeeded": "[color:LimeGreen]事件: 中间纯TAP结果浮层-安全继续[/color]"
     }
@@ -3685,6 +3682,9 @@
     }
   },
   "ProduceHIF__ProduceChangeResult": {
+    "on_error": [
+      "ProduceHIF__DateRequested"
+    ],
     "recognition": {
       "type": "Custom",
       "param": {
@@ -3692,17 +3692,11 @@
       }
     },
     "action": {
-      "type": "Click",
+      "type": "Custom",
       "param": {
-        "target": [
-          360,
-          1120,
-          40,
-          30
-        ]
+        "custom_action": "ProduceHIF__ProduceHIFCardOverlayDismissAuto"
       }
     },
-    "post_delay": 500,
     "focus": {
       "Node.Action.Succeeded": "[color:LimeGreen]事件: 技能卡变换完成浮层-点击继续[/color]"
     }

@@ -1428,7 +1428,7 @@ class RecoFlagsSupportDialogueAndGuardsTest(unittest.TestCase):
                 self.assertIsNone(run_dialogue_with_yield(yield_node).box)
 
         # 2) 无可跳过/功能按钮时正常推进
-        self.assertEqual(run_dialogue_with_yield(None).box, [360, 640, 1, 1])
+        self.assertEqual(run_dialogue_with_yield(None).box, [120, 320, 1, 1])
 
         # 3) 未知说话人或不含平假名的台词拒判
         self.assertIsNone(
@@ -1454,7 +1454,7 @@ class RecoFlagsSupportDialogueAndGuardsTest(unittest.TestCase):
         for text, box in four_overlays:
             with self.subTest(overlay=text):
                 res = run_dialogue_with_yield("ProduceHIF__ProduceSkip", entries=[(text, box, 0.97)])
-                self.assertEqual(res.box, [360, 640, 1, 1])
+                self.assertEqual(res.box, [120, 320, 1, 1])
 
     def test_np_ready_and_pixel_helpers_degrade_safely_under_stub_numpy(self):
         fake_img = NS(shape=(1280, 720, 3))

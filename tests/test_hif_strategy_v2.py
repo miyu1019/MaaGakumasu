@@ -1058,5 +1058,209 @@ class TestActionModulesConsumeStrategyV2(unittest.TestCase):
         )
 
 
+class TestScheduleRevertOptionalFlags(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = strategy_v2.load_catalog()
+
+    def test_blank_and_defaults_omit_revert_flags_and_save_roundtrip_unchanged(self):
+        for prof in strategy_v2.PROFESSIONS:
+            blank_sched = strategy_v2.blank_profession_strategy(prof)["schedule"]
+            self.assertNotIn("revert_random_upgrade", blank_sched, msg=prof)
+            self.assertNotIn("revert_random_change", blank_sched, msg=prof)
+
+        defaults_path = ROOT / "extensions" / "hif" / "defaults" / "strategy_v2.json"
+        defaults_data = json.loads(defaults_path.read_text(encoding="utf-8"))
+        self.assertEqual(strategy_v2.validate_strategy_v2(defaults_data, catalog=self.catalog), [])
+        for prof, prof_cfg in defaults_data["professions"].items():
+            self.assertNotIn("revert_random_upgrade", prof_cfg["schedule"], msg=prof)
+            self.assertNotIn("revert_random_change", prof_cfg["schedule"], msg=prof)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt_path = Path(tmp) / "defaults_rt.json"
+            saved = strategy_v2.save_strategy_v2(tmp, defaults_data, path=rt_path, catalog=self.catalog)
+            self.assertEqual(saved, defaults_data)
+            self.assertEqual(strategy_v2.load_strategy_v2(tmp, path=rt_path, catalog=self.catalog), defaults_data)
+
+    def test_valid_combinations_normalization_and_projection(self):
+        cases = [
+            ("both_omitted", {}, {}, False, False),
+            ("upgrade_only_true", {"revert_random_upgrade": True}, {"revert_random_upgrade": True}, True, False),
+            (
+                "upgrade_true_change_false",
+                {"revert_random_upgrade": True, "revert_random_change": False},
+                {"revert_random_upgrade": True},
+                True,
+                False,
+            ),
+            ("change_only_true", {"revert_random_change": True}, {"revert_random_change": True}, False, True),
+            (
+                "upgrade_false_change_true",
+                {"revert_random_upgrade": False, "revert_random_change": True},
+                {"revert_random_change": True},
+                False,
+                True,
+            ),
+            (
+                "both_true",
+                {"revert_random_upgrade": True, "revert_random_change": True},
+                {"revert_random_upgrade": True, "revert_random_change": True},
+                True,
+                True,
+            ),
+            (
+                "both_false",
+                {"revert_random_upgrade": False, "revert_random_change": False},
+                {},
+                False,
+                False,
+            ),
+        ]
+        for label, extra_flags, expected_persisted, expected_up, expected_chg in cases:
+            with self.subTest(case=label):
+                cfg = strategy_v2.blank_strategy_v2()
+                cfg["professions"]["集中"]["schedule"].update(extra_flags)
+                cfg_snapshot = copy.deepcopy(cfg)
+
+                self.assertEqual(strategy_v2.validate_strategy_v2(cfg, catalog=self.catalog), [])
+
+                # normalize_strategy_v2 不污染源配置，仅保留 True 并省略 False
+                normalized = strategy_v2.normalize_strategy_v2(cfg)
+                self.assertEqual(cfg, cfg_snapshot)
+                norm_sched = normalized["professions"]["集中"]["schedule"]
+                for key in ("revert_random_upgrade", "revert_random_change"):
+                    if key in expected_persisted:
+                        self.assertIs(norm_sched[key], True)
+                    else:
+                        self.assertNotIn(key, norm_sched)
+
+                # project_profession_view 对原始与归一化配置均产出确定性 bool 且不污染入参
+                for src_prof in (cfg["professions"]["集中"], normalized["professions"]["集中"]):
+                    src_snap = copy.deepcopy(src_prof)
+                    view = strategy_v2.project_profession_view(src_prof, "集中", catalog=self.catalog)
+                    self.assertEqual(src_prof, src_snap)
+                    self.assertIs(view["schedule"]["revert_random_upgrade"], expected_up)
+                    self.assertIs(view["schedule"]["revert_random_change"], expected_chg)
+
+        # 空配置/缺 schedule 投影也必须显式补齐 False
+        empty_view = strategy_v2.project_profession_view({}, "集中", catalog=self.catalog)
+        self.assertIs(empty_view["schedule"]["revert_random_upgrade"], False)
+        self.assertIs(empty_view["schedule"]["revert_random_change"], False)
+
+        # normalize_schedule_optional_flags 直接调用绝不吞掉非布尔 falsy 值，并安全处理非字典
+        self.assertEqual(strategy_v2.normalize_schedule_optional_flags(None), {})
+        raw_non_bool = {"revert_random_upgrade": 0, "revert_random_change": None, "day3_action": "rest"}
+        strategy_v2.normalize_schedule_optional_flags(raw_non_bool)
+        self.assertEqual(raw_non_bool, {"revert_random_upgrade": 0, "revert_random_change": None, "day3_action": "rest"})
+
+    def test_save_and_share_roundtrip_normalize_without_mutating_inputs(self):
+        cfg = strategy_v2.blank_strategy_v2()
+        cfg["professions"]["好调"]["schedule"].update({"revert_random_upgrade": True, "revert_random_change": False})
+        cfg["professions"]["集中"]["schedule"].update({"revert_random_upgrade": True, "revert_random_change": True})
+        cfg["professions"]["全力"]["schedule"].update({"revert_random_upgrade": False, "revert_random_change": True})
+        cfg["professions"]["好印象"]["schedule"].update({"revert_random_upgrade": False, "revert_random_change": False})
+        cfg_snapshot = copy.deepcopy(cfg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = strategy_v2.save_strategy_v2(tmp, cfg, catalog=self.catalog)
+            self.assertEqual(cfg, cfg_snapshot)
+
+            self.assertIs(saved["professions"]["好调"]["schedule"]["revert_random_upgrade"], True)
+            self.assertNotIn("revert_random_change", saved["professions"]["好调"]["schedule"])
+            self.assertIs(saved["professions"]["集中"]["schedule"]["revert_random_upgrade"], True)
+            self.assertIs(saved["professions"]["集中"]["schedule"]["revert_random_change"], True)
+            self.assertNotIn("revert_random_upgrade", saved["professions"]["全力"]["schedule"])
+            self.assertIs(saved["professions"]["全力"]["schedule"]["revert_random_change"], True)
+            self.assertNotIn("revert_random_upgrade", saved["professions"]["好印象"]["schedule"])
+            self.assertNotIn("revert_random_change", saved["professions"]["好印象"]["schedule"])
+
+            reloaded = strategy_v2.load_strategy_v2(tmp, catalog=self.catalog)
+            self.assertEqual(reloaded, saved)
+
+            view_hi = strategy_v2.load_profession_view(tmp, "好印象", catalog=self.catalog)
+            self.assertIs(view_hi["schedule"]["revert_random_upgrade"], False)
+            self.assertIs(view_hi["schedule"]["revert_random_change"], False)
+
+            view_kd = strategy_v2.load_profession_view(tmp, "好调", catalog=self.catalog)
+            self.assertIs(view_kd["schedule"]["revert_random_upgrade"], True)
+            self.assertIs(view_kd["schedule"]["revert_random_change"], False)
+
+        # export_share_package 归一化 schedule 且不污染源配置
+        pkg = strategy_v2.export_share_package(
+            cfg, "好调", modules=("battle", "sequences", "schedule"), catalog=self.catalog,
+        )
+        self.assertEqual(cfg, cfg_snapshot)
+        self.assertIs(pkg["data"]["schedule"]["revert_random_upgrade"], True)
+        self.assertNotIn("revert_random_change", pkg["data"]["schedule"])
+        self.assertEqual(strategy_v2.validate_share_package(pkg, expected_profession="好调", catalog=self.catalog), [])
+
+        # import_share_package 归一化显式 False 且不污染目标配置与输入分享包
+        raw_pkg = copy.deepcopy(pkg)
+        raw_pkg["data"]["schedule"]["revert_random_upgrade"] = False
+        raw_pkg["data"]["schedule"]["revert_random_change"] = True
+        raw_pkg_snapshot = copy.deepcopy(raw_pkg)
+        self.assertEqual(strategy_v2.validate_share_package(raw_pkg, expected_profession="好调", catalog=self.catalog), [])
+
+        dest = strategy_v2.blank_strategy_v2()
+        dest["professions"]["好调"]["schedule"]["revert_random_upgrade"] = True
+        dest_snapshot = copy.deepcopy(dest)
+
+        imported = strategy_v2.import_share_package(dest, raw_pkg, target_profession="好调", catalog=self.catalog)
+        self.assertEqual(dest, dest_snapshot)
+        self.assertEqual(raw_pkg, raw_pkg_snapshot)
+        self.assertNotIn("revert_random_upgrade", imported["professions"]["好调"]["schedule"])
+        self.assertIs(imported["professions"]["好调"]["schedule"]["revert_random_change"], True)
+
+        # 仅导入 battle+sequences 时保留目标原 schedule 开关
+        imported_no_sched = strategy_v2.import_share_package(
+            dest, raw_pkg, target_profession="好调", modules=("battle", "sequences"), catalog=self.catalog,
+        )
+        self.assertIs(imported_no_sched["professions"]["好调"]["schedule"]["revert_random_upgrade"], True)
+        self.assertNotIn("revert_random_change", imported_no_sched["professions"]["好调"]["schedule"])
+
+    def test_rejects_non_boolean_revert_flags_before_normalization(self):
+        invalid_values = [0, 1, None, "true", "false", "", 0.0, [], {}]
+        base_pkg = strategy_v2.export_share_package(
+            strategy_v2.blank_strategy_v2(),
+            "集中",
+            modules=("battle", "sequences", "schedule"),
+            catalog=self.catalog,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for field in ("revert_random_upgrade", "revert_random_change"):
+                for idx, bad_val in enumerate(invalid_values):
+                    with self.subTest(field=field, bad_val=bad_val):
+                        cfg = strategy_v2.blank_strategy_v2()
+                        cfg["professions"]["集中"]["schedule"][field] = bad_val
+
+                        errs = strategy_v2.validate_strategy_v2(cfg, catalog=self.catalog)
+                        self.assertTrue(errs, msg=f"应拒绝 {field}={bad_val!r}")
+                        self.assertTrue(any(field in e and "布尔" in e for e in errs), msg=errs)
+
+                        bad_path = Path(tmp) / f"bad_{field}_{idx}.json"
+                        with self.assertRaises(ValueError):
+                            strategy_v2.save_strategy_v2(tmp, cfg, path=bad_path, catalog=self.catalog)
+                        self.assertFalse(bad_path.exists())
+
+                        with self.assertRaises(ValueError):
+                            strategy_v2.export_share_package(
+                                cfg, "集中", modules=("battle", "sequences", "schedule"), catalog=self.catalog,
+                            )
+
+                        bad_pkg = copy.deepcopy(base_pkg)
+                        bad_pkg["data"]["schedule"][field] = bad_val
+                        pkg_errs = strategy_v2.validate_share_package(
+                            bad_pkg, expected_profession="集中", catalog=self.catalog,
+                        )
+                        self.assertTrue(any(field in e and "布尔" in e for e in pkg_errs), msg=pkg_errs)
+                        with self.assertRaises(ValueError):
+                            strategy_v2.import_share_package(
+                                strategy_v2.blank_strategy_v2(),
+                                bad_pkg,
+                                target_profession="集中",
+                                catalog=self.catalog,
+                            )
+
+
 if __name__ == "__main__":
     unittest.main()
