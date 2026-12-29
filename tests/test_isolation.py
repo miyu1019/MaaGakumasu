@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from extensions.hif import strategy_v2  # noqa: E402
-from hif_app import extract_package, read, resource_root, tasks_root, write  # noqa: E402
+from hif_app import assets_root, extract_package, read, resource_root, tasks_root, write  # noqa: E402
 from hif_audit import audit_zip  # noqa: E402
 from hif_build import assert_single_layer_source, replace_native_dlls  # noqa: E402
 from validate import validate  # noqa: E402
@@ -37,12 +37,11 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 {'name': '官服', 'path': ['./resource/base']},
                 {'name': 'DMM', 'path': ['./resource/base', './resource/DMM']},
             ],
-            'languages': {'zh-CN': './lang/zh-CN.json', 'zh-Hant': './lang/zh-Hant.json'},
+            'languages': {'zh-CN': './lang/zh-CN.json'},
             'task': [{'name': '启动游戏', 'entry': 'StartUp', 'option': []}],
         }
         write(content / 'interface.json', interface)
         write(content / 'lang/zh-CN.json', {'HIF本战': 'HIF本战'})
-        write(content / 'lang/zh-Hant.json', {'HIF本战': 'HIF本戰'})
         write(content / 'tasks/produce_hif.json', {
             'task': [{'name': 'HIF本战', 'entry': 'ProduceHIF', 'resource': ['官服', 'DMM'], 'option': ['HIF.培育次数']}],
             'option': {'HIF.培育次数': {'type': 'select', 'cases': [{
@@ -143,9 +142,21 @@ class SingleLayerArchitectureTests(unittest.TestCase):
                 content / 'interface.json',
                 {**read(content / 'interface.json'), 'agent': {'child_exec': './python/python.exe', 'child_args': ['--hif-only']}}),
              '--hif-only'),
-            ('lang_mismatch', lambda root, content: write(
-                content / 'lang/zh-Hant.json', {'HIF本战': 'HIF本戰', '多余键': '多余'}),
-             '简繁语言键不一致'),
+            ('leftover_zh_hant_file', lambda root, content: write(
+                content / 'lang/zh-Hant.json', {'HIF本战': 'HIF本戰'}),
+             'zh-Hant.json'),
+            ('interface_zh_hant', lambda root, content: write(
+                content / 'interface.json',
+                {**read(content / 'interface.json'), 'languages': {'zh-CN': './lang/zh-CN.json', 'zh-Hant': './lang/zh-Hant.json'}}),
+             'zh-Hant'),
+            ('interface_extra_lang', lambda root, content: write(
+                content / 'interface.json',
+                {**read(content / 'interface.json'), 'languages': {'zh-CN': './lang/zh-CN.json', 'en-US': './lang/en-US.json'}}),
+             'en-US'),
+            ('interface_empty_languages', lambda root, content: write(
+                content / 'interface.json',
+                {**read(content / 'interface.json'), 'languages': {}}),
+             'zh-CN'),
             ('legacy_default', lambda root, content: write(
                 root / 'extensions/hif/defaults/cards_priority.json', {}),
              '废弃 v1 模板'),
@@ -260,6 +271,11 @@ class SingleLayerArchitectureTests(unittest.TestCase):
         # Verify IdolRoad remains intact alongside HIF.
         self.assertTrue((res / 'base/pipeline/IdolRoad.json').is_file())
         self.assertTrue((tasks_root(ROOT) / 'produce_hif.json').is_file())
+        # Verify zh-CN only language exposure and zero leftover zh-Hant.json.
+        content = assets_root(ROOT)
+        self.assertEqual(read(content / 'interface.json').get('languages'), {'zh-CN': './lang/zh-CN.json'})
+        self.assertTrue((content / 'lang/zh-CN.json').is_file())
+        self.assertFalse((content / 'lang/zh-Hant.json').exists())
         # Verify frontend no longer forks a separate --hif-only Agent process once merged.
         processor = ROOT / 'frontend/MFAAvalonia/Extensions/MaaFW/MaaProcessor.cs'
         if processor.is_file():

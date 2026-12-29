@@ -9,7 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from extensions.hif import strategy_v2
-from hif_app import initialize_defaults, lang_root, resource_root, tasks_root
+from hif_app import assets_root, initialize_defaults, lang_root, resource_root, tasks_root
 
 
 class PublicDefaultsTests(unittest.TestCase):
@@ -120,7 +120,7 @@ class PublicDefaultsTests(unittest.TestCase):
             self.assertNotIn(migrated, options)
         self.assertEqual(len(task_options), 12)
 
-    def test_slimmed_hif_pipeline_placeholders_and_lang_parity(self):
+    def test_slimmed_hif_pipeline_placeholders_and_zh_cn_lang(self):
         hif_pipe = json.loads((resource_root(ROOT) / 'base/pipeline/HIF.json').read_text(encoding='utf-8'))
         for removed in (
             'ProduceHIF__ProduceHIFIntervalHeal',
@@ -167,35 +167,29 @@ class PublicDefaultsTests(unittest.TestCase):
         self.assertTrue(hif_pipe['ProduceHIF__ProduceHIFSupplyCardFlag']['enabled'])
         self.assertTrue(hif_pipe['ProduceHIF__ProduceHIFConsultShopFlag']['enabled'])
 
+        interface = json.loads((assets_root(ROOT) / 'interface.json').read_text(encoding='utf-8'))
+        self.assertEqual(interface.get('languages'), {'zh-CN': './lang/zh-CN.json'})
+        self.assertFalse((lang_root(ROOT) / 'zh-Hant.json').exists())
+        self.assertEqual(sorted(p.name for p in lang_root(ROOT).glob('*.json')), ['zh-CN.json'])
+
         zh_cn = json.loads((lang_root(ROOT) / 'zh-CN.json').read_text(encoding='utf-8'))
-        zh_hant = json.loads((lang_root(ROOT) / 'zh-Hant.json').read_text(encoding='utf-8'))
-        self.assertEqual(set(zh_cn), set(zh_hant))
         self.assertNotIn('HIF培育', zh_cn)
         self.assertNotIn('HIF培育说明', zh_cn)
         self.assertEqual(zh_cn['HIF本战'], 'HIF本战')
-        self.assertEqual(zh_hant['HIF本战'], 'HIF本戰')
         self.assertIn('HIF本战', zh_cn['HIF本战说明'])
-        self.assertIn('HIF本戰', zh_hant['HIF本战说明'])
         self.assertIn('HIF 策略', zh_cn['HIF本战说明'])
         self.assertIn('HIF 战绩', zh_cn['HIF本战说明'])
-        self.assertIn('HIF 策略', zh_hant['HIF本战说明'])
-        self.assertIn('HIF 戰績', zh_hant['HIF本战说明'])
         for internal_token in ('heal_reserve', 'drink_reserve', 'Schema v2', 'strategy_v2.json', 'run_history.jsonl'):
             self.assertNotIn(internal_token, zh_cn['HIF本战说明'])
-            self.assertNotIn(internal_token, zh_hant['HIF本战说明'])
         self.assertNotIn('Debug 诊断开关', zh_cn['HIF本战说明'])
         self.assertNotIn('开启 Debug 可保存', zh_cn['HIF本战说明'])
-        self.assertNotIn('Debug 診斷開關', zh_hant['HIF本战说明'])
-        self.assertNotIn('開啟 Debug 可儲存', zh_hant['HIF本战说明'])
         self.assertNotIn('所持上限页按优先级保留', zh_cn)
         self.assertNotIn('所持上限页按优先级保留说明', zh_cn)
         for removed_lang_key in ('手动输入次数', '手动输入培育次数', '手动输入培育次数输入框说明'):
             self.assertNotIn(removed_lang_key, zh_cn)
-            self.assertNotIn(removed_lang_key, zh_hant)
-        for text in (zh_cn['培育次数说明'], zh_hant['培育次数说明']):
-            self.assertIn('1～999', text)
-            self.assertIn('∞', text)
-            self.assertIn('-1', text)
+        self.assertIn('1～999', zh_cn['培育次数说明'])
+        self.assertIn('∞', zh_cn['培育次数说明'])
+        self.assertIn('-1', zh_cn['培育次数说明'])
 
     def test_public_instance_contains_only_hif_and_no_connection(self):
         root = ROOT / 'extensions/hif/first-run'

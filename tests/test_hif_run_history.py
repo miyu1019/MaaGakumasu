@@ -1475,11 +1475,13 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
                 gen_node,
             )
 
-    def test_produce_hif_options_and_bilingual_lang_keys_match(self):
+    def test_produce_hif_options_and_zh_cn_lang_keys(self):
+        interface = json.loads(self._asset_path("interface.json").read_text(encoding="utf-8"))
+        self.assertEqual(interface.get("languages"), {"zh-CN": "./lang/zh-CN.json"})
         tasks_doc = json.loads(self._asset_path("tasks/produce_hif.json").read_text(encoding="utf-8"))
-        zh_cn = json.loads(self._asset_path("lang/zh-CN.json").read_text(encoding="utf-8"))
-        zh_hant = json.loads(self._asset_path("lang/zh-Hant.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(zh_cn.keys()), set(zh_hant.keys()))
+        zh_cn_path = self._asset_path("lang/zh-CN.json")
+        self.assertFalse((zh_cn_path.parent / "zh-Hant.json").exists())
+        zh_cn = json.loads(zh_cn_path.read_text(encoding="utf-8"))
 
         task_options = tasks_doc["task"][0]["option"]
         self.assertIn("HIF.选拔回忆", task_options)
@@ -1521,7 +1523,7 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
             ["ProduceHIF__ProduceLoop", "ProduceHIF__TaskFinished"],
         )
 
-        # 所有新引入的 $文案键均在简繁双语文件中存在且非空
+        # 所有新引入的 $文案键均在简体中文语言文件中存在且非空
         expected_lang_keys = (
             "选拔回忆",
             "选拔回忆说明",
@@ -1541,7 +1543,6 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         )
         for key in expected_lang_keys:
             self.assertTrue(zh_cn.get(key), f"zh-CN missing {key}")
-            self.assertTrue(zh_hant.get(key), f"zh-Hant missing {key}")
 
 
 if __name__ == "__main__":

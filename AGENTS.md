@@ -24,7 +24,7 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 
 ## 目录职责与测试约束
 
-- `assets/`：`interface.json` 仅暴露 `官服`/`DMM`（无 `zh_CN` 及原版更新/镜像）；`resource/base/` 含流水线、图片（`image/hif/`，及 `image/produce/` 下 11 张新增中间事件/外出模板，固定源自 `upstream/main@fa3d421`、`720x1280` 基准，待 MuMu 实机验证）、OCR 模型与 `cards.onnx`；`lang/` 下 `zh-CN.json` 与 `zh-Hant.json` 须 100% 键镜像（`tools/validate.py` 校验）。
+- `assets/`：`interface.json` 仅暴露 `官服`/`DMM`（无 `zh_CN` 及原版更新/镜像）；`resource/base/` 含流水线、图片（`image/hif/`，及 `image/produce/` 下 11 张新增中间事件/外出模板，固定源自 `upstream/main@fa3d421`、`720x1280` 基准，待 MuMu 实机验证）、OCR 模型与 `cards.onnx`；`lang/` 仅保留 `zh-CN.json`（`tools/validate.py` 校验仅暴露 `zh-CN` 且拒绝残留 `zh-Hant.json`）。
 - `assets/tasks/`：`produce_hif.json` 与「HIF 策略」页维持**单一真源边界**——局级开关（次数/体力药/道具/跳过/本战重试与败退等）归任务设置，职业绑定配置（日程含第 3 天 `rest`/`supply`/`go_out` 外出、重抽/换卡/商店与 `heal_reserve`/`drink_reserve` 等）归 `strategy_v2.json`；手牌诊断截图联动「设置 → 运行设置 → 启用保存截图 (用于调试)」（保留节点 `ProduceHIF__ProduceHIFDebug`）。
 - `agent/`：日常与 `idol_road` 自定义动作/识别，同进程零回调重名。
 - `extensions/hif/`：

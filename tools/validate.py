@@ -122,20 +122,27 @@ def validate(root, native=False):
     if (content / 'resource/base/model/detect/choose.onnx').exists():
         raise ValueError('单层布局下不允许保留未使用的 choose.onnx。')
 
-    # Validate languages and Simplified/Traditional Chinese key parity
-    loaded_langs = {}
-    for lang_key, rel in (interface.get('languages') or {}).items():
-        lang_path = (content / rel).resolve()
-        if not lang_path.is_relative_to(content.resolve()) or not lang_path.is_file():
-            raise ValueError(f'语言文件不存在：{lang_key} -> {rel}')
-        loaded_langs[lang_path.name] = read(lang_path)
-    if 'zh-CN.json' in loaded_langs and 'zh-Hant.json' in loaded_langs:
-        cn_keys = set(loaded_langs['zh-CN.json'])
-        hant_keys = set(loaded_langs['zh-Hant.json'])
-        if cn_keys != hant_keys:
-            missing_hant = sorted(cn_keys - hant_keys)
-            extra_hant = sorted(hant_keys - cn_keys)
-            raise ValueError(f'简繁语言键不一致：zh-Hant 缺失 {missing_hant}，多余 {extra_hant}')
+    # Validate languages: HIF branch exposes Simplified Chinese (zh-CN) only
+    languages = interface.get('languages')
+    if not isinstance(languages, dict) or not languages:
+        raise ValueError('interface.json 缺少 languages 定义，必须仅暴露 zh-CN。')
+    extra_langs = sorted(key for key in languages if key != 'zh-CN')
+    if extra_langs:
+        raise ValueError('HIF 分支仅暴露简体中文 zh-CN，interface.json 不得包含其他语言：' + ', '.join(extra_langs))
+    cn_rel = languages['zh-CN']
+    if not isinstance(cn_rel, str) or not cn_rel:
+        raise ValueError('interface.json 中 zh-CN 语言路径无效。')
+    cn_path = (content / cn_rel).resolve()
+    if not cn_path.is_relative_to(content.resolve()) or not cn_path.is_file():
+        raise ValueError(f'语言文件不存在：zh-CN -> {cn_rel}')
+    cn_data = read(cn_path)
+    if not isinstance(cn_data, dict):
+        raise ValueError(f'语言文件格式无效（需为 JSON 对象）：zh-CN -> {cn_rel}')
+    lang_dir = content / 'lang'
+    if (lang_dir / 'zh-Hant.json').exists() or (
+        lang_dir.is_dir() and any(p.name.lower() == 'zh-hant.json' for p in lang_dir.iterdir())
+    ):
+        raise ValueError('HIF 分支已移除繁体中文支持，不得残留 lang/zh-Hant.json。')
 
     # Validate Schema v2 public defaults when present
     defaults_dir = root / 'extensions/hif/defaults'

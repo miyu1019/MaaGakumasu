@@ -8,8 +8,7 @@
   "welcome": "./resource/announcement/04_欢迎使用.md",
   "description": "HIF 本战自动培育（支持在线增量更新）",
   "languages": {
-    "zh-CN": "./lang/zh-CN.json",
-    "zh-Hant": "./lang/zh-Hant.json"
+    "zh-CN": "./lang/zh-CN.json"
   },
   "controller": [
     {

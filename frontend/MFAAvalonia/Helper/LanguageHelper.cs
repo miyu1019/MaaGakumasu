@@ -20,7 +20,7 @@ public static class LanguageHelper
 
     public static event EventHandler<LanguageEventArgs>? LanguageChanged;
     private static readonly string[] SupportedLanguageKeys = ["zh-CN", "zh-Hant", "en-US", "ja-JP", "ko-KR"];
-    private static readonly string[] HifSupportedLanguageKeys = ["zh-CN", "zh-Hant"];
+    private static readonly string[] HifSupportedLanguageKeys = ["zh-CN"];
     private static readonly Dictionary<object, string> LegacyLanguageMappings = new()
     {
         ["zh-CN"] = "zh-CN",
@@ -52,7 +52,6 @@ public static class LanguageHelper
     private static readonly List<SupportedLanguage> HifSupportedLanguages =
     [
         new("zh-CN", "简体中文"),
-        new("zh-Hant", "繁體中文"),
     ];
 
     public static IReadOnlyList<SupportedLanguage> AvailableLanguages =>
@@ -201,7 +200,7 @@ public static class LanguageHelper
                 {
                     // 标准化语言代码。未支持的语言不参与映射，避免覆盖现有语言资源。
                     var normalizedLangCode = NormalizeLangCode(langCode);
-                    if (normalizedLangCode == null)
+                    if (normalizedLangCode == null || !ActiveSupportedLanguageKeys.Contains(normalizedLangCode))
                     {
                         LoggerHelper.Warning($"跳过未支持的语言文件：语言={langCode}，文件={processedPath}");
                         continue;
