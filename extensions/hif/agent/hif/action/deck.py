@@ -813,6 +813,8 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     SWIPE_X = 360
     SWIPE_SPAN = (1010, 870)           # 慢速上滑约一行；连惯性也须小于可测位移(可视区高-模板带≈344)
     SWIPE_DURATION = 1000
+    SWIPE_END_HOLD = 350
+    CELL_TILE_HALF = 56
     SCROLL_SETTLE_TIMEOUT = 2.0
     SHIFT_TEMPLATE_HEIGHT = 120
     SHIFT_OVERLAP_SCORE = 0.85         # 整个重叠区的相关度下限，排除错一行的匹配
@@ -866,6 +868,18 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     def _empty_cell(cls, image, pos) -> bool:
         """卡格中心只有暗色背景时为空位；截图不可用时不判空。"""
         return common._hif_empty_card_cell(image, pos, cls.EMPTY_CELL_STD)
+
+    @classmethod
+    def _disabled_cell(cls, image, pos) -> bool:
+        """检测卡组方格暗幕（不可换出灰态卡）；非真实截图时不判灰。"""
+        if not _is_image_array(image):
+            return False
+        frame = common.normalized_image(image)
+        if frame is None:
+            frame = image
+        half = cls.CELL_TILE_HALF
+        x, y = int(pos[0]), int(pos[1])
+        return common.deck_card_disabled(frame, [x - half, y - half, half * 2, half * 2])
 
     def _read_name(self, context, image) -> str:
         """OCR 中部详情卡名带, 返回拼接文本；读不到返回 "". """
@@ -1147,7 +1161,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     def _swipe_list(self, context: Context, direction: int) -> bool:
         self._check_stop(context)
         start, end = self.SWIPE_SPAN if direction > 0 else self.SWIPE_SPAN[::-1]
-        return common.swipe_running(context, self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION)
+        return common.swipe_running(
+            context, self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION, end_hold=self.SWIPE_END_HOLD
+        )
 
     def _recover_top(self, context: Context) -> None:
         """位移无法确认时列表可能已移动：上滑到列表不再移动，重新以顶部为基准；仍无法确认时不再按坐标点卡。"""
@@ -1293,8 +1309,12 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         def scan_cell(label: str, pos):
             """点一格并按卡名归类；基本卡可直接替换时返回 True。"""
             self._check_stop(context)
-            if self._empty_cell(self._list_image(context), pos):
+            pre_image = self._list_image(context)
+            if self._empty_cell(pre_image, pos):
                 logger.debug(f"HIF交换: {label}为空位，不点开")
+                return False
+            if self._disabled_cell(pre_image, pos):
+                logger.debug(f"HIF交换: {label}为置灰不可选卡，不点开")
                 return False
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             self._check_stop(context)
@@ -1302,6 +1322,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             if self._empty_cell(image, pos):
                 # 末行空位点了不换选中卡，详情仍是上一张，不能记成该位置的卡。
                 logger.debug(f"HIF交换: {label}为空位，跳过")
+                return False
+            if self._disabled_cell(image, pos):
+                logger.debug(f"HIF交换: {label}为置灰不可选卡，跳过")
                 return False
             version = version_rank(image, name)
             if version is None:
@@ -1458,6 +1481,8 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
     SWIPE_X = 360
     SWIPE_SPAN = (890, 740)
     SWIPE_DURATION = 1000
+    SWIPE_END_HOLD = 350
+    CELL_TILE_HALF = 56
     SCROLL_SETTLE_TIMEOUT = 2.0
     SHIFT_TEMPLATE_HEIGHT = 120
     SHIFT_OVERLAP_SCORE = 0.85
@@ -1480,9 +1505,11 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
     BUTTON_ACTIVE_COLOR_RATIO = 0.15
     DELETE_TITLE_ROI = [0, 0, 300, 100]
     DELETE_TITLE_EXPECTED = "削除"
-    # 同时覆盖普通确认弹窗（y=500..720）与双卡预览高弹窗（y=180..500）。
+    # 同时覆盖普通确认弹窗（y=500..720）与双卡预览高弹窗（y=180..500）；低位扩展带重叠 70px 覆盖短卡弹窗（y=650..850）。
     CONFIRM_TITLE_ROI = [25, 180, 670, 540]
+    CONFIRM_TITLE_LOW_ROI = [25, 650, 670, 200]
     CONFIRM_TITLE_EXPECTED = "スキルカード削除|削除確認"
+    CONFIRM_QUESTION_EXPECTED = "削除しますか"
     CARD_GET_PROMPT_ROI = [60, 480, 600, 260]
     CARD_GET_PROMPT_EXPECTED = r"受け取る.+を選"
     RESULT_OVERLAY_ROI = [65, 900, 595, 170]
@@ -1598,6 +1625,87 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             or self._read_ocr(context, image, self.RESULT_OVERLAY_ROI, self.RESULT_OVERLAY_EXPECTED)
         )
 
+    def _locate_confirm_title(self, context: Context, image) -> Optional[list[int]]:
+        """定位确认弹窗标题框（优先主 ROI，未命中补扫短卡低位带），返回 [x, y, w, h]。"""
+        if image is None or not callable(getattr(context, "run_recognition", None)):
+            return None
+        for roi in (self.CONFIRM_TITLE_ROI, self.CONFIRM_TITLE_LOW_ROI):
+            results = ui_ops.read_ocr_results(context, image, roi, self.CONFIRM_TITLE_EXPECTED, log_label=self.LOG_LABEL)
+            for item in results:
+                box = getattr(item, "box", None)
+                if box is not None and len(box) >= 4 and int(box[2]) > 0 and int(box[3]) > 0:
+                    return [int(box[0]), int(box[1]), int(box[2]), int(box[3])]
+                if getattr(item, "text", ""):
+                    return list(roi)
+        return None
+
+    def _confirm_dialog_anchor(self, context: Context, image, title_box: list[int]) -> dict:
+        """动态锚定 スキルカード削除 底边，定位确认问句与卡面区以适应不同文案长度导致的弹窗高度变化。"""
+        title_bottom = int(title_box[1]) + int(title_box[3])
+        q_top = title_bottom + 15
+        q_height = min(115, max(0, 995 - q_top))
+        question_roi = [30, q_top, 660, q_height]
+        q_results = (
+            ui_ops.read_ocr_results(context, image, question_roi, self.CONFIRM_QUESTION_EXPECTED, log_label=self.LOG_LABEL)
+            if q_height > 0 else []
+        )
+        card_top = title_bottom + 100
+        for item in q_results:
+            qbox = getattr(item, "box", None)
+            if qbox is not None and len(qbox) >= 4 and int(qbox[3]) > 0:
+                card_top = max(card_top, int(qbox[1]) + int(qbox[3]) + 25)
+                break
+        card_roi = [175, card_top, 500, 995 - card_top] if card_top < 995 else None
+        return {
+            "title_box": list(title_box),
+            "title_bottom": title_bottom,
+            "question_roi": question_roi,
+            "question_hit": bool(q_results),
+            "card_roi": card_roi,
+        }
+
+    def _verify_confirm_dialog(self, context: Context, image, target: str) -> bool:
+        """动态锚定确认弹窗底边并核对弹窗内目标卡名；仅在读到明确不符卡名时拦截，兼容精简单测桩。"""
+        if image is None or not target or not callable(getattr(context, "run_recognition", None)):
+            return True
+        title_box = self._locate_confirm_title(context, image)
+        if title_box is None:
+            return True
+        anchor = self._confirm_dialog_anchor(context, image, title_box)
+        card_roi = anchor["card_roi"]
+        if not card_roi:
+            return True
+        card_results = ui_ops.read_ocr_results(context, image, card_roi, self.OCR_ALL, log_label=self.LOG_LABEL)
+        if not card_results:
+            return True
+        for item in card_results:
+            if self._matches_target(getattr(item, "text", "") or "", target):
+                return True
+        boxed = [
+            (int(item.box[1]), int(item.box[0]), getattr(item, "text", "") or "")
+            for item in card_results
+            if getattr(item, "box", None) is not None and len(item.box) >= 4
+        ]
+        boxed.sort()
+        lines: list[tuple[int, list[tuple[int, str]]]] = []
+        for y, x, text in boxed:
+            if lines and abs(y - lines[-1][0]) <= 14:
+                lines[-1][1].append((x, text))
+            else:
+                lines.append((y, [(x, text)]))
+        line_texts = [
+            "".join(text for _x, text in sorted(parts, key=lambda item: item[0]))
+            for _, parts in lines
+        ]
+        for line_text in line_texts:
+            if self._matches_target(line_text, target):
+                return True
+        logger.warning(
+            f"{self.LOG_LABEL}: 确认弹窗动态锚定核对卡名不符 (target=[{target}], title_bottom={anchor['title_bottom']}, "
+            f"card_roi={card_roi}, lines={line_texts or [getattr(r, 'text', '') for r in card_results]})，取消确认"
+        )
+        return False
+
     def _wait_for_text(self, context: Context, roi: list, expected: str, timeout=None):
         """等待指定文字连续稳定出现，成功返回最后一帧，超时或确认弹窗前已切页返回 None。"""
         deadline = time.time() + (timeout or self.STATE_TIMEOUT)
@@ -1608,7 +1716,12 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
             common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
-            if self._read_ocr(context, image, roi, expected):
+            matched = (
+                self._locate_confirm_title(context, image) is not None
+                if waiting_confirm
+                else bool(self._read_ocr(context, image, roi, expected))
+            )
+            if matched:
                 stable_count += 1
                 transition_count = 0
                 if stable_count >= self.STABLE_COUNT:
@@ -1667,9 +1780,7 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
 
     def _detect_state(self, context: Context, image) -> Optional[str]:
         """识别删卡确认、删卡选择或相谈商店状态。"""
-        if self._read_ocr(
-            context, image, self.CONFIRM_TITLE_ROI, self.CONFIRM_TITLE_EXPECTED
-        ):
+        if self._locate_confirm_title(context, image) is not None:
             return "confirm"
         if self._read_ocr(
             context, image, self.DELETE_TITLE_ROI, self.DELETE_TITLE_EXPECTED
@@ -1921,12 +2032,19 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
 
     @classmethod
     def _cell_selectable(cls, image, pos) -> bool:
-        """同时过滤空位（纯色背景）与暗灰不可选卡；截图不可用时保守保留。"""
+        """同时过滤空位（纯色背景）与暗幕不可选卡（优先 common.deck_card_disabled，保留兼容降级）。"""
         shape = getattr(image, "shape", ())
         if len(shape) != 3 or shape[0] < 1000 or shape[1] < 700:
             return True
-        if _is_image_array(image) and common._hif_empty_card_cell(image, pos, cls.EMPTY_CELL_STD):
-            return False
+        if _is_image_array(image):
+            if common._hif_empty_card_cell(image, pos, cls.EMPTY_CELL_STD):
+                return False
+            frame = common.normalized_image(image)
+            if frame is None:
+                frame = image
+            half = cls.CELL_TILE_HALF
+            x, y = int(pos[0]), int(pos[1])
+            return not common.deck_card_disabled(frame, [x - half, y - half, half * 2, half * 2])
         x, y = int(pos[0]), int(pos[1])
         region = image[y - 32:y + 32, x - 32:x + 32]
         if getattr(region, "size", 0) == 0:
@@ -1983,7 +2101,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
     def _swipe_list(self, context: Context, direction: int) -> bool:
         common.check_stop(context)
         start, end = self.SWIPE_SPAN if direction > 0 else self.SWIPE_SPAN[::-1]
-        return common.swipe_running(context, self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION)
+        return common.swipe_running(
+            context, self.SWIPE_X, start, self.SWIPE_X, end, self.SWIPE_DURATION, end_hold=self.SWIPE_END_HOLD
+        )
 
     def _recover_top(self, context: Context) -> None:
         for _ in range(self.MAX_SCROLLS + 2):
@@ -2279,6 +2399,9 @@ class ProduceHIF__ProduceHIFCardDeleteAuto(CustomAction):
                 return finished
             logger.warning(f"{self.LOG_LABEL}: 确认标题未识别，重新稳定识别确认按钮后补点一次")
         else:
+            if not self._verify_confirm_dialog(context, image, target):
+                self._recover_delete(context, from_consult)
+                return False
             logger.debug(f"{self.LOG_LABEL}: 已识别最终确认弹窗，点击确认")
         if not self._click_required_ocr(
             context, self.DELETE_ROI, self.CONFIRM_BUTTON_EXPECTED, "最终确认按钮"
@@ -2312,6 +2435,7 @@ class ProduceHIF__ProduceHIFCardCopyAuto(ProduceHIF__ProduceHIFCardDeleteAuto):
     CONFIRM_BUTTON_EXPECTED = "コピー|复制|複製|決定|はい"
     DELETE_TITLE_EXPECTED = "コピー|复制|複製"
     CONFIRM_TITLE_EXPECTED = "スキルカードコピー|技能卡复制|技能卡複製|コピー確認"
+    CONFIRM_QUESTION_EXPECTED = "コピーしますか|复制|複製"
     EVENT_FLAG_NODE = "ProduceHIF__ProduceHIFCardCopyFlag"
     LOG_LABEL = "HIF复制卡"
 

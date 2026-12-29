@@ -47,6 +47,9 @@ class BattleDrinkMixin:
     DRINK_DETAIL_OPEN_ATTEMPTS = 2
     DRINK_DETAIL_RESCAN_ATTEMPTS = 1
     DRINK_DETAIL_ACTION_ATTEMPTS = 2
+    DRINK_USE_BUTTON_MAX_SHIFT = 3
+    DRINK_USE_BUTTON_MAX_CHECKS = 8
+    DRINK_USE_BUTTON_POLL_INTERVAL = 0.15
     DRINK_LIST_STABLE_TIMEOUT = 4.0
     DRINK_LIST_STABLE_POLL_INTERVAL = 0.2
     DRINK_LIST_INITIAL_STABLE_COUNT = 3
@@ -1310,6 +1313,8 @@ class BattleDrinkMixin:
                 self._move_drink_source = name  # 用饮后的选卡页按饮料来源处理，处理时清除
                 self._last_use_drink_clicked = None
                 self._last_use_drink_self_closed = False
+                self._last_use_drink_inactive = False
+                self._last_use_drink_block_reason = None
                 if not self._use_drink(context):
                     if self._last_use_drink_clicked is False:
                         _hif_recovery.pending = None
@@ -1317,6 +1322,18 @@ class BattleDrinkMixin:
                     if context.tasker.stopping:
                         self._last_drink_consume_completed = used
                         return used
+                    block_reason = self._last_use_drink_block_reason
+                    if self._last_use_drink_inactive or block_reason in ("inactive", "unstable"):
+                        reason_text = (
+                            "使う按钮坐标抖动未稳定" if block_reason == "unstable" else "使う按钮未亮橙不可用"
+                        )
+                        logger.warning(f"{label}: 「{name}」{reason_text}，关闭详情并跳过本瓶")
+                        uncertain = True
+                        if not self._close_drink_detail(context):
+                            self._abort_drink_flow(context, f"{label}: 详情未能关闭，停止当前HIF任务")
+                        if index == len(skipped_boxes):
+                            skipped_boxes.append(list(box))
+                        continue
                     if self._last_use_drink_self_closed:
                         logger.warning(f"{label}: 「{name}」点击使う前详情已自行关闭，按未打开重试扫描")
                         skipped_boxes = []
@@ -1781,13 +1798,76 @@ class BattleDrinkMixin:
             )
         return False
 
+    def _is_drink_use_button_active(self, image, box: list) -> bool:
+        """校验战斗详情「使う」按钮亮橙可点态；非 ndarray 测试桩优雅兼容放行。"""
+        if not self._battle_vision()._is_bgr_image(image):
+            return True
+        dv = self._drink_vision_module()
+        checker = getattr(dv, "is_drink_use_button_active", None)
+        if not callable(checker):
+            from extensions.hif import drink_vision as _real_dv
+            checker = _real_dv.is_drink_use_button_active
+        return bool(checker(image, box))
+
+    def _confirm_drink_use_button(self, context: Context) -> tuple[Optional[list[int]], str]:
+        """点击「使う」前做亮橙可点态 + 连续 2 帧坐标偏移 <= 3px 门禁。"""
+        prev_box: Optional[list[int]] = None
+        last_state = "missing"
+        missing_streak = 0
+        for check in range(self.DRINK_USE_BUTTON_MAX_CHECKS):
+            if getattr(context.tasker, "stopping", False):
+                return None, "stopped"
+            image = self._drink_screencap(context)
+            if getattr(context.tasker, "stopping", False):
+                return None, "stopped"
+            box = self._find_drink_detail_actions(context, image).get("use")
+            if not box or len(box) < 4:
+                if check == 0:
+                    return None, "missing"
+                missing_streak += 1
+                prev_box = None
+                last_state = "missing"
+                if missing_streak >= 2:
+                    return None, "missing"
+            else:
+                missing_streak = 0
+                cur_box = [int(v) for v in box[:4]]
+                if not self._is_drink_use_button_active(image, cur_box):
+                    last_state = "inactive"
+                    prev_box = None
+                elif (
+                    prev_box is not None
+                    and max(abs(a - b) for a, b in zip(cur_box, prev_box)) <= self.DRINK_USE_BUTTON_MAX_SHIFT
+                ):
+                    return cur_box, "ready"
+                else:
+                    last_state = "unstable"
+                    prev_box = cur_box
+            if check + 1 < self.DRINK_USE_BUTTON_MAX_CHECKS:
+                if not self._wait_running(context, self.DRINK_USE_BUTTON_POLL_INTERVAL):
+                    return None, "stopped"
+        return None, last_state
+
     def _click_drink_detail_action(self, context: Context, action: str, *, compatibility: bool = False) -> bool:
-        """重新确认按钮仍存在；首次用动态位置，第二次可指定原兼容坐标。"""
-        image = self._drink_screencap(context)
-        box = self._find_drink_detail_actions(context, image).get(action)
-        if not box:
-            logger.warning("HIF本战饮料: 详情操作按钮在点击前已消失，重新确认页面，不继续点击")
-            return False
+        """重新确认按钮仍存在；使う额外校验亮橙与连续2帧<=3px稳态，首次动态坐标、次次兼容坐标。"""
+        self._last_drink_use_block_reason = None
+        if action == "use":
+            box, status = self._confirm_drink_use_button(context)
+            if not box:
+                self._last_drink_use_block_reason = status
+                if status == "inactive":
+                    logger.warning("HIF本战饮料: 详情「使う」按钮未亮橙不可用，不点击")
+                elif status == "unstable":
+                    logger.warning("HIF本战饮料: 详情「使う」按钮坐标偏移超过3px未稳定，不点击")
+                elif status != "stopped":
+                    logger.warning("HIF本战饮料: 详情操作按钮在点击前已消失，重新确认页面，不继续点击")
+                return False
+        else:
+            image = self._drink_screencap(context)
+            box = self._find_drink_detail_actions(context, image).get(action)
+            if not box:
+                logger.warning("HIF本战饮料: 详情操作按钮在点击前已消失，重新确认页面，不继续点击")
+                return False
         if not compatibility:
             # 首次按识别位置点击不单独记录；未生效时由调用方的告警带上坐标。
             x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
@@ -1848,6 +1928,8 @@ class BattleDrinkMixin:
         clicked_use = False
         self._last_use_drink_clicked = False
         self._last_use_drink_self_closed = False
+        self._last_use_drink_inactive = False
+        self._last_use_drink_block_reason = None
         for attempt in range(1, self.DRINK_DETAIL_ACTION_ATTEMPTS + 1):
             if getattr(context.tasker, 'stopping', False):
                 return False
@@ -1871,12 +1953,17 @@ class BattleDrinkMixin:
             if clicked_use and (not identity or current != identity):
                 self._abort_drink_flow(context, "使用重试前无法确认仍是同一饮料详情，停止当前HIF任务")
             identity = current
+            self._last_drink_use_block_reason = None
             clicked = self._click_drink_detail_action(context, "use", compatibility=clicked_use)
             if clicked is False:
                 if getattr(context.tasker, 'stopping', False):
                     return False
                 if clicked_use:
                     break
+                if self._last_drink_use_block_reason in ("inactive", "unstable"):
+                    self._last_use_drink_block_reason = self._last_drink_use_block_reason
+                    self._last_use_drink_inactive = self._last_drink_use_block_reason == "inactive"
+                    return False
                 if self._wait_for_drink_detail(context, should_be_open=False, timeout=self.DRINK_DETAIL_CLOSE_TIMEOUT):
                     logger.warning("HIF本战饮料: 点击使う前按钮消失且详情已关闭，未执行使用")
                     self._last_use_drink_self_closed = True

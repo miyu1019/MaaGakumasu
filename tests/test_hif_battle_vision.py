@@ -91,12 +91,28 @@ def _make_exam_ring_image(
 class BattleVisionPureTest(unittest.TestCase):
     def test_battle_vision_imports_strictly_without_maa(self):
         blocked = {key: None for key in list(sys.modules) if key == "maa" or key.startswith("maa.")}
-        sys.modules.pop("extensions.hif.battle_vision", None)
-        with patch.dict(sys.modules, blocked), \
-                patch.object(sys, "path", [str(ROOT), *sys.path]), \
-                patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
-            bv = importlib.import_module("extensions.hif.battle_vision")
-        self.assertEqual(bv.extra_turn_badge_state(np.zeros((1280, 720, 3), dtype=np.uint8)), "absent")
+        sentinel = object()
+        hif_pkg = sys.modules.get("extensions.hif")
+        orig_attr = getattr(hif_pkg, "battle_vision", sentinel) if hif_pkg is not None else sentinel
+        saved_mod = sys.modules.pop("extensions.hif.battle_vision", None)
+        try:
+            with patch.dict(sys.modules, blocked), \
+                    patch.object(sys, "path", [str(ROOT), *sys.path]), \
+                    patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
+                bv = importlib.import_module("extensions.hif.battle_vision")
+            self.assertEqual(bv.extra_turn_badge_state(np.zeros((1280, 720, 3), dtype=np.uint8)), "absent")
+        finally:
+            if saved_mod is None:
+                sys.modules.pop("extensions.hif.battle_vision", None)
+            else:
+                sys.modules["extensions.hif.battle_vision"] = saved_mod
+            pkg = hif_pkg if hif_pkg is not None else sys.modules.get("extensions.hif")
+            if pkg is not None:
+                if orig_attr is sentinel:
+                    if hasattr(pkg, "battle_vision"):
+                        delattr(pkg, "battle_vision")
+                else:
+                    setattr(pkg, "battle_vision", orig_attr)
 
     def test_extra_turn_badge_three_states_and_occluded_protection(self):
         from extensions.hif import battle_vision as bv

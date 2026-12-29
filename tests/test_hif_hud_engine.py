@@ -81,14 +81,38 @@ class HudVisionPureAndFailSafeTest(unittest.TestCase):
             pkg_name: package,
             **blocked,
         }
-        with patch.dict(sys.modules, isolated), \
-                patch.object(sys, "path", [str(ROOT), *sys.path]), \
-                patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
-            sys.modules.pop("extensions.hif.hud_vision", None)
-            sys.modules.pop("extensions.hif.battle_vision", None)
-            hv = importlib.import_module("extensions.hif.hud_vision")
-            bv = importlib.import_module("extensions.hif.battle_vision")
-            bd = importlib.import_module(f"{pkg_name}.battle_decision")
+        sentinel = object()
+        hif_pkg = sys.modules.get("extensions.hif")
+        target_attrs = ("hud_vision", "battle_vision")
+        orig_attrs = {
+            attr: (getattr(hif_pkg, attr, sentinel) if hif_pkg is not None else sentinel)
+            for attr in target_attrs
+        }
+        saved_mods = {
+            f"extensions.hif.{attr}": sys.modules.pop(f"extensions.hif.{attr}", None)
+            for attr in target_attrs
+        }
+        try:
+            with patch.dict(sys.modules, isolated), \
+                    patch.object(sys, "path", [str(ROOT), *sys.path]), \
+                    patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
+                hv = importlib.import_module("extensions.hif.hud_vision")
+                bv = importlib.import_module("extensions.hif.battle_vision")
+                bd = importlib.import_module(f"{pkg_name}.battle_decision")
+        finally:
+            for key, mod in saved_mods.items():
+                if mod is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = mod
+            pkg = hif_pkg if hif_pkg is not None else sys.modules.get("extensions.hif")
+            if pkg is not None:
+                for attr, orig in orig_attrs.items():
+                    if orig is sentinel:
+                        if hasattr(pkg, attr):
+                            delattr(pkg, attr)
+                    else:
+                        setattr(pkg, attr, orig)
 
         snap = hv.BattleHudSnapshot(remaining_turns=2, stamina=16, stamina_max=40, multiplier_pct=700, buffs={"concentration": 12})
         self.assertEqual(snap.stamina_pct, 40.0)

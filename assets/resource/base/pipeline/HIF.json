@@ -1128,6 +1128,7 @@
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullConfirmFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDrinkFullKeepFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFCloseCardDetail",
       "[JumpBack]ProduceHIF__ProduceHIFSupplyCardFlag",
       "ProduceHIF__ProduceHIFCardGetFlag",
       "[JumpBack]ProduceHIF__ProduceHIFExchangeFlag",
@@ -2228,6 +2229,7 @@
       "ProduceHIF__ProduceHIFDrinkFullFlag",
       "ProduceHIF__ProduceHIFDrinkFullConfirmFlag",
       "ProduceHIF__ProduceHIFDrinkFullKeepFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFCloseCardDetail",
       "ProduceHIF__ProduceHIFSupplyCardFlag",
       "ProduceHIF__ProduceHIFCardGetFlag",
       "ProduceHIF__ProduceHIFExchangeFlag",
@@ -2621,6 +2623,23 @@
     "next": [
       "ProduceHIF__ProduceEntryHIF"
     ]
+  },
+  "ProduceHIF__ProduceHIFCloseCardDetail": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "ProduceHIF__ProduceHIFCardDetailFlagAuto"
+      }
+    },
+    "pre_wait_freezes": 200,
+    "action": {
+      "type": "Click",
+      "param": {}
+    },
+    "post_delay": 500,
+    "focus": {
+      "Node.Action.Succeeded": "[color:DeepSkyBlue]事件: 检测到技能卡详情页，已关闭[/color]"
+    }
   },
   "ProduceHIF__ProduceHIFCardGetFlag": {
     "on_error": [

@@ -39,6 +39,11 @@ AOJIRU_SKIP_MIN_SCORE = 0.90
 AOJIRU_SKIP_MIN_MARGIN = 0.12
 
 _CIRCLE_MASK_CACHE = None
+_CIRCLE_COORDS_CACHE = None
+_BATTLE_SLOT_OFFSETS = np.array(
+    [(dx, dy) for dy in (-2, -1, 0, 1, 2) for dx in (-2, -1, 0, 1, 2)],
+    dtype=np.float32,
+)
 
 
 def _get_circle_mask():
@@ -47,6 +52,36 @@ def _get_circle_mask():
         y, x = np.ogrid[:32, :32]
         _CIRCLE_MASK_CACHE = (x - 15.5) ** 2 + (y - 15.5) ** 2 < 14 ** 2
     return _CIRCLE_MASK_CACHE
+
+
+def _get_circle_coords():
+    global _CIRCLE_COORDS_CACHE
+    if _CIRCLE_COORDS_CACHE is None:
+        mask = _get_circle_mask()
+        if mask is not None:
+            my, mx = np.nonzero(mask)
+            _CIRCLE_COORDS_CACHE = (my.astype(np.float32), mx.astype(np.float32))
+    return _CIRCLE_COORDS_CACHE
+
+
+def is_drink_use_button_active(image, box: list[int]) -> bool:
+    """校验饮料详情「使う」按钮是否为亮橙可点击态（纯 numpy，亮橙像素占比 > 0.12）。"""
+    if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] < 3 or image.size == 0:
+        return False
+    if box is None or len(box) < 4:
+        return False
+    x, y, w, h = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+    if w <= 0 or h <= 0:
+        return False
+    height, width = image.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + w), min(height, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    patch = image[y0:y1, x0:x1, :3].astype(np.int16)
+    b, g, r = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    active = (r > 190) & (g > 75) & (g < 225) & (b < 140) & (r - g > 25)
+    return bool(float(active.mean()) > 0.12)
 
 
 def _has_cv2() -> bool:
@@ -198,12 +233,53 @@ def _is_dark_can(crop_bgr) -> bool:
         return True
 
 
-def _slot_template_score(query_vec: np.ndarray, entry: dict) -> float:
+def _circle_offset_features(bgr_image, offsets: np.ndarray = _BATTLE_SLOT_OFFSETS) -> Optional[np.ndarray]:
+    """纯 numpy 双线性采样 ±2px 多偏移圆形特征矩阵，缓解战斗槽位微小偏移降分。"""
+    if bgr_image is None:
+        return None
+    shape = getattr(bgr_image, "shape", None)
+    if not isinstance(shape, tuple) or len(shape) != 3 or min(shape[0], shape[1]) < 16 or shape[2] != 3:
+        return None
+    coords = _get_circle_coords()
+    if coords is None:
+        return None
+    my, mx = coords
+    h, w = int(shape[0]), int(shape[1])
+    base_y = (my + 0.5) * (h / 32.0) - 0.5
+    base_x = (mx + 0.5) * (w / 32.0) - 0.5
+    sy = np.clip(base_y[None, :] + offsets[:, 1:2], 0.0, float(h - 1))
+    sx = np.clip(base_x[None, :] + offsets[:, 0:1], 0.0, float(w - 1))
+    iy = np.minimum(sy.astype(np.int32), h - 2)
+    ix = np.minimum(sx.astype(np.int32), w - 2)
+    ay = (sy - iy)[:, :, None]
+    ax = (sx - ix)[:, :, None]
+    img = bgr_image[:, :, :3].astype(np.float32)
+    pixels = (
+        img[iy, ix] * (1.0 - ax) * (1.0 - ay)
+        + img[iy, ix + 1] * ax * (1.0 - ay)
+        + img[iy + 1, ix] * (1.0 - ax) * ay
+        + img[iy + 1, ix + 1] * ax * ay
+    )
+    vecs = pixels.reshape(len(offsets), -1)
+    vecs -= vecs.mean(axis=1, keepdims=True)
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    valid = norms[:, 0] > 1e-6
+    kept = [vecs[valid] / norms[valid]] if bool(valid.any()) else []
+    base = _circle_feature(bgr_image)
+    if base is not None:
+        kept.insert(0, base[None, :])
+    if not kept:
+        return None
+    return np.vstack(kept)
+
+
+def _slot_template_score(query_vecs: np.ndarray, entry: dict) -> float:
     scores = []
     for key in ("battle_vec", "battle_full_vec"):
         vec = entry.get(key)
         if vec is not None:
-            scores.append(float(np.dot(query_vec, vec)))
+            dots = query_vecs @ vec
+            scores.append(float(np.max(dots)) if np.ndim(dots) else float(dots))
     return max(scores) if scores else -1.0
 
 
@@ -226,8 +302,8 @@ def classify_battle_slot_drink(
     if not _has_cv2() or slot_crop_bgr is None:
         base_result["reason"] = "cv2_or_crop_unavailable"
         return base_result
-    query_vec = _circle_feature(slot_crop_bgr)
-    if query_vec is None:
+    query_vecs = _circle_offset_features(slot_crop_bgr)
+    if query_vecs is None:
         base_result["reason"] = "invalid_crop"
         return base_result
     loaded = templates if templates is not None else load_drink_templates()
@@ -242,7 +318,7 @@ def classify_battle_slot_drink(
         base_result["reason"] = "empty_rarity_pool"
         return base_result
 
-    all_scores = {entry["name"]: _slot_template_score(query_vec, entry) for entry in loaded.values()}
+    all_scores = {entry["name"]: _slot_template_score(query_vecs, entry) for entry in loaded.values()}
     ranked = sorted(((all_scores[entry["name"]], entry["name"]) for entry in pool), reverse=True)
     top_score, top_name = ranked[0]
     second_score = ranked[1][0] if len(ranked) > 1 else -1.0

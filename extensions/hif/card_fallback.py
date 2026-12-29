@@ -23,8 +23,21 @@ PROFESSION_PLAN: dict[str, str] = {
 ACQUIRE_RARITY_RANK: dict[str, int] = {"L": 5, "LR": 5, "SSR": 4, "SR": 3, "R": 2, "N": 1}
 REMOVE_RARITY_RANK: dict[str, int] = {"N": 40, "R": 30, "SR": 20, "SSR": 10, "L": 5, "LR": 5}
 
-_OCR_CONFUSABLE_TABLE = str.maketrans({"夕": "タ", "一": "ー"})
-_OCR_PRESERVED_SYMBOLS = frozenset("♡()")
+_OCR_CONFUSABLE_TABLE = str.maketrans({
+    "夕": "タ",
+    "一": "ー",
+    "爱": "愛",
+    "现": "現",
+    "线": "線",
+    "儿": "ル",
+    "妇": "好",
+    "彼": "線",
+    "琪": "現",
+    "要": "愛",
+    "在": "仕",
+    "章": "草",
+})
+_OCR_PRESERVED_SYMBOLS = frozenset("♡♥()")
 OCR_FUZZY_MIN_CONFIDENCE = 0.65
 OCR_FUZZY_MIN_LENGTH = 5
 OCR_FUZZY_1SUB_MIN_SIM = 0.80
@@ -33,14 +46,34 @@ OCR_FUZZY_MIN_MARGIN = 0.08
 _OCR_FLOAT_EPS = 1e-12
 
 
+def _strip_ocr_invisible(text: str) -> str:
+    """NFKC 归一化并移除空白、Unicode Cf 格式符与变体选择符。"""
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFKC", str(text or ""))
+        if not ch.isspace()
+        and unicodedata.category(ch) != "Cf"
+        and not (0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF)
+    )
+
+
+def _fold_confusables_normalized(exact: str) -> str:
+    # 一人→ーズ 必须在 一→ー 之前执行，避免 一 被提前改写导致组合映射失效。
+    return exact.replace("一人", "ーズ").translate(_OCR_CONFUSABLE_TABLE)
+
+
+def _hiragana_to_katakana(text: str) -> str:
+    return "".join(chr(ord(ch) + 0x60) if "\u3041" <= ch <= "\u3096" else ch for ch in text)
+
+
 def normalize_card_ocr_exact(text: str) -> str:
-    """NFKC 归一化、去空白并去掉末尾 +，保留全部标点与符号用于原名精确查表。"""
-    return "".join(unicodedata.normalize("NFKC", str(text or "")).split()).rstrip("+")
+    """NFKC 归一化、去空白/Cf/变体选择符并去掉末尾 +，保留全部标点与符号用于原名精确查表。"""
+    return _strip_ocr_invisible(text).rstrip("+")
 
 
 def fold_card_ocr_confusables(text: str) -> str:
-    """折叠日文 OCR 常见形近字（夕→タ、一→ー），保留标点与符号。"""
-    return normalize_card_ocr_exact(text).translate(_OCR_CONFUSABLE_TABLE)
+    """折叠日文 OCR 实证形近字（含 一人→ーズ 及 CJK 混淆表），保留标点与符号。"""
+    return _fold_confusables_normalized(normalize_card_ocr_exact(text))
 
 
 def _strip_non_preserved_punct(folded: str) -> str:
@@ -52,8 +85,13 @@ def _strip_all_punct(folded: str) -> str:
 
 
 def normalize_card_ocr_punctuation(text: str) -> str:
-    """形近字折叠并剥离一般标点，但强制保留 ♡ 与括号 () 防姐妹卡碰撞。"""
+    """形近字折叠并剥离一般标点，但强制保留 ♡/♥ 与括号 () 防姐妹卡碰撞。"""
     return _strip_non_preserved_punct(fold_card_ocr_confusables(text))
+
+
+def normalize_card_ocr_kana(text: str) -> str:
+    """保 ♡/♥/() 去标点后将平假名统一映射至片假名（+0x60），仅作精确归一未命中时的唯一兜底。"""
+    return _hiragana_to_katakana(normalize_card_ocr_punctuation(text))
 
 
 @lru_cache(maxsize=16)
@@ -62,26 +100,36 @@ def _build_ocr_match_index(scope_keys: tuple[str, ...]) -> dict:
     fold_map: dict[str, list[str]] = {}
     punct_map: dict[str, list[str]] = {}
     alnum_map: dict[str, list[str]] = {}
+    kana_map: dict[str, list[str]] = {}
+    alnum_kana_map: dict[str, list[str]] = {}
     entries: list[tuple[str, str]] = []
     for key in scope_keys:
         exact = normalize_card_ocr_exact(key)
         if not exact:
             continue
         exact_map.setdefault(exact, []).append(key)
-        folded = exact.translate(_OCR_CONFUSABLE_TABLE)
+        folded = _fold_confusables_normalized(exact)
         fold_map.setdefault(folded, []).append(key)
         punct = _strip_non_preserved_punct(folded)
         if punct:
             punct_map.setdefault(punct, []).append(key)
             entries.append((key, punct))
+            kana = _hiragana_to_katakana(punct)
+            if kana:
+                kana_map.setdefault(kana, []).append(key)
         alnum = _strip_all_punct(folded)
         if alnum:
             alnum_map.setdefault(alnum, []).append(key)
+            alnum_kana = _hiragana_to_katakana(alnum)
+            if alnum_kana:
+                alnum_kana_map.setdefault(alnum_kana, []).append(key)
     return {
         "exact_map": exact_map,
         "fold_map": fold_map,
         "punct_map": punct_map,
         "alnum_map": alnum_map,
+        "kana_map": kana_map,
+        "alnum_kana_map": alnum_kana_map,
         "entries": tuple(entries),
     }
 
@@ -123,8 +171,8 @@ def match_card_name_tolerant(
     confidence: Optional[float] = None,
     full_catalog_keys: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
-    """489 卡实证安全 OCR 纯文本容错匹配：原名精确 → 形近字折叠 → 保 ♡/() 去标点 → 全表分差模糊匹配。"""
-    raw_compact = "".join(unicodedata.normalize("NFKC", str(text or "")).split())
+    """489 卡实证安全 OCR 纯文本容错匹配：原名精确 → 形近字折叠 → 保 ♡/♥/() 去标点 → 平假名→片假名唯一兜底 → 分差模糊匹配。"""
+    raw_compact = _strip_ocr_invisible(text)
     query_exact = raw_compact.rstrip("+")
     if not query_exact or not catalog_keys:
         return None
@@ -151,15 +199,15 @@ def match_card_name_tolerant(
             return None
         return exact_hits[0] if exact_hits[0] in cat_set else None
 
-    # Layer 2: 形近字折叠（夕→タ、一→ー）
-    query_fold = query_exact.translate(_OCR_CONFUSABLE_TABLE)
+    # Layer 2: 形近字折叠（一人→ーズ 及实证 CJK/假名混淆表）
+    query_fold = _fold_confusables_normalized(query_exact)
     fold_hits = index["fold_map"].get(query_fold, ())
     if fold_hits:
         if len(fold_hits) != 1 or (not allow_prefix_ambiguity and _has_longer_prefix_match(query_fold, index["fold_map"])):
             return None
         return fold_hits[0] if fold_hits[0] in cat_set else None
 
-    # Layer 3: 保 ♡ 与 () 去标点归一化（多对一或被剥离符号撞 ♡ 姐妹卡一律拒判）
+    # Layer 3: 保 ♡/♥ 与 () 去标点归一化（多对一或被剥离符号撞姐妹卡一律拒判）
     query_punct = _strip_non_preserved_punct(query_fold)
     if not query_punct:
         return None
@@ -171,6 +219,21 @@ def match_card_name_tolerant(
         if query_punct != query_fold and query_punct == query_alnum and len(index["alnum_map"].get(query_alnum, ())) > 1:
             return None
         return punct_hits[0] if punct_hits[0] in cat_set else None
+
+    # Layer 3.5: 平假名→片假名（+0x60）唯一兜底，严格沿用 ♡/♥/() 防姐妹卡碰撞门禁
+    query_kana = _hiragana_to_katakana(query_punct)
+    kana_hits = index["kana_map"].get(query_kana, ())
+    if kana_hits:
+        if len(kana_hits) != 1 or (not allow_prefix_ambiguity and _has_longer_prefix_match(query_kana, index["kana_map"])):
+            return None
+        query_alnum_kana = _strip_all_punct(query_kana)
+        if (
+            query_punct != query_fold
+            and query_kana == query_alnum_kana
+            and len(index["alnum_kana_map"].get(query_alnum_kana, ())) > 1
+        ):
+            return None
+        return kana_hits[0] if kana_hits[0] in cat_set else None
 
     # Layer 4: 全量卡表相似度 + margin>=0.08 模糊容错（仅未截断、达置信度且长度 >= 5）
     if clipped or len(query_punct) < OCR_FUZZY_MIN_LENGTH:
@@ -212,7 +275,7 @@ def match_card_name_tolerant(
 
 def canonical_card_name(name_text: str) -> str:
     """清理 OCR 附带的费用/属性前后缀与末尾 +，返回可跨界面比对的基础卡名。"""
-    name = "".join(unicodedata.normalize("NFKC", name_text or "").split())
+    name = _strip_ocr_invisible(name_text)
     name = re.sub(r"^[A-Za-z0-9]+(?=[^\x00-\x7f])", "", name)
     name = re.sub(r"(?:[A-Za-z])?[+-][A-Za-z0-9]+[+＋]?$", "", name)
     return name.rstrip("+＋")
@@ -220,7 +283,7 @@ def canonical_card_name(name_text: str) -> str:
 
 def is_upgraded_card_name(name_text: str) -> bool:
     """判断原始卡名是否带强化标记 +/＋（剔除费用尾缀后检查）。"""
-    name = "".join(unicodedata.normalize("NFKC", name_text or "").split())
+    name = _strip_ocr_invisible(name_text)
     name = re.sub(r"^[A-Za-z0-9]+(?=[^\x00-\x7f])", "", name)
     name = re.sub(r"(?:[A-Za-z])?[+-][A-Za-z0-9]+$", "", name)
     return name.endswith("+") or name.endswith("＋")
@@ -668,7 +731,7 @@ def choose_strengthen_candidate(
         else:
             continue
 
-        raw_compact = "".join(unicodedata.normalize("NFKC", raw_name).split())
+        raw_compact = _strip_ocr_invisible(raw_name)
         if not raw_compact or raw_compact.endswith(("+", "＋")) or is_upgraded_card_name(raw_name):
             continue
         base = canonical_card_name(raw_name)

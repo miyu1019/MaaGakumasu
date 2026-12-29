@@ -318,7 +318,7 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         with patch.object(COMMON, "_safe_profession_view", return_value={"battle": {"required_hud_metrics": {"stamina_pct"}}}), \
                 patch.object(COMMON, "record_task_stamina_max", side_effect=recorded.append, create=True):
             self.assertEqual(SHOP.maybe_sample_stamina_max(make_ctx("35 / 42", 0.91), frame, SHOP.STAMINA_INTERVAL_SHOP_ROI), 42)
-            self.assertEqual(ocr_calls[-1]["roi"], [276, 36, 170, 70])
+            self.assertEqual(ocr_calls[-1]["roi"], [328, 48, 122, 42])
             # 拒绝低置信度 / cur > max / max == 0 / 四位数子串
             self.assertIsNone(SHOP.maybe_sample_stamina_max(make_ctx("35/42", 0.75), frame, SHOP.STAMINA_DAY_ROI))
             self.assertIsNone(SHOP.maybe_sample_stamina_max(make_ctx("50/42", 0.95), frame, SHOP.STAMINA_DAY_ROI))
@@ -779,6 +779,7 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
             "ProduceHIFCardGetFlag",
             "ProduceHIFGenericOptionsFlag",
             "ProduceHIFMidOverlayTap",
+            "ProduceHIFCloseCardDetail",
         ):
             self.assertIn(added_safe, safe_scenes)
 

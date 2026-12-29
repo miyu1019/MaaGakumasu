@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import os
+import re
 import copy
 import json
 import math
+import stat
 import time
 import hashlib
+import threading
 import contextlib
 import unicodedata
 from collections import OrderedDict
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -20,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
     cv2 = None
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 from pathlib import Path
 from functools import wraps
 
@@ -49,10 +53,30 @@ _INITIAL_STRATEGY_V2_PATH = STRATEGY_V2_CONFIG_PATH
 _TASK_SNAPSHOT_MAX_ENTRIES = 8
 _SNAPSHOT_READ_RETRIES = 3
 _SNAPSHOT_READ_RETRY_DELAY = 0.03
+_LAST_GOOD_STRATEGY_MAX_ENTRIES = 32
+# 50ms 覆盖 Windows NTFS 15.6ms 时间戳粒度，防同刻度同字节覆写命中陈旧 mtime 缓存。
+_STRATEGY_MTIME_RACY_NS = 50_000_000
+_TRANSIENT_STRATEGY_READ_ERRORS = (OSError, json.JSONDecodeError, UnicodeDecodeError)
+
+
+class _LastGoodStrategyEntry(NamedTuple):
+    mtime_ns: int
+    size: int
+    sha256: str
+    doc: dict
+
+
+_TASK_STRATEGY_LOCK = threading.RLock()
 _TASK_STRATEGY_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
 _TASK_STAMINA_MAX_CACHE: "OrderedDict[tuple[int, str], int]" = OrderedDict()
 _TASK_BATTLE_SESSION_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
 _CURRENT_TASK_ID: ContextVar[Optional[int]] = ContextVar("hif_current_task_id", default=None)
+
+_LAST_GOOD_STRATEGY_LOCK = threading.RLock()
+_LAST_GOOD_STRATEGY_CACHE: "OrderedDict[str, _LastGoodStrategyEntry]" = OrderedDict()
+_LAST_GOOD_STRATEGY_META: dict[str, int] = {}
+_LAST_GOOD_WARNED_FAILURE: dict[str, tuple[Optional[int], Optional[int], str]] = {}
+_LAST_GOOD_STRATEGY_CLEAR_GEN = 0
 
 
 def hif_resource_root() -> Path:
@@ -162,6 +186,212 @@ def _parse_and_validate_strategy_v2_bytes(raw_bytes: bytes, *, catalog=None) -> 
     return data
 
 
+def clear_last_good_strategy_cache(path: Optional[str | Path] = None) -> None:
+    """清空 strategy_v2 路径级保旧缓存；传 path 仅清该规范化路径，省略时清空全部。"""
+    global _LAST_GOOD_STRATEGY_CLEAR_GEN
+    with _LAST_GOOD_STRATEGY_LOCK:
+        _LAST_GOOD_STRATEGY_CLEAR_GEN += 1
+        if path is None:
+            _LAST_GOOD_STRATEGY_CACHE.clear()
+            _LAST_GOOD_STRATEGY_META.clear()
+            _LAST_GOOD_WARNED_FAILURE.clear()
+            return
+        norm = _norm_path(path)
+        _LAST_GOOD_STRATEGY_CACHE.pop(norm, None)
+        _LAST_GOOD_STRATEGY_META.pop(norm, None)
+        _LAST_GOOD_WARNED_FAILURE.pop(norm, None)
+
+
+def _has_last_good_strategy(path: str | Path) -> bool:
+    norm = _norm_path(path)
+    with _LAST_GOOD_STRATEGY_LOCK:
+        return norm in _LAST_GOOD_STRATEGY_CACHE
+
+
+def _store_last_good_strategy(
+    norm_path: str,
+    *,
+    mtime_ns: int,
+    size: int,
+    sha256: str,
+    doc: dict,
+    cached_at_ns: int,
+    expected_clear_gen: int,
+    copy_doc: bool = True,
+) -> None:
+    doc_copy = copy.deepcopy(doc) if copy_doc else doc
+    with _LAST_GOOD_STRATEGY_LOCK:
+        if _LAST_GOOD_STRATEGY_CLEAR_GEN != expected_clear_gen:
+            return
+        _LAST_GOOD_STRATEGY_CACHE[norm_path] = _LastGoodStrategyEntry(
+            mtime_ns=mtime_ns,
+            size=size,
+            sha256=sha256,
+            doc=doc_copy,
+        )
+        _LAST_GOOD_STRATEGY_CACHE.move_to_end(norm_path)
+        _LAST_GOOD_STRATEGY_META[norm_path] = cached_at_ns
+        _LAST_GOOD_WARNED_FAILURE.pop(norm_path, None)
+        while len(_LAST_GOOD_STRATEGY_CACHE) > _LAST_GOOD_STRATEGY_MAX_ENTRIES:
+            evicted, _ = _LAST_GOOD_STRATEGY_CACHE.popitem(last=False)
+            _LAST_GOOD_STRATEGY_META.pop(evicted, None)
+            _LAST_GOOD_WARNED_FAILURE.pop(evicted, None)
+
+
+def _extract_strategy_v2_result(
+    doc: dict,
+    profession: Optional[str],
+    *,
+    copy_result: bool,
+) -> dict:
+    if profession is not None:
+        if profession not in _strategy_v2.PROFESSIONS:
+            raise ValueError(f"未知 HIF 职业: {profession!r}")
+        section = doc["professions"][profession]
+        return copy.deepcopy(section) if copy_result else section
+    return copy.deepcopy(doc) if copy_result else doc
+
+
+def _load_strategy_v2_doc_from_path(
+    target_path: Path,
+    *,
+    catalog=None,
+    retain_last_good: bool = True,
+    retries: int = _SNAPSHOT_READ_RETRIES,
+    delay: float = _SNAPSHOT_READ_RETRY_DELAY,
+) -> Optional[tuple[dict, str, bool]]:
+    """按 (mtime_ns, size) 缓存读取 strategy_v2.json；仅对瞬态写坏/IO 失败在已有保旧时安全回退，语义校验错误照常抛出。"""
+    default_cat = load_strategy_catalog()
+    is_default_catalog = catalog is None or catalog is default_cat
+    cat = default_cat if catalog is None else catalog
+    use_cache = bool(retain_last_good and is_default_catalog)
+    norm_path = _norm_path(target_path)
+
+    cached: Optional[_LastGoodStrategyEntry] = None
+    cached_at_ns: Optional[int] = None
+    prev_warned_sig: Optional[tuple[Optional[int], Optional[int], str]] = None
+    with _LAST_GOOD_STRATEGY_LOCK:
+        clear_gen = _LAST_GOOD_STRATEGY_CLEAR_GEN
+        if use_cache:
+            cached = _LAST_GOOD_STRATEGY_CACHE.get(norm_path)
+            if cached is not None:
+                _LAST_GOOD_STRATEGY_CACHE.move_to_end(norm_path)
+                cached_at_ns = _LAST_GOOD_STRATEGY_META.get(norm_path)
+                prev_warned_sig = _LAST_GOOD_WARNED_FAILURE.get(norm_path)
+
+    initial_stat = None
+    try:
+        initial_stat = target_path.stat()
+    except FileNotFoundError:
+        if not use_cache or cached is None:
+            return None
+    except OSError:
+        initial_stat = None
+
+    if initial_stat is not None:
+        if not stat.S_ISREG(initial_stat.st_mode):
+            if not use_cache or cached is None:
+                return None
+        elif (
+            use_cache
+            and cached is not None
+            and (initial_stat.st_mtime_ns, initial_stat.st_size) == (cached.mtime_ns, cached.size)
+            and cached_at_ns is not None
+            and (cached_at_ns - initial_stat.st_mtime_ns) >= _STRATEGY_MTIME_RACY_NS
+        ):
+            return cached.doc, cached.sha256, True
+
+    effective_retries = max(1, int(retries))
+    if (
+        use_cache
+        and cached is not None
+        and initial_stat is not None
+        and prev_warned_sig is not None
+        and prev_warned_sig[:2] == (initial_stat.st_mtime_ns, initial_stat.st_size)
+        and prev_warned_sig[2] in ("JSONDecodeError", "UnicodeDecodeError")
+        and (time.time_ns() - initial_stat.st_mtime_ns) >= _STRATEGY_MTIME_RACY_NS
+    ):
+        effective_retries = 1
+
+    last_exc: Optional[BaseException] = None
+    fail_mtime_ns: Optional[int] = None
+    fail_size: Optional[int] = None
+    for attempt in range(effective_retries):
+        read_started_ns = time.time_ns()
+        stat_before = None
+        stat_after = None
+        try:
+            stat_before = target_path.stat()
+            raw_bytes = target_path.read_bytes()
+            try:
+                stat_after = target_path.stat()
+            except OSError:
+                stat_after = stat_before
+                stat_stable = False
+            else:
+                stat_stable = (
+                    stat_after.st_mtime_ns == stat_before.st_mtime_ns
+                    and stat_after.st_size == stat_before.st_size
+                    and stat_after.st_size == len(raw_bytes)
+                )
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            effective_cached_at_ns = read_started_ns if stat_stable else stat_after.st_mtime_ns
+
+            if use_cache and cached is not None and actual_sha == cached.sha256:
+                _store_last_good_strategy(
+                    norm_path,
+                    mtime_ns=stat_after.st_mtime_ns,
+                    size=stat_after.st_size,
+                    sha256=cached.sha256,
+                    doc=cached.doc,
+                    cached_at_ns=effective_cached_at_ns,
+                    expected_clear_gen=clear_gen,
+                    copy_doc=False,
+                )
+                return cached.doc, cached.sha256, True
+
+            data = _parse_and_validate_strategy_v2_bytes(raw_bytes, catalog=cat)
+            if use_cache:
+                _store_last_good_strategy(
+                    norm_path,
+                    mtime_ns=stat_after.st_mtime_ns,
+                    size=stat_after.st_size,
+                    sha256=actual_sha,
+                    doc=data,
+                    cached_at_ns=effective_cached_at_ns,
+                    expected_clear_gen=clear_gen,
+                )
+            return data, actual_sha, False
+        except _TRANSIENT_STRATEGY_READ_ERRORS as exc:
+            last_exc = exc
+            ref_stat = stat_after if stat_after is not None else stat_before
+            fail_mtime_ns = ref_stat.st_mtime_ns if ref_stat is not None else None
+            fail_size = ref_stat.st_size if ref_stat is not None else None
+            if attempt + 1 < effective_retries:
+                time.sleep(delay)
+
+    assert last_exc is not None
+    if use_cache:
+        should_warn = False
+        fallback: Optional[_LastGoodStrategyEntry] = None
+        fail_sig = (fail_mtime_ns, fail_size, type(last_exc).__name__)
+        with _LAST_GOOD_STRATEGY_LOCK:
+            fallback = _LAST_GOOD_STRATEGY_CACHE.get(norm_path)
+            if fallback is not None:
+                _LAST_GOOD_STRATEGY_CACHE.move_to_end(norm_path)
+                if _LAST_GOOD_WARNED_FAILURE.get(norm_path) != fail_sig:
+                    _LAST_GOOD_WARNED_FAILURE[norm_path] = fail_sig
+                    should_warn = True
+        if fallback is not None:
+            if should_warn:
+                logger.warning(
+                    f"HIF策略配置读取失败，沿用上次有效缓存 "
+                    f"(file={target_path.name}, sha256={fallback.sha256[:12]}): {last_exc!r}"
+                )
+            return fallback.doc, fallback.sha256, True
+    raise last_exc
+
+
 def _resolve_task_scope_key(
     *,
     task_id: Optional[int] = None,
@@ -198,7 +428,8 @@ def _clear_task_cache(
 
 def clear_task_strategy_snapshot(task_id: Optional[int] = None) -> None:
     """清空任务级策略快照及同作用域状态缓存；传入 task_id 仅清该任务，省略时清空全部（供单测隔离使用）。"""
-    _clear_task_cache(_TASK_STRATEGY_CACHE, task_id=task_id)
+    with _TASK_STRATEGY_LOCK:
+        _clear_task_cache(_TASK_STRATEGY_CACHE, task_id=task_id)
     _clear_task_cache(_TASK_STAMINA_MAX_CACHE, task_id=task_id)
     _clear_task_cache(_TASK_BATTLE_SESSION_CACHE, task_id=task_id)
 
@@ -308,14 +539,16 @@ def has_task_strategy_snapshot(task_id: Optional[int]) -> bool:
     """检查当前 BASE_DIR 下指定 task_id 是否已锁定任务级策略快照。"""
     if not _is_valid_task_id(task_id):
         return False
-    return (task_id, _norm_path(BASE_DIR)) in _TASK_STRATEGY_CACHE
+    with _TASK_STRATEGY_LOCK:
+        return (task_id, _norm_path(BASE_DIR)) in _TASK_STRATEGY_CACHE
 
 
 def _store_task_strategy_snapshot(cache_key: tuple[int, str], entry: dict) -> dict:
-    _TASK_STRATEGY_CACHE[cache_key] = entry
-    _TASK_STRATEGY_CACHE.move_to_end(cache_key)
-    while len(_TASK_STRATEGY_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
-        _TASK_STRATEGY_CACHE.popitem(last=False)
+    with _TASK_STRATEGY_LOCK:
+        _TASK_STRATEGY_CACHE[cache_key] = entry
+        _TASK_STRATEGY_CACHE.move_to_end(cache_key)
+        while len(_TASK_STRATEGY_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
+            _TASK_STRATEGY_CACHE.popitem(last=False)
     return entry
 
 
@@ -327,10 +560,11 @@ def _initialize_task_strategy_snapshot(
     if not _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
         return None
     cache_key = (task_id, _norm_path(BASE_DIR))
-    cached = _TASK_STRATEGY_CACHE.get(cache_key)
-    if cached is not None:
-        _TASK_STRATEGY_CACHE.move_to_end(cache_key)
-        return cached
+    with _TASK_STRATEGY_LOCK:
+        cached = _TASK_STRATEGY_CACHE.get(cache_key)
+        if cached is not None:
+            _TASK_STRATEGY_CACHE.move_to_end(cache_key)
+            return cached
 
     if isinstance(snapshot_meta, dict):
         raw_path = snapshot_meta.get("snapshot_path")
@@ -387,17 +621,16 @@ def _initialize_task_strategy_snapshot(
                 )
 
     candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
-    if not candidate.is_file():
-        return None
     try:
-        raw_bytes = _read_bytes_with_retry(candidate)
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
+        loaded = _load_strategy_v2_doc_from_path(candidate, retain_last_good=True)
     except (OSError, ValueError, TypeError) as exc:
         logger.warning(f"HIF策略快照: 主策略文件读取或校验失败 (task_id={task_id}): {exc!r}")
         return None
+    if loaded is None:
+        return None
+    data, actual_sha, is_cached_ref = loaded
     entry = _store_task_strategy_snapshot(cache_key, {
-        "doc": copy.deepcopy(data),
+        "doc": copy.deepcopy(data) if is_cached_ref else data,
         "source": "strategy_v2",
         "run_id": None,
         "snapshot_path": str(candidate),
@@ -454,7 +687,8 @@ def _get_frozen_strategy_doc(
     task_id = _CURRENT_TASK_ID.get()
     if not _is_valid_task_id(task_id):
         return None
-    entry = _TASK_STRATEGY_CACHE.get((task_id, _norm_path(BASE_DIR)))
+    with _TASK_STRATEGY_LOCK:
+        entry = _TASK_STRATEGY_CACHE.get((task_id, _norm_path(BASE_DIR)))
     if entry is None:
         return None
     doc = entry.get("doc")
@@ -465,17 +699,20 @@ def _active_strategy_v2_path(
     *,
     legacy_path: Optional[str | Path] = None,
     default_legacy_name: Optional[str] = None,
+    allow_cached_missing: bool = False,
 ) -> Optional[Path]:
     """解析当前激活的 strategy_v2.json；若旧单测显式重定向了 v1 路径且未改写 v2 路径，则返回 None 走 v1 兼容。"""
     if not _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
         explicit = Path(STRATEGY_V2_CONFIG_PATH)
-        return explicit if explicit.is_file() else None
-    candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
-    if not candidate.is_file():
+        if explicit.is_file() or (allow_cached_missing and _has_last_good_strategy(explicit)):
+            return explicit
         return None
     if _is_legacy_v1_redirect(legacy_path, default_legacy_name):
         return None
-    return candidate
+    candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
+    if candidate.is_file() or (allow_cached_missing and _has_last_good_strategy(candidate)):
+        return candidate
+    return None
 
 
 def ensure_strategy_v2(root=None, *, defaults_path=None, now=None) -> dict:
@@ -503,6 +740,7 @@ def load_strategy_v2(
     legacy_path=None,
     default_legacy_name: Optional[str] = None,
     catalog=None,
+    retain_last_good: bool = True,
 ):
     """读取并校验 Schema v2 配置；在有效 task_id 作用域内命中任务级冻结快照，传 profession 时返回该职业策略对象。"""
     if path is None and root is None:
@@ -511,13 +749,8 @@ def load_strategy_v2(
             default_legacy_name=default_legacy_name,
         )
         if frozen_doc is not None:
-            if profession is not None:
-                if profession not in _strategy_v2.PROFESSIONS:
-                    raise ValueError(f"未知 HIF 职业: {profession!r}")
-                return copy.deepcopy(frozen_doc["professions"][profession])
-            return copy.deepcopy(frozen_doc)
+            return _extract_strategy_v2_result(frozen_doc, profession, copy_result=True)
     target_root = Path(BASE_DIR if root is None else root)
-    cat = load_strategy_catalog() if catalog is None else catalog
     if path is not None:
         target_path = Path(path)
     elif root is not None:
@@ -525,21 +758,34 @@ def load_strategy_v2(
             _strategy_v2.ensure_strategy_v2(target_root)
         target_path = target_root / _strategy_v2.STRATEGY_V2_REL_PATH
     else:
-        target_path = _active_strategy_v2_path(legacy_path=legacy_path, default_legacy_name=default_legacy_name)
-        if target_path is None and auto_ensure and _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH):
+        target_path = _active_strategy_v2_path(
+            legacy_path=legacy_path,
+            default_legacy_name=default_legacy_name,
+            allow_cached_missing=retain_last_good,
+        )
+        if (
+            auto_ensure
+            and _same_path(STRATEGY_V2_CONFIG_PATH, _INITIAL_STRATEGY_V2_PATH)
+            and not _is_legacy_v1_redirect(legacy_path, default_legacy_name)
+            and (target_path is None or not target_path.is_file())
+        ):
             _strategy_v2.ensure_strategy_v2(target_root)
-            target_path = _active_strategy_v2_path(legacy_path=legacy_path, default_legacy_name=default_legacy_name)
+            target_path = _active_strategy_v2_path(
+                legacy_path=legacy_path,
+                default_legacy_name=default_legacy_name,
+                allow_cached_missing=retain_last_good,
+            )
         if target_path is None:
             return None
-    if not target_path.is_file():
-        return None
-    return _strategy_v2.load_strategy_v2(
-        target_root,
-        profession=profession,
-        path=target_path,
-        auto_ensure=False,
-        catalog=cat,
+    loaded = _load_strategy_v2_doc_from_path(
+        target_path,
+        catalog=catalog,
+        retain_last_good=retain_last_good,
     )
+    if loaded is None:
+        return None
+    doc, _sha, is_cached_ref = loaded
+    return _extract_strategy_v2_result(doc, profession, copy_result=is_cached_ref)
 
 
 def load_profession_view(
@@ -551,6 +797,7 @@ def load_profession_view(
     legacy_path=None,
     default_legacy_name: Optional[str] = None,
     catalog=None,
+    retain_last_good: bool = True,
 ):
     """读取 Schema v2 并投影指定职业的规范化运行视图（整数 ID 已解析为日文正式名/OCR 词）。"""
     cat = load_strategy_catalog() if catalog is None else catalog
@@ -562,6 +809,7 @@ def load_profession_view(
         legacy_path=legacy_path,
         default_legacy_name=default_legacy_name,
         catalog=cat,
+        retain_last_good=retain_last_good,
     )
     if prof_cfg is None:
         return None
@@ -811,15 +1059,63 @@ def double_click_running(
     )
 
 
+@dataclass
+class _SwipeActionParam:
+    """与 maafw 5.16.1 JSwipe 字段逐项对齐的纯 Python 参数，避免 common 导入 maa。"""
+    starting: int = 0
+    begin: list[int] = field(default_factory=lambda: [0, 0, 1, 1])
+    begin_offset: tuple[int, int, int, int] = (0, 0, 0, 0)
+    end: list[list[int]] = field(default_factory=lambda: [[0, 0, 1, 1]])
+    end_offset: list[tuple[int, int, int, int]] = field(default_factory=lambda: [(0, 0, 0, 0)])
+    end_hold: list[int] = field(default_factory=lambda: [0])
+    duration: list[int] = field(default_factory=lambda: [200])
+    only_hover: bool = False
+    contact: int = 0
+    pressure: int = 1
+
+
 def swipe_running(
-    context, x1: int, y1: int, x2: int, y2: int, duration: int = 650, *, delay: float = 0.0, source_size=None,
+    context,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    duration: int = 650,
+    *,
+    delay: float = 0.0,
+    source_size=None,
+    end_hold: int = 0,
 ) -> bool:
-    """滑动前检查 stopping，按 source_size 换算起止点后执行滑动与可中断等待。"""
+    """滑动前检查 stopping，按 source_size 换算起止点后执行滑动与可中断等待；end_hold>0 优先走抗惯性停顿滑动。"""
     if _hif_stopping(context):
         return False
     sx1, sy1 = scale_point(x1, y1, source_size)
     sx2, sy2 = scale_point(x2, y2, source_size)
-    job = context.tasker.controller.post_swipe(sx1, sy1, sx2, sy2, duration).wait()
+    hold_ms = int(end_hold) if isinstance(end_hold, (int, float)) and not isinstance(end_hold, bool) and end_hold > 0 else 0
+    if hold_ms > 0:
+        run_direct = getattr(context, "run_action_direct", None)
+        if callable(run_direct):
+            param = _SwipeActionParam(
+                begin=[sx1, sy1, 1, 1],
+                end=[[sx2, sy2, 1, 1]],
+                duration=[max(1, int(duration))],
+                end_hold=[hold_ms],
+            )
+            try:
+                detail = run_direct("Swipe", param)
+            except TypeError:
+                detail = None
+            else:
+                if not detail or getattr(detail, "success", True) is False:
+                    return False
+                if delay > 0:
+                    return wait_running(context, delay)
+                return not _hif_stopping(context)
+    controller = getattr(getattr(context, "tasker", None), "controller", None)
+    post_swipe = getattr(controller, "post_swipe", None)
+    if not callable(post_swipe):
+        return False
+    job = post_swipe(sx1, sy1, sx2, sy2, duration).wait()
     if getattr(job, 'succeeded', True) is False:
         return False
     if delay > 0:
@@ -1007,7 +1303,7 @@ _HIF_SAFE_SCENES = (
     'ProduceHIFSupportOKFlag', 'ProduceChangeDialog', 'ProduceChangeResult',
     'ProduceHIFSPRewardFlag', 'ProduceHIFSupplyCardFlag', 'ProduceHIFStaminaFullPopup',
     'ProduceHIFRevertConfirmFlag', 'ProduceHIFCardStrengthenFlag', 'ProduceHIFCardGetFlag',
-    'ProduceHIFGenericOptionsFlag', 'ProduceHIFMidOverlayTap',
+    'ProduceHIFGenericOptionsFlag', 'ProduceHIFMidOverlayTap', 'ProduceHIFCloseCardDetail',
     'ProduceHIFReChallengeFlag', 'ProduceHIFFinalRatingFlag', 'ProduceHIFPhotoMemoryFlag', 'ProduceHIFGenerateFlag',
     'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue', 'ProduceHIFMainScreenFlag',
 )
@@ -1143,6 +1439,148 @@ def _hif_empty_card_cell(image, pos, std: float = 8, half: int = 40) -> bool:
     x, y = pos
     patch = cv2.cvtColor(frame[y - half:y + half, x - half:x + half], cv2.COLOR_BGR2GRAY)
     return float(patch.std()) < std
+
+
+def _array_quantile(values, q: float) -> float:
+    if hasattr(np, "quantile"):
+        return float(np.quantile(values, q))
+    flat = sorted(values.ravel().tolist())
+    if not flat:
+        return 0.0
+    pos = q * (len(flat) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(flat) - 1, lo + 1)
+    return float(flat[lo] + (flat[hi] - flat[lo]) * (pos - lo))
+
+
+def deck_card_disabled(image, box) -> bool:
+    """纯 numpy 检测卡组方格暗幕（q98∈[45,165] 且 q999≤190 且 std≥8），豁免灰画风眠気并抗暗插画误判。"""
+    if image is None or getattr(image, "ndim", None) != 3 or not hasattr(image, "dtype"):
+        return False
+    shape = getattr(image, "shape", None)
+    if not isinstance(shape, tuple) or len(shape) != 3 or shape[2] < 3:
+        return False
+    try:
+        x, y, w, h = map(int, box)
+    except (TypeError, ValueError):
+        return False
+    if min(w, h) < 80 or min(x, y) < 0 or x + w > shape[1] or y + h > shape[0]:
+        return False
+    inset = max(7, round(min(w, h) * 0.07))
+    crop = image[y + inset : y + h - inset, x + inset : x + w - inset, :3]
+    if getattr(crop, "size", 0) == 0:
+        return False
+    value = crop.max(axis=2)
+    q98 = _array_quantile(value, 0.98)
+    q999 = _array_quantile(value, 0.999)
+    return bool(45 <= q98 <= 165 and q999 <= 190 and float(value.std()) >= 8)
+
+
+_STAMINA_DECORATIONS = "❤♡♥💗💖💓💕💞💟❣🖤🤍💛💚💙💜💔💘💝★☆◆◇●○◎◯※✦✧|()[]{}【】「」『』\ufe0e\ufe0f"
+
+
+def _clean_stamina_numeric_text(value) -> Optional[str]:
+    """清理 NFKC/Cf 格式符与边缘装饰；数字间存在空白或 Cf 分隔时返回 None，防止断数误拼。"""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    separated = "".join(" " if unicodedata.category(ch) == "Cf" else ch for ch in text)
+    if re.search(r"[0-9]\s+[0-9]", separated):
+        return None
+    compact = "".join(
+        ch for ch in text
+        if not ch.isspace()
+        and unicodedata.category(ch) != "Cf"
+        and not (0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF)
+    )
+    return compact.strip(_STAMINA_DECORATIONS)
+
+
+def _extract_ocr_row(item) -> tuple[str, Optional[float], Optional[tuple[int, int, int, int]]]:
+    if isinstance(item, dict):
+        raw_text = item.get("text", "")
+        raw_score = item.get("score") if item.get("score") is not None else item.get("confidence")
+        raw_box = item.get("box")
+    else:
+        raw_text = getattr(item, "text", "")
+        raw_score = getattr(item, "score", None)
+        if raw_score is None:
+            raw_score = getattr(item, "confidence", None)
+        raw_box = getattr(item, "box", None)
+    score = None
+    if raw_score is not None:
+        try:
+            score = float(raw_score)
+        except (TypeError, ValueError):
+            score = None
+    box = None
+    if raw_box is not None:
+        try:
+            bx, by, bw, bh = map(int, raw_box)
+            if bw > 0 and bh > 0:
+                box = (bx, by, bw, bh)
+        except (TypeError, ValueError):
+            box = None
+    return str(raw_text or ""), score, box
+
+
+def parse_stamina_fraction_ocr(
+    results, *, min_score: float = 0.80, max_value: int = 999,
+) -> Optional[tuple[int, int]]:
+    """以 '/' 为锚并按垂直重叠 >=0.6*min_h 剥离下方 P 点残片，解析合法体力分数 (current, maximum)。"""
+    if not results:
+        return None
+    parsed_rows = []
+    for item in results:
+        raw_text, score, box = _extract_ocr_row(item)
+        cleaned = _clean_stamina_numeric_text(raw_text)
+        if cleaned == "":
+            continue
+        parsed_rows.append((cleaned, score, box))
+    if not parsed_rows:
+        return None
+
+    anchors = [(cleaned, score, box) for cleaned, score, box in parsed_rows if cleaned is not None and "/" in cleaned]
+    if len(anchors) != 1 or anchors[0][0].count("/") != 1:
+        return None
+    anchor_box = anchors[0][2]
+
+    def same_line(other_box) -> bool:
+        if anchor_box is None or other_box is None:
+            return True
+        overlap = min(anchor_box[1] + anchor_box[3], other_box[1] + other_box[3]) - max(anchor_box[1], other_box[1])
+        return overlap >= min(anchor_box[3], other_box[3]) * 0.6
+
+    line_rows = [(cleaned, score, box) for cleaned, score, box in parsed_rows if same_line(box)]
+    if not line_rows:
+        return None
+    for cleaned, score, _ in line_rows:
+        if cleaned is None:
+            return None
+        if score is not None and score < min_score:
+            return None
+
+    if len(line_rows) == 1:
+        joined = line_rows[0][0]
+    else:
+        if any(box is None for _, _, box in line_rows):
+            return None
+        line_rows.sort(key=lambda row: row[2][0])
+        if any(not re.fullmatch(r"[0-9/]+", text) or re.fullmatch(r"[0-9]+/[0-9]+", text) for text, _, _ in line_rows):
+            return None
+        first_box = line_rows[0][2]
+        for (_, _, left), (_, _, right) in zip(line_rows, line_rows[1:]):
+            overlap = min(first_box[1] + first_box[3], right[1] + right[3]) - max(first_box[1], right[1])
+            gap = right[0] - left[0] - left[2]
+            if overlap < min(first_box[3], right[3]) * 0.6 or not -2 <= gap <= max(3, min(left[3], right[3]) * 0.25):
+                return None
+        joined = "".join(text for text, _, _ in line_rows)
+
+    match = re.fullmatch(r"([0-9]{1,3})/([0-9]{1,3})", joined or "")
+    if not match:
+        return None
+    current, maximum = int(match.group(1)), int(match.group(2))
+    if 0 <= current <= maximum <= max_value and maximum > 0:
+        return current, maximum
+    return None
 
 
 def _hif_list_scroll_shift(before, after, direction: int, view, band: int = 120, overlap_score: float = 0.85):

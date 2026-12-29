@@ -165,6 +165,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
         return int(values[0]) if values else None
 
     def _window_open(self, context: Context, image) -> bool:
+        from extensions.hif import drink_keep
+        if drink_keep._is_black_transition_frame(image):
+            return False
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -187,13 +190,8 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
         frame = common.normalized_image(image)
         if frame is None:
             return False
-        crop = frame[1125:1185, 260:345]
-        if crop.size == 0:
-            return False
-        # 用有符号 int16 避免 uint8 下溢将冷白/浅灰禁用按钮误判为橙色可用。
-        r = crop[:, :, 2].astype("int16")
-        b = crop[:, :, 0].astype("int16")
-        return bool(float(((r > 220) & (r - b > 160)).mean()) > 0.2)
+        from extensions.hif import drink_vision
+        return drink_vision.is_drink_use_button_active(frame, [260, 1125, 85, 60])
 
 
 
@@ -360,6 +358,9 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
         return self._results(reco)
 
     def _keep_after_submit_state(self, context, image):
+        from extensions.hif import drink_keep
+        if drink_keep._is_black_transition_frame(image):
+            return 'unknown', None
         reco = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
             pipeline_override={'ProduceHIF__ProduceRecognitionScore': {'recognition': 'OCR',
                 'roi': [0, 0, 720, 1280], 'expected': r'[^\n]+'}})
@@ -1054,7 +1055,13 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
             current = self._ocr_receive_button(context, image)
-            if current == box and current is not None:
+            if (
+                current is not None
+                and box is not None
+                and len(current) >= 4
+                and len(box) >= 4
+                and max(abs(a - b) for a, b in zip(current[:4], box[:4])) <= 3
+            ):
                 stable += 1
                 if stable >= self.RECEIVE_BUTTON_STABLE_COUNT:
                     return current
