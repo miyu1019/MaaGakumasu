@@ -23,6 +23,7 @@ class ExportSettingsTests(unittest.TestCase):
         self.settings = {
             'config/config.json': b'\xef\xbb\xbf{"theme":"blue"}\r\n',
             'config/instances/hif.json': '{"name":"一键培育","connection":"private"}'.encode(),
+            'config/hif/strategy_v2.json': b'{"schema_version":2,"professions":{"\xe9\x9b\x86\xe4\xb8\xad":{}}}',
             'config/hif/cards_priority.json': b'{"priority_profiles":{"focus":{"card":7}}}',
             'config/hif/hif_drink_profiles.json': b'{"max_owned":0}',
             'config/hif/hif_custom_card_selection.json': b'{"profiles":{}}',
@@ -33,6 +34,8 @@ class ExportSettingsTests(unittest.TestCase):
             'resource/mfa_layout.json': b'{"layout":"personal"}',
         }
         for name, data in {**self.settings, 'debug/run.log': b'log', 'resource/template.png': b'image',
+                           'data/hif/run_history.jsonl': b'{"run":1,"score":12345}\n',
+                           'data/hif/finish_001.png': b'png-bytes',
                            'backup/old.zip': b'previous backup', 'MaaGakumasu.exe': b'program',
                            'config/instances/hif.json.before-task-state-v1.bak': b'{"legacy_task_state":true}'}.items():
             path = self.root / name
@@ -55,8 +58,10 @@ class ExportSettingsTests(unittest.TestCase):
             with zipfile.ZipFile(path) as archive:
                 self.assertIsNone(archive.testzip())
                 self.assertEqual(set(archive.namelist()), set(self.settings) | {'backup-manifest.json', '恢复说明.txt'})
+                self.assertFalse(any(name.startswith('data/') for name in archive.namelist()))
                 manifest = json.loads(archive.read('backup-manifest.json'))
                 self.assertEqual(set(manifest['files']), set(self.settings))
+                self.assertFalse(any(name.startswith('data/') for name in manifest['files']))
                 for name, data in self.settings.items():
                     self.assertEqual(archive.read(name), data)
                     self.assertEqual(manifest['files'][name], {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})

@@ -19,6 +19,7 @@ using SukiUI.Controls;
 using SukiUI.Dialogs;
 using SukiUI.MessageBox;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -105,6 +106,17 @@ public partial class RootView : SukiWindow
     {
         var files = e.DataTransfer.TryGetFiles()?.ToList();
         var packagePath = files is { Count: 1 } ? files[0].TryGetLocalPath() : null;
+        if (HifLayout.IsIndependent)
+        {
+            e.DragEffects = !Instances.RootViewModel.IsUpdating
+                            && !HifUpdateService.IsBusy
+                            && packagePath != null
+                            && HifUpdateService.IsSupportedLocalPackage(packagePath)
+                ? DragDropEffects.Copy
+                : DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
         e.DragEffects = !Instances.RootViewModel.IsRunning
                         && !Instances.RootViewModel.IsUpdating
                         && packagePath != null
@@ -119,6 +131,11 @@ public partial class RootView : SukiWindow
         e.Handled = true;
         var files = e.DataTransfer.TryGetFiles()?.ToList();
         var packagePath = files is { Count: 1 } ? files[0].TryGetLocalPath() : null;
+        if (HifLayout.IsIndependent)
+        {
+            await HandleHifLocalPackageDropAsync(packagePath);
+            return;
+        }
         if (packagePath == null || !VersionChecker.IsSupportedLocalResourcePackage(packagePath))
             return;
 
@@ -170,6 +187,66 @@ public partial class RootView : SukiWindow
             LoggerHelper.Error($"处理拖拽资源包失败：文件={packagePath}，原因={ex.Message}", ex);
             ToastHelper.Warn(LangKeys.Warning.ToLocalization(),
                 LangKeys.DroppedResourcePackageInvalid.ToLocalization(), -1);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _resourcePackageDropInProgress, 0);
+        }
+    }
+
+    private async Task HandleHifLocalPackageDropAsync(string? packagePath)
+    {
+        if (string.IsNullOrWhiteSpace(packagePath) || !HifUpdateService.IsSupportedLocalPackage(packagePath))
+            return;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            ToastHelper.Warn("HIF 更新", "HIF 运行包只提供 Windows x64，完整包更新不可用。");
+            return;
+        }
+
+        if (Instances.RootViewModel.IsUpdating || HifUpdateService.IsBusy)
+        {
+            ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.CurrentOtherUpdatingTask.ToLocalization());
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _resourcePackageDropInProgress, 1) != 0)
+            return;
+
+        try
+        {
+            if (!HifUpdateService.TryValidateLocalPackage(packagePath, out var error))
+            {
+                ToastHelper.Warn("HIF 本地更新包无效", error, 10000);
+                return;
+            }
+
+            var result = await SukiMessageBox.ShowDialog(new SukiMessageBoxHost
+            {
+                Content = $"确定使用本地 HIF 完整包进行更新吗？\n\n安装包：{Path.GetFileName(packagePath)}\n\n将校验同目录同名 .sha256 文件，并等待所有实例任务结束后安装并重启。",
+                ActionButtonsPreset = SukiMessageBoxButtons.YesNo,
+                IconPreset = SukiMessageBoxIcons.Information
+            }, new SukiMessageBoxOptions
+            {
+                Title = "HIF 本地完整包更新"
+            });
+
+            if (result.Equals(SukiMessageBoxResult.Yes))
+            {
+                if (Instances.RootViewModel.IsUpdating || HifUpdateService.IsBusy)
+                {
+                    ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.CurrentOtherUpdatingTask.ToLocalization());
+                    return;
+                }
+
+                VersionChecker.UpdateResourceFromLocalPackageAsync(packagePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            LoggerHelper.Error($"处理拖拽 HIF 本地更新包失败：文件={packagePath}，原因={ex.Message}", ex);
+            ToastHelper.Warn("HIF 本地更新包无效", ex.Message, 10000);
         }
         finally
         {
@@ -254,13 +331,9 @@ public partial class RootView : SukiWindow
         ShellContent.ShowHome();
         _ = Instances.SettingsViewModel; // Register shortcuts without constructing the settings page.
         TrayIconManager.InitializeTrayIcon(Application.Current!, this, Instances.RootViewModel);
-        // HIF 只通过完整包更新流程安装，不启用上游的拖拽资源包更新。
-        if (!HifLayout.IsIndependent)
-        {
-            DragDrop.SetAllowDrop(this, true);
-            AddHandler(DragDrop.DragOverEvent, OnResourcePackageDragOver);
-            AddHandler(DragDrop.DropEvent, OnResourcePackageDrop);
-        }
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragOverEvent, OnResourcePackageDragOver);
+        AddHandler(DragDrop.DropEvent, OnResourcePackageDrop);
         _homeReady = true;
     }
 
@@ -431,7 +504,15 @@ public partial class RootView : SukiWindow
                 LoggerHelper.DisposeLogger();
             GlobalHotkeyService.Shutdown();
             AppRuntime.ReleaseMutex();
-            HifUpdateService.BeforeClosed();
+            try
+            {
+                HifUpdateService.BeforeClosed();
+            }
+            catch (Exception ex)
+            {
+                // Logger 已在上方释放，避免退出阶段未捕获异常中断关闭流程。
+                Trace.WriteLine($"HifUpdateService.BeforeClosed failed: {ex.Message}");
+            }
         }
     }
 

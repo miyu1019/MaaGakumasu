@@ -1,4 +1,5 @@
 """Manual updates from this Fork's HIF Releases; never synchronize upstream."""
+import errno
 import hashlib
 from html.parser import HTMLParser
 import http.client
@@ -118,13 +119,27 @@ def check_vc_runtime(candidate=None):
         ) from error
 
 
-def runtime_prerequisites(candidate):
-    check_vc_runtime(candidate)
-    options = read(candidate / 'MFAAvalonia.runtimeconfig.json')['runtimeOptions']
+def _subprocess_kwargs():
+    return {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW') else {}
+
+
+def find_dotnet():
+    """Windows 优先检测 64 位 %ProgramFiles%\\dotnet\\dotnet.exe，避免 PATH 中的 32 位 dotnet 误判运行时。"""
+    if os.name == 'nt':
+        program_files = os.environ.get('ProgramFiles') or os.environ.get('ProgramW6432')
+        if program_files:
+            preferred = Path(program_files) / 'dotnet/dotnet.exe'
+            if preferred.is_file():
+                return str(preferred)
+    return shutil.which('dotnet') or 'dotnet'
+
+
+def check_dotnet(candidate):
+    options = read(Path(candidate) / 'MFAAvalonia.runtimeconfig.json')['runtimeOptions']
     frameworks = options.get('frameworks', [options['framework']] if 'framework' in options else [])
-    dotnet = shutil.which('dotnet') or str(Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'dotnet/dotnet.exe')
+    dotnet = find_dotnet()
     try:
-        installed = subprocess.check_output([dotnet, '--list-runtimes'], text=True, timeout=15)
+        installed = subprocess.check_output([dotnet, '--list-runtimes'], text=True, timeout=15, **_subprocess_kwargs())
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError('无法检查新版所需 .NET 运行时，请先安装运行时。') from error
     for framework in frameworks:
@@ -132,6 +147,54 @@ def runtime_prerequisites(candidate):
         matches = re.findall(r'^' + re.escape(framework['name']) + r' (\d+)\.(\d+)\.(\d+) ', installed, re.M)
         if not any(tuple(map(int, match))[:2] == required[:2] and tuple(map(int, match)) >= required for match in matches):
             raise ValueError('请先安装 ' + framework['name'] + ' ' + framework['version'] + '，当前程序未退出。')
+
+
+def runtime_prerequisites(candidate):
+    check_vc_runtime(candidate)
+    check_dotnet(candidate)
+
+
+RECOVERABLE_STATES = frozenset({'installing', 'starting', 'rollback_failed', 'recovering'})
+ACTIVE_PENDING_STATES = RECOVERABLE_STATES | {'prepared'}
+
+
+class DiskSpaceError(ValueError):
+    """磁盘空间不足：直接中止更新，不触发增量回退下载完整包。"""
+
+
+def _is_disk_full(error):
+    return isinstance(error, OSError) and (error.errno == errno.ENOSPC or getattr(error, 'winerror', None) in (39, 112))
+
+
+def _existing_pending_state(root):
+    pointer = Path(root) / 'temp/hif-update-pending.json'
+    if not pointer.is_file():
+        return None
+    try:
+        data = read(pointer)
+        raw_op = data.get('operation') if isinstance(data, dict) else None
+        if not raw_op:
+            return None
+        op_path = Path(raw_op).resolve()
+        updates_root = (Path(root) / 'temp/hif-updates').resolve()
+        if not op_path.is_relative_to(updates_root) or not op_path.is_file():
+            return None
+        op = read(op_path)
+        state = op.get('state') if isinstance(op, dict) else None
+        return state if state in ACTIVE_PENDING_STATES else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _clear_preparing_pointer(pointer, operation_str):
+    if not pointer.is_file():
+        return
+    try:
+        data = read(pointer)
+        if isinstance(data, dict) and data.get('state') == 'preparing' and data.get('operation') == operation_str:
+            pointer.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def prepare_update(root=ROOT, package=None, expected_version=None, channel='stable', reinstall=False, *,
@@ -167,7 +230,12 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
                 size += len(chunk)
                 report('downloading', mode='full', downloaded=size, total=total)
 
-    write(root / 'temp/hif-update-pending.json', {'operation': str(stage / 'operation.json'), 'state': 'preparing'})
+    pending_path = root / 'temp/hif-update-pending.json'
+    operation_str = str(stage / 'operation.json')
+    wrote_preparing_pointer = False
+    if _existing_pending_state(root) is None:
+        write(pending_path, {'operation': operation_str, 'state': 'preparing'})
+        wrote_preparing_pointer = True
     # 下载的包和解压目录只为已准备的操作保留；失败、取消或跳过时立即删除，只留进度记录。
     payload = [stage / 'extracted']
     prepared = False
@@ -182,12 +250,14 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
             package_name = name
             try:
                 download = incremental_candidate(root, assets[name], candidate, report)
-            except InterruptedError:
+            except (InterruptedError, DiskSpaceError):
                 raise
             except Exception as error:
                 # zipfile 会把读取中的 OSError（取消也是）改写成 BadZipFile，所以按取消标记判断，而不是按异常类型。
                 if (stage / 'cancel').exists():
                     raise InterruptedError('更新已取消。') from error
+                if _is_disk_full(error):
+                    raise DiskSpaceError('磁盘空间不足，当前程序未退出。') from error
                 # 增量下载只是省流量的捷径：任何问题都改为下载并校验完整包，原因留在操作记录里。
                 discard([stage / 'extracted'])
                 fallback = str(error) or type(error).__name__
@@ -243,7 +313,8 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         report('validating')
         runtime_prerequisites(candidate)
         validated = subprocess.run([str(candidate / 'python/python.exe'), str(candidate / 'tools/validate.py'),
-                                    '--root', str(candidate), '--native'], cwd=candidate, capture_output=True, text=True, errors='replace', timeout=120)
+                                    '--root', str(candidate), '--native'], cwd=candidate, capture_output=True, text=True,
+                                   errors='replace', timeout=120, **_subprocess_kwargs())
         if validated.returncode:
             raise ValueError('新版运行环境检查失败：' + validated.stderr[-1500:])
         old_files = verify_manifest(root, installed, verify_files=False)['files'] if (root / MANIFEST).is_file() else {}
@@ -257,24 +328,29 @@ def prepare_update(root=ROOT, package=None, expected_version=None, channel='stab
         if release_notes is None:
             release_notes = release.get('body', '') if release else (
                 notes_path.read_text(encoding='utf-8-sig') if notes_path.is_file() else '')
+        from_display_version = installed_identity(root, installed)
         display_version = release_identity(release) if release else build_identity(target_version, commit, info.get('source_dirty'))
         operation = {'format': 1, 'id': operation_id, 'root': str(root), 'stage': str(stage), 'candidate': str(candidate),
-                     'backup': str(backup), 'from_version': installed, 'version': target_version,
-                     'display_version': display_version, 'state': 'prepared', 'files': names, 'defaults': list(manifest['defaults']), 'changes': [],
+                     'backup': str(backup), 'from_version': installed, 'from_display_version': from_display_version,
+                     'version': target_version, 'display_version': display_version, 'state': 'prepared',
+                     'files': names, 'defaults': list(manifest['defaults']), 'changes': [],
                      'release_notes': release_notes, 'download': download}
         for name in ('hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
             shutil.copy2(root / 'tools' / name, stage / name)
         write(stage / 'operation.json', operation)
         prepared = True
         report('prepared', version=target_version)
-        write(root / 'temp/hif-update-pending.json', {'operation': str(stage / 'operation.json'), 'state': 'prepared'})
-        return {'operation': str(stage / 'operation.json'), 'version': target_version, 'state': 'prepared', 'download': download}
+        if _existing_pending_state(root) not in RECOVERABLE_STATES:
+            write(pending_path, {'operation': operation_str, 'state': 'prepared'})
+        return {'operation': operation_str, 'version': target_version, 'state': 'prepared', 'download': download}
     except BaseException as error:
         write(progress, {'state': 'cancelled' if isinstance(error, InterruptedError) else 'failed', 'error': str(error)})
         raise
     finally:
         if not prepared:
             discard(payload)
+            if wrote_preparing_pointer:
+                _clear_preparing_pointer(pending_path, operation_str)
 
 
 def discard(paths):
@@ -317,7 +393,7 @@ def extract_full_package(root, package, destination, report):
         check_entries(archive.infolist())
         needed = sum(e.file_size for e in archive.infolist()) * 2 + package.stat().st_size
         if shutil.disk_usage(root).free < needed + 64 * 1024 * 1024:
-            raise ValueError('磁盘空间不足，当前程序未退出。')
+            raise DiskSpaceError('磁盘空间不足，当前程序未退出。')
     report('extracting')
     extract_package(package, destination)
 
@@ -507,7 +583,7 @@ def incremental_candidate(root, url, candidate, report):
         if set(entries) != set(listed) | {MANIFEST}:
             raise ValueError('安装包存在清单外文件。')
         if shutil.disk_usage(root).free < sum(entries[n].file_size for n in listed) + 64 * 1024 * 1024:
-            raise ValueError('磁盘空间不足，当前程序未退出。')
+            raise DiskSpaceError('磁盘空间不足，当前程序未退出。')
         names = sorted(listed)
         needed = []
         for index, name in enumerate(names):

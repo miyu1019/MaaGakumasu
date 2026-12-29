@@ -70,20 +70,27 @@ class ForkUpdateTests(unittest.TestCase):
             archive.writestr('MaaGakumasu-HIF/hif-build-info.json', json.dumps(info))
         package.with_suffix('.zip.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest() + '  ' + package.name)
         pointer = repository / 'temp/hif-update-pending.json'
+        updates_dir = repository / 'temp/hif-updates'
         original_pointer = pointer.read_bytes() if pointer.exists() else None
+        before_stages = {p.name for p in updates_dir.iterdir()} if updates_dir.is_dir() else set()
         result = subprocess.run([sys.executable, str(repository / 'tools/hif_app.py'), 'prepare-update', '--package', str(package)],
                                 capture_output=True, text=True, encoding='utf-8', env={**os.environ, 'PYTHONUTF8': '1'})
-        stage = Path(json.loads(pointer.read_text(encoding='utf-8'))['operation']).parent
+        after_stages = {p.name for p in updates_dir.iterdir()} if updates_dir.is_dir() else set()
+        new_stages = [updates_dir / name for name in after_stages - before_stages]
         try:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(json.loads(result.stdout.strip().splitlines()[-1])['skipped'])
-            self.assertFalse((stage / 'extracted').exists())
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
-            if not any(stage.parent.iterdir()):
-                stage.parent.rmdir()
+            self.assertEqual(len(new_stages), 1)
+            self.assertFalse((new_stages[0] / 'extracted').exists())
             if original_pointer is None:
-                pointer.unlink()
+                self.assertFalse(pointer.exists())
+        finally:
+            for stage in new_stages:
+                shutil.rmtree(stage, ignore_errors=True)
+            if updates_dir.is_dir() and not any(updates_dir.iterdir()):
+                updates_dir.rmdir()
+            if original_pointer is None:
+                pointer.unlink(missing_ok=True)
             else:
                 pointer.write_bytes(original_pointer)
 

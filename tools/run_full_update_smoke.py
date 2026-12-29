@@ -13,7 +13,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from hif_app import read, sync_interface_version, write
+from hif_build import replace_native_dlls
 from hif_update import package_manifest
+
+
+def _bump_version(current_version):
+    prefix, seq = current_version.rsplit('.', 1)
+    return f'{prefix}.{int(seq) + 1}'
 
 
 def wait_for(predicate, seconds=360):
@@ -37,14 +43,21 @@ def run(runtime, frontend, output, startup_failure=False):
     shutil.copytree(frontend, current, dirs_exist_ok=True)
     shutil.copy2(frontend / 'MFAAvalonia.exe', current / 'MaaGakumasu.exe')
     (current / 'MFAAvalonia.exe').unlink()
-    shutil.copytree(runtime / 'runtimes', current / 'runtimes', dirs_exist_ok=True)
-    for path in (runtime / 'libs').glob('Maa*.dll'):
-        shutil.copy2(path, current / 'libs' / path.name)
+    native_dir = runtime / 'runtimes/win-x64/native'
+    replace_native_dlls(current / 'runtimes/win-x64/native', native_dir)
+    if (native_dir / 'plugins').is_dir():
+        shutil.copytree(native_dir / 'plugins', current / 'runtimes/win-x64/native/plugins', dirs_exist_ok=True)
+    for path in (current / 'libs').glob('Maa*.dll'):
+        replacement = native_dir / path.name
+        if replacement.is_file():
+            shutil.copy2(replacement, path)
     shutil.copytree(ROOT / 'extensions/hif/first-run/config', current / 'config')
+    (current / 'resource').mkdir(exist_ok=True)
+    shutil.copy2(ROOT / 'extensions/hif/first-run/resource/mfa_layout.json', current / 'resource/mfa_layout.json')
     for path in (ROOT / 'extensions/hif/defaults').glob('*.json'):
         (current / 'config/hif').mkdir(exist_ok=True)
         shutil.copy2(path, current / 'config/hif' / path.name)
-    for name in ('hif_update.py', 'hif_app.py', 'hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
+    for name in ('hif_update.py', 'hif_app.py', 'validate.py', 'hif_update_runner.ps1', 'export_settings.ps1', 'import_settings.ps1'):
         shutil.copy2(ROOT / 'tools' / name, current / 'tools' / name)
     for name in ('export_settings_导出设置.bat', 'import_settings_导入设置.bat', 'recover_update_恢复更新.bat'):
         shutil.copy2(ROOT / name, current / name)
@@ -56,10 +69,12 @@ def run(runtime, frontend, output, startup_failure=False):
     candidate = output / 'candidate'
     shutil.copytree(current, candidate, ignore=shutil.ignore_patterns('appsettings.json', 'data'))
     write(candidate / 'config/hif/smoke-personal.json', {'personal': 'public default must not replace user'})
-    incoming = {**old, 'version': 'v261009.99'}
+    incoming = {**old, 'version': _bump_version(old['version'])}
     write(candidate / 'hif-release.json', incoming)
     info = read(candidate / 'hif-build-info.json')
     info['version'] = incoming['version']
+    for key in ('build_channel', 'source_commit', 'source_dirty'):
+        info.pop(key, None)
     write(candidate / 'hif-build-info.json', info)
     task_path = candidate / 'tasks/produce_hif.json'
     tasks = read(task_path)
@@ -138,7 +153,7 @@ def run(runtime, frontend, output, startup_failure=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--runtime', type=Path, default=ROOT / 'build/MaaGakumasu-HIF')
-    parser.add_argument('--frontend', type=Path, default=ROOT / 'build/full-update-frontend')
+    parser.add_argument('--frontend', type=Path, default=ROOT / 'build/frontend-publish')
     parser.add_argument('--output', type=Path, default=ROOT / 'build' / ('full-update-smoke-' + str(time.time_ns())))
     parser.add_argument('--startup-failure', action='store_true')
     args = parser.parse_args()

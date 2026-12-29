@@ -83,8 +83,9 @@ public static partial class VersionChecker
     /// </summary>
     public static Task CheckOnStartupAsync(bool autoRun = false)
     {
+        // HIF 启动检查统一由 LoadUI 里的 HifUpdateService.InitializeAsync 接管，避免阻塞界面或与恢复提示/本地包参数竞态。
         if (HifLayout.IsIndependent)
-            return HifUpdateService.CheckAsync(true);
+            return Task.CompletedTask;
         lock (StartupCheckLock)
         {
             var autoUpdate = ConfigurationManager.Current.GetValue(ConfigurationKeys.EnableAutoUpdateResource, false);

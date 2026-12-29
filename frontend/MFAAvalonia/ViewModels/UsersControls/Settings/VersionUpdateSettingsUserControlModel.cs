@@ -23,7 +23,12 @@ public partial class VersionUpdateSettingsUserControlModel : ViewModelBase
     public bool IsHif => HifLayout.IsIndependent;
     public string HifUpdateStatus => HifUpdateService.Status;
     public bool CanCancelHifUpdate => HifUpdateService.CanCancel;
-    public bool HifUpdateButtonsEnabled => !Instances.RootViewModel.IsUpdating && !HifUpdateService.IsChecking && (IsHif || Instances.RootViewModel.Idle);
+    public bool HifUpdateButtonsEnabled => !Instances.RootViewModel.IsUpdating && !HifUpdateService.IsBusy && (IsHif || Instances.RootViewModel.Idle);
+    public bool CanChangeHifUpdateConfig => !Instances.RootViewModel.IsUpdating && !HifUpdateService.IsBusy;
+    public string? ProxySettingsToolTip => IsHif ? "HIF 更新仅支持 HTTP 代理，SOCKS5 代理会被自动忽略。" : null;
+    public string LocalPackageUpdateToolTip => IsHif
+        ? "选择本地 HIF 完整包（.zip），须在同目录放置同名 .sha256 校验文件。"
+        : "选择本地更新包并执行当前更新逻辑（资源与程序可一起更新）";
     [ObservableProperty] private bool _showLocalPackageUpdate;
 
     public enum UpdateProxyType
@@ -39,10 +44,15 @@ public partial class VersionUpdateSettingsUserControlModel : ViewModelBase
             OnPropertyChanged(nameof(HifUpdateStatus));
             OnPropertyChanged(nameof(CanCancelHifUpdate));
             OnPropertyChanged(nameof(HifUpdateButtonsEnabled));
+            OnPropertyChanged(nameof(CanChangeHifUpdateConfig));
         };
         Instances.RootViewModel.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName is "Idle" or "IsUpdating") OnPropertyChanged(nameof(HifUpdateButtonsEnabled));
+            if (e.PropertyName is "Idle" or "IsUpdating")
+            {
+                OnPropertyChanged(nameof(HifUpdateButtonsEnabled));
+                OnPropertyChanged(nameof(CanChangeHifUpdateConfig));
+            }
         };
         try
         {
@@ -254,7 +264,12 @@ public partial class VersionUpdateSettingsUserControlModel : ViewModelBase
 
     [ObservableProperty] private int _hifUpdateChannelIndex = ConfigurationManager.Current.GetValue(ConfigurationKeys.HifUpdateChannelIndex, 1);
 
-    partial void OnHifUpdateChannelIndexChanged(int value) => HandlePropertyChanged(ConfigurationKeys.HifUpdateChannelIndex, value);
+    partial void OnHifUpdateChannelIndexChanged(int value)
+    {
+        HandlePropertyChanged(ConfigurationKeys.HifUpdateChannelIndex, value);
+        if (IsHif)
+            HifUpdateService.ClearPendingOnChannelChanged();
+    }
 
     [ObservableProperty] private string _gitHubToken = SimpleEncryptionHelper.Decrypt(ConfigurationManager.Current.GetValue(ConfigurationKeys.GitHubToken, string.Empty));
 
@@ -324,6 +339,9 @@ public partial class VersionUpdateSettingsUserControlModel : ViewModelBase
     [RelayCommand]
     private async Task UpdateResourceFromLocalPackage()
     {
+        if (IsHif && (Instances.RootViewModel.IsUpdating || HifUpdateService.IsBusy))
+            return;
+
         var storageProvider = Instances.StorageProvider;
         if (storageProvider == null)
         {

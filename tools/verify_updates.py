@@ -60,6 +60,10 @@ def main():
     (installed / 'data/hif').mkdir(parents=True, exist_ok=True)
     (installed / 'data/hif/run_history.jsonl').write_text('{"run": 1, "score": 12345}\n', encoding='utf-8')
     write(installed / 'config/hif/qa-personal.json', {'keep': 'exact'})
+    default_strategy_bytes = (ROOT / 'extensions/hif/defaults/strategy_v2.json').read_bytes()
+    user_strategy = read(installed / 'config/hif/strategy_v2.json')
+    user_strategy['professions']['集中']['schedule']['custom_shop']['heal_reserve'] = 99
+    write(installed / 'config/hif/strategy_v2.json', user_strategy)
 
     current_release = read(installed / 'hif-release.json')
     current_version = current_release['version']
@@ -70,6 +74,7 @@ def main():
     candidate = qa_root / 'candidate-v1'
     shutil.copytree(installed, candidate, ignore=shutil.ignore_patterns('data', 'qa_obsolete', 'obsolete_driver.dll', 'maafw-5.14.2.dist-info'))
     (candidate / 'config/hif/qa-personal.json').unlink()
+    (candidate / 'config/hif/strategy_v2.json').write_bytes(default_strategy_bytes)
     next_release = {**current_release, 'version': next_version}
     next_info = {**read(installed / 'hif-build-info.json'), 'version': next_version}
     next_info.pop('build_channel', None)
@@ -96,6 +101,8 @@ def main():
 
     history_before = (installed / 'data/hif/run_history.jsonl').read_bytes()
     personal_before = (installed / 'config/hif/qa-personal.json').read_bytes()
+    strategy_before = (installed / 'config/hif/strategy_v2.json').read_bytes()
+    assert strategy_before != default_strategy_bytes, 'Test fixture must customize strategy_v2.json'
     layout_before = (installed / 'resource/mfa_layout.json').read_bytes()
 
     with patch.object(updater.subprocess, 'run', side_effect=validate_with_real_python):
@@ -121,6 +128,7 @@ def main():
     assert (installed / 'python/Lib/site-packages/maafw-5.16.1.dist-info/METADATA').is_file()
     assert (installed / 'data/hif/run_history.jsonl').read_bytes() == history_before
     assert (installed / 'config/hif/qa-personal.json').read_bytes() == personal_before
+    assert (installed / 'config/hif/strategy_v2.json').read_bytes() == strategy_before
     assert (installed / 'resource/mfa_layout.json').read_bytes() == layout_before
 
     # Exercise rollback when the new frontend fails to acknowledge startup.
@@ -152,6 +160,7 @@ def main():
     assert (installed / 'runtimes/win-x64/native/plugins').is_dir()
     assert (installed / 'data/hif/run_history.jsonl').read_bytes() == history_before
     assert (installed / 'config/hif/qa-personal.json').read_bytes() == personal_before
+    assert (installed / 'config/hif/strategy_v2.json').read_bytes() == strategy_before
 
     # Verify incompatible layout_version=1 package is rejected before touching installed files.
     bad_candidate = qa_root / 'candidate-v1-legacy'
@@ -163,6 +172,7 @@ def main():
     pkg_bad_named = qa_root / 'bad-pkg' / f'MaaGakumasu-HIF-win-x64-{rollback_version}.zip'
     pkg_bad_named.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(pkg_bad), str(pkg_bad_named))
+    pkg_bad.with_suffix('.zip.sha256').unlink(missing_ok=True)
     pkg_bad_named.with_suffix('.zip.sha256').write_text(
         f'{hashlib.sha256(pkg_bad_named.read_bytes()).hexdigest()}  {pkg_bad_named.name}\n', encoding='utf-8'
     )
@@ -178,6 +188,7 @@ def main():
         'empty_dir_and_dist_info_pruned': True,
         'native_plugins_preserved': True,
         'data_dir_preserved': True,
+        'strategy_v2_preserved': True,
         'rollback_native': True,
         'incompatible_rejected': True,
     }

@@ -93,6 +93,7 @@ def main():
     assert not (runtime / 'extensions/hif/first-run').exists(), 'extensions/hif/first-run must not be packaged'
     assert not (runtime / 'extensions/hif/namespace.json').exists(), 'extensions/hif/namespace.json must not be packaged'
     assert not (runtime / 'tools/run_hif_smoke.py').exists(), 'run_hif_smoke.py must not be packaged'
+    assert not (runtime / 'tools/run_full_update_smoke.py').exists(), 'run_full_update_smoke.py must not be packaged'
     assert not (runtime / 'tools/verify_updates.py').exists(), 'verify_updates.py must not be packaged'
     assert (runtime / 'runtimes/win-x64/native/plugins').is_dir(), 'runtimes/win-x64/native/plugins/ must exist'
     assert (runtime / 'data').is_dir(), 'data/ must exist'
@@ -124,8 +125,8 @@ def main():
                     ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'frontend', fixture / 'frontend',
                     ignore=shutil.ignore_patterns('bin', 'obj', '.avalonia-build-tasks', '__pycache__'))
-    for name in ('hif_audit.py', 'hif_build.py', 'verify_updates.py', 'sync_runtime_prepare.py',
-                 'run_sync_installer.py', 'sync_runtime.ps1',
+    for name in ('hif_audit.py', 'hif_build.py', 'verify_updates.py', 'run_full_update_smoke.py',
+                 'sync_runtime_prepare.py', 'run_sync_installer.py', 'sync_runtime.ps1',
                  'sync_hif_customization_catalog.py', 'sync_hif_catalog.py'):
         shutil.copy2(ROOT / 'tools' / name, fixture / 'tools' / name)
     shutil.copy2(ROOT / 'sync_runtime_同步运行包.bat', fixture)

@@ -14,7 +14,7 @@ from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hif_app import extract_package, initialize_defaults, python_executable, read, sync_interface_version, write  # noqa: E402
+from hif_app import extract_package, https_context, initialize_defaults, python_executable, read, sync_interface_version, write  # noqa: E402
 
 LOCK = read(ROOT / 'hif-release.json')
 BUILD = ROOT / 'build'
@@ -50,7 +50,7 @@ def download(name):
         print('Downloading pinned ' + name, flush=True)
         request = urllib.request.Request(spec['url'], headers={'User-Agent': 'MaaGakumasu-HIF-build'})
         temporary = path.with_suffix(path.suffix + '.tmp')
-        with urllib.request.urlopen(request, timeout=90) as response, temporary.open('wb') as target:
+        with urllib.request.urlopen(request, timeout=90, context=https_context()) as response, temporary.open('wb') as target:
             shutil.copyfileobj(response, target)
         os.replace(temporary, path)
     actual = hashlib.sha256(path.read_bytes()).hexdigest()

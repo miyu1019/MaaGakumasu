@@ -8,12 +8,16 @@ using MFAAvalonia.Helper.Converters;
 using MFAAvalonia.ViewModels.UsersControls.Settings;
 using MFAAvalonia.Views.Pages.Hif;
 using MFAAvalonia.Views.Windows;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SukiUI.Dialogs;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -24,11 +28,16 @@ public static class HifUpdateService
 {
     private static readonly SemaphoreSlim CheckGate = new(1, 1);
     private static readonly SemaphoreSlim UpdateGate = new(1, 1);
+    private static readonly Regex OperationIdRegex = new("^[a-f0-9]{32}$", RegexOptions.Compiled);
+    private static readonly Regex PythonExceptionLineRegex = new(@"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):", RegexOptions.Compiled);
+    private static readonly JsonLoadSettings JsoncLoadSettings = new() { CommentHandling = CommentHandling.Ignore };
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static CancellationTokenSource? _cancellation;
     private static DateTime _lastCheck = DateTime.MinValue;
     private static DispatcherTimer? _timer;
     private static JObject? _pending;
     private static JObject? _closingOperation;
+    private static volatile string? _activeStageDirectory;
     private static int _initialized;
     private static long _saveFailures;
     private static volatile bool _isCommitting;
@@ -38,32 +47,136 @@ public static class HifUpdateService
     public static bool SuppressStartup { get; } = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HIF_UPDATE_OPERATION"));
     public static bool IsVerifyingStartup { get; private set; } = SuppressStartup;
     public static string Status { get; private set; } = "HIF 完整包更新";
-    public static bool CanCancel => _cancellation != null && _closingOperation == null;
+    public static bool CanCancel => _cancellation != null && !IsCommitting && _closingOperation == null;
+    public static bool IsBusy => IsChecking || _cancellation != null || IsCommitting || IsVerifyingStartup;
     public static event Action? Changed;
     private static string PendingFile => Path.Combine(AppPaths.TempDirectory, "hif-update-pending.json");
+    private static string UpdatesDirectory => Path.Combine(AppPaths.TempDirectory, "hif-updates");
     private static string Channel => ConfigurationManager.Current.GetValue(ConfigurationKeys.HifUpdateChannelIndex, 1) == 0 ? "autobuild" : "stable";
 
-    private static void SetStatus(string text)
+    internal static bool ShouldLogStatusChange(string? previousStatus, string nextStatus, bool log)
+        => log && !string.Equals(previousStatus, nextStatus, StringComparison.Ordinal);
+
+    internal static void SetStatus(string text, bool log = true)
     {
         DispatcherHelper.RunOnMainThread(() =>
         {
-            if (Status != text) LoggerHelper.Info("HIF 更新状态：" + text);
+            if (ShouldLogStatusChange(Status, text, log)) LoggerHelper.Info("HIF 更新状态：" + text);
             Status = text;
             Changed?.Invoke();
         });
     }
 
-    private static JObject ReadOperation(string path)
+    private static void NotifyChanged() => DispatcherHelper.PostOnMainThread(() => Changed?.Invoke());
+
+    internal static string ReadAllTextShared(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8, true);
+        return reader.ReadToEnd();
+    }
+
+    internal static void WriteTextAtomic(string path, string content)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+        var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, Utf8NoBom))
+            {
+                writer.Write(content);
+                writer.Flush();
+                stream.Flush(true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
+    }
+
+    internal static bool IsSupportedLocalPackage(string? packagePath) =>
+        !string.IsNullOrWhiteSpace(packagePath)
+        && Path.GetFileName(packagePath).EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool TryValidateLocalPackage(string? packagePath, out string error)
+    {
+        error = string.Empty;
+        if (!IsSupportedLocalPackage(packagePath))
+        {
+            error = "HIF 本地更新仅支持 .zip 完整安装包。";
+            return false;
+        }
+        var fullPath = Path.GetFullPath(packagePath!);
+        if (!File.Exists(fullPath))
+        {
+            error = $"本地更新包不存在：{fullPath}";
+            return false;
+        }
+        var checksumPath = fullPath + ".sha256";
+        if (!File.Exists(checksumPath))
+        {
+            error = $"安装包旁缺少同名校验文件：{Path.GetFileName(checksumPath)}";
+            return false;
+        }
+        return true;
+    }
+
+    private static JObject ReadOperation(string path) => ReadOperation(path, AppPaths.DataRoot, AppPaths.TempDirectory);
+
+    internal static JObject ReadOperation(string path, string dataRoot, string tempDirectory)
     {
         var full = Path.GetFullPath(path);
-        using var reader = new StreamReader(new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-        var op = JObject.Parse(reader.ReadToEnd());
+        var op = JObject.Parse(ReadAllTextShared(full));
         var id = op.Value<string>("id") ?? "";
-        if (!System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-f0-9]{32}$")
-            || !string.Equals(Path.GetFullPath(op.Value<string>("root") ?? ""), AppPaths.DataRoot, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(full, Path.Combine(AppPaths.TempDirectory, "hif-updates", id, "operation.json"), StringComparison.OrdinalIgnoreCase))
+        if (!OperationIdRegex.IsMatch(id)
+            || !string.Equals(Path.GetFullPath(op.Value<string>("root") ?? ""), Path.GetFullPath(dataRoot), StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(full, Path.Combine(Path.GetFullPath(tempDirectory), "hif-updates", id, "operation.json"), StringComparison.OrdinalIgnoreCase))
             throw new IOException("更新操作不属于当前程序目录。");
         return op;
+    }
+
+    private static async Task<JObject> ReadOperationWithRetryAsync(string path, int maxAttempts = 10, int delayMs = 100)
+    {
+        Exception? lastError = null;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                return ReadOperation(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                lastError = ex;
+                if (attempt + 1 < maxAttempts) await Task.Delay(delayMs);
+            }
+        }
+        throw lastError ?? new IOException("无法读取更新操作记录。");
+    }
+
+    private static void ValidateStartupConfigFiles()
+    {
+        if (!Directory.Exists(AppPaths.ConfigDirectory))
+            return;
+        var coreFiles = new[]
+        {
+            Path.Combine(AppPaths.ConfigDirectory, "config.json"),
+            Path.Combine(AppPaths.ConfigDirectory, "maa_option.json"),
+            Path.Combine(AppPaths.ConfigDirectory, "hif", "strategy_v2.json")
+        };
+        foreach (var file in coreFiles)
+        {
+            if (File.Exists(file))
+                JToken.Parse(ReadAllTextShared(file), JsoncLoadSettings);
+        }
+        if (Directory.Exists(AppPaths.InstancesDirectory))
+        {
+            foreach (var file in Directory.EnumerateFiles(AppPaths.InstancesDirectory, "*.json", SearchOption.TopDirectoryOnly))
+                JToken.Parse(ReadAllTextShared(file), JsoncLoadSettings);
+        }
     }
 
     public static async Task InitializeAsync()
@@ -71,6 +184,7 @@ public static class HifUpdateService
         if (!HifLayout.IsIndependent || Interlocked.Exchange(ref _initialized, 1) != 0) return;
         if (!OperatingSystem.IsWindows())
         {
+            IsVerifyingStartup = false;
             SetStatus("HIF 运行包只提供 Windows x64，完整包更新不可用。");
             return;
         }
@@ -86,9 +200,9 @@ public static class HifUpdateService
                 {
                     // 旧版已恢复或根本没改动：不需要启动确认，先解除限制，读取结果失败也不影响运行任务。
                     IsVerifyingStartup = false;
+                    NotifyChanged();
                     _lastCheck = DateTime.UtcNow;
-                    StartCheckTimer();
-                    var result = ReadOperation(restartOperation);
+                    var result = await ReadOperationWithRetryAsync(restartOperation);
                     if (result.Value<string>("state") == "failed")
                     {
                         SetStatus("更新未安装，当前版本未改动：" + result.Value<string>("error"));
@@ -102,49 +216,76 @@ public static class HifUpdateService
                     return;
                 }
                 // 新版启动确认：确认前不运行任务；确认失败时安装器超时回滚并结束本进程。
-                var op = ReadOperation(restartOperation);
-                var release = JObject.Parse(File.ReadAllText(Path.Combine(AppPaths.DataRoot, "hif-release.json")));
-                if (release.Value<string>("version") != op.Value<string>("version") || MaaProcessor.Interface?.Task == null
-                    || MaaProcessorManager.Instance.Current.ViewModel == null) throw new IOException("新版实例或任务定义尚未加载。");
-                VerifyPackagedFrameworkVersion(release);
-                foreach (var file in Directory.EnumerateFiles(AppPaths.ConfigDirectory, "*.json", SearchOption.AllDirectories))
-                    JToken.Parse(File.ReadAllText(file));
-                var stage = Path.GetDirectoryName(restartOperation)!;
-                File.WriteAllText(Path.Combine(stage, "startup.ok"), op.Value<string>("id") + ":" + op.Value<string>("version"));
-                SetStatus("HIF 新版启动验证通过，配置已恢复。本次重启不自动运行任务。");
-                for (var attempt = 0; attempt < 480; attempt++)
+                var op = await ReadOperationWithRetryAsync(restartOperation);
+                var release = JObject.Parse(ReadAllTextShared(Path.Combine(AppPaths.DataRoot, "hif-release.json")));
+                if (release.Value<string>("version") != op.Value<string>("version"))
+                    throw new IOException("新版版本标识与更新记录不一致。");
+                for (var attempt = 0; attempt < 60; attempt++)
                 {
-                    if (ReadOperation(restartOperation).Value<string>("state") == "complete") break;
+                    if (MaaProcessor.Interface?.Task != null && MaaProcessorManager.Instance.Current.ViewModel != null)
+                        break;
                     await Task.Delay(250);
                 }
-                if (ReadOperation(restartOperation).Value<string>("state") != "complete") throw new IOException("安装程序尚未确认成功。");
-                IsVerifyingStartup = false;
+                if (MaaProcessor.Interface?.Task == null || MaaProcessorManager.Instance.Current.ViewModel == null)
+                    throw new IOException("新版实例或任务定义尚未加载。");
+                VerifyPackagedFrameworkVersion(release);
+                ValidateStartupConfigFiles();
+                var stage = Path.GetDirectoryName(restartOperation)!;
+                WriteTextAtomic(Path.Combine(stage, "startup.ok"), op.Value<string>("id") + ":" + op.Value<string>("version"));
+                SetStatus("HIF 新版启动验证通过，配置已恢复。本次重启不自动运行任务。");
+                var confirmedComplete = false;
+                for (var attempt = 0; attempt < 480; attempt++)
+                {
+                    string? currentState = null;
+                    try
+                    {
+                        currentState = ReadOperation(restartOperation).Value<string>("state");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                    {
+                        // 容忍安装器原子替换 operation.json 时的瞬态读冲突。
+                    }
+                    if (currentState == "complete")
+                    {
+                        confirmedComplete = true;
+                        break;
+                    }
+                    if (currentState is "failed" or "rolled_back" or "rollback_failed")
+                        throw new IOException("安装程序未确认完成，当前状态：" + currentState);
+                    await Task.Delay(250);
+                }
+                if (!confirmedComplete) throw new IOException("安装程序尚未确认成功。");
                 _lastCheck = DateTime.UtcNow;
-                StartCheckTimer();
                 return;
             }
             if (File.Exists(PendingFile))
             {
-                var pointer = JObject.Parse(File.ReadAllText(PendingFile));
-                var path = pointer.Value<string>("operation");
-                if (path != null && File.Exists(path))
+                try
                 {
-                    var op = ReadOperation(path);
-                    if (op.Value<string>("state") == "prepared")
+                    var pointer = JObject.Parse(ReadAllTextShared(PendingFile));
+                    var path = pointer.Value<string>("operation");
+                    if (path != null && File.Exists(path))
                     {
-                        _pending = pointer;
-                        SetStatus("新版已下载；点击更新继续安装。上次退出未安装。");
-                        ToastHelper.Info("HIF 更新待安装", Status, 15000);
-                    }
-                    else if (op.Value<string>("state") is "installing" or "starting" or "rollback_failed" or "recovering")
-                    {
-                        SetStatus("上次更新未完成，请退出 Maa 后运行“恢复更新”。");
-                        ToastHelper.Info("HIF 更新需要恢复", Status, 15000);
-                        return;
+                        var op = ReadOperation(path);
+                        if (op.Value<string>("state") == "prepared")
+                        {
+                            _pending = pointer;
+                            SetStatus("新版已下载；点击更新继续安装。上次退出未安装。");
+                            ToastHelper.Info("HIF 更新待安装", Status, 15000);
+                        }
+                        else if (op.Value<string>("state") is "installing" or "starting" or "rollback_failed" or "recovering")
+                        {
+                            SetStatus("上次更新未完成，请退出 Maa 后运行“恢复更新”。");
+                            ToastHelper.Info("HIF 更新需要恢复", Status, 15000);
+                            return;
+                        }
                     }
                 }
+                catch (Exception ex)
+                {
+                    LoggerHelper.Warning($"读取待处理 HIF 更新记录失败，已忽略：{ex.Message}");
+                }
             }
-            StartCheckTimer();
             if (AppRuntime.Args.TryGetValue("hif-update-package", out var localPackage))
             {
                 await UpdateAsync(Path.GetFullPath(localPackage));
@@ -157,22 +298,125 @@ public static class HifUpdateService
             LoggerHelper.Error("HIF 更新初始化失败", error);
             SetStatus("HIF 更新初始化失败：" + error.Message);
         }
+        finally
+        {
+            if (IsVerifyingStartup)
+            {
+                IsVerifyingStartup = false;
+                NotifyChanged();
+            }
+            StartCheckTimer();
+        }
     }
 
     private static void StartCheckTimer()
     {
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
-        _timer.Tick += async (_, _) => await CheckAsync(true);
-        _timer.Start();
+        DispatcherHelper.PostOnMainThread(() =>
+        {
+            if (_timer != null) return;
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+            _timer.Tick += async (_, _) => await CheckAsync(true);
+            _timer.Start();
+        });
+    }
+
+    public static void ClearPendingOnChannelChanged()
+    {
+        if (IsBusy) return;
+        var hadPending = _pending != null;
+        var oldOperation = _pending?.Value<string>("operation");
+        _pending = null;
+        TryClearPreparedPendingFile(oldOperation, PendingFile);
+        SetStatus(hadPending ? "已切换更新渠道，原待安装更新已清空，请重新检查更新。" : "已切换更新渠道，请重新检查更新。");
+    }
+
+    internal static void TryClearPreparedPendingFile(string? expectedOperationPath, string pendingFilePath)
+    {
+        try
+        {
+            if (!File.Exists(pendingFilePath)) return;
+            var pointer = JObject.Parse(ReadAllTextShared(pendingFilePath));
+            if (!string.Equals(pointer.Value<string>("state"), "prepared", StringComparison.Ordinal)) return;
+            var pointerOp = pointer.Value<string>("operation");
+            if (expectedOperationPath != null
+                && !string.Equals(pointerOp, expectedOperationPath, StringComparison.OrdinalIgnoreCase))
+                return;
+            File.Delete(pendingFilePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
+    }
+
+    internal static bool ShouldPrepareUpdate(JObject? pending, string? package, bool reinstall)
+        => pending == null || package != null || reinstall;
+
+    internal static bool TryResolvePreparedOperation(
+        JObject? pending,
+        out string operationPath,
+        out JObject? operation,
+        out string invalidReason,
+        string? dataRoot = null,
+        string? tempDirectory = null)
+    {
+        operationPath = string.Empty;
+        operation = null;
+        invalidReason = "下载包已失效，请重新下载。";
+
+        var path = pending?.Value<string>("operation");
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            invalidReason = "缺少安装操作，请重新下载。";
+            return false;
+        }
+
+        try
+        {
+            var resolved = dataRoot != null && tempDirectory != null
+                ? ReadOperation(path, dataRoot, tempDirectory)
+                : ReadOperation(path);
+            if (!string.Equals(resolved.Value<string>("state"), "prepared", StringComparison.Ordinal))
+                return false;
+            operationPath = path;
+            operation = resolved;
+            invalidReason = string.Empty;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static void ClearInvalidPending()
+    {
+        var oldOperation = _pending?.Value<string>("operation");
+        _pending = null;
+        TryClearPreparedPendingFile(oldOperation, PendingFile);
+        NotifyChanged();
     }
 
     public static async Task CheckAsync(bool automatic = false)
     {
         if (IsVerifyingStartup || !HifLayout.IsIndependent) return;
         if (automatic && !OperatingSystem.IsWindows()) return;
-        if (_confirmationOpen) return;
-        if (!automatic && _pending != null) { await RequestUpdateAsync(); return; }
-        if (automatic && (_cancellation != null || _pending != null || IsCommitting)) return;
+        if (_confirmationOpen || _cancellation != null || IsCommitting) return;
+        if (!automatic && _pending != null)
+        {
+            try
+            {
+                await RequestUpdateAsync();
+            }
+            catch (Exception error)
+            {
+                ClearInvalidPending();
+                LoggerHelper.Error("读取待安装 HIF 更新失败", error);
+                SetStatus("待安装更新已失效，请重新检查：" + error.Message);
+                ToastHelper.Error("HIF 检查更新失败", error.Message, 10);
+            }
+            return;
+        }
+        if (automatic && _pending != null) return;
         if (automatic && !ShouldCheckAutomatically(ConfigurationManager.Current.GetValue(ConfigurationKeys.EnableCheckVersion, true),
                 ConfigurationManager.Current.GetValue(ConfigurationKeys.EnableAutoUpdateResource, false), DateTime.UtcNow, _lastCheck)) return;
         if (!await CheckGate.WaitAsync(0))
@@ -202,7 +446,7 @@ public static class HifUpdateService
         finally
         {
             IsChecking = false;
-            DispatcherHelper.PostOnMainThread(() => Changed?.Invoke());
+            NotifyChanged();
             CheckGate.Release();
         }
     }
@@ -223,17 +467,21 @@ public static class HifUpdateService
 
     public static async Task RequestUpdateAsync()
     {
-        if (_cancellation != null || IsCommitting || _confirmationOpen) return;
+        if (IsBusy || _confirmationOpen) return;
         if (_pending != null)
         {
-            var op = ReadOperation(_pending.Value<string>("operation")!);
-            ShowUpdateConfirmation(new JObject
+            if (TryResolvePreparedOperation(_pending, out _, out var op, out _))
             {
-                ["installed"] = MaaProcessor.Interface?.Version,
-                ["latest"] = op.Value<string>("display_version") ?? op.Value<string>("version"),
-                ["release_notes"] = op.Value<string>("release_notes")
-            });
-            return;
+                ShowUpdateConfirmation(new JObject
+                {
+                    ["installed"] = MaaProcessor.Interface?.Version,
+                    ["latest"] = op!.Value<string>("display_version") ?? op.Value<string>("version"),
+                    ["release_notes"] = op.Value<string>("release_notes")
+                });
+                return;
+            }
+            ClearInvalidPending();
+            SetStatus("原待安装更新已失效，正在重新检查更新…");
         }
         await CheckAsync();
     }
@@ -289,10 +537,10 @@ public static class HifUpdateService
 
     public static void RequestReinstall()
     {
-        if (_cancellation != null || IsCommitting || IsVerifyingStartup) return;
+        if (IsBusy) return;
         DispatcherHelper.PostOnMainThread(() =>
         {
-            if (_confirmationOpen || _cancellation != null || IsCommitting) return;
+            if (_confirmationOpen || IsBusy) return;
             _confirmationOpen = true;
             var shown = Instances.DialogManager.CreateDialog().WithTitle("重新安装 HIF").WithContent(new TextBlock
                 {
@@ -378,13 +626,197 @@ public static class HifUpdateService
         return true;
     }
 
+    internal static string ExtractToolErrorMessage(string? stderr, int exitCode)
+    {
+        var lines = (stderr ?? string.Empty)
+            .Replace("\r\n", "\n")
+            .Replace('\r', '\n')
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0)
+            .ToList();
+
+        if (lines.Count == 0)
+            return $"更新工具异常退出（退出码 {exitCode}）。";
+
+        if (lines.Count == 1)
+            return lines[0];
+
+        // Python 异常若含多行上下文（如 validate.py 校验输出），从异常类型首行起保留关键摘要。
+        var startIndex = -1;
+        for (var i = lines.Count - 1; i >= 0; i--)
+        {
+            if (PythonExceptionLineRegex.IsMatch(lines[i]))
+            {
+                startIndex = i;
+                break;
+            }
+        }
+
+        var selected = startIndex >= 0
+            ? lines.Skip(startIndex).Take(4).ToList()
+            : lines.Skip(Math.Max(0, lines.Count - 3)).ToList();
+
+        var joined = string.Join("\n", selected);
+        return joined.Length > 500 ? joined[..500] + "…" : joined;
+    }
+
+    internal static JObject ParseToolOutput(string? stdout, string command)
+    {
+        var lastLine = (stdout ?? string.Empty)
+            .Replace("\r\n", "\n")
+            .Replace('\r', '\n')
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .LastOrDefault(line => line.Length > 0);
+
+        if (string.IsNullOrEmpty(lastLine))
+            throw new IOException($"更新工具（{command}）未返回任何结果。");
+
+        try
+        {
+            return JObject.Parse(lastLine);
+        }
+        catch (JsonException ex)
+        {
+            throw new IOException($"更新工具（{command}）返回内容无法解析。", ex);
+        }
+    }
+
+    private static HashSet<string> SnapshotStageDirectories()
+    {
+        try
+        {
+            if (!Directory.Exists(UpdatesDirectory)) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return Directory.GetDirectories(UpdatesDirectory)
+                .Select(Path.GetFullPath)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    internal static bool IsManagedStageDirectory(string? stageDirectory, string? updatesRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(stageDirectory)) return false;
+        try
+        {
+            var fullStage = Path.GetFullPath(stageDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var parent = Path.GetDirectoryName(fullStage);
+            var expectedParent = Path.GetFullPath(updatesRoot ?? UpdatesDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var name = Path.GetFileName(fullStage);
+            return string.Equals(parent, expectedParent, StringComparison.OrdinalIgnoreCase)
+                   && OperationIdRegex.IsMatch(name);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static string? ResolveActivePreparationStage(HashSet<string>? preExistingStages = null)
+    {
+        try
+        {
+            if (File.Exists(PendingFile))
+            {
+                var pointer = JObject.Parse(ReadAllTextShared(PendingFile));
+                if (string.Equals(pointer.Value<string>("state"), "preparing", StringComparison.Ordinal))
+                {
+                    var stage = Path.GetDirectoryName(pointer.Value<string>("operation"));
+                    if (IsManagedStageDirectory(stage)) return Path.GetFullPath(stage!);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
+
+        if (preExistingStages != null)
+        {
+            try
+            {
+                if (Directory.Exists(UpdatesDirectory))
+                {
+                    foreach (var dir in Directory.GetDirectories(UpdatesDirectory))
+                    {
+                        var full = Path.GetFullPath(dir);
+                        if (!preExistingStages.Contains(full) && IsManagedStageDirectory(full)
+                            && !File.Exists(Path.Combine(full, "operation.json")))
+                            return full;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return IsManagedStageDirectory(_activeStageDirectory) ? _activeStageDirectory : null;
+    }
+
+    internal static bool TryWriteCancelMarker(string? stageDirectory, string? updatesRoot = null)
+    {
+        if (!IsManagedStageDirectory(stageDirectory, updatesRoot) || !Directory.Exists(stageDirectory))
+            return false;
+        // 绝不向已 prepared 的 stage 写 cancel，避免恢复安装时被 runner 中止。
+        if (File.Exists(Path.Combine(stageDirectory!, "operation.json")))
+            return false;
+        try
+        {
+            WriteTextAtomic(Path.Combine(stageDirectory!, "cancel"), "cancelled");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static void CleanupAbortedPreparationStage(string? stageDirectory, bool removeStageDirectory, string? pendingFilePath = null, string? updatesRoot = null)
+    {
+        var pendingPath = pendingFilePath ?? PendingFile;
+        if (removeStageDirectory
+            && IsManagedStageDirectory(stageDirectory, updatesRoot)
+            && Directory.Exists(stageDirectory)
+            && !File.Exists(Path.Combine(stageDirectory!, "operation.json")))
+        {
+            try
+            {
+                Directory.Delete(stageDirectory!, true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        try
+        {
+            if (!File.Exists(pendingPath)) return;
+            var pointer = JObject.Parse(ReadAllTextShared(pendingPath));
+            if (!string.Equals(pointer.Value<string>("state"), "preparing", StringComparison.Ordinal)) return;
+            var pointerOp = pointer.Value<string>("operation");
+            var pointerStage = string.IsNullOrWhiteSpace(pointerOp) ? null : Path.GetDirectoryName(pointerOp);
+            var matchesStage = !string.IsNullOrWhiteSpace(stageDirectory)
+                               && !string.IsNullOrWhiteSpace(pointerStage)
+                               && string.Equals(Path.GetFullPath(pointerStage), Path.GetFullPath(stageDirectory), StringComparison.OrdinalIgnoreCase);
+            if (matchesStage || string.IsNullOrWhiteSpace(pointerOp) || !File.Exists(pointerOp))
+                File.Delete(pendingPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
+    }
+
     private static async Task<JObject> RunToolAsync(string command, string? package, CancellationToken token, string? expectedVersion = null, bool reinstall = false)
     {
         var info = new ProcessStartInfo
         {
             FileName = Path.Combine(AppPaths.DataRoot, "python", OperatingSystem.IsWindows() ? "python.exe" : "bin/python3"), WorkingDirectory = AppPaths.DataRoot,
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
         var gitHubToken = SimpleEncryptionHelper.Decrypt(ConfigurationManager.Current.GetValue(ConfigurationKeys.GitHubToken, string.Empty)).Trim();
@@ -397,6 +829,7 @@ public static class HifUpdateService
         if (reinstall) info.ArgumentList.Add("--reinstall");
         info.ArgumentList.Add("--channel");
         info.ArgumentList.Add(Channel);
+        var existingStages = command == "prepare-update" ? SnapshotStageDirectories() : null;
         using var process = Process.Start(info) ?? throw new IOException("无法启动更新准备工具。");
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
@@ -405,31 +838,84 @@ public static class HifUpdateService
             while (!process.HasExited)
             {
                 token.ThrowIfCancellationRequested();
-                if (command == "prepare-update") ShowPreparationProgress();
+                if (command == "prepare-update")
+                {
+                    var stage = ResolveActivePreparationStage(existingStages);
+                    if (stage != null) _activeStageDirectory = stage;
+                    ShowPreparationProgress(stage);
+                }
                 await Task.Delay(250, token);
             }
             await process.WaitForExitAsync(token);
             var result = await output;
             var diagnostics = await errors;
-            if (process.ExitCode != 0) throw new IOException(diagnostics.Trim().Split('\n').LastOrDefault());
-            return JObject.Parse(result.Trim().Split('\n').Last());
+            if (process.ExitCode != 0) throw new IOException(ExtractToolErrorMessage(diagnostics, process.ExitCode));
+            return ParseToolOutput(result, command);
+        }
+        catch (OperationCanceledException) when (command == "prepare-update")
+        {
+            var stage = ResolveActivePreparationStage(existingStages);
+            var cancelWritten = TryWriteCancelMarker(stage);
+            var forcedKill = false;
+            if (!process.HasExited)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (!process.HasExited && DateTime.UtcNow < deadline)
+                {
+                    if (!cancelWritten)
+                    {
+                        stage ??= ResolveActivePreparationStage(existingStages);
+                        cancelWritten = TryWriteCancelMarker(stage);
+                    }
+                    var remaining = deadline - DateTime.UtcNow;
+                    if (remaining <= TimeSpan.Zero) break;
+                    using var slice = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Min(100, remaining.TotalMilliseconds)));
+                    try { await process.WaitForExitAsync(slice.Token); }
+                    catch (OperationCanceledException) { }
+                }
+                if (!process.HasExited)
+                {
+                    forcedKill = true;
+                    try { process.Kill(true); } catch { }
+                    try { await process.WaitForExitAsync(); } catch { }
+                }
+            }
+            stage ??= ResolveActivePreparationStage(existingStages);
+            CleanupAbortedPreparationStage(stage, removeStageDirectory: forcedKill);
+            throw;
         }
         catch
         {
-            if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); }
+            if (!process.HasExited)
+            {
+                try { process.Kill(true); } catch { }
+                try { await process.WaitForExitAsync(); } catch { }
+            }
             throw;
+        }
+        finally
+        {
+            if (command == "prepare-update")
+                _activeStageDirectory = null;
         }
     }
 
-    private static void ShowPreparationProgress()
+    private static void ShowPreparationProgress(string? knownStage = null)
     {
         try
         {
-            if (!File.Exists(PendingFile)) return;
-            var pointer = JObject.Parse(File.ReadAllText(PendingFile));
-            var directory = Path.GetDirectoryName(pointer.Value<string>("operation"));
+            var directory = knownStage;
+            if (directory == null)
+            {
+                if (!File.Exists(PendingFile)) return;
+                var pointer = JObject.Parse(ReadAllTextShared(PendingFile));
+                if (!string.Equals(pointer.Value<string>("state"), "preparing", StringComparison.Ordinal)) return;
+                directory = Path.GetDirectoryName(pointer.Value<string>("operation"));
+            }
             if (directory == null) return;
-            var data = JObject.Parse(File.ReadAllText(Path.Combine(directory, "progress.json")));
+            var progressPath = Path.Combine(directory, "progress.json");
+            if (!File.Exists(progressPath)) return;
+            var data = JObject.Parse(ReadAllTextShared(progressPath));
             var label = data.Value<string>("state") switch
             {
                 "downloading" when data.Value<string>("mode") == "incremental" => "正在下载变化的文件 "
@@ -441,10 +927,11 @@ public static class HifUpdateService
                 "verifying" => "正在校验安装包", "extracting" => "正在解压准备新版", "validating" => "正在检查新版运行环境",
                 _ => "正在准备 HIF 更新"
             };
-            SetStatus(label);
+            SetStatus(label, log: false);
         }
-        catch (IOException) { }
-        catch (Newtonsoft.Json.JsonException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
     }
 
     private static string Megabytes(long bytes) => (bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
@@ -493,13 +980,18 @@ public static class HifUpdateService
             ToastHelper.Info("HIF 更新", Status, 10);
             return;
         }
+        if (IsVerifyingStartup) return;
         if (!await UpdateGate.WaitAsync(0)) return;
         _cancellation = new CancellationTokenSource();
         var token = _cancellation.Token;
+        NotifyChanged();
+        var preparing = false;
         try
         {
-            if (_pending == null || package != null)
+            if (ShouldPrepareUpdate(_pending, package, reinstall))
             {
+                preparing = true;
+                _pending = null;
                 SetStatus("正在准备 HIF 更新");
                 _pending = await RunToolAsync("prepare-update", package, token, expectedVersion, reinstall);
                 if (_pending.Value<bool>("skipped"))
@@ -509,10 +1001,13 @@ public static class HifUpdateService
                     return;
                 }
                 LogDownload(_pending["download"] as JObject);
+                preparing = false;
             }
-            var operationPath = _pending.Value<string>("operation") ?? throw new IOException("缺少安装操作。");
-            var operation = ReadOperation(operationPath);
-            if (operation.Value<string>("state") != "prepared") throw new IOException("下载包已失效，请重新下载。");
+            if (!TryResolvePreparedOperation(_pending, out var operationPath, out var operation, out var invalidReason))
+            {
+                ClearInvalidPending();
+                throw new IOException(invalidReason);
+            }
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -523,7 +1018,7 @@ public static class HifUpdateService
                 var stayedIdle = true;
                 for (var seconds = 10; seconds > 0; seconds--)
                 {
-                    SetStatus($"{seconds} 秒后安装并重启，可取消。");
+                    SetStatus($"{seconds} 秒后安装并重启，可取消。", log: false);
                     await Task.Delay(1000, token);
                     if (!DispatcherHelper.RunOnMainThread(() => AllInstancesIdle() && !HasStrategyEditor())) { stayedIdle = false; break; }
                 }
@@ -535,7 +1030,7 @@ public static class HifUpdateService
                     Instances.RootViewModel.IsUpdating = true;
                     return true;
                 });
-                if (acquired) break;
+                if (acquired) { NotifyChanged(); break; }
             }
             await DispatcherHelper.RunOnMainThreadAsync(() =>
             {
@@ -560,11 +1055,11 @@ public static class HifUpdateService
                 await Task.Delay(250, token);
             }
             _closingOperation = operation;
-            Changed?.Invoke();
+            NotifyChanged();
             SetStatus("正在退出并安装，请查看更新进度窗口；完成后会自动启动，请勿手动打开程序。");
             await DispatcherHelper.RunOnMainThreadAsync(() => Instances.ShutdownApplication());
         }
-        catch (OperationCanceledException) { SetStatus(_pending == null ? "更新下载已取消。" : "安装已取消，下载包保留，可点击更新继续。"); }
+        catch (OperationCanceledException) { SetStatus(preparing || _pending == null ? "更新下载已取消。" : "安装已取消，下载包保留，可点击更新继续。"); }
         catch (Exception error) { LoggerHelper.Error("HIF 更新失败", error); SetStatus("更新失败，当前版本保留：" + error.Message); }
         finally
         {
@@ -575,19 +1070,29 @@ public static class HifUpdateService
             }
             _cancellation?.Dispose();
             _cancellation = null;
-            DispatcherHelper.PostOnMainThread(() => Changed?.Invoke());
+            NotifyChanged();
             UpdateGate.Release();
         }
     }
 
-    public static void Cancel() { if (CanCancel) _cancellation?.Cancel(); }
+    public static void Cancel()
+    {
+        if (!CanCancel) return;
+        TryWriteCancelMarker(ResolveActivePreparationStage());
+        _cancellation?.Cancel();
+    }
 
     public static void BeforeClosed()
     {
         _timer?.Stop();
-        if (_closingOperation == null) { _cancellation?.Cancel(); return; }
+        if (_closingOperation == null)
+        {
+            if (CanCancel) Cancel();
+            else _cancellation?.Cancel();
+            return;
+        }
         if (JsonHelper.SaveFailureCount != _saveFailures) throw new IOException("退出时保存失败，禁止安装。");
         var stage = _closingOperation.Value<string>("stage")!;
-        File.WriteAllText(Path.Combine(stage, "commit.ready"), _closingOperation.Value<string>("id"));
+        WriteTextAtomic(Path.Combine(stage, "commit.ready"), _closingOperation.Value<string>("id") ?? string.Empty);
     }
 }

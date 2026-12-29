@@ -80,7 +80,11 @@ def audit_zip(package, root=ROOT):
             assert entry != 'MaaGakumasu-HIF/logo.png', entry
             assert not entry.startswith('MaaGakumasu-HIF/extensions/hif/first-run/'), entry
             assert entry != 'MaaGakumasu-HIF/extensions/hif/namespace.json', entry
-            assert entry not in ('MaaGakumasu-HIF/tools/run_hif_smoke.py', 'MaaGakumasu-HIF/tools/verify_updates.py'), entry
+            assert entry not in (
+                'MaaGakumasu-HIF/tools/run_hif_smoke.py',
+                'MaaGakumasu-HIF/tools/run_full_update_smoke.py',
+                'MaaGakumasu-HIF/tools/verify_updates.py',
+            ), entry
             assert not any(part.endswith(('.log', '.bak', '.pdb', '.pyc')) for part in relative), entry
             if relative and relative[0] == 'data':
                 assert entry == 'MaaGakumasu-HIF/data/', 'data/ must be packaged empty: ' + entry
