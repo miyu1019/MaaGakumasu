@@ -60,6 +60,7 @@ jobs:
             $ErrorActionPreference = 'Continue'
             $releaseCheck = (& gh release view $version 2>&1 | Out-String)
             $releaseExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
             $ErrorActionPreference = $prevEap
             if ($releaseExit -eq 0) {
               throw "GitHub Release $version already exists; refusing to overwrite a published release."
@@ -105,6 +106,7 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $releaseCheck = (& gh release view $version 2>&1 | Out-String)
           $releaseExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
           if ($releaseExit -eq 0) {
             throw "GitHub Release $version already exists; refusing to overwrite a published release."
