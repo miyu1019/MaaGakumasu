@@ -588,8 +588,24 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
 
             reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionCards", image)
             results = list(reco_detail.all_results or []) if reco_detail else []
-            kept = self._hif_fill_occluded(self._hif_card_boxes(results), results)
-            self._release_unusable_paired_card(results)
+            try:
+                card_boxes = self._hif_card_boxes(results, image=image)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc) or "image" not in str(exc):
+                    raise
+                card_boxes = self._hif_card_boxes(results)
+            try:
+                kept = self._hif_fill_occluded(card_boxes, results, image=image)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc) or "image" not in str(exc):
+                    raise
+                kept = self._hif_fill_occluded(card_boxes, results)
+            try:
+                self._release_unusable_paired_card(results, image=image)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc) or "image" not in str(exc):
+                    raise
+                self._release_unusable_paired_card(results)
             if not kept:
                 try:
                     no_playable = self._hif_no_playable_hand(context, image, results, current_turn=turn)
@@ -729,7 +745,10 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 self._play_fallback(context, image, results)
                 self._sync_battle_session()
             elif decision["type"] == "skip":
-                if useless:
+                real_useless = bool(useless)
+                if real_useless and image is not None and hasattr(self, "_hif_partition_useless"):
+                    real_useless = bool(self._hif_partition_useless(results, image)[0])
+                if real_useless:
                     self._hif_skip_reason = (self._hif_skip_reason or "策略等待") + "；另有游戏内不可用牌"
                 self._skip_round(context)
                 self._sync_battle_session()

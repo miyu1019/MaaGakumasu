@@ -481,14 +481,47 @@ class BattleRecognitionMixin:
                 return True
         return False
 
-    def _hif_card_boxes(self, results: list) -> list:
-        """建议是手牌属性；归一化裁剪过宽手牌框，高分 useless 压制同槽低分幽灵框。"""
+    def _hif_hand_card_boxes_raw(self, results: list) -> list[list[int]]:
+        """提取本帧有效手牌框（cards/suggestions/useless，去过宽裁剪），供亮牌右邻裁切使用。"""
         bv = self._battle_vision()
-        useless_results = [
+        return [
+            bv.trim_overwide_hand_box(r.box, getattr(r, "score", 0))
+            for r in results or ()
+            if getattr(r, "label", None) in ("cards", "suggestions", "useless")
+            and self._hif_valid_hand_result(r)
+        ]
+
+    def _hif_partition_useless(self, results: list, image=None) -> tuple[list, list[tuple[list[int], float]], set[int]]:
+        """拆分有效 useless 框为真实不可用与像素救回亮牌；image=None 时不救回以兼容存量单测。"""
+        bv = self._battle_vision()
+        valid_useless = [
             r for r in results or ()
             if getattr(r, "label", None) == "useless"
-            and getattr(r, "score", 0) >= self.HIF_USELESS_SUPPRESS_MIN_SCORE
             and self._hif_valid_hand_result(r)
+        ]
+        if image is None or not valid_useless:
+            return valid_useless, [], set()
+        all_card_boxes = self._hif_hand_card_boxes_raw(results)
+        true_useless = []
+        rescued_boxes: list[tuple[list[int], float]] = []
+        rescued_ids: set[int] = set()
+        for r in valid_useless:
+            score = getattr(r, "score", 0)
+            box = bv.trim_overwide_hand_box(r.box, score)
+            if bv.is_bright_playable_hand_card(image, box, neighbor_boxes=all_card_boxes):
+                rescued_boxes.append((box, score))
+                rescued_ids.add(id(r))
+            else:
+                true_useless.append(r)
+        return true_useless, rescued_boxes, rescued_ids
+
+    def _hif_card_boxes(self, results: list, image=None) -> list:
+        """建议是手牌属性；归一化裁剪过宽手牌框，高分 useless 压制同槽低分幽灵框，亮牌误判 useless 经像素复核救回。"""
+        bv = self._battle_vision()
+        true_useless, rescued_boxes, _ = self._hif_partition_useless(results, image=image)
+        useless_results = [
+            r for r in true_useless
+            if getattr(r, "score", 0) >= self.HIF_USELESS_SUPPRESS_MIN_SCORE
         ]
         candidates = []
         for r in results or ():
@@ -499,6 +532,29 @@ class BattleRecognitionMixin:
             if self._hif_suppressed_by_useless(box, score, useless_results):
                 continue
             candidates.append((box, score))
+        if rescued_boxes:
+            logged_rescued = [
+                (box, score) for box, score in rescued_boxes
+                if not any(self._hif_duplicate_box(box, cbox) for cbox, _ in candidates)
+                or any(
+                    self._hif_duplicate_box(box, cbox)
+                    and score >= self.HIF_USELESS_SUPPRESS_MIN_SCORE
+                    and score >= cscore + self.HIF_USELESS_SUPPRESS_MARGIN
+                    for cbox, cscore in candidates
+                )
+            ]
+            candidates.extend(rescued_boxes)
+            if logged_rescued:
+                boxes_text = ", ".join(f"{box}:{score:.2f}" for box, score in logged_rescued)
+                sig = (
+                    getattr(self, "_last_turn_count", None),
+                    tuple(sorted(round((box[0] + box[2] / 2) / 20) for box, _ in logged_rescued)),
+                )
+                self._hif_log_changed(
+                    "hand_useless_rescue",
+                    f"HIF手牌救回: YOLO误判useless的亮卡已恢复可用 [{boxes_text}]",
+                    signature=sig,
+                )
         kept = []
         for box, score in sorted(
             candidates,
@@ -535,7 +591,7 @@ class BattleRecognitionMixin:
             abs(old - new) <= self.CARD_HAND_X_TOLERANCE
             for old, new in zip(self._hif_hand_geometry, current))
 
-    def _hif_fill_occluded(self, kept: list, results: list) -> list:
+    def _hif_fill_occluded(self, kept: list, results: list, image=None) -> list:
         """抬起的选中牌遮住已识别邻牌、使其多数帧漏检时，按其原卡位补回本帧手牌。
 
         仅在其余卡位原地不动、相邻牌明显抬起、该卡位没有高置信度不可用框时补回；
@@ -557,7 +613,24 @@ class BattleRecognitionMixin:
         slot = list(previous[missing])
         raised = any(old in (missing - 1, missing + 1) and slot[1] - box[1] >= self.HIF_RAISED_Y
                      for box, old in mapping.items())
-        unusable = any(r.label == "useless" and r.score >= 0.8 and self._hif_duplicate_box(r.box, slot) for r in results)
+        bv = self._battle_vision()
+        all_card_boxes = self._hif_hand_card_boxes_raw(results)
+        if image is not None and kept:
+            all_card_boxes.extend(list(box) for box, _ in kept)
+        unusable = False
+        for r in results or ():
+            if getattr(r, "label", None) != "useless" or getattr(r, "score", 0) < 0.8:
+                continue
+            rbox = getattr(r, "box", None)
+            if not rbox or len(rbox) < 4:
+                continue
+            trimmed = bv.trim_overwide_hand_box(rbox, getattr(r, "score", 0))
+            if not self._hif_duplicate_box(trimmed, slot):
+                continue
+            if image is not None and bv.is_bright_playable_hand_card(image, trimmed, neighbor_boxes=all_card_boxes):
+                continue
+            unusable = True
+            break
         if not key or not raised or unusable:
             return kept
         self._hif_log_changed("hand_occluded", f"HIF手牌: 「{key}」被抬起的邻牌遮挡漏检，按原卡位补回 box={slot}",
@@ -802,15 +875,17 @@ class BattleRecognitionMixin:
         now = self._hif_clock_now()
         if self._hif_empty_started_at is None:
             self._hif_empty_started_at = now
-        # 任何有效手牌框（含游戏内不可用牌）都否决“无手牌”判断；同步过滤被高分 useless 压制的同槽幽灵框。
+        # 任何有效手牌框（含游戏内不可用牌）都否决“无手牌”判断；同步过滤被高分 useless 压制的同槽幽灵框，
+        # 并对称排除经像素救回的亮牌误判 useless，防止单牌/整手亮牌误判「游戏内不可用」空过。
         raw_hand = [
             r for r in results or ()
             if getattr(r, "label", None) in ("cards", "suggestions", "useless")
             and self._hif_valid_hand_result(r)
         ]
+        true_useless, _, rescued_ids = self._hif_partition_useless(results, image=image)
         useless_strong = [
-            r for r in raw_hand
-            if r.label == "useless" and r.score >= self.HIF_USELESS_SUPPRESS_MIN_SCORE
+            r for r in true_useless
+            if getattr(r, "score", 0) >= self.HIF_USELESS_SUPPRESS_MIN_SCORE
         ]
         bv = self._battle_vision()
         hand = [
@@ -819,7 +894,7 @@ class BattleRecognitionMixin:
             or not self._hif_suppressed_by_useless(bv.trim_overwide_hand_box(r.box, r.score), r.score, useless_strong)
         ]
         turn = current_turn if current_turn is not None else self._last_turn_count
-        unusable = bool(hand) and all(r.label == "useless" for r in hand)
+        unusable = bool(hand) and all(r.label == "useless" and id(r) not in rescued_ids for r in hand)
         if unusable or not hand:
             relaxed_edge = self._hif_relaxed_edge_playable_results(results, useless_strong)
             if relaxed_edge:
@@ -1038,7 +1113,12 @@ class BattleRecognitionMixin:
         reco = context.run_recognition("ProduceHIF__ProduceRecognitionCards", image)
         results = list(reco.all_results or []) if reco else []
         self._hif_last_frame_results = results
-        return self._hif_card_boxes(results)
+        try:
+            return self._hif_card_boxes(results, image=image)
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc) or "image" not in str(exc):
+                raise
+            return self._hif_card_boxes(results)
 
     def _hif_preview_box(self, boxes: list, index: int, *, context=None, image=None):
         """选中期间允许邻牌暂时漏框，但不接受新卡位或跨卡位关联。"""

@@ -584,7 +584,7 @@ class BattleDrinkMixin:
         if key:
             self._sequence_before_failed.add(key)
 
-    def _release_unusable_paired_card(self, results: list) -> None:
+    def _release_unusable_paired_card(self, results: list, image=None) -> None:
         if self._paired_card is None:
             self._paired_unusable_count = 0
             return
@@ -594,6 +594,9 @@ class BattleDrinkMixin:
             and self._in_range(result.box) and result.box[2] >= 90
             and 180 <= result.box[3] <= 330 and result.box[1] + result.box[3] <= 1170
         ]
+        rescued_ids = set()
+        if image is not None and hasattr(self, "_hif_partition_useless"):
+            _, _, rescued_ids = self._hif_partition_useless(results, image)
         # 抽牌/换手前置饮料使原手牌移位或新增可出牌时，绝不凭用饮前旧框误解锁并诱发二次用饮。
         pre_boxes = self._paired_card.get("hand_boxes")
         if pre_boxes:
@@ -614,13 +617,18 @@ class BattleDrinkMixin:
                     self._paired_unusable_count = 0
                     return
                 used_indices.add(min(candidates)[1])
-            playable_slots = sum(1 for res in unique_slots if res.label in ('cards', 'suggestions'))
+            playable_slots = sum(
+                1 for res in unique_slots
+                if res.label in ('cards', 'suggestions') or id(res) in rescued_ids
+            )
             if playable_slots > max(0, len(pre_boxes) - 1):
                 self._paired_unusable_count = 0
                 return
         box = self._paired_card['box']
         matches = [result for result in hand_results if self._hif_duplicate_box(result.box, box)]
-        unusable = bool(matches) and all(result.label == 'useless' for result in matches)
+        unusable = bool(matches) and all(
+            result.label == 'useless' and id(result) not in rescued_ids for result in matches
+        )
         self._paired_unusable_count = self._paired_unusable_count + 1 if unusable else 0
         if self._paired_unusable_count >= 2:
             key = self._paired_card.get('key')

@@ -45,6 +45,17 @@ EXTRA_TURN_TIGHT_INK_MIN = 12
 HAND_CARD_WIDTH = 188
 HAND_FLASH_BRIGHTNESS = 230
 HAND_FLASH_RATIO = 0.96
+BRIGHT_HAND_FLASH_RATIO = 0.90
+BRIGHT_HAND_NEIGHBOR_MIN_DX = 50
+BRIGHT_HAND_NAME_BOTTOM_CAP = 1134
+BRIGHT_HAND_MIN_WIDTH = 36
+BRIGHT_HAND_MIN_HEIGHT = 12
+BRIGHT_HAND_P75_MIN = 220.0
+BRIGHT_HAND_WHITE_MIN_CH = 215
+BRIGHT_HAND_WHITE_MAX_SAT = 25
+BRIGHT_HAND_WHITE_MIN_RATIO = 0.45
+BRIGHT_HAND_DARK_INK_MAX_CH = 140
+BRIGHT_HAND_DARK_INK_MIN_PIXELS = 30
 TITLE_NCC_THRESHOLD = 0.99
 
 ATTRIBUTE_COLOR_ROI = (119, 49, 75, 56)
@@ -425,6 +436,57 @@ def is_hand_flash_frame(
         if is_card_flashing(image, box, brightness=brightness, ratio=ratio):
             return True
     return False
+
+
+def is_bright_playable_hand_card(image, box, neighbor_boxes=()) -> bool:
+    """判定 YOLO 误判为 useless 的手牌是否实为亮白名字条可出牌，拒救真暗卡/眠気/白光帧。"""
+    if not _is_bgr_image(image) or box is None or isinstance(box, (str, bytes, dict)):
+        return False
+    try:
+        bx, by, bw, bh = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+    except (TypeError, ValueError, IndexError):
+        return False
+    if bw <= 0 or bh <= 0:
+        return False
+    # 浅白卡面正常可达 0.766、真白光帧 0.987..1.000，白光护栏固定 0.90。
+    if is_card_flashing(image, [bx, by, bw, bh], ratio=BRIGHT_HAND_FLASH_RATIO):
+        return False
+
+    vis_right = bx + bw
+    for item in neighbor_boxes or ():
+        other = item[0] if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (list, tuple)) else item
+        if other is None or isinstance(other, (str, bytes, dict)):
+            continue
+        try:
+            ox, oy, ow, oh = (int(other[0]), int(other[1]), int(other[2]), int(other[3]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if ow <= 0 or oh <= 0:
+            continue
+        # 仅右侧邻槽（ox >= bx + 50 且纵向重叠）裁切可见右缘，避免同槽双框自裁。
+        if ox >= bx + BRIGHT_HAND_NEIGHBOR_MIN_DX and oy < by + bh and oy + oh > by:
+            vis_right = min(vis_right, ox - 2)
+
+    img_h, img_w = int(image.shape[0]), int(image.shape[1])
+    x0 = max(0, bx + 6)
+    x1 = min(img_w, vis_right - 4)
+    bot = min(img_h, by + bh, BRIGHT_HAND_NAME_BOTTOM_CAP) if img_h >= BRIGHT_HAND_NAME_BOTTOM_CAP else min(img_h, by + bh)
+    y0 = max(0, by, bot - 28)
+    y1 = max(y0, bot - 4)
+    if x1 - x0 < BRIGHT_HAND_MIN_WIDTH or y1 - y0 < BRIGHT_HAND_MIN_HEIGHT:
+        return False
+
+    roi = image[y0:y1, x0:x1, :3].astype(np.int16, copy=False)
+    min_ch = roi.min(axis=2)
+    max_ch = roi.max(axis=2)
+    p75 = float(np.percentile(min_ch, 75))
+    if p75 < BRIGHT_HAND_P75_MIN:
+        return False
+    w215 = float(np.mean((min_ch >= BRIGHT_HAND_WHITE_MIN_CH) & ((max_ch - min_ch) <= BRIGHT_HAND_WHITE_MAX_SAT)))
+    if w215 < BRIGHT_HAND_WHITE_MIN_RATIO:
+        return False
+    dark_ink = int(np.sum(max_ch <= BRIGHT_HAND_DARK_INK_MAX_CH))
+    return dark_ink >= BRIGHT_HAND_DARK_INK_MIN_PIXELS
 
 
 def title_strip_roi(

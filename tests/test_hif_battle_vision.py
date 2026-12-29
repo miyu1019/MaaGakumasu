@@ -849,5 +849,255 @@ class BattleRecognitionIntegrationTest(unittest.TestCase):
             self.assertEqual(action._last_turn_count, 7)
 
 
+def _paint_hand_card(
+    image: np.ndarray,
+    box: list[int],
+    *,
+    body_bgr: tuple[int, int, int] = (120, 140, 160),
+    name_bg_bgr: tuple[int, int, int] = (240, 240, 240),
+    ink_bgr: tuple[int, int, int] = (40, 40, 40),
+    draw_ink: bool = True,
+    ink_span: tuple[int, int] = (10, 100),
+) -> None:
+    """在合成帧上绘制手牌卡面与名字条（含可选暗字墨水），用于测试亮牌救回护栏。"""
+    bx, by, bw, bh = box
+    img_h, img_w = image.shape[:2]
+    image[max(0, by) : min(img_h, by + bh), max(0, bx) : min(img_w, bx + bw)] = body_bgr
+    bot = min(img_h, by + bh, 1134) if img_h >= 1134 else min(img_h, by + bh)
+    y0, y1 = max(0, by, bot - 28), max(0, bot - 4)
+    image[y0:y1, max(0, bx + 4) : min(img_w, bx + bw - 4)] = name_bg_bgr
+    if draw_ink and y1 - y0 >= 12:
+        ix0 = max(0, bx + ink_span[0])
+        ix1 = min(img_w, bx + min(bw - 6, ink_span[1]))
+        for col in range(ix0, ix1, 8):
+            image[y0 + 5 : y1 - 5, col : min(col + 2, ix1)] = ink_bgr
+
+
+class BrightHandCardRescueTest(unittest.TestCase):
+    """覆盖 P1 YOLO 亮牌误判 useless 像素救回护栏与对称链路。"""
+
+    def test_is_bright_playable_hand_card_thresholds_and_redteam_guards(self):
+        from extensions.hif import battle_vision as bv
+
+        left_box = [18, 883, 193, 249]
+        nemuke_box = [147, 884, 185, 249]
+        frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(frame, left_box)
+        # 右邻眠気：炭黑底 + 约 10% 白字（可推高 p90 但 p75=78, w215≈0.10）
+        _paint_hand_card(
+            frame,
+            nemuke_box,
+            body_bgr=(90, 90, 90),
+            name_bg_bgr=(78, 78, 78),
+            ink_bgr=(240, 240, 240),
+            ink_span=(12, 160),
+        )
+        # 1) 亮牌 + 右邻眠気遮挡 + 同槽双框(x=18/19) 不自裁，精准救回
+        self.assertTrue(bv.is_bright_playable_hand_card(frame, left_box, neighbor_boxes=[left_box, nemuke_box]))
+        same_slot_dup = [19, 883, 193, 249]
+        self.assertTrue(
+            bv.is_bright_playable_hand_card(frame, left_box, neighbor_boxes=[left_box, same_slot_dup, nemuke_box])
+        )
+        # 2) 眠気本身必须拒救
+        self.assertFalse(bv.is_bright_playable_hand_card(frame, nemuke_box, neighbor_boxes=[left_box, nemuke_box]))
+
+        # 3) 浅白卡面（模拟 精神統一+，中心约 76% 亮白 <= 0.90 护栏）仍应救回
+        pale_frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        pale_box = [515, 883, 190, 250]
+        _paint_hand_card(pale_frame, pale_box, body_bgr=(245, 245, 245))
+        # 中心约 24% 留暗色块 -> center>=230 占比约 0.76 <= 0.90
+        pale_frame[925:965, 546:673] = (110, 130, 150)
+        self.assertFalse(bv.is_card_flashing(pale_frame, pale_box, ratio=0.90))
+        self.assertTrue(bv.is_bright_playable_hand_card(pale_frame, pale_box))
+
+        # 4) 真压暗卡（含右侧亮牌邻槽叠盖）必须拒救，且右邻白底不渗入
+        dim_frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        dim_left = [18, 883, 193, 249]
+        bright_right = [147, 883, 193, 249]
+        _paint_hand_card(dim_frame, dim_left, body_bgr=(80, 90, 100), name_bg_bgr=(163, 163, 163), ink_bgr=(40, 40, 40))
+        _paint_hand_card(dim_frame, bright_right)
+        self.assertFalse(bv.is_bright_playable_hand_card(dim_frame, dim_left, neighbor_boxes=[dim_left, bright_right]))
+
+        # 5) 抽牌全白光 / 半白光淡出（无暗字墨水）/ 全白合成单测桩均拒救
+        all_white = np.full((1280, 720, 3), 255, dtype=np.uint8)
+        self.assertFalse(bv.is_bright_playable_hand_card(all_white, left_box))
+
+        flash_card = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(flash_card, left_box, body_bgr=(250, 250, 250))
+        self.assertTrue(bv.is_card_flashing(flash_card, left_box, ratio=0.90))
+        self.assertFalse(bv.is_bright_playable_hand_card(flash_card, left_box))
+
+        half_flash = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(half_flash, left_box, body_bgr=(245, 245, 245), name_bg_bgr=(248, 248, 248), draw_ink=False)
+        half_flash[925:958, 50:180] = (180, 180, 180)  # center>=230 约 0.80 <= 0.90，但名字条暗墨=0 < 30
+        self.assertFalse(bv.is_card_flashing(half_flash, left_box, ratio=0.90))
+        self.assertFalse(bv.is_bright_playable_hand_card(half_flash, left_box))
+
+        # 6) 非 1280 高小图兼容 + 过窄可见区 (vw < 36) / 非法输入安全返 False
+        small = np.full((300, 400, 3), 50, dtype=np.uint8)
+        small_box = [20, 40, 180, 240]
+        _paint_hand_card(small, small_box)
+        self.assertTrue(bv.is_bright_playable_hand_card(small, small_box))
+        # 右邻 ox=60 < bx+50 属同槽偏移不得自裁；靠图像右缘裁切至 vw=29 < 36 必须拒救
+        self.assertTrue(bv.is_bright_playable_hand_card(small, small_box, neighbor_boxes=[[60, 40, 180, 240]]))
+        edge_box = [365, 40, 180, 240]
+        _paint_hand_card(small, edge_box)
+        self.assertFalse(bv.is_bright_playable_hand_card(small, edge_box))
+        self.assertFalse(bv.is_bright_playable_hand_card(None, left_box))
+        self.assertFalse(bv.is_bright_playable_hand_card(object(), left_box))
+        self.assertFalse(bv.is_bright_playable_hand_card(frame, None))
+        self.assertFalse(bv.is_bright_playable_hand_card(frame, [18, 883, 0, 249]))
+
+    def test_card_boxes_rescue_dual_box_compat_and_log_dedup(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._last_turn_count = 6
+        left_box = [18, 883, 193, 249]
+        nemuke_box = [147, 884, 185, 249]
+        dim_box = [275, 883, 192, 250]
+        frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(frame, left_box)
+        _paint_hand_card(frame, nemuke_box, body_bgr=(90, 90, 90), name_bg_bgr=(78, 78, 78), ink_bgr=(240, 240, 240))
+        _paint_hand_card(frame, dim_box, body_bgr=(80, 90, 100), name_bg_bgr=(163, 163, 163), ink_bgr=(40, 40, 40))
+
+        # 1) 默认 image=None 100% 兼容旧行为：不救回 useless
+        solo_results = [
+            SimpleNamespace(label="useless", box=left_box, score=0.933),
+            SimpleNamespace(label="cards", box=nemuke_box, score=0.945),
+            SimpleNamespace(label="useless", box=dim_box, score=0.920),
+        ]
+        self.assertEqual([b for b, _ in action._hif_card_boxes(solo_results)], [nemuke_box])
+
+        # 2) 传入实图：亮牌 useless 救回、真暗卡 useless 拒救、连帧经真实 _hif_log_changed 去重零刷屏
+        logged_messages = []
+        decision_logger = PRODUCE.ProduceHIF__ProduceCardsAuto._hif_log_changed.__globals__["logger"]
+        with patch.object(decision_logger, "info", side_effect=logged_messages.append):
+            for score in (0.933, 0.845, 0.938, 0.956, 0.954):
+                frame_results = [
+                    SimpleNamespace(label="useless", box=left_box, score=score),
+                    SimpleNamespace(label="cards", box=nemuke_box, score=0.945),
+                    SimpleNamespace(label="useless", box=dim_box, score=0.920),
+                ]
+                kept = action._hif_card_boxes(frame_results, image=frame)
+                self.assertEqual([b for b, _ in kept], [left_box, nemuke_box])
+        rescue_logs = [m for m in logged_messages if "HIF手牌救回" in m]
+        self.assertEqual(len(rescue_logs), 1)
+
+        # 3) 同槽双框：高分 useless(x=18, 0.95) + 低分 cards(x=19, 0.65) 在亮牌上不压制且 NMS 合并为 1 框
+        dual_results = [
+            SimpleNamespace(label="useless", box=left_box, score=0.95),
+            SimpleNamespace(label="cards", box=[19, 883, 193, 249], score=0.65),
+            SimpleNamespace(label="cards", box=nemuke_box, score=0.945),
+        ]
+        self.assertEqual([b for b, _ in action._hif_card_boxes(dual_results)], [nemuke_box])
+        dual_kept = action._hif_card_boxes(dual_results, image=frame)
+        self.assertEqual(len(dual_kept), 2)
+        self.assertEqual(dual_kept[0][0], left_box)
+        self.assertEqual(dual_kept[1][0], nemuke_box)
+
+        # 4) _hif_frame_boxes 与 _run_battle 透传 image=image（单亮牌误判 useless 直接进入识别而非跳过）
+        ctx = SimpleNamespace(
+            run_recognition=lambda *_a, **_k: SimpleNamespace(hit=True, all_results=solo_results),
+        )
+        frame_kept = action._hif_frame_boxes(ctx, frame)
+        self.assertEqual([b for b, _ in frame_kept], [left_box, nemuke_box])
+
+        battle_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        seen_boxes = []
+        battle_ctx = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=SimpleNamespace(
+                post_screencap=lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: frame)),
+            )),
+            run_recognition=lambda node, *_a, **_k: SimpleNamespace(
+                hit=node in ("ProduceHIF__ProduceRecognitionSkipRound", "ProduceHIF__ProduceRecognitionCards"),
+                all_results=[SimpleNamespace(label="useless", box=left_box, score=0.95)],
+                filtered_results=[],
+                best_result=None,
+            ),
+            get_node_data=lambda _name: None,
+        )
+        battle_action._load_config = lambda *_a: None
+        battle_action._load_hif_battle_drink_policy = lambda: None
+        battle_action._load_hif_sequences = lambda: None
+        battle_action._wait_until_playable = lambda *_a, **_k: True
+        battle_action._detect_battle_number = lambda *_a: 1
+        battle_action._load_hif_battle_skip = lambda *_a: False
+        battle_action._read_turn_count = lambda *_a: 6
+        battle_action._process_battle_drink_timing = lambda *_a, **_k: False
+        battle_action._hif_no_playable_hand = lambda *_a, **_k: self.fail("救回的单亮牌不应进入无手牌跳过分支")
+
+        def record_identify(_c, _img, _idx, box, *_a):
+            seen_boxes.append(box)
+            battle_ctx.tasker.stopping = True
+            return "あなたがくれた夢+", 0.0
+
+        battle_action._identify_card_cached = record_identify
+        with patch.object(COMMON, "_hif_nonbattle_screencap", return_value=frame), \
+                patch.object(COMMON.time, "sleep"):
+            battle_action._run_battle(battle_ctx, SimpleNamespace(node_name="ProduceHIF__ProduceCardsAuto"))
+        self.assertEqual(seen_boxes, [left_box])
+
+    def test_no_playable_hand_and_fill_occluded_symmetric_with_bright_rescue(self):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action._hif_log_detection = lambda *_a: None
+        action._is_drink_detail_open = lambda *_a: False
+        bright_box = [18, 883, 193, 249]
+        dim_box = [275, 883, 192, 250]
+        frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(frame, bright_box)
+        _paint_hand_card(frame, dim_box, body_bgr=(80, 90, 100), name_bg_bgr=(163, 163, 163), ink_bgr=(40, 40, 40))
+
+        ctx = SimpleNamespace(
+            run_recognition=lambda name, *_a, **_k: SimpleNamespace(hit=name.endswith("SkipRound")),
+        )
+
+        # 1) 单张亮牌误判 useless：连续多帧绝不误判「游戏内不可用」跳过
+        bright_only = [SimpleNamespace(label="useless", box=bright_box, score=0.95)]
+        for _ in range(3):
+            self.assertFalse(action._hif_no_playable_hand(ctx, frame, bright_only, current_turn=6))
+        self.assertEqual(action._hif_unusable_count, 0)
+        self.assertIsNone(action._hif_skip_reason)
+
+        # 2) 真压暗卡 useless：连续两帧仍准确判「游戏内不可用」
+        dim_only = [SimpleNamespace(label="useless", box=dim_box, score=0.95)]
+        self.assertFalse(action._hif_no_playable_hand(ctx, frame, dim_only, current_turn=6))
+        self.assertTrue(action._hif_no_playable_hand(ctx, frame, dim_only, current_turn=6))
+        self.assertEqual(action._hif_skip_reason, "游戏内不可用")
+
+        # 3) _hif_fill_occluded 对称处理：亮牌误判 useless 不阻断遮挡补回，真暗卡仍阻断补回
+        hand4 = [
+            ([18, 883, 193, 249], 0.95),
+            ([190, 883, 185, 249], 0.95),
+            ([350, 883, 185, 249], 0.95),
+            ([515, 883, 185, 249], 0.95),
+        ]
+        fill_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        fill_action._hif_bind_hand(hand4)
+        fill_action._hif_detail_keys = {0: "あなたがくれた夢+", 1: "眠気", 2: "存在感+", 3: "精神統一+"}
+        raised1 = ([190, 855, 185, 249], 0.95)
+        kept3 = [raised1, hand4[2], hand4[3]]
+        # image=None 保持旧语义：高分 useless 阻断补回
+        self.assertEqual(fill_action._hif_fill_occluded(kept3, bright_only), kept3)
+        # 传入实图：亮牌误判 useless 允许补回，真暗卡 useless 阻断补回
+        filled = fill_action._hif_fill_occluded(kept3, bright_only, image=frame)
+        self.assertEqual(len(filled), 4)
+        self.assertEqual(filled[0][0], hand4[0][0])
+
+        dim_frame = np.full((1280, 720, 3), 60, dtype=np.uint8)
+        _paint_hand_card(dim_frame, bright_box, body_bgr=(80, 90, 100), name_bg_bgr=(163, 163, 163), ink_bgr=(40, 40, 40))
+        self.assertEqual(fill_action._hif_fill_occluded(kept3, bright_only, image=dim_frame), kept3)
+
+        # 4) _release_unusable_paired_card 对称处理：前置用饮后配对亮牌连 2 帧误标 useless 不误解锁，真压暗仍解锁
+        pair_action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        pair_action._paired_card = {"key": "あなたがくれた夢+", "box": bright_box}
+        for _ in range(3):
+            pair_action._release_unusable_paired_card(bright_only, image=frame)
+        self.assertIsNotNone(pair_action._paired_card)
+        self.assertEqual(pair_action._paired_unusable_count, 0)
+        pair_action._release_unusable_paired_card(bright_only, image=dim_frame)
+        pair_action._release_unusable_paired_card(bright_only, image=dim_frame)
+        self.assertIsNone(pair_action._paired_card)
+        self.assertIn("あなたがくれた夢+", pair_action._sequence_before_failed)
+
+
 if __name__ == "__main__":
     unittest.main()
