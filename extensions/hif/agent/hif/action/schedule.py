@@ -422,6 +422,99 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
     # 防止通信错误弹窗等界面底部按钮误匹配 hif_rest_confirm.png(模板无状态门控会误触发)。
     REST_CONFIRM_WINDOW = 8.0          # 点击休む后 8s 内才允许确认
     _confirm_until = 0.0               # 最近一次点击休む的确认截止时间戳(类属性,供 RestConfirmFlagAuto 读取)
+    # 第3/6天短点击门控：点击支给/外出/休む后的转场动画期内阻止 RestFlag 重复命中；
+    # 超过 3.5s 且点击前画面未变则自动解锁重试，最长 8s 兜底释放防跨局残留。
+    RECOGNITION_CLICK_GATE_SECONDS = 3.5
+    RECOGNITION_GATE_MAX_SECONDS = 8.0
+    RECOGNITION_GATE_ROI = [0, 750, 720, 400]
+    RECOGNITION_SAME_SCREEN_THRESHOLD = 0.82
+    _recognition_blocked_day = None
+    _recognition_block_until = 0.0
+    _recognition_block_expires = 0.0
+    _recognition_screen_snapshot = None
+    _recognition_blocked_task_id = None
+
+    @classmethod
+    def _arm_recognition_gate(cls, day: Optional[int], image, task_id: Optional[int]) -> None:
+        now = time.time()
+        cls._recognition_blocked_day = day
+        cls._recognition_block_until = now + cls.RECOGNITION_CLICK_GATE_SECONDS
+        cls._recognition_block_expires = now + cls.RECOGNITION_GATE_MAX_SECONDS
+        cls._recognition_blocked_task_id = task_id
+        cls._recognition_screen_snapshot = None
+        if cv2 is not None and image is not None:
+            shape = getattr(image, "shape", None)
+            x, y, w, h = cls.RECOGNITION_GATE_ROI
+            if (
+                isinstance(shape, tuple)
+                and len(shape) == 3
+                and shape[0] >= y + h
+                and shape[1] >= x + w
+                and shape[2] >= 3
+            ):
+                region = image[y:y + h, x:x + w]
+                if getattr(region, "size", 0):
+                    cls._recognition_screen_snapshot = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY).copy()
+
+    @classmethod
+    def _same_screen_as_before_click(cls, image) -> bool:
+        """判断第3/6天行动区是否仍与点击前一致；一致表示点击可能因卡顿未生效。"""
+        snapshot = cls._recognition_screen_snapshot
+        if cv2 is None or image is None or snapshot is None:
+            return False
+        shape = getattr(image, "shape", None)
+        x, y, w, h = cls.RECOGNITION_GATE_ROI
+        if not (
+            isinstance(shape, tuple)
+            and len(shape) == 3
+            and shape[0] >= y + h
+            and shape[1] >= x + w
+            and shape[2] >= 3
+        ):
+            return False
+        region = image[y:y + h, x:x + w]
+        if getattr(region, "size", 0) == 0 or region.shape[:2] != snapshot.shape[:2]:
+            return False
+        current = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+        score = float(cv2.matchTemplate(current, snapshot, cv2.TM_CCOEFF_NORMED)[0, 0])
+        return score >= cls.RECOGNITION_SAME_SCREEN_THRESHOLD
+
+    @classmethod
+    def _clear_recognition_gate(cls) -> None:
+        cls._recognition_blocked_day = None
+        cls._recognition_block_until = 0.0
+        cls._recognition_block_expires = 0.0
+        cls._recognition_screen_snapshot = None
+        cls._recognition_blocked_task_id = None
+
+    @classmethod
+    def _click_gate_active(cls, day: Optional[int], image, task_id: Optional[int]) -> bool:
+        """阻止点击支给/外出/休む后的转场动画期重复命中；若点击前画面仍存在则自动解锁重试。"""
+        if cls._recognition_block_expires <= 0.0:
+            return False
+        if task_id != cls._recognition_blocked_task_id:
+            cls._clear_recognition_gate()
+            return False
+        if day is not None and day not in cls.REST_POS:
+            cls._clear_recognition_gate()
+            return False
+        blocked_day = cls._recognition_blocked_day
+        if day is not None and blocked_day is not None and day != blocked_day:
+            cls._clear_recognition_gate()
+            return False
+        now = time.time()
+        if now >= cls._recognition_block_expires:
+            cls._clear_recognition_gate()
+            return False
+        if now < cls._recognition_block_until:
+            return True
+        if cls._same_screen_as_before_click(image):
+            logger.warning("HIF第3/6天行动flag: 点击后仍停留在行动选择画面，判定点击未生效，解除门控重试")
+            cls._clear_recognition_gate()
+            return False
+        if day is None or blocked_day is None or day == blocked_day:
+            return True
+        return False
 
     @staticmethod
     def _enabled(context: Context, node_name: str) -> bool:
@@ -623,12 +716,17 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
             day3_supply = self._enabled(context, "ProduceHIF__ProduceHIFDay3Supply")
             day3_go_out = False
             day6_consult = self._enabled(context, "ProduceHIF__ProduceHIFDay6Consult")
+        task_id = getattr(getattr(argv, "task_detail", None), "task_id", None)
         if day == 4 and day3_supply:
             status, image, outcome = self._try_day3_target(context, argv, image, "supply")
+            if status == "clicked" and not common._hif_stopping(context):
+                self._arm_recognition_gate(day, image, task_id)
             if status != "fallback_rest":
                 return outcome
         if day == 4 and day3_go_out:
             status, image, outcome = self._try_day3_target(context, argv, image, "go_out")
+            if status == "clicked" and not common._hif_stopping(context):
+                self._arm_recognition_gate(day, image, task_id)
             if status != "fallback_rest":
                 return outcome
         if day == 1 and day6_consult:
@@ -645,6 +743,7 @@ class ProduceHIF__ProduceHIFRestAuto(ProduceHIF__ProduceHIFHomeActionBase):
         self._click_pos(context, x, y)
         if common._hif_stopping(context):
             return True
+        self._arm_recognition_gate(day, image, task_id)
         # 打开确认窗口: 让 RestConfirmFlagAuto 仅在随后短暂窗口内允许确认休み
         ProduceHIF__ProduceHIFRestAuto._confirm_until = time.time() + ProduceHIF__ProduceHIFRestAuto.REST_CONFIRM_WINDOW
         return True
@@ -1224,7 +1323,7 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
     RECHALLENGE_TPL  = "hif/produce/hif_rechallenge.png"   # 「再挑戦」按钮模板(抗坐标漂移)
     RECHALLENGE_ROI  = [40, 1050, 280, 130]
     # 「あとN回」徽章在再挑战按钮左上；N=0 或徽章/按钮不出现时必须推进，不能再点固定坐标。
-    RECHALLENGE_COUNT_ROI = [40, 1050, 120, 55]
+    RECHALLENGE_COUNT_ROI = [15, 1050, 175, 55]
     RECHALLENGE_COUNT_EXPECT = r"(?:あと)?\d+回"
     # 顶部「H.I.F本戦 ラウンド1結果」判定区
     # 用「ラウンド1結果」完整匹配: 不能带「本戦」(授业/训练行动屏顶部「H.I.F本戦まで N日」含「本戦」会误判,
@@ -1382,6 +1481,17 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
         except Exception as error:  # pylint: disable=broad-except
             logger.warning(f"HIF本战1再挑战: {label}覆写失败 {error!r}")
 
+    @classmethod
+    def _prepare_round1_transition(cls, context, node_name: str) -> None:
+        cls._set_next(context, node_name, list(cls.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+        clear = getattr(context, "clear_hit_count", None)
+        if not callable(clear):
+            return
+        try:
+            clear("ProduceHIF__Click_1")
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"HIF本战1再挑战: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}")
+
     def run(self, context, argv) -> bool:
         common.check_stop(context)
         node_name = getattr(argv, "node_name", None) or "ProduceHIF__ProduceHIFReChallengeFlag"
@@ -1397,7 +1507,7 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
                     run.record_exam1_score(my_score)
             next_pos = self._find_next(context, image) or self.NEXT_POS
             logger.info(f"HIF本战1再挑战: SKIP本战1已开启，忽略再挑战 → 点次へ @ {next_pos}")
-            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            self._prepare_round1_transition(context, node_name)
             common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             return True
@@ -1443,17 +1553,17 @@ class ProduceHIF__ProduceHIFReChallengeAuto(CustomAction):
                 # 点「再挑戦」后显式接入再挑戦確認复核与进战就绪等待，不走本战1后过渡盲点。
                 self._set_next(context, node_name, list(self.RECHALLENGE_NEXT_NODES), "再挑戦確認链路")
             else:
-                self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+                self._prepare_round1_transition(context, node_name)
             common.click_running(context, target[0], target[1], delay=self.CLICK_DELAY)
         elif my_score is not None:
             next_pos = self._find_next(context, image) or self.NEXT_POS
             logger.info(f"HIF本战1再挑战: 分数{my_score}≥{threshold} 达标 → 点次へ推进 @ {next_pos}")
-            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            self._prepare_round1_transition(context, node_name)
             common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
         else:
             next_pos = self._find_next(context, image) or self.NEXT_POS
             logger.info(f"HIF本战1再挑战: 分数读不到(None) → 点次へ推进 @ {next_pos}")
-            self._set_next(context, node_name, list(self.ROUND1_TRANSITION_NEXT_NODES), "次へ过渡链路")
+            self._prepare_round1_transition(context, node_name)
             common.click_running(context, next_pos[0], next_pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
         return True

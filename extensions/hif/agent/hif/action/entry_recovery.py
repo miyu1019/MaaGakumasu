@@ -6,6 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace as _SimpleNamespace
 from typing import Any, Optional
 
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - 隔离单测桩环境降级
+    np = None
+
 from utils import logger
 from maa.custom_action import CustomAction
 from maa.agent.agent_server import AgentServer
@@ -35,6 +40,7 @@ from .shop import ProduceHIF__ProduceHIFConsultAuto
 from .common import _hif_date_interrupt
 from .schedule import (
     ProduceHIF__ProduceHIFTrainAuto,
+    ProduceHIF__ProduceHIFRestAuto,
     ProduceHIF__ProduceHIFLessonAuto,
     ProduceHIF__ProduceHIFOptionAuto,
     ProduceHIF__ProduceHIFReChallengeAuto,
@@ -72,6 +78,9 @@ _recall_swap_state = run_history.RecallSwapState()
 _round_progress_state = run_history.RoundProgressTracker()
 _HISTORY_ROOT_OVERRIDE: Optional[Path] = None
 _DIRTY_DEFEAT_RETRY_NEXT: set[tuple[Optional[int], str]] = set()
+_FINAL_NEXT_BOX_CACHE_TTL = 0.5
+# 单槽同帧缓存: (ctx_ref_or_none, scope_key, shape, roi_bytes, expires_at, next_box)
+_FINAL_NEXT_BOX_CACHE = None
 
 
 def _history_root() -> Path:
@@ -94,10 +103,11 @@ def get_round_progress_state() -> run_history.RoundProgressTracker:
 
 
 def reset_history_session(*, reset_recall: bool = True, reset_progress: bool = True) -> None:
-    global _active_run, _active_run_entered_gameplay
+    global _active_run, _active_run_entered_gameplay, _FINAL_NEXT_BOX_CACHE
     _active_run = None
     _active_run_entered_gameplay = False
     _DIRTY_DEFEAT_RETRY_NEXT.clear()
+    _FINAL_NEXT_BOX_CACHE = None
     if reset_recall:
         _recall_swap_state.reset()
     if reset_progress:
@@ -438,6 +448,17 @@ def _flush_stopped_run_if_active(context, argv) -> Optional[dict[str, Any]]:
     return _flush_active_run(context, argv, default_outcome='stopped', image=None, save_screenshot=False)
 
 
+def _clear_click_1_hit_count(context) -> None:
+    """刷新兜底过场点击 ProduceHIF__Click_1 的分段命中预算，异常降级记日志不阻断主流程。"""
+    clear = getattr(context, 'clear_hit_count', None)
+    if not callable(clear):
+        return
+    try:
+        clear('ProduceHIF__Click_1')
+    except Exception as error:  # pylint: disable=broad-except
+        logger.warning(f'HIF入口状态重置: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}')
+
+
 def _clear_loop_page_hit_counts(context) -> None:
     """清空跨局有上限节点命中计数（翻页及防活锁兜底点击/跳过演出），避免多局连刷耗尽 max_hit 预算。"""
     clear = getattr(context, 'clear_hit_count', None)
@@ -539,6 +560,7 @@ class ProduceHIF__ProduceHIFDefeatObserveAuto(CustomAction):
             run.record_exam2_score(score)
         run.record_event('exam2_defeat', score=score)
         common.check_stop(context)
+        _clear_click_1_hit_count(context)
         _click_argv_box(context, argv, delay=0.5)
         common.check_stop(context)
         return True
@@ -679,6 +701,7 @@ class ProduceHIF__ProduceHIFFailedMarkAuto(CustomAction):
         if run.outcome != 'exam2_fail':
             run.set_outcome('exam1_fail')
             run.record_event('exam1_fail')
+        _clear_click_1_hit_count(context)
         return True
 
 
@@ -693,6 +716,8 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
         'ProduceHIF__ProduceHIFDefeatFinalRatingFlag',
         'ProduceHIF__ProduceHIFEndFinalRatingFlag',
     })
+    _PRECAPTURE_MAX_RETRIES = 2
+    _PRECAPTURE_RETRY_DELAY = 0.45
     _HOME_FALLBACK_NODES = frozenset({
         'ProduceHIF__ProduceBackHome',
         'ProduceHIF__ProduceHIFFinalDefeatHome',
@@ -730,6 +755,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                 except Exception as error:  # pylint: disable=broad-except
                     logger.warning(f'HIF本战1结果采集异常（继续点击次へ）: {error!r}')
             common.check_stop(context)
+            _clear_click_1_hit_count(context)
             _click_argv_box(context, argv, delay=0.5)
             common.check_stop(context)
             return True
@@ -750,6 +776,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                 run.record_exam2_score(score)
             run.record_event('exam2_victory', score=score)
             common.check_stop(context)
+            _clear_click_1_hit_count(context)
             _click_argv_box(context, argv, delay=0.5)
             common.check_stop(context)
             return True
@@ -764,6 +791,29 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                         _flush_stopped_run_if_active(context, argv)
                         common.check_stop(context)
                     metrics = _capture_final_evaluation_metrics(context, image)
+                    retries = 0
+                    while (
+                        metrics.get('final_score') is None
+                        and metrics.get('rank') is None
+                        and retries < self._PRECAPTURE_MAX_RETRIES
+                    ):
+                        if not common.wait_running(context, self._PRECAPTURE_RETRY_DELAY):
+                            _flush_stopped_run_if_active(context, argv)
+                            common.check_stop(context)
+                            break
+                        retries += 1
+                        try:
+                            retry_image = common._hif_nonbattle_screencap(context)
+                        except Exception as retry_err:  # pylint: disable=broad-except
+                            logger.warning(f'HIF最终评价预采第{retries}次重截屏失败: {retry_err!r}')
+                            break
+                        if common._hif_stopping(context):
+                            _flush_stopped_run_if_active(context, argv)
+                            common.check_stop(context)
+                        if retry_image is None:
+                            break
+                        image = retry_image
+                        metrics = _capture_final_evaluation_metrics(context, image)
                     if metrics.get('final_score') is not None or metrics.get('rank') is not None:
                         target_root = _history_root()
                         screenshot_rel = run_history.save_finish_screenshot(
@@ -842,6 +892,7 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
         phase, stable, previous, date_clicked = 'login', 0, None, False
         # These guards describe pre-login animations, not progress in the saved cultivation.
         ProduceHIF__ProduceHIFTrainAuto._clear_recognition_gate()
+        ProduceHIF__ProduceHIFRestAuto._clear_recognition_gate()
         for cls in (ProduceHIF__ProduceHIFLessonAuto, ProduceHIF__ProduceHIFOptionAuto):
             cls._recognition_gate_until = 0.0
             cls._recognition_screen_snapshot = None
@@ -949,13 +1000,23 @@ class ProduceHIF__ProduceHIFEntryObserveAuto(CustomAction):
             return True
         _ensure_active_run(context, argv, force_new=False)
         _active_run_entered_gameplay = True
-        if state.task_id is not None and self.__class__._cleared_task_id != state.task_id:
-            _clear_loop_page_hit_counts(context)
-            self.__class__._cleared_task_id = state.task_id
         if _hif_recovery.pending:
             return common._hif_failure(context, argv.node_name, _hif_recovery.pending, '提交结果未确认，禁止入口重放')
         if _hif_recovery.deadline is not None and _hif_recovery.now() >= _hif_recovery.deadline:
             return True  # The expiration candidate terminates without another scene recovery.
+        cleared_loop = False
+        if (
+            not _hif_recovery.entry_recovered
+            and state.task_id is not None
+            and self.__class__._cleared_task_id != state.task_id
+        ):
+            _clear_loop_page_hit_counts(context)
+            self.__class__._cleared_task_id = state.task_id
+            cleared_loop = True
+        click_1_cleared = cleared_loop
+        if not click_1_cleared and not _hif_recovery.entry_recovered:
+            _clear_click_1_hit_count(context)
+            click_1_cleared = True
         if _hif_recovery.deadline is not None or _hif_recovery.entry_recovered:
             frame = common._hif_nonbattle_screencap(context)
             scene = common._hif_safe_scene(context, frame)
@@ -963,6 +1024,8 @@ class ProduceHIF__ProduceHIFEntryObserveAuto(CustomAction):
                     context, lambda image: common._hif_safe_scene(context, image) == scene):
                 _hif_recovery.progress(('已确认场景', scene))
                 _hif_recovery.entry_scene = scene
+                if not click_1_cleared and not _hif_recovery.entry_recovered:
+                    _clear_click_1_hit_count(context)
         return True
 
 
@@ -1057,8 +1120,36 @@ class ProduceHIF__ProduceChangeResultAuto(CustomRecognition):
         return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '非换牌完成浮层', 'text': joined})
 
 
+def _lookup_final_next_box_cache(context, argv, image):
+    """仅对真实 720×1280 ndarray 启用 <=0.5s 同帧 next_box 缓存，避免 FinalVictory/FinalDefeat 双扫次へ。"""
+    ndarray_type = getattr(np, 'ndarray', None) if np is not None else None
+    if not (isinstance(ndarray_type, type) and isinstance(image, ndarray_type)):
+        return None, False, None
+    shape = getattr(image, 'shape', None)
+    if not (isinstance(shape, tuple) and len(shape) == 3 and shape[0] == 1280 and shape[1] == 720 and shape[2] >= 3):
+        return None, False, None
+    roi_bytes = image[960:1280, 180:540].tobytes()
+    is_maa_ctx = (getattr(type(context), '__module__', '') or '').startswith('maa.')
+    scope_key = ('maa', _extract_task_id(argv)) if is_maa_ctx else ('ctx', id(context))
+    ctx_ref = None if is_maa_ctx else context
+    now = time.monotonic()
+    cached = _FINAL_NEXT_BOX_CACHE
+    if cached is not None:
+        c_ref, c_scope, c_shape, c_bytes, c_expires, c_box = cached
+        if (
+            now <= c_expires
+            and c_scope == scope_key
+            and (is_maa_ctx or c_ref is context)
+            and c_shape == shape
+            and c_bytes == roi_bytes
+        ):
+            return (ctx_ref, scope_key, shape, roi_bytes), True, (list(c_box) if c_box is not None else None)
+    return (ctx_ref, scope_key, shape, roi_bytes), False, None
+
+
 def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
     """本战2优胜/败退结果页交叉校验：次へ按钮 + 左上「現在順位」与胜负标题 + 本人行「ログ」名次。"""
+    global _FINAL_NEXT_BOX_CACHE
     image = getattr(argv, 'image', None)
     if image is None:
         return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '截图不可用'})
@@ -1066,15 +1157,29 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
     if not callable(runner):
         return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无识别器'})
 
-    next_box = None
-    for next_node in ('ProduceHIF__ProduceHIFNextFlag', 'ProduceHIF__ProduceNext'):
-        try:
-            hit_next = runner(next_node, image)
-        except Exception:  # pylint: disable=broad-except
-            hit_next = None
-        if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
-            next_box = list(hit_next.box)
-            break
+    cache_meta, cache_hit, next_box = _lookup_final_next_box_cache(context, argv, image)
+    if not cache_hit:
+        next_box = None
+        had_error = False
+        for next_node in ('ProduceHIF__ProduceHIFNextFlag', 'ProduceHIF__ProduceNext'):
+            try:
+                hit_next = runner(next_node, image)
+            except Exception:  # pylint: disable=broad-except
+                had_error = True
+                hit_next = None
+            if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
+                next_box = list(hit_next.box)
+                break
+        if cache_meta is not None and not had_error:
+            ctx_ref, scope_key, shape, roi_bytes = cache_meta
+            _FINAL_NEXT_BOX_CACHE = (
+                ctx_ref,
+                scope_key,
+                shape,
+                roi_bytes,
+                time.monotonic() + _FINAL_NEXT_BOX_CACHE_TTL,
+                list(next_box) if next_box is not None else None,
+            )
     if next_box is None:
         return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到次へ按钮'})
 

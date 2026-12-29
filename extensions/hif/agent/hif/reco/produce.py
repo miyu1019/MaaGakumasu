@@ -1,3 +1,4 @@
+import json
 import re
 import time
 import unicodedata
@@ -12,6 +13,7 @@ from maa.agent.agent_server import AgentServer
 from maa.custom_recognition import CustomRecognition
 from extensions.hif.recovery import state as _hif_recovery
 from extensions.hif.show_screen import unrotated_show
+from ..action import produce as _action_produce
 from ..action.produce import (
     ProduceHIF__ProduceCardsAuto,
     ProduceHIF__ProduceHIFConsultAuto,
@@ -19,6 +21,10 @@ from ..action.produce import (
     ProduceHIF__ProduceHIFOptionAuto,
     ProduceHIF__ProduceHIFRestAuto,
     ProduceHIF__ProduceHIFTrainAuto,
+)
+
+ProduceHIF__ProduceHIFSupplyCardAuto = getattr(
+    _action_produce, "ProduceHIF__ProduceHIFSupplyCardAuto", None
 )
 
 _DISCARD_CONFIRM_ROI = [15, 500, 690, 610]
@@ -443,6 +449,66 @@ class ProduceHIF__ProduceHIFConsultShopFlagAuto(CustomRecognition):
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "非相谈商店"})
 
 
+@AgentServer.custom_recognition("ProduceHIF__ProduceHIFSupplyCardFlagAuto")
+class ProduceHIF__ProduceHIFSupplyCardFlagAuto(CustomRecognition):
+    """差し入れ领卡入口门控：同任务领卡保护窗内仅在选卡页放行（防吞点），结算浮层/残余页眉直接让出。"""
+
+    SUPPLY_TITLE_ROI = [0, 0, 200, 100]
+    SUPPLY_TITLE_EXPECTED = "差し入れ"
+    CARD_PROMPT_ROI = [90, 570, 560, 110]
+    CARD_PROMPT_EXPECTED = "受け取るスキルカード"
+
+    @classmethod
+    def _card_received_guard_active(cls, task_id: Optional[int]) -> bool:
+        supply_cls = globals().get("ProduceHIF__ProduceHIFSupplyCardAuto")
+        if supply_cls is None:
+            supply_cls = getattr(_action_produce, "ProduceHIF__ProduceHIFSupplyCardAuto", None)
+        if supply_cls is None:
+            return False
+        checker = getattr(supply_cls, "is_card_received_guard_active", None)
+        if callable(checker):
+            return checker(task_id) is True
+        guarded_task_id = getattr(supply_cls, "_card_received_task_id", None)
+        guarded_until = getattr(supply_cls, "_card_received_until", 0.0)
+        if task_id is None or guarded_task_id is None or task_id != guarded_task_id:
+            return False
+        try:
+            return time.monotonic() < float(guarded_until)
+        except (TypeError, ValueError):
+            return False
+
+    def analyze(
+        self,
+        context: Context,
+        argv: CustomRecognition.AnalyzeArg,
+    ) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        image = getattr(argv, "image", None)
+        if image is None:
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+        task_detail = getattr(argv, "task_detail", None)
+        task_id = getattr(task_detail, "task_id", None)
+        try:
+            if self._card_received_guard_active(task_id):
+                # 同任务刚点击受け取る后：仅仍在选卡页才命中，否则让出给 MidOverlayTap / Click_1 推进结算浮层。
+                card_hits = _ocr_results(context, image, self.CARD_PROMPT_ROI, self.CARD_PROMPT_EXPECTED)
+                if card_hits:
+                    box = getattr(card_hits[0], "box", None) or list(self.CARD_PROMPT_ROI)
+                    return CustomRecognition.AnalyzeResult(
+                        box=list(box), detail={"detail": "领卡保护窗内仍见选卡提示，允许重试受け取る"}
+                    )
+                return CustomRecognition.AnalyzeResult(
+                    box=None, detail={"detail": "领卡保护窗内非选卡页，让出推进结算浮层"}
+                )
+            title_hits = _ocr_results(context, image, self.SUPPLY_TITLE_ROI, self.SUPPLY_TITLE_EXPECTED)
+            if title_hits:
+                box = getattr(title_hits[0], "box", None) or list(self.SUPPLY_TITLE_ROI)
+                return CustomRecognition.AnalyzeResult(box=list(box), detail={"detail": "识别到差し入れ"})
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到差し入れ"})
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF支给领卡flag: OCR异常 {e!r}")
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "识别异常"})
+
+
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFRestFlagAuto")
 class ProduceHIF__ProduceHIFRestFlagAuto(CustomRecognition):
     """仅识别第3/6天行动页，日期不明或其它日的「休む」不得触发。"""
@@ -460,11 +526,16 @@ class ProduceHIF__ProduceHIFRestFlagAuto(CustomRecognition):
             return CustomRecognition.AnalyzeResult(
                 box=None, detail={"detail": "非已确认的第3/6天行动页", "day": day}
             )
-        if ProduceHIF__ProduceHIFTrainFlagAuto._click_gate_active(
-            day, argv.image, argv.task_detail.task_id
-        ):
+        task_detail = getattr(argv, "task_detail", None)
+        task_id = getattr(task_detail, "task_id", None)
+        if ProduceHIF__ProduceHIFTrainFlagAuto._click_gate_active(day, argv.image, task_id):
             return CustomRecognition.AnalyzeResult(
                 box=None, detail={"detail": "训练点击后的动画期，忽略残留休む"}
+            )
+        rest_gate = getattr(ProduceHIF__ProduceHIFRestAuto, "_click_gate_active", None)
+        if callable(rest_gate) and rest_gate(day, argv.image, task_id) is True:
+            return CustomRecognition.AnalyzeResult(
+                box=None, detail={"detail": "第3/6天行动点击后的动画期，忽略残留休む"}
             )
         try:
             reco = context.run_recognition(
@@ -604,10 +675,46 @@ class ProduceHIF__ProduceHIFTrainFlagAuto(CustomRecognition):
     FORCE_TRAIN_DAYS = {5, 2}           # 计数=5(第2天)/计数=2(第5天) 都强制训练
     # 返回完整操作区，让 pipeline 的 pre_wait_freezes 等待换卡提示、按钮与 SP 图标稳定。
     STABLE_BOX = ProduceHIF__ProduceHIFTrainAuto.RECOGNITION_GATE_ROI
+    _DAY_COUNTER_CACHE_TTL = 0.5
+    # 单槽同帧像素缓存: (ctx_ref_or_none, scope_key, shape, roi_bytes, expires_at, day)
+    _day_counter_cache = None
+
+    @classmethod
+    def _clear_day_counter_cache(cls) -> None:
+        cls._day_counter_cache = None
+
+    @classmethod
+    def _day_counter_cache_lookup(cls, context: Context, image):
+        ndarray_type = getattr(np, "ndarray", None)
+        if not (isinstance(ndarray_type, type) and isinstance(image, ndarray_type)):
+            return None, False, None
+        shape = getattr(image, "shape", None)
+        if not (isinstance(shape, tuple) and len(shape) == 3 and shape[0] == 1280 and shape[1] == 720 and shape[2] >= 3):
+            return None, False, None
+        roi_bytes = image[80:130, 72:150].tobytes()
+        is_maa_ctx = (getattr(type(context), "__module__", "") or "").startswith("maa.")
+        scope_key = ("maa",) if is_maa_ctx else ("ctx", id(context))
+        ctx_ref = None if is_maa_ctx else context
+        now = time.monotonic()
+        cached = cls._day_counter_cache
+        if cached is not None:
+            c_ref, c_scope, c_shape, c_bytes, c_expires, c_day = cached
+            if (
+                now <= c_expires
+                and c_scope == scope_key
+                and (is_maa_ctx or c_ref is context)
+                and c_shape == shape
+                and c_bytes == roi_bytes
+            ):
+                return (ctx_ref, scope_key, shape, roi_bytes), True, c_day
+        return (ctx_ref, scope_key, shape, roi_bytes), False, None
 
     @classmethod
     def _read_day_counter(cls, context: Context, image) -> Optional[int]:
-        """读取行动页日期计数；动画或非行动页返回 None。"""
+        """读取行动页日期计数；动画或非行动页返回 None，同帧 720×1280 真实帧复用 <=0.5s 像素缓存。"""
+        cache_meta, hit, cached_day = cls._day_counter_cache_lookup(context, image)
+        if hit:
+            return cached_day
         try:
             reco = context.run_recognition(
                 "ProduceHIF__ProduceRecognitionScore",
@@ -620,11 +727,24 @@ class ProduceHIF__ProduceHIFTrainFlagAuto(CustomRecognition):
                     }
                 },
             )
+            day = None
             if reco and reco.hit and reco.filtered_results:
                 for result in reco.filtered_results:
                     match = re.search(r"(\d+)", result.text or "")
                     if match:
-                        return int(match.group(1))
+                        day = int(match.group(1))
+                        break
+            if cache_meta is not None:
+                ctx_ref, scope_key, shape, roi_bytes = cache_meta
+                cls._day_counter_cache = (
+                    ctx_ref,
+                    scope_key,
+                    shape,
+                    roi_bytes,
+                    time.monotonic() + cls._DAY_COUNTER_CACHE_TTL,
+                    day,
+                )
+            return day
         except Exception as e:  # pylint: disable=broad-except
             logger.warning(f"HIF训练flag: 读计数异常 {e!r}")
         return None
@@ -730,7 +850,7 @@ class ProduceHIF__ProduceHIFPhotoMemoryFlagAuto(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFFinalRatingFlagAuto")
 class ProduceHIF__ProduceHIFFinalRatingFlagAuto(CustomRecognition):
-    """最终评价页：标题模板连续命中稳定帧后返回屏幕中部点击区。"""
+    """最终评价页：标题模板优先、双锚点 OCR 兜底，支持 custom_recognition_param.stable_n 覆写。"""
 
     # 最终评价标题模板(竖屏, 顶部"最終プロデュース評価" 实测 y165-240)
     TPL = "hif/produce/hif_final_rating.png"
@@ -738,12 +858,93 @@ class ProduceHIF__ProduceHIFFinalRatingFlagAuto(CustomRecognition):
     THRESHOLD = 0.85
     TAP_BOX = [120, 560, 480, 200]   # 点TAP: 屏幕中部(该界面"TAPで次へ"任意点击推进)
     STABLE_N = 2                   # 连续命中N帧才点(抗转场特效瞬帧)
-    _stable = 0                    # 连续命中计数(类属性,跨帧)
+    OCR_TITLE_ROI = [60, 110, 600, 175]
+    OCR_TITLE_EXPECTED = r"最終.*評価"
+    OCR_TAP_ROI = [180, 1080, 360, 120]
+    OCR_TAP_EXPECTED = r"TAP\s*で\s*次[へヘ入]"
+    OCR_MIN_SCORE = 0.7
+    _stable = 0                    # 连续命中计数(类属性,跨帧，供 MidOverlayTap 礼让检查)
+
+    def _resolve_stable_n(self, argv) -> int:
+        raw = getattr(argv, "custom_recognition_param", None)
+        param = None
+        if isinstance(raw, dict):
+            param = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    param = parsed
+            except (ValueError, TypeError):
+                logger.warning(f"HIF最终评价: custom_recognition_param 解析失败，回退默认 stable_n={self.STABLE_N}")
+        if isinstance(param, dict) and "stable_n" in param:
+            value = param.get("stable_n")
+            if isinstance(value, (int, str)) and not isinstance(value, bool):
+                try:
+                    n = int(value)
+                    if n >= 1:
+                        return n
+                except ValueError:
+                    pass
+        return self.STABLE_N
+
+    @classmethod
+    def _supports_ocr_fallback(cls, image) -> bool:
+        """仅在真实竖屏像素帧上触发 OCR 兜底：横屏演出期零 OCR，并兼容仅含 shape 的轻量单测桩。"""
+        if image is None:
+            return False
+        ndarray_type = getattr(np, "ndarray", None)
+        if not (isinstance(ndarray_type, type) and isinstance(image, ndarray_type)):
+            return False
+        shape = getattr(image, "shape", None)
+        if not (isinstance(shape, tuple) and len(shape) >= 2 and shape[0] >= shape[1]):
+            return False
+        return getattr(image, "size", 0) > 0
+
+    @classmethod
+    def _ocr_anchor_hit(cls, context: Context, image, roi: list[int], expected: str) -> bool:
+        results = _ocr_results(context, image, roi, expected)
+        if not results:
+            return False
+        pattern = re.compile(expected)
+        texts: list[str] = []
+        for item in results:
+            score = getattr(item, "score", None)
+            if score is not None and float(score) < cls.OCR_MIN_SCORE:
+                continue
+            text = getattr(item, "text", None)
+            if text is None:
+                return True
+            compact = _compact_ocr(text)
+            if pattern.search(compact):
+                return True
+            if compact:
+                texts.append(compact)
+        return bool(texts and pattern.search("".join(texts)))
+
+    @classmethod
+    def _match_ocr_fallback(cls, context: Context, image) -> bool:
+        """模板漏检时的双锚点安全 OCR 兜底：顶部「最終.*評価」且底部「TAPで次へ」，隔离「完了する」页。"""
+        if not cls._supports_ocr_fallback(image):
+            return False
+        try:
+            if not cls._ocr_anchor_hit(context, image, cls.OCR_TITLE_ROI, cls.OCR_TITLE_EXPECTED):
+                return False
+            return cls._ocr_anchor_hit(context, image, cls.OCR_TAP_ROI, cls.OCR_TAP_EXPECTED)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(f"HIF最终评价: 双锚点OCR兜底异常 {e!r}")
+            return False
 
     def analyze(self, context: Context, argv: CustomRecognition.AnalyzeArg) -> Union[CustomRecognition.AnalyzeResult, Optional[RectType]]:
+        cls = type(self)
+        image = getattr(argv, "image", None)
+        if image is None:
+            cls._stable = 0
+            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "截图不可用"})
+        stable_n = self._resolve_stable_n(argv)
         reco = context.run_recognition(
             "ProduceHIF__ProduceIdentityMatch",
-            argv.image,
+            image,
             pipeline_override={
                 "ProduceHIF__ProduceIdentityMatch": {
                     "recognition": "TemplateMatch",
@@ -753,15 +954,25 @@ class ProduceHIF__ProduceHIFFinalRatingFlagAuto(CustomRecognition):
                 }
             },
         )
-        if reco and reco.hit:
-            self._stable += 1
-            if self._stable == self.STABLE_N:
-                logger.info(f"HIF最终评价: 连续{self.STABLE_N}帧命中，确认最终评价页")
+        matched_via = "template" if (reco and reco.hit) else None
+        if matched_via is None and self._match_ocr_fallback(context, image):
+            matched_via = "ocr_fallback"
+        if matched_via is not None:
+            cls._stable += 1
+            if cls._stable == stable_n:
+                source = "模板" if matched_via == "template" else "双锚点OCR兜底"
+                logger.info(f"HIF最终评价: {source}连续{stable_n}帧命中，确认最终评价页")
             # 达到稳定帧后不清零：页面停留期间每帧都算命中，入口恢复的连续确认才能成立；未命中时才清零。
-            if self._stable >= self.STABLE_N:
-                return CustomRecognition.AnalyzeResult(box=list(self.TAP_BOX), detail={"detail": "识别到最终评价界面,点TAP"})
-            return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "最终评价命中但未达稳定帧"})
-        self._stable = 0
+            if cls._stable >= stable_n:
+                return CustomRecognition.AnalyzeResult(
+                    box=list(self.TAP_BOX),
+                    detail={"detail": "识别到最终评价界面,点TAP", "via": matched_via, "stable_n": stable_n},
+                )
+            return CustomRecognition.AnalyzeResult(
+                box=None,
+                detail={"detail": "最终评价命中但未达稳定帧", "via": matched_via, "stable": cls._stable, "stable_n": stable_n},
+            )
+        cls._stable = 0
         return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "非最终评价界面"})
 
 
@@ -843,10 +1054,32 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
     ORANGE_TEXT_ROI = [68, 640, 420, 320]
     MODAL_GUARD_ROI = [20, 800, 680, 310]
     MODAL_GUARD_EXPECTED = r"通信エラー|日付変更|廃棄確認"
+    PREFILTER_MIN_BRIGHT = 175
+    PREFILTER_MAX_PTP = 50
+    PREFILTER_ROW_RATIO = 0.30
+    PREFILTER_MIN_ROWS = 12
 
     @staticmethod
     def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:
         return _ocr_hit(context, image, roi, expected)
+
+    @classmethod
+    def _may_have_option_bars(cls, image, orange_bands: list[list[int]]) -> bool:
+        """~0.3ms numpy 宽松预筛：非真帧/单色测试帧/含橙条直接放行，否则要求 >=12 行宽亮中性水平边框。"""
+        if not _np_ready(image) or orange_bands:
+            return True
+        x, y, w, h = cls.OPTIONS_ROI
+        roi = image[y:y + h, x:x + w, :3]
+        if int(roi.min()) == int(roi.max()):
+            return True
+        sample = roi[:, ::4, :3]
+        b = sample[:, :, 0]
+        g = sample[:, :, 1]
+        r = sample[:, :, 2]
+        lo = np.minimum(np.minimum(b, g), r)
+        hi = np.maximum(np.maximum(b, g), r)
+        neutral = (lo >= cls.PREFILTER_MIN_BRIGHT) & ((hi - lo) <= cls.PREFILTER_MAX_PTP)
+        return int((neutral.mean(axis=1) >= cls.PREFILTER_ROW_RATIO).sum()) >= cls.PREFILTER_MIN_ROWS
 
     def _has_orange_option_layout(self, context: Context, image, orange_box: list[int]) -> bool:
         """确认已选橙框处于真实 2~3 行选项布局中（邻行白底模板或等距文本行），杜绝孤立橙色带误触。"""
@@ -919,6 +1152,9 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
                 box=None, detail={"detail": "授业选项点击后的门控期，不触发通用选项"}
             )
         try:
+            orange_bands = _detect_orange_option_bands(image)
+            if not self._may_have_option_bars(image, orange_bands):
+                return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "选项区预筛未见横条特征"})
             reco = context.run_recognition(
                 "ProduceHIF__ProduceIdentityMatch",
                 image,
@@ -943,8 +1179,7 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
                     box = getattr(best, "box", None) or getattr(reco, "box", None) or self.OPTIONS_ROI
                 return CustomRecognition.AnalyzeResult(box=list(box), detail={"detail": "识别到非授业通用事件选项页"})
 
-            # 白底 choose_null.png 因第 1 击变橙失效时，走已选橙框行续接（先纯像素预筛，零无谓 OCR）。
-            orange_bands = _detect_orange_option_bands(image)
+            # 白底 choose_null.png 因第 1 击变橙失效时，走已选橙框行续接（复用预筛橙条，零无谓 OCR）。
             if len(orange_bands) != 1:
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到通用选项条模板"})
             if self._ocr_hit(context, image, self.LESSON_TITLE_ROI, self.LESSON_TITLE_EXPECTED):
@@ -976,6 +1211,7 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
         ("点击继续提示", [200, 1140, 320, 85], "タップして次へ"),
         ("山札22枚说明", [60, 900, 600, 170], "山札にあるスキルカードが22枚になるよう"),
     )
+    BOTTOM_OVERLAY_ROI = [60, 900, 600, 325]
     DIALOGUE_SPEAKER_ROI = [31, 894, 312, 91]
     DIALOGUE_LINE_ROI = [52, 950, 618, 211]
     DIALOGUE_MIN_SCORE = 0.90
@@ -1041,6 +1277,49 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
     @staticmethod
     def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:
         return _ocr_hit(context, image, roi, expected)
+
+    @staticmethod
+    def _roi_contains_roi(outer: list[int], inner: list[int]) -> bool:
+        ox, oy, ow, oh = outer
+        ix, iy, iw, ih = inner
+        return ix >= ox and iy >= oy and ix + iw <= ox + ow and iy + ih <= oy + oh
+
+    @staticmethod
+    def _box_center_in_roi(box, roi: list[int]) -> bool:
+        if box is None or len(box) != 4:
+            return False
+        bx, by, bw, bh = box
+        rx, ry, rw, rh = roi
+        cx = bx + bw / 2.0
+        cy = by + bh / 2.0
+        return rx <= cx <= rx + rw and ry <= cy <= ry + rh
+
+    def _match_overlay_checks(self, context: Context, image) -> Optional[str]:
+        """顶部独立 OCR + 底部 3 条重叠/邻近浮层合批为单次 [60,900,600,325] OCR 并按精确子 ROI+正则过滤。"""
+        bottom_checks = []
+        for label, roi, expected in self.OVERLAY_CHECKS:
+            if self._roi_contains_roi(self.BOTTOM_OVERLAY_ROI, roi):
+                bottom_checks.append((label, roi, expected))
+                continue
+            if self._ocr_hit(context, image, roi, expected):
+                return label
+        if not bottom_checks:
+            return None
+        combined_expected = "|".join(pattern for _, _, pattern in bottom_checks)
+        bottom_hits = _ocr_results(context, image, self.BOTTOM_OVERLAY_ROI, combined_expected)
+        if not bottom_hits:
+            return None
+        for label, sub_roi, pattern in bottom_checks:
+            compiled = re.compile(pattern)
+            for item in bottom_hits:
+                box = getattr(item, "box", None)
+                text = getattr(item, "text", None)
+                if not self._box_center_in_roi(box, sub_roi):
+                    continue
+                if text is not None and not compiled.search(str(text)):
+                    continue
+                return label
+        return None
 
     def _dialogue_should_yield(self, context: Context, image) -> Optional[str]:
         """支援尾句对白仅在无 SKIP / 跳过确认 / 明确功能按钮时放行，避免劫持可一键跳过的剧情。"""
@@ -1134,12 +1413,8 @@ class ProduceHIF__ProduceHIFMidOverlayTapAuto(CustomRecognition):
                 box=None, detail={"detail": "最终评价页稳定确认中，礼让不点纯TAP过场"}
             )
         try:
-            matched_label = None
+            matched_label = self._match_overlay_checks(context, image)
             from_dialogue = False
-            for label, roi, expected in self.OVERLAY_CHECKS:
-                if self._ocr_hit(context, image, roi, expected):
-                    matched_label = label
-                    break
             if matched_label is None:
                 matched_label = self._match_support_dialogue(context, image)
                 from_dialogue = matched_label is not None

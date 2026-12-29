@@ -303,6 +303,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          150,
+          880,
+          420,
+          260
+        ],
         "template": [
           "home_1.png"
         ]
@@ -892,7 +898,10 @@
     "recognition": {
       "type": "Custom",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto"
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto",
+        "custom_recognition_param": {
+          "stable_n": 1
+        }
       }
     },
     "pre_wait_freezes": {
@@ -1154,7 +1163,8 @@
       "[JumpBack]ProduceHIF__ProduceSkip",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFMainScreenRecord",
-      "ProduceHIF__ProduceHIFMainScreenFlag"
+      "ProduceHIF__ProduceHIFMainScreenFlag",
+      "[JumpBack]ProduceHIF__Click_1"
     ]
   },
   "ProduceHIF__ProduceHIFEntryRecovery": {
@@ -1562,9 +1572,25 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "Custom",
+      "type": "And",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFOptionFlagAuto"
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              100,
+              290,
+              520,
+              140
+            ],
+            "expected": "3200"
+          },
+          {
+            "recognition": "Custom",
+            "custom_recognition": "ProduceHIF__ProduceHIFOptionFlagAuto"
+          }
+        ],
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -1642,6 +1668,7 @@
         "expected": "[S358]Pレッスン終了時"
       }
     },
+    "pre_wait_freezes": 200,
     "action": {
       "type": "Click",
       "param": {}
@@ -1737,9 +1764,25 @@
     ],
     "enabled": true,
     "recognition": {
-      "type": "Custom",
+      "type": "And",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFConsultShopFlagAuto"
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              0,
+              0,
+              220,
+              170
+            ],
+            "expected": "(?:相[谈談]|相談)"
+          },
+          {
+            "recognition": "Custom",
+            "custom_recognition": "ProduceHIF__ProduceHIFConsultShopFlagAuto"
+          }
+        ],
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -1819,9 +1862,9 @@
       "param": {
         "roi": [
           0,
-          780,
+          960,
           720,
-          500
+          320
         ],
         "template": [
           "next.png",
@@ -2001,6 +2044,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          180,
+          900,
+          360,
+          200
+        ],
         "template": [
           "home.png"
         ]
@@ -2028,6 +2077,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          180,
+          900,
+          360,
+          200
+        ],
         "template": [
           "home.png"
         ]
@@ -2080,15 +2135,25 @@
     ],
     "enabled": true,
     "recognition": {
-      "type": "OCR",
+      "type": "And",
       "param": {
-        "roi": [
-          0,
-          0,
-          200,
-          100
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              0,
+              0,
+              200,
+              100
+            ],
+            "expected": "差し入れ"
+          },
+          {
+            "recognition": "Custom",
+            "custom_recognition": "ProduceHIF__ProduceHIFSupplyCardFlagAuto"
+          }
         ],
-        "expected": "差し入れ"
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -2245,7 +2310,7 @@
       "ProduceHIF__ProduceHIFEndFlag",
       "ProduceHIF__ProduceHIFReChallengeFlag",
       "ProduceHIF__ProduceHIFNextFlag",
-      "ProduceHIF__ProduceHIFFinalRatingFlag",
+      "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
       "ProduceHIF__ProduceHIFPhotoMemoryFlag",
       "ProduceHIF__ProduceHIFGenerateFlag",
       "ProduceHIF__ProduceHIFFinishedFlag",
@@ -2266,7 +2331,10 @@
     "recognition": {
       "type": "Custom",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto"
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto",
+        "custom_recognition_param": {
+          "stable_n": 1
+        }
       }
     },
     "pre_wait_freezes": {
@@ -2626,9 +2694,25 @@
   },
   "ProduceHIF__ProduceHIFCloseCardDetail": {
     "recognition": {
-      "type": "Custom",
+      "type": "And",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFCardDetailFlagAuto"
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              0,
+              90,
+              560,
+              120
+            ],
+            "expected": "スキルカード詳細|技能卡.{0,4}[详詳][情細]"
+          },
+          {
+            "recognition": "Custom",
+            "custom_recognition": "ProduceHIF__ProduceHIFCardDetailFlagAuto"
+          }
+        ],
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -2646,9 +2730,25 @@
       "ProduceHIF__DateRequested"
     ],
     "recognition": {
-      "type": "Custom",
+      "type": "And",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFCardGetFlagAuto"
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              60,
+              480,
+              600,
+              260
+            ],
+            "expected": "受け取る.+を選"
+          },
+          {
+            "recognition": "Custom",
+            "custom_recognition": "ProduceHIF__ProduceHIFCardGetFlagAuto"
+          }
+        ],
+        "box_index": 1
       }
     },
     "pre_wait_freezes": 200,
@@ -2822,6 +2922,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          0,
+          960,
+          720,
+          320
+        ],
         "template": "next.png"
       }
     },
@@ -2859,6 +2965,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          80,
+          320,
+          560,
+          620
+        ],
         "template": [
           "hif/produce/skip_chat_confirm_flag.png"
         ],
@@ -3126,6 +3238,12 @@
     "recognition": {
       "type": "TemplateMatch",
       "param": {
+        "roi": [
+          0,
+          260,
+          720,
+          900
+        ],
         "template": [
           "hif/produce/unchecked_mark.png"
         ],
@@ -3851,7 +3969,10 @@
     "recognition": {
       "type": "Custom",
       "param": {
-        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto"
+        "custom_recognition": "ProduceHIF__ProduceHIFFinalRatingFlagAuto",
+        "custom_recognition_param": {
+          "stable_n": 1
+        }
       }
     },
     "pre_wait_freezes": {

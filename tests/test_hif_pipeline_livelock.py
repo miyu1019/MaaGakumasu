@@ -107,7 +107,21 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         entry_next = self.hif["ProduceHIF__ProduceEntryHIF"]["next"]
         bare_next = [item.split("]", 1)[-1] for item in entry_next]
 
-        self.assertNotIn("ProduceHIF__Click_1", bare_next)
+        self.assertEqual(entry_next[-1], "[JumpBack]ProduceHIF__Click_1")
+        self.assertEqual(bare_next.count("ProduceHIF__Click_1"), 1)
+        click_1_idx = len(entry_next) - 1
+        for must_precede in (
+            "ProduceHIF__ProduceHIFCardsFlag",
+            "ProduceHIF__ProduceHIFFinalRatingFlag",
+            "ProduceHIF__ProduceHIFMidOverlayTap",
+            "ProduceHIF__ProduceHIFButton",
+            "ProduceHIF__ProduceSkipChatFlag",
+            "ProduceHIF__ProduceSkip",
+            "ProduceHIF__ProduceContinue",
+            "ProduceHIF__ProduceHIFMainScreenRecord",
+            "ProduceHIF__ProduceHIFMainScreenFlag",
+        ):
+            self.assertLess(bare_next.index(must_precede), click_1_idx, must_precede)
         self.assertNotIn("ProduceHIF__ProduceHIFRetryPrompt", bare_next)
         self.assertIn("ProduceHIF__ProduceHIFFinalVictory", entry_next)
         self.assertIn("ProduceHIF__ProduceHIFFinalDefeat", entry_next)
@@ -723,6 +737,7 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
             "ProduceHIF__ProduceHIFConsultFlag",
             "ProduceHIF__ProduceHIFEndFlag",
             "ProduceHIF__ProduceHIFFinalRatingFlag",
+            "ProduceHIF__ProduceHIFEndFinalRatingFlag",
         )
         for chain_name, bare in (("ProduceEntryHIF", entry_bare), ("ProduceHIFRound1Transition", r1_bare)):
             overlay_idx = bare.index("ProduceHIF__ProduceHIFMidOverlayTap")
@@ -805,6 +820,74 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
             self.assertIsNotNone(decoded, f"模板图像损坏无法解码: {rel}")
             self.assertGreater(decoded.shape[0], 0, rel)
             self.assertGreater(decoded.shape[1], 0, rel)
+
+    def test_final_rating_nodes_sharing_next_with_click_1_require_stable_n_1(self):
+        """凡与 Click_1 处于同一 next 列表的最终评价节点必须显式配置 stable_n == 1，杜绝首帧被抢点。"""
+        rating_nodes = set()
+        for node_name, node in self.hif.items():
+            if not isinstance(node, dict):
+                continue
+            rec = node.get("recognition")
+            rec_name = rec.get("param", {}).get("custom_recognition") if isinstance(rec, dict) else node.get("custom_recognition")
+            if rec_name == "ProduceHIF__ProduceHIFFinalRatingFlagAuto":
+                rating_nodes.add(node_name)
+
+        self.assertGreaterEqual(
+            rating_nodes,
+            {
+                "ProduceHIF__ProduceHIFFinalRatingFlag",
+                "ProduceHIF__ProduceHIFEndFinalRatingFlag",
+                "ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
+            },
+        )
+
+        checked_parents = set()
+        for parent_name, parent in self.hif.items():
+            if not isinstance(parent, dict):
+                continue
+            bare_next = [edge.split("]", 1)[-1] for edge in (parent.get("next") or []) if isinstance(edge, str)]
+            if "ProduceHIF__Click_1" not in bare_next:
+                continue
+            for target_name in bare_next:
+                if target_name not in rating_nodes:
+                    continue
+                checked_parents.add(parent_name)
+                target = self.hif[target_name]
+                rec = target.get("recognition")
+                raw_param = (
+                    (rec.get("param") or {}).get("custom_recognition_param")
+                    if isinstance(rec, dict)
+                    else target.get("custom_recognition_param")
+                )
+                if isinstance(raw_param, str):
+                    raw_param = json.loads(raw_param)
+                self.assertIsInstance(raw_param, dict, f"{parent_name} -> {target_name} 缺少 custom_recognition_param")
+                stable_n = raw_param.get("stable_n")
+                self.assertIs(type(stable_n), int, f"{parent_name} -> {target_name} stable_n 必须为整数")
+                self.assertEqual(stable_n, 1, f"{parent_name} -> {target_name} 与 Click_1 同层，必须显式 stable_n == 1")
+                freezes = target.get("pre_wait_freezes")
+                self.assertIsInstance(freezes, dict, f"{target_name} 必须配置 pre_wait_freezes 防动画未定帧")
+                self.assertGreaterEqual(freezes.get("time", 0), 400, target_name)
+
+        self.assertGreaterEqual(
+            checked_parents,
+            {
+                "ProduceHIF__ProduceEntryHIF",
+                "ProduceHIF__ProduceHIFFinalVictory",
+                "ProduceHIF__ProduceEnd",
+                "ProduceHIF__ProduceHIFDefeatEnd",
+                "ProduceHIF__ProduceHIFDefeatStop",
+                "ProduceHIF__ProduceHIFFinalDefeat",
+                "ProduceHIF__ProduceHIFFailedEnd",
+                "ProduceHIF__ProduceHIFFailedStop",
+                "ProduceHIF__ProduceHIFRound1Transition",
+            },
+        )
+        # ProduceEntryHIF 末尾补回 Click_1 后，ProduceHIFFinalRatingFlag 必须显式 stable_n == 1 + pre_wait_freezes >= 400
+        entry_rating = self.hif["ProduceHIF__ProduceHIFFinalRatingFlag"]
+        self.assertEqual(entry_rating["recognition"]["param"]["custom_recognition_param"], {"stable_n": 1})
+        self.assertIsInstance(entry_rating.get("pre_wait_freezes"), dict)
+        self.assertGreaterEqual(entry_rating["pre_wait_freezes"].get("time", 0), 400)
 
 
 if __name__ == "__main__":

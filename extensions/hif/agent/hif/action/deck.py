@@ -169,12 +169,103 @@ def _detect_recommended_slot(context: Context, slots: list[tuple[int, int]]) -> 
     return _nearest_slot_index_for_box(getattr(results[0], "box", None), slots)
 
 
+def _normalize_scan_name(name: str) -> str:
+    """规范化扫卡详情标题用于跨格同名比较，消除空白与全半角差异。"""
+    return "".join(unicodedata.normalize("NFKC", name or "").split())
+
+
+def _wait_tiered_stable_name(
+    owner,
+    context: Context,
+    read_frame,
+    *,
+    raise_on_stop: bool = False,
+    timeout_warning: str = "",
+) -> tuple:
+    """分级稳态等待详情卡名：异名格连续 2 帧一致即返；首格/同名格须点击后累计 >=0.75s 且连续 3 帧一致。"""
+    timeout = float(owner.DETAIL_STABLE_TIMEOUT)
+    interval = float(owner.DETAIL_POLL_INTERVAL)
+    fast_count = max(1, int(owner.DETAIL_STABLE_COUNT))
+    safe_count = max(fast_count, int(owner.DETAIL_SAFE_STABLE_COUNT))
+    safe_min_elapsed = float(owner.DETAIL_SAFE_MIN_ELAPSED)
+    prev_raw = getattr(owner, "_scan_prev_name", None)
+    tiered_active = prev_raw is not None
+    prev_norm = _normalize_scan_name(prev_raw) if prev_raw else ""
+
+    start_mono = time.monotonic()
+    deadline = start_mono + timeout
+    click_at = getattr(owner, "_scan_click_at", None)
+    click_delay = float(getattr(owner, "_scan_click_delay", 0.0) or 0.0)
+    origin = click_at if click_at is not None else start_mono
+    initial_real = max(0.0, start_mono - origin)
+    sleep_advanced_clock = click_at is not None and click_delay > 0.0 and initial_real >= click_delay * 0.5
+    logical_elapsed = initial_real if sleep_advanced_clock else (click_delay if click_at is not None else 0.0)
+    logical_wait = 0.0
+
+    last_name = ""
+    stable_count = 0
+    last_image = None
+    try:
+        while time.monotonic() < deadline and logical_wait + 1e-9 < timeout:
+            if raise_on_stop:
+                owner._check_stop(context)
+            elif common._hif_stopping(context):
+                return last_image, ""
+            last_image, name = read_frame()
+            if raise_on_stop:
+                owner._check_stop(context)
+            elif common._hif_stopping(context):
+                return last_image, ""
+            normalized = _normalize_scan_name(name)
+            if normalized and normalized == last_name:
+                stable_count += 1
+            elif normalized:
+                last_name = normalized
+                stable_count = 1
+            else:
+                last_name = ""
+                stable_count = 0
+
+            if normalized:
+                needs_safe_guard = tiered_active and (not prev_norm or normalized == prev_norm)
+                if not needs_safe_guard:
+                    if stable_count >= fast_count:
+                        return last_image, name
+                else:
+                    real_elapsed = max(0.0, time.monotonic() - origin)
+                    elapsed = real_elapsed if sleep_advanced_clock else max(real_elapsed, logical_elapsed)
+                    if stable_count >= safe_count and elapsed + 1e-9 >= safe_min_elapsed:
+                        return last_image, name
+
+            before_wait = time.monotonic()
+            if not common.wait_running(context, interval):
+                if raise_on_stop:
+                    raise _ExchangeStopped()
+                return last_image, ""
+            after_wait = time.monotonic()
+            actual_wait = max(0.0, after_wait - before_wait)
+            if actual_wait >= interval * 0.5:
+                sleep_advanced_clock = True
+            step_elapsed = max(interval, actual_wait)
+            logical_elapsed += step_elapsed
+            logical_wait += step_elapsed
+
+        if timeout_warning:
+            logger.warning(timeout_warning)
+        return last_image, ""
+    finally:
+        if click_at is not None or click_delay:
+            owner._scan_click_at = None
+            owner._scan_click_delay = 0.0
+
+
 @AgentServer.custom_action("ProduceHIF__ProduceHIFCardSwapAuto")
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
     """HIF 授业换卡：逐张读取候选卡名匹配优先获取名单，未命中按开关「再抽選」（与支给共用次数）或兜底后点次へ。"""
 
     CLICK_DELAY = 0.8
+    SCAN_CLICK_DELAY = 0.35
     NEXT_POS = (382, 1095)                                   # 底部「次へ」确认按钮(日常实测 次入 350-413,y1078-1114)
     NEXT_ROI = [270, 1060, 200, 60]
     NEXT_EXPECTED = "次[へヘ入]"
@@ -194,9 +285,13 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
     REDRAW_CHANGED_DIFF = 8.0           # 候选卡区逐像素平均差；页面稳定判定用 ≤2.5
     LESSON_REDRAW_NODE = "ProduceHIF__ProduceHIFLessonRedraw"
     SUPPLY_REDRAW_NODE = "ProduceHIF__ProduceHIFSupplyRedraw"
-    DETAIL_STABLE_COUNT = 3
+    DETAIL_STABLE_COUNT = 2
+    DETAIL_SAFE_STABLE_COUNT = 3
     DETAIL_STABLE_TIMEOUT = 3.0
-    DETAIL_POLL_INTERVAL = 0.25
+    DETAIL_POLL_INTERVAL = 0.12
+    DETAIL_SAFE_MIN_ELAPSED = 0.75
+    PAGE_READY_POLL_INTERVAL = 0.25
+    _scan_prev_name: Optional[str] = None
     # a/b 仅在当前 HIF 授业场次内保存；培养入口与每场第一次授业(计数6)都会重置。
     SECOND_SWAP_PREFER_FIRST_ACQUIRED_OUT_NODE = "ProduceHIF__ProduceHIFSecondSwapPreferFirstAcquiredCardOut"
     SECOND_SWAP_CONSULT_DELETE_NODE = "ProduceHIF__ProduceHIFSecondSwapConsultDeleteAcquiredCard"
@@ -428,9 +523,31 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     def _click(self, context: Context, pos, delay=None) -> None:
         common.check_stop(context)
-        delay_s = delay if delay is not None else self.CLICK_DELAY
+        if delay is not None:
+            delay_s = delay
+        else:
+            delay_s = getattr(self, "_active_click_delay", None)
+            if delay_s is None:
+                delay_s = self.CLICK_DELAY
         common.click_running(context, pos[0], pos[1], delay=delay_s)
         common.check_stop(context)
+
+    def _reset_scan_state(self) -> None:
+        self._scan_prev_name = ""
+        self._scan_click_at = None
+        self._scan_click_delay = 0.0
+
+    def _click_scan_slot(self, context: Context, pos) -> None:
+        if getattr(self, "_scan_prev_name", None) is None:
+            self._scan_prev_name = ""
+        self._scan_click_at = time.monotonic()
+        self._scan_click_delay = self.SCAN_CLICK_DELAY
+        prev_delay = getattr(self, "_active_click_delay", None)
+        self._active_click_delay = self.SCAN_CLICK_DELAY
+        try:
+            self._click(context, pos)
+        finally:
+            self._active_click_delay = prev_delay
 
     def _load_swap_want(self, context: Context) -> list:
         """读取当前职业的优先获取卡名单（优先消费 Schema v2 整数 card_id）。"""
@@ -493,30 +610,16 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     def _wait_stable_card_name(self, context: Context) -> tuple:
         """等待候选卡详情名连续稳定，避免读取点击动画中的上一张卡名。"""
-        deadline = time.time() + self.DETAIL_STABLE_TIMEOUT
-        last_name = ""
-        stable_count = 0
-        last_image = None
-        while time.time() < deadline:
-            if common._hif_stopping(context):
-                return last_image, ""
-            last_image = common._hif_nonbattle_screencap(context)
-            name = self._read_ocr(context, last_image, self.NAME_ROI, self.OCR_ALL)
-            normalized = "".join((name or "").split())
-            if normalized and normalized == last_name:
-                stable_count += 1
-            elif normalized:
-                last_name = normalized
-                stable_count = 1
-            else:
-                last_name = ""
-                stable_count = 0
-            if stable_count >= self.DETAIL_STABLE_COUNT:
-                return last_image, name
-            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
-                return last_image, ""
-        logger.warning("HIF换卡选卡: 候选卡名在等待时间内未稳定，本次按未识别处理")
-        return last_image, ""
+        def read_frame():
+            image = common._hif_nonbattle_screencap(context)
+            return image, self._read_ocr(context, image, self.NAME_ROI, self.OCR_ALL)
+
+        return _wait_tiered_stable_name(
+            self,
+            context,
+            read_frame,
+            timeout_warning="HIF换卡选卡: 候选卡名在等待时间内未稳定，本次按未识别处理",
+        )
 
     @staticmethod
     def _candidate_region(image):
@@ -559,7 +662,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
             if stable >= 3:
                 logger.debug("HIF换卡: 候选页按钮和卡面已连续稳定")
                 return True
-            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+            if not common.wait_running(context, self.PAGE_READY_POLL_INTERVAL):
                 return False
         logger.warning("HIF换卡: 候选页仍未稳定，限时等待结束，进入逐格复核")
         return False
@@ -567,15 +670,17 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
     def _read_candidate_card(self, context: Context, pos) -> str:
         if getattr(getattr(context, "tasker", None), "stopping", False):
             return ""
-        self._click(context, pos)
+        self._click_scan_slot(context, pos)
         _, name = self._wait_stable_card_name(context)
         if not name:
             self._wait_candidate_page_ready(context)
             if getattr(getattr(context, "tasker", None), "stopping", False):
                 return ""
             logger.debug(f"HIF换卡: 候选卡名未确认，限时等待后复核同一格 @ {pos}")
-            self._click(context, pos)
+            self._scan_prev_name = ""
+            self._click_scan_slot(context, pos)
             _, name = self._wait_stable_card_name(context)
+        self._scan_prev_name = _normalize_scan_name(name) if name else ""
         return name
 
     def _match_wanted(self, name_text: str, specs: list) -> Optional[str]:
@@ -633,6 +738,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
         """依次扫描当前布局的候选卡；命中名单后点次へ，未命中时保留本轮扫描结果供兜底评分。"""
         scanned: list[tuple[tuple[int, int], str]] = []
         self._last_scanned_candidates = scanned
+        self._reset_scan_state()
         for i, pos in enumerate(self._candidate_slots(context)):
             if common._hif_stopping(context):
                 return False
@@ -677,6 +783,7 @@ class ProduceHIF__ProduceHIFCardSwapAuto(CustomAction):
 
     def _scan_delete_card_target(self, context: Context, swap_index: int) -> bool:
         """直接选卡并记录 a/b；老师活动固定使用第4张。"""
+        self._reset_scan_state()
         slots = list(enumerate(self._candidate_slots(context), start=1))
         if self._teacher_event_enabled(context):
             slots = slots[-1:]
@@ -786,6 +893,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     """HIF 授业交换：滚动扫描卡组网格，按记录卡 a → 优先换出名单 → 基本卡 → 兜底替换旧卡（遵守逐卡定制保护）。"""
 
     CLICK_DELAY = 0.8
+    SCAN_CLICK_DELAY = 0.35
     CARD_GRID = [  # 4列x3行网格卡中心(720x1280基准)
         (139, 697), (285, 697), (432, 697), (580, 697),
         (139, 843), (285, 843), (432, 843), (580, 843),
@@ -797,9 +905,14 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
     CHANGE_ROI = [0, 1050, 720, 180]
     CHANGE_EXPECTED = "チ[ェエヱ]ンジ"
     FALLBACK_CHANGE_POS = (530, 1160)  # 右侧深色交换按钮回退
-    DETAIL_STABLE_COUNT = 3
+    DETAIL_STABLE_COUNT = 2
+    DETAIL_SAFE_STABLE_COUNT = 3
     DETAIL_STABLE_TIMEOUT = 3.0
-    DETAIL_POLL_INTERVAL = 0.25
+    DETAIL_POLL_INTERVAL = 0.12
+    DETAIL_SAFE_MIN_ELAPSED = 0.75
+    PAGE_CLOSE_POLL_INTERVAL = 0.25
+    SCROLL_SETTLE_POLL_INTERVAL = 0.25
+    _scan_prev_name: Optional[str] = None
     PAGE_CLOSE_TIMEOUT = 6.0
     PAGE_CLOSE_STABLE_COUNT = 3
     SECOND_EXCHANGE_SCAN_PASSES = 2
@@ -918,31 +1031,24 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         self._check_stop(context)
         return False
 
+    def _reset_scan_state(self) -> None:
+        self._scan_prev_name = ""
+        self._scan_click_at = None
+        self._scan_click_delay = 0.0
+
     def _wait_stable_name(self, context: Context) -> tuple:
         """等待被换卡详情名连续稳定，避免读取上一张卡的残留详情。"""
-        deadline = time.time() + self.DETAIL_STABLE_TIMEOUT
-        last_name = ""
-        stable_count = 0
-        last_image = None
-        while time.time() < deadline:
-            self._check_stop(context)
-            last_image = common._hif_nonbattle_screencap(context)
-            name = self._read_name(context, last_image)
-            normalized = "".join((name or "").split())
-            if normalized and normalized == last_name:
-                stable_count += 1
-            elif normalized:
-                last_name = normalized
-                stable_count = 1
-            else:
-                last_name = ""
-                stable_count = 0
-            if stable_count >= self.DETAIL_STABLE_COUNT:
-                return last_image, name
-            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
-                raise _ExchangeStopped()
-        logger.warning("HIF交换: 被换卡名在等待时间内未稳定，本格按未识别处理")
-        return last_image, ""
+        def read_frame():
+            image = common._hif_nonbattle_screencap(context)
+            return image, self._read_name(context, image)
+
+        return _wait_tiered_stable_name(
+            self,
+            context,
+            read_frame,
+            raise_on_stop=True,
+            timeout_warning="HIF交换: 被换卡名在等待时间内未稳定，本格按未识别处理",
+        )
 
     @classmethod
     def _exchange_transition_visible(cls, context: Context, image) -> bool:
@@ -1006,7 +1112,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                     return True
             else:
                 closed_count = 0
-            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+            if not common.wait_running(context, self.PAGE_CLOSE_POLL_INTERVAL):
                 raise _ExchangeStopped()
         return False
 
@@ -1134,7 +1240,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         last = None
         while time.time() < deadline:
             self._check_stop(context)
-            if not common.wait_running(context, self.DETAIL_POLL_INTERVAL):
+            if not common.wait_running(context, self.SCROLL_SETTLE_POLL_INTERVAL):
                 raise _ExchangeStopped()
             image = self._list_image(context)
             if image is None:
@@ -1257,6 +1363,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
         swap = ProduceHIF__ProduceHIFCardSwapAuto
         options = self._swap_out_options(context)
         self._list_offset = 0  # 交换页打开时卡组列表在顶部
+        self._reset_scan_state()
 
         def version_rank(image, name):
             prefer_plain, allow_custom = options.get(swap._canonical_remembered_card_name(name), (True, True))
@@ -1316,7 +1423,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             if self._disabled_cell(pre_image, pos):
                 logger.debug(f"HIF交换: {label}为置灰不可选卡，不点开")
                 return False
-            common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
+            self._scan_click_at = time.monotonic()
+            self._scan_click_delay = self.SCAN_CLICK_DELAY
+            common.click_running(context, pos[0], pos[1], delay=self.SCAN_CLICK_DELAY)
             self._check_stop(context)
             image, name = self._wait_stable_name(context)
             if self._empty_cell(image, pos):
@@ -1326,6 +1435,7 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             if self._disabled_cell(image, pos):
                 logger.debug(f"HIF交换: {label}为置灰不可选卡，跳过")
                 return False
+            self._scan_prev_name = _normalize_scan_name(name) if name else ""
             version = version_rank(image, name)
             if version is None:
                 logger.debug(f"HIF交换: {label} 卡名=[{name}] → 跳过")
@@ -1373,9 +1483,11 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
             return False
 
         for scan_pass in range(scan_passes):
-            if scan_pass and not self._scroll_to_top(context):
-                logger.warning("HIF交换: 第二轮扫描前未能确认回到列表顶部，沿用第一轮结果")
-                break
+            if scan_pass:
+                if not self._scroll_to_top(context):
+                    logger.warning("HIF交换: 第二轮扫描前未能确认回到列表顶部，沿用第一轮结果")
+                    break
+                self._reset_scan_state()
             scanned_rows = {0, 1, 2}  # CARD_GRID 即顶部三行
             for i, pos in enumerate(self.CARD_GRID):
                 if scan_cell(f"第{scan_pass + 1}轮第{i + 1}格", pos):
@@ -1405,6 +1517,9 @@ class ProduceHIF__ProduceHIFExchangeAuto(CustomAction):
                 logger.warning(f"HIF交换: 无法把{label}滚回可点范围，停止本次换出以免换错卡")
                 return None
             self._check_stop(context)
+            self._scan_prev_name = ""
+            self._scan_click_at = time.monotonic()
+            self._scan_click_delay = self.CLICK_DELAY
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             self._check_stop(context)
             return self._wait_stable_name(context)
@@ -2478,6 +2593,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
     """HIF 差し入れ过场与技能卡领取：过场跳过动画，技能卡页按优先获取名单选卡（支持再抽選），饮料页交由专用动作。"""
 
     CLICK_DELAY = 1.0
+    SCAN_CLICK_DELAY = 0.35
     # 支给技能卡页（720x1280）：默认3张；老师活动开启后为4张。
     SUPPLY_CARD_SLOTS = [(220, 885), (360, 885), (500, 885)]
     TEACHER_EVENT_SUPPLY_CARD_SLOTS = [(150, 885), (290, 885), (430, 885), (568, 885)]
@@ -2491,17 +2607,55 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
     RECEIVE_POS = (358, 1094)      # 底部「受け取る」
     # 「再抽選」在受け取る右侧，与授业候选页同一行；仅按 OCR 点击，读不到即视为次数已用完。
     REDRAW_ROI = [480, 1060, 240, 70]
+    DETAIL_STABLE_COUNT = 2
+    DETAIL_SAFE_STABLE_COUNT = 3
+    DETAIL_STABLE_TIMEOUT = 3.0
+    DETAIL_POLL_INTERVAL = 0.12
+    DETAIL_SAFE_MIN_ELAPSED = 0.75
     ADVANCE_INTERVAL = 0.4
     ADVANCE_CLICKS_MAX = 20
     CARD_RECEIVED_GUARD_SECONDS = 60.0
     _card_received_task_id = None
     _card_received_until = 0.0
+    _scan_prev_name: Optional[str] = None
+
+    @classmethod
+    def is_card_received_guard_active(cls, task_id) -> bool:
+        """只读查询指定 task_id 是否仍处于领卡退场保护窗内（供识别器门控与动作共用）。"""
+        if task_id is None or isinstance(task_id, bool):
+            return False
+        recorded = cls._card_received_task_id
+        if recorded is None or isinstance(recorded, bool) or task_id != recorded:
+            return False
+        return time.monotonic() < cls._card_received_until
 
     def _click(self, context: Context, pos, delay=None):
         common.check_stop(context)
-        delay_s = delay if delay is not None else self.CLICK_DELAY
+        if delay is not None:
+            delay_s = delay
+        else:
+            delay_s = getattr(self, "_active_click_delay", None)
+            if delay_s is None:
+                delay_s = self.CLICK_DELAY
         common.click_running(context, pos[0], pos[1], delay=delay_s)
         common.check_stop(context)
+
+    def _reset_scan_state(self) -> None:
+        self._scan_prev_name = ""
+        self._scan_click_at = None
+        self._scan_click_delay = 0.0
+
+    def _click_scan_slot(self, context: Context, pos) -> None:
+        if getattr(self, "_scan_prev_name", None) is None:
+            self._scan_prev_name = ""
+        self._scan_click_at = time.monotonic()
+        self._scan_click_delay = self.SCAN_CLICK_DELAY
+        prev_delay = getattr(self, "_active_click_delay", None)
+        self._active_click_delay = self.SCAN_CLICK_DELAY
+        try:
+            self._click(context, pos)
+        finally:
+            self._active_click_delay = prev_delay
 
     def _is_card_screen(self, context: Context, image) -> bool:
         """通过「受け取るスキルカード」提示，区分技能卡页和饮料页。"""
@@ -2602,11 +2756,13 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
     def _scan_wanted_card(self, context: Context, swap, specs: list) -> bool:
         scanned: list[tuple[tuple[int, int], str]] = []
         self._last_scanned_candidates = scanned
+        self._reset_scan_state()
         for index, pos in enumerate(self._candidate_slots(context)):
             if common._hif_stopping(context):
                 return False
-            self._click(context, pos)
+            self._click_scan_slot(context, pos)
             name_text = self._wait_supply_card_name(context)
+            self._scan_prev_name = _normalize_scan_name(name_text) if name_text else ""
             scanned.append((pos, name_text or ""))
             hit = next((spec.get("name") for spec in specs if swap.remembered_card_name_hit(name_text, spec.get("name"))), None)
             if hit:
@@ -2651,24 +2807,29 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
         return ProduceHIF__ProduceHIFCardSwapAuto._canonical_remembered_card_name(''.join(r.text or '' for r in line))
 
     def _wait_supply_card_name(self, context: Context) -> str:
-        deadline = time.monotonic() + 3.0
-        previous, stable = '', 0
-        while time.monotonic() < deadline:
-            if common._hif_stopping(context):
-                return ''
+        def read_frame():
             image = common._hif_nonbattle_screencap(context)
-            reco = context.run_recognition('ProduceHIF__ProduceRecognitionScore', image,
-                pipeline_override={'ProduceHIF__ProduceRecognitionScore': {
-                    'recognition': 'OCR', 'roi': self.CARD_NAME_ROI, 'expected': self.OCR_ALL}})
+            reco = context.run_recognition(
+                "ProduceHIF__ProduceRecognitionScore",
+                image,
+                pipeline_override={
+                    "ProduceHIF__ProduceRecognitionScore": {
+                        "recognition": "OCR",
+                        "roi": self.CARD_NAME_ROI,
+                        "expected": self.OCR_ALL,
+                    }
+                },
+            )
             name = self._supply_name_from_results(reco.filtered_results if reco and reco.hit else [])
-            stable = stable + 1 if name and name == previous else (1 if name else 0)
-            previous = name
-            if stable >= 2:
-                return name
-            if not common.wait_running(context, 0.2):
-                return ''
-        logger.warning('HIF技能卡领取: 卡名行未稳定，不用效果文字猜测卡名')
-        return ''
+            return image, name
+
+        _, name = _wait_tiered_stable_name(
+            self,
+            context,
+            read_frame,
+            timeout_warning="HIF技能卡领取: 卡名行未稳定，不用效果文字猜测卡名",
+        )
+        return name
 
     def _candidate_slots(self, context: Context) -> list:
         if ProduceHIF__ProduceHIFCardSwapAuto._teacher_event_enabled(context):
@@ -2693,8 +2854,7 @@ class ProduceHIF__ProduceHIFSupplyCardAuto(CustomAction):
             self.__class__._card_received_task_id = task_id
             self.__class__._card_received_until = time.monotonic() + self.CARD_RECEIVED_GUARD_SECONDS
             return True
-        if (task_id is not None and task_id == self.__class__._card_received_task_id
-                and time.monotonic() < self.__class__._card_received_until):
+        if self.__class__.is_card_received_guard_active(task_id):
             logger.debug("HIF技能卡领取: 本次任务已领卡，忽略退场动画中的差し入れ页眉")
             return True
         if ProduceHIF__ProduceHIFDrinkAuto()._is_receive_drink_screen(context, image):

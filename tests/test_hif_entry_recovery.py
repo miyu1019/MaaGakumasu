@@ -129,20 +129,218 @@ class EntryRecoveryAndRecoTest(unittest.TestCase):
         context = NS(tasker=NS(stopping=False), clear_hit_count=cleared.append)
         argv = NS(node_name="ProduceHIF__ProduceEntryHIF", task_detail=NS(task_id=777))
         PRODUCE._hif_recovery.reset(None)
-        self.assertTrue(action.run(context, argv))
-        self.assertTrue(action.run(context, argv))
-        self.assertEqual(
-            cleared,
-            [
-                "ProduceHIF__ProduceLastPage",
-                "ProduceHIF__ProduceNextPage",
-                "ProduceHIF__Click_1",
-                "ProduceHIF__ProduceSkipShow",
-            ],
-        )
+        try:
+            # 1) 新 task_id 首进：一次性清 4 个跨局有上限节点（不重复清 Click_1）
+            self.assertTrue(action.run(context, argv))
+            self.assertEqual(
+                cleared,
+                [
+                    "ProduceHIF__ProduceLastPage",
+                    "ProduceHIF__ProduceNextPage",
+                    "ProduceHIF__Click_1",
+                    "ProduceHIF__ProduceSkipShow",
+                ],
+            )
+            # 2) 同任务正常再进（未处于恢复态）：仅刷新 Click_1 分段预算
+            cleared.clear()
+            self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+        finally:
+            obs_cls._cleared_task_id = None
+            PRODUCE._hif_recovery.reset(None)
+            MODULES["entry_recovery"].reset_history_session(reset_recall=True)
+
+    def test_entry_observe_click_1_refresh_guards_recovery_pending_and_deadline(self):
+        cleared = []
+        obs_cls = PRODUCE.ProduceHIF__ProduceHIFEntryObserveAuto
         obs_cls._cleared_task_id = None
+        action = obs_cls()
+        context = NS(tasker=NS(stopping=False), clear_hit_count=cleared.append)
+        argv = NS(node_name="ProduceHIF__ProduceEntryHIF", task_detail=NS(task_id=778))
         PRODUCE._hif_recovery.reset(None)
-        MODULES["entry_recovery"].reset_history_session(reset_recall=True)
+        try:
+            # 首进建立任务基线
+            self.assertTrue(action.run(context, argv))
+            cleared.clear()
+
+            # 3) entry_recovered=True 且无进展（同场景）-> 绝不清 Click_1
+            PRODUCE._hif_recovery.entry_recovered = True
+            PRODUCE._hif_recovery.entry_scene = "ProduceHIF__ProduceHIFLessonFlag"
+            with hif_patch("_hif_nonbattle_screencap", return_value=object()), \
+                    hif_patch("_hif_safe_scene", return_value="ProduceHIF__ProduceHIFLessonFlag"):
+                self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, [])
+            self.assertTrue(PRODUCE._hif_recovery.entry_recovered)
+
+            # 3b) entry_recovered=True 且识别到新场景但未通过双帧观察 -> 不清 Click_1
+            with hif_patch("_hif_nonbattle_screencap", return_value=object()), \
+                    hif_patch("_hif_safe_scene", return_value="ProduceHIF__ProduceHIFTrainFlag"), \
+                    hif_patch("_hif_observe_result", return_value=False):
+                self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, [])
+            self.assertTrue(PRODUCE._hif_recovery.entry_recovered)
+
+            # 4) entry_recovered=True 且确认新安全场景进展 -> progress 复位并刷新 Click_1
+            with hif_patch("_hif_nonbattle_screencap", return_value=object()), \
+                    hif_patch("_hif_safe_scene", return_value="ProduceHIF__ProduceHIFTrainFlag"), \
+                    hif_patch("_hif_observe_result", return_value=True):
+                self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+            self.assertFalse(PRODUCE._hif_recovery.entry_recovered)
+            self.assertEqual(PRODUCE._hif_recovery.entry_scene, "ProduceHIF__ProduceHIFTrainFlag")
+            cleared.clear()
+
+            # 4b) 震荡回跳到同一 step 时 progress 拒绝复位 -> entry_recovered 维持 True 且不清 Click_1
+            PRODUCE._hif_recovery.entry_recovered = True
+            PRODUCE._hif_recovery.entry_scene = "ProduceHIF__ProduceHIFLessonFlag"
+            with hif_patch("_hif_nonbattle_screencap", return_value=object()), \
+                    hif_patch("_hif_safe_scene", return_value="ProduceHIF__ProduceHIFTrainFlag"), \
+                    hif_patch("_hif_observe_result", return_value=True):
+                self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, [])
+            self.assertTrue(PRODUCE._hif_recovery.entry_recovered)
+
+            # 5) pending 事务中止 -> 绝不清 Click_1
+            PRODUCE._hif_recovery.entry_recovered = False
+            PRODUCE._hif_recovery.pending = "已提交用饮"
+            with hif_patch("_hif_failure", return_value=False) as failure:
+                self.assertFalse(action.run(context, argv))
+            failure.assert_called_once()
+            self.assertEqual(cleared, [])
+
+            # 5b) deadline 已过期 -> 直接交由 RecoveryExpired 终止，不清 Click_1
+            PRODUCE._hif_recovery.pending = None
+            PRODUCE._hif_recovery.deadline = PRODUCE._hif_recovery.now() - 1.0
+            self.assertTrue(action.run(context, argv))
+            self.assertEqual(cleared, [])
+
+            # 5c) clear_hit_count 异常降级记日志不崩溃
+            PRODUCE._hif_recovery.deadline = None
+            broken_ctx = NS(
+                tasker=NS(stopping=False),
+                clear_hit_count=lambda _n: (_ for _ in ()).throw(RuntimeError("boom")),
+            )
+            self.assertTrue(action.run(broken_ctx, argv))
+        finally:
+            obs_cls._cleared_task_id = None
+            PRODUCE._hif_recovery.reset(None)
+            MODULES["entry_recovery"].reset_history_session(reset_recall=True)
+
+    def test_post_battle_transition_and_settlement_actions_refresh_click_1_budget(self):
+        entry_mod = MODULES["entry_recovery"]
+        schedule_mod = MODULES["schedule"]
+        entry_mod.reset_history_session(reset_recall=True, reset_progress=True)
+        frame = np.full((1280, 720, 3), 245, dtype=np.uint8)
+        score_text = ["820,000"]
+        cleared = []
+        clicks = []
+        overrides = []
+
+        def run_rec(node, _img, pipeline_override=None):
+            if node == "ProduceHIF__ProduceIdentityMatch":
+                tpl = pipeline_override[node]["template"]
+                if tpl == schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto.NEXT_TPL:
+                    return NS(hit=True, filtered_results=[NS(box=[260, 1080, 200, 60])])
+                return NS(hit=False, filtered_results=[])
+            if node == "ProduceHIF__ProduceRecognitionScore":
+                roi = pipeline_override[node]["roi"]
+                if roi == schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto.ROUND1_ROI:
+                    return NS(hit=True, filtered_results=[NS(text="ラウンド1結果", box=[20, 80, 260, 42], score=0.98)])
+                if roi == schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto.SCORE_ROI:
+                    return NS(
+                        hit=True,
+                        filtered_results=[
+                            NS(text=score_text[0], box=[360, 480, 140, 36], score=0.98),
+                            NS(text="ログ", box=[610, 480, 60, 36], score=0.99),
+                        ],
+                    )
+                if roi == schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto.RECHALLENGE_COUNT_ROI:
+                    return NS(hit=True, filtered_results=[NS(text="あと1回", box=[50, 1060, 80, 30], score=0.95)])
+            return NS(hit=False, filtered_results=[])
+
+        ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: NS(wait=lambda: NS(get=lambda: frame)),
+                    post_click=lambda x, y: clicks.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda name: {"max_hit": 700000} if name == "ProduceHIF__ProduceHIFReChallengeFlag" else {},
+            run_recognition=run_rec,
+            clear_hit_count=cleared.append,
+            override_next=lambda node, nxt: overrides.append((node, nxt)),
+        )
+        try:
+            with patch.object(COMMON.time, "sleep", return_value=None):
+                # 1) ProduceHIFNextFlag -> 清 Click_1
+                cleared.clear()
+                self.assertTrue(
+                    entry_mod.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFNextFlag", task_detail=NS(task_id=880), box=[260, 1080, 200, 60]),
+                    )
+                )
+                self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+
+                # 2) ProduceHIFFinalVictory -> 清 Click_1
+                cleared.clear()
+                self.assertTrue(
+                    entry_mod.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFFinalVictory", task_detail=NS(task_id=880), box=[260, 1080, 200, 60]),
+                    )
+                )
+                self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+
+                # 3) ProduceHIFDefeatObserveAuto -> 清 Click_1
+                cleared.clear()
+                self.assertTrue(
+                    entry_mod.ProduceHIF__ProduceHIFDefeatObserveAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFFinalDefeat", task_detail=NS(task_id=880), box=[260, 1080, 200, 60]),
+                    )
+                )
+                self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+
+                # 4) ProduceHIFFailedMarkAuto -> 清 Click_1
+                cleared.clear()
+                self.assertTrue(
+                    entry_mod.ProduceHIF__ProduceHIFFailedMarkAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFFailedFlag", task_detail=NS(task_id=880)),
+                    )
+                )
+                self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+
+                # 5) ReChallenge 达标点「次へ」进入 ProduceHIFRound1Transition -> 清 Click_1
+                cleared.clear()
+                score_text[0] = "820,000"
+                self.assertTrue(
+                    schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFReChallengeFlag", task_detail=NS(task_id=880)),
+                    )
+                )
+                self.assertEqual(cleared, ["ProduceHIF__Click_1"])
+                self.assertEqual(
+                    overrides[-1],
+                    ("ProduceHIF__ProduceHIFReChallengeFlag", ["ProduceHIF__ProduceHIFRound1Transition"]),
+                )
+
+                # 6) ReChallenge 未达标走再挑战分支 -> 不清 Click_1
+                cleared.clear()
+                score_text[0] = "520,000"
+                self.assertTrue(
+                    schedule_mod.ProduceHIF__ProduceHIFReChallengeAuto().run(
+                        ctx,
+                        NS(node_name="ProduceHIF__ProduceHIFReChallengeFlag", task_detail=NS(task_id=880)),
+                    )
+                )
+                self.assertEqual(cleared, [])
+                self.assertIn("ProduceHIF__ProduceHIFRetryBattleReady", overrides[-1][1])
+        finally:
+            entry_mod.reset_history_session(reset_recall=True, reset_progress=True)
 
     def test_show_end_has_no_click_1_side_effect(self):
         cls = _load_reco_class("ProduceHIF__ProduceShowEnd")

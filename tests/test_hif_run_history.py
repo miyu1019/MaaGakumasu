@@ -3,23 +3,78 @@ from __future__ import annotations
 
 import ast
 import csv
+import importlib.util
 import io
 import json
 import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from extensions.hif import run_history
-from test_hif_behavior import COMMON, MODULES, PRODUCE, ROOT
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+for _p in (_REPO_ROOT, _TESTS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from extensions.hif import run_history  # noqa: E402
+from test_hif_behavior import COMMON, MODULES, PRODUCE, ROOT  # noqa: E402
 
 ENTRY = MODULES["entry_recovery"]
+
+
+def _load_reco_module():
+    package = "hif_reco_run_history_test"
+    action = types.ModuleType(f"{package}.action.produce")
+    for name in (
+        "ProduceHIF__ProduceCardsAuto",
+        "ProduceHIF__ProduceHIFConsultAuto",
+        "ProduceHIF__ProduceHIFLessonAuto",
+        "ProduceHIF__ProduceHIFOptionAuto",
+        "ProduceHIF__ProduceHIFRestAuto",
+        "ProduceHIF__ProduceHIFTrainAuto",
+    ):
+        setattr(action, name, MagicMock(name=name))
+    recognition = type(
+        "CustomRecognition",
+        (),
+        {
+            "AnalyzeArg": object,
+            "AnalyzeResult": staticmethod(lambda box=None, detail=None: NS(box=box, detail=detail)),
+        },
+    )
+    server = type("AgentServer", (), {"custom_recognition": staticmethod(lambda _name: lambda cls: cls)})
+    recovery_state = NS(date_requested=False, bind=lambda _argv: NS(deadline=None, now=lambda: 0.0))
+    stubs = {
+        "utils": NS(logger=MagicMock()),
+        "maa": types.ModuleType("maa"),
+        "maa.define": NS(RectType=list),
+        "maa.context": NS(Context=object),
+        "maa.agent": types.ModuleType("maa.agent"),
+        "maa.agent.agent_server": NS(AgentServer=server),
+        "maa.custom_recognition": NS(CustomRecognition=recognition),
+        "extensions.hif.recovery": NS(state=recovery_state),
+        package: types.ModuleType(package),
+        f"{package}.action": types.ModuleType(f"{package}.action"),
+        f"{package}.action.produce": action,
+        f"{package}.reco": types.ModuleType(f"{package}.reco"),
+    }
+    reco_path = ROOT / "extensions/hif/agent/hif/reco/produce.py"
+    spec = importlib.util.spec_from_file_location(f"{package}.reco.produce", reco_path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
+RECO = _load_reco_module()
 
 
 def _make_record(
@@ -911,6 +966,286 @@ class RecallSwapAndZeroClickSettlementTest(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0]["final_score"], 31200)
             self.assertEqual(loaded[0]["rank"], "S4+")
+
+    def test_final_rating_flag_stable_n_override_and_dual_anchor_ocr_fallback(self):
+        flag_cls = RECO.ProduceHIF__ProduceHIFFinalRatingFlagAuto
+        overlay_cls = RECO.ProduceHIF__ProduceHIFMidOverlayTapAuto
+        flag = flag_cls()
+        overlay = overlay_cls()
+        portrait = np.zeros((1280, 720, 3), dtype=np.uint8)
+        landscape = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        def make_ctx(*, tpl_hit: bool, ocr_entries=None, seen_rois=None):
+            entries = list(ocr_entries or ())
+
+            def run_rec(node, _img, pipeline_override=None):
+                param = (pipeline_override or {}).get(node, {})
+                if param.get("recognition") == "TemplateMatch":
+                    return NS(hit=tpl_hit, filtered_results=[NS(box=[120, 175, 480, 60])] if tpl_hit else [])
+                roi = list(param.get("roi") or [])
+                if seen_rois is not None:
+                    seen_rois.append((roi, param.get("expected")))
+                expected = param.get("expected") or ""
+                rx, ry, rw, rh = roi
+                hits = []
+                for text, box, score in entries:
+                    bx, by, bw, bh = box
+                    if bx + bw <= rx or rx + rw <= bx or by + bh <= ry or ry + rh <= by:
+                        continue
+                    if expected and not re.search(expected, text):
+                        continue
+                    hits.append(NS(text=text, box=list(box), score=score))
+                return NS(hit=bool(hits), filtered_results=hits, best_result=(hits[0] if hits else None))
+
+            return NS(run_recognition=run_rec)
+
+        try:
+            # 1) stable_n=1（dict 与 JSON 字符串）第 1 帧模板命中即刻返回 TAP_BOX 并更新类属性 _stable
+            for raw_param in ({"stable_n": 1}, '{"stable_n": 1}'):
+                flag_cls._stable = 0
+                res = flag.analyze(
+                    make_ctx(tpl_hit=True),
+                    NS(image=portrait, custom_recognition_param=raw_param),
+                )
+                self.assertEqual(res.box, flag_cls.TAP_BOX)
+                self.assertEqual(flag_cls._stable, 1)
+
+            # 2) stable_n 缺省或无效时仍需连续 2 帧；第 1 帧更新类属性 _stable=1 使 MidOverlayTap 礼让
+            for raw_param in (None, "", "{}", "{bad-json", {"stable_n": 0}, {"stable_n": True}):
+                flag_cls._stable = 0
+                ctx_tpl = make_ctx(tpl_hit=True)
+                arg = NS(image=portrait) if raw_param is None else NS(image=portrait, custom_recognition_param=raw_param)
+                self.assertIsNone(flag.analyze(ctx_tpl, arg).box)
+                self.assertEqual(flag_cls._stable, 1)
+                overlay_calls = []
+                overlay_ctx = NS(run_recognition=lambda node, *_a, **_k: overlay_calls.append(node) or NS(hit=True))
+                self.assertIsNone(overlay.analyze(overlay_ctx, NS(image=portrait)).box)
+                self.assertEqual(overlay_calls, [])
+                self.assertEqual(flag.analyze(ctx_tpl, arg).box, flag_cls.TAP_BOX)
+                self.assertEqual(flag_cls._stable, 2)
+
+            # 3) 模板漏检时，顶部「最終プロデュース評価」+ 底部「TAPで次へ」双锚点 OCR 兜底命中
+            flag_cls._stable = 0
+            seen_rois = []
+            dual_entries = [
+                ("最終プロデュース評価", [140, 170, 440, 56], 0.96),
+                ("TAPで次へ", [240, 1120, 240, 44], 0.95),
+            ]
+            res_ocr = flag.analyze(
+                make_ctx(tpl_hit=False, ocr_entries=dual_entries, seen_rois=seen_rois),
+                NS(image=portrait, custom_recognition_param='{"stable_n": 1}'),
+            )
+            self.assertEqual(res_ocr.box, flag_cls.TAP_BOX)
+            self.assertEqual(flag_cls._stable, 1)
+            self.assertEqual([roi for roi, _ in seen_rois], [[60, 110, 600, 175], [180, 1080, 360, 120]])
+
+            # 4) 「完了する」页及单锚点/低置信度/横屏场景严格拒判且清零 _stable
+            reject_cases = [
+                ("finished_page", [("プロデュース評価", [180, 170, 360, 50], 0.98), ("完了する", [240, 1120, 220, 44], 0.98)]),
+                ("missing_saishu", [("プロデュース評価", [180, 170, 360, 50], 0.98), ("TAPで次へ", [240, 1120, 220, 44], 0.98)]),
+                ("missing_tap", [("最終プロデュース評価", [140, 170, 440, 56], 0.98), ("完了する", [240, 1120, 220, 44], 0.98)]),
+                ("low_score", [("最終プロデュース評価", [140, 170, 440, 56], 0.55), ("TAPで次へ", [240, 1120, 220, 44], 0.98)]),
+            ]
+            for name, entries in reject_cases:
+                with self.subTest(reject=name):
+                    flag_cls._stable = 1
+                    res = flag.analyze(
+                        make_ctx(tpl_hit=False, ocr_entries=entries),
+                        NS(image=portrait, custom_recognition_param={"stable_n": 1}),
+                    )
+                    self.assertIsNone(res.box)
+                    self.assertEqual(flag_cls._stable, 0)
+
+            # 横屏演出期模板未命中时不触发 OCR 兜底
+            flag_cls._stable = 1
+            landscape_rois = []
+            res_land = flag.analyze(
+                make_ctx(tpl_hit=False, ocr_entries=dual_entries, seen_rois=landscape_rois),
+                NS(image=landscape, custom_recognition_param={"stable_n": 1}),
+            )
+            self.assertIsNone(res_land.box)
+            self.assertEqual(flag_cls._stable, 0)
+            self.assertEqual(landscape_rois, [])
+        finally:
+            flag_cls._stable = 0
+
+    def test_final_rating_precapture_retries_when_first_frame_empty_and_handles_edge_cases(self):
+        import cv2 as real_cv2
+
+        empty_frame = np.full((1280, 720, 3), 20, dtype=np.uint8)
+        settled_frame = np.full((1280, 720, 3), 200, dtype=np.uint8)
+        frames = [empty_frame, settled_frame]
+        screencap_idx = [0]
+        clicks = []
+        waits = []
+
+        def post_screencap():
+            idx = min(screencap_idx[0], len(frames) - 1)
+            screencap_idx[0] += 1
+            frame = frames[idx]
+            return NS(wait=lambda: NS(get=lambda: frame))
+
+        def run_rec(node, img, pipeline_override=None):
+            if int(img[0, 0, 0]) < 100:
+                return NS(hit=False, filtered_results=[])
+            roi = pipeline_override[node]["roi"]
+            if roi == ENTRY._FINAL_EVAL_HEADING_ROI:
+                return NS(hit=True, filtered_results=[NS(text="最終プロデュース評価", box=[160, 165, 400, 42], score=0.98)])
+            if roi == [175, 800, 370, 115]:
+                return NS(hit=True, filtered_results=[NS(text="21,450", box=[260, 835, 200, 56], score=0.99)])
+            if roi == [165, 310, 390, 420]:
+                return NS(hit=True, filtered_results=[NS(text="SSS", box=[260, 430, 180, 120], score=0.97)])
+            return NS(hit=False, filtered_results=[])
+
+        ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=post_screencap,
+                    post_click=lambda x, y: clicks.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda name: {"max_hit": 2} if name == "ProduceHIF__ProduceHIFProfessionFlag" else {},
+            run_recognition=run_rec,
+            clear_hit_count=lambda _n: None,
+        )
+
+        def fake_wait(context, seconds, *_a, **_k):
+            waits.append(seconds)
+            return not getattr(getattr(context, "tasker", None), "stopping", False)
+
+        with patch.object(COMMON, "wait_running", side_effect=fake_wait), \
+                patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(run_history, "cv2", real_cv2), \
+                patch.object(ENTRY.run_history, "cv2", real_cv2):
+            ENTRY.ProduceHIF__ProduceLoopResetAuto().run(ctx, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=855)))
+            self.assertTrue(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx,
+                    NS(node_name="ProduceHIF__ProduceHIFEndFinalRatingFlag", task_detail=NS(task_id=855), box=[120, 560, 480, 200]),
+                )
+            )
+
+        run = ENTRY.get_active_run()
+        self.assertEqual(waits, [0.45, 0.3])
+        self.assertEqual(screencap_idx[0], 2)
+        self.assertEqual(run.final_score, 21450)
+        self.assertEqual(run.rank, "SSS")
+        self.assertTrue(run.checkpoint_saved)
+        self.assertFalse(run.finalized)
+        self.assertEqual(clicks, [(360, 660)])
+        loaded = run_history.load_run_history(root=Path(self._tmp.name))
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["final_score"], 21450)
+        self.assertEqual(loaded[0]["rank"], "SSS")
+        shot_path = Path(self._tmp.name) / "data" / "hif" / loaded[0]["finish_screenshot"]
+        self.assertTrue(shot_path.is_file())
+        decoded = real_cv2.imdecode(np.frombuffer(shot_path.read_bytes(), np.uint8), real_cv2.IMREAD_COLOR)
+        self.assertGreater(int(decoded[0, 0, 0]), 150)
+
+        # 单帧桩耗尽（StopIteration）优雅收口，不卡死且正常点 TAP
+        ENTRY.reset_history_session(reset_recall=True)
+        one_shot_iter = iter([empty_frame])
+        clicks2, waits2 = [], []
+        ctx_one_shot = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: NS(wait=lambda: NS(get=lambda: next(one_shot_iter))),
+                    post_click=lambda x, y: clicks2.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda _n: {},
+            run_recognition=lambda *_a, **_k: NS(hit=False, filtered_results=[]),
+            clear_hit_count=lambda _n: None,
+        )
+        with patch.object(COMMON, "wait_running", side_effect=lambda _c, s, *_a, **_k: waits2.append(s) or True), \
+                patch.object(COMMON.time, "sleep", return_value=None):
+            ENTRY.ProduceHIF__ProduceLoopResetAuto().run(ctx_one_shot, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=856)))
+            self.assertTrue(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx_one_shot,
+                    NS(node_name="ProduceHIF__ProduceHIFEndFinalRatingFlag", task_detail=NS(task_id=856), box=[120, 560, 480, 200]),
+                )
+            )
+        self.assertEqual(waits2, [0.45, 0.3])
+        self.assertEqual(clicks2, [(360, 660)])
+        self.assertFalse(ENTRY.get_active_run().checkpoint_saved)
+
+        # 持续空帧最多重试 2 次（共采 3 帧）后优雅收口并点 TAP
+        ENTRY.reset_history_session(reset_recall=True)
+        empty_caps, clicks_empty, waits_empty = [0], [], []
+
+        def empty_screencap():
+            empty_caps[0] += 1
+            return NS(wait=lambda: NS(get=lambda: empty_frame))
+
+        ctx_empty = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=empty_screencap,
+                    post_click=lambda x, y: clicks_empty.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda _n: {},
+            run_recognition=lambda *_a, **_k: NS(hit=False, filtered_results=[]),
+            clear_hit_count=lambda _n: None,
+        )
+        with patch.object(COMMON, "wait_running", side_effect=lambda _c, s, *_a, **_k: waits_empty.append(s) or True), \
+                patch.object(COMMON.time, "sleep", return_value=None):
+            ENTRY.ProduceHIF__ProduceLoopResetAuto().run(ctx_empty, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=858)))
+            self.assertTrue(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx_empty,
+                    NS(node_name="ProduceHIF__ProduceHIFEndFinalRatingFlag", task_detail=NS(task_id=858), box=[120, 560, 480, 200]),
+                )
+            )
+        self.assertEqual(empty_caps[0], 3)
+        self.assertEqual(waits_empty, [0.45, 0.45, 0.3])
+        self.assertEqual(clicks_empty, [(360, 660)])
+        self.assertFalse(ENTRY.get_active_run().checkpoint_saved)
+
+        # 重试等待期间收到停止信号：立即收口，绝不点击 TAP_BOX
+        ENTRY.reset_history_session(reset_recall=True)
+        clicks3 = []
+        stop_tasker = NS(
+            stopping=False,
+            controller=NS(
+                post_screencap=lambda: NS(wait=lambda: NS(get=lambda: empty_frame)),
+                post_click=lambda x, y: clicks3.append((x, y)) or NS(wait=lambda: NS(succeeded=True)),
+            ),
+        )
+        ctx_stop = NS(
+            tasker=stop_tasker,
+            get_node_data=lambda _n: {},
+            run_recognition=lambda *_a, **_k: NS(hit=False, filtered_results=[]),
+            clear_hit_count=lambda _n: None,
+        )
+
+        def stop_during_wait(_c, _s, *_a, **_k):
+            stop_tasker.stopping = True
+            return False
+
+        with patch.object(COMMON, "wait_running", side_effect=stop_during_wait), \
+                patch.object(COMMON.time, "sleep", return_value=None):
+            ENTRY.ProduceHIF__ProduceLoopResetAuto().run(
+                ctx_stop, NS(node_name="ProduceHIF__ProduceLoop", task_detail=NS(task_id=857))
+            )
+            ENTRY.ProduceHIF__ProduceHIFEntryObserveAuto().run(
+                ctx_stop, NS(node_name="ProduceHIF__ProduceEntryHIF", task_detail=NS(task_id=857))
+            )
+            self.assertFalse(
+                ENTRY.ProduceHIF__ProduceHIFRecordHistoryAuto().run(
+                    ctx_stop,
+                    NS(
+                        node_name="ProduceHIF__ProduceHIFEndFinalRatingFlag",
+                        task_detail=NS(task_id=857),
+                        box=[120, 560, 480, 200],
+                    ),
+                )
+            )
+        self.assertEqual(clicks3, [])
 
     def test_change_result_auto_handles_wrapped_multiline_below_card_roi(self):
         reco = ENTRY.ProduceHIF__ProduceChangeResultAuto()

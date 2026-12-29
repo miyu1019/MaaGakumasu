@@ -440,6 +440,8 @@ class BattleRecognitionMixin:
         self._hif_last_hand_results = None
         self._hif_last_frame_results = None
         self._hif_last_select_acted = False
+        self._hif_select_prefetched = None
+        self._hif_last_selected_snapshot = None
         if not preserve_verify_budget:
             self._hif_verify_reset_counts = {}
         self._reset_card_hand_stability()
@@ -881,11 +883,7 @@ class BattleRecognitionMixin:
             logger.warning(f"HIF选中点击对照截图保存失败: {exc!r}")
 
     @classmethod
-    def _hif_panel_top(cls, image) -> Optional[int]:
-        """详情框向上扩展；优先纯 numpy panel_title_roi 定位顶边，未命中时回退连通域。"""
-        title_roi = cls._battle_vision().panel_title_roi(image)
-        if title_roi is not None:
-            return int(title_roi[1]) - 8
+    def _hif_panel_top_cv2(cls, image) -> Optional[int]:
         if (
             cv2 is None
             or not callable(getattr(cv2, "connectedComponentsWithStats", None))
@@ -903,6 +901,23 @@ class BattleRecognitionMixin:
                   if 480 <= w <= 560 and h >= 160 and area >= 50000
                   and 0 <= x <= 35 and 810 <= y + h + 240 <= 845]
         return max(panels)[1] if panels else None
+
+    @classmethod
+    def _hif_panel_top(cls, image) -> Optional[int]:
+        """详情框向上扩展；优先纯 numpy panel_title_roi 定位顶边，未命中时回退连通域。"""
+        title_roi = cls._battle_vision().panel_title_roi(image)
+        if title_roi is not None:
+            return int(title_roi[1]) - 8
+        return cls._hif_panel_top_cv2(image)
+
+    _HIF_PANEL_TOP_ORIG = _hif_panel_top.__func__
+
+    def _is_panel_top_unpatched(self) -> bool:
+        return (
+            getattr(getattr(type(self), "_hif_panel_top", None), "__func__", None)
+            is BattleRecognitionMixin._HIF_PANEL_TOP_ORIG
+            and "_hif_panel_top" not in self.__dict__
+        )
 
     @classmethod
     def _hif_has_select(cls, context: Context, image, box: list, *, allow_visual_shortcut: bool = True) -> bool:
@@ -1089,12 +1104,19 @@ class BattleRecognitionMixin:
 
     def _hif_select_card(self, context: Context, image, index: int):
         self._hif_last_select_acted = False
+        self._hif_last_selected_snapshot = None
+        prefetched = getattr(self, "_hif_select_prefetched", None)
+        self._hif_select_prefetched = None
         if context.tasker.stopping:
             return None
-        image = self._hif_screencap(context)
-        self._hif_last_frame_results = None
-        boxes = self._hif_frame_boxes(context, image)
-        last_results = self._hif_last_frame_results
+        if prefetched is not None and image is not None and prefetched[0] is image:
+            boxes, last_results = prefetched[1], prefetched[2]
+            self._hif_last_frame_results = last_results
+        else:
+            image = self._hif_screencap(context)
+            self._hif_last_frame_results = None
+            boxes = self._hif_frame_boxes(context, image)
+            last_results = self._hif_last_frame_results
         if self._hif_preview_box(boxes, index) is None:
             self._hif_log_changed("select_skip", f"HIF选中: 第{index + 1}张卡位与当前帧不一致，本次不点击; "
                                   f"卡位={self._hif_hand_geometry}，当前={self._hif_geometry(boxes)}", signature=("mismatch", index))
@@ -1139,7 +1161,12 @@ class BattleRecognitionMixin:
                         return None
                     continue
                 bv = self._battle_vision()
-                panel_open = self._hif_panel_top(image) is not None
+                if self._is_panel_top_unpatched():
+                    has_title_panel = bv.panel_title_roi(image) is not None
+                    panel_open = has_title_panel or self._hif_panel_top_cv2(image) is not None
+                else:
+                    has_title_panel = None
+                    panel_open = self._hif_panel_top(image) is not None
                 if self._can_use_select_shortcut(image):
                     target_orange = bv.detect_select_badge_orange(image, target)
                     if not panel_open and not target_orange:
@@ -1164,6 +1191,7 @@ class BattleRecognitionMixin:
                 stable = stable + 1 if target_selected and panel_ok else 0
                 if stable >= 2:
                     self._hif_selection_index = index
+                    self._hif_last_selected_snapshot = (image, boxes, has_title_panel)
                     if attempt:
                         logger.info(f"HIF选中: 第{index + 1}张第{attempt + 1}次点击后已确认选中")
                     else:
@@ -1405,12 +1433,28 @@ class BattleRecognitionMixin:
                     else self._hif_label_right_from_boxes(slot_box, boxes)
                 )
                 pre_rois.append(bv.title_strip_roi(slot_box, lr))
-        image = self._hif_select_card(context, image, index)
-        if image is None:
-            return False
+        # 通过实例属性透传/回传同帧快照，保持 _hif_select_card 位置参数签名以兼容 lambda 单测桩。
+        self._hif_select_prefetched = (image, boxes, frame_results)
+        self._hif_last_selected_snapshot = None
+        try:
+            image = self._hif_select_card(context, image, index)
+            if image is None:
+                return False
+            snap = getattr(self, "_hif_last_selected_snapshot", None)
+        finally:
+            self._hif_select_prefetched = None
+            self._hif_last_selected_snapshot = None
         selected_frame = image.copy() if bv._is_bgr_image(image) else image
-        selected_has_panel = bv._is_reference_frame(selected_frame) and bv.panel_title_roi(selected_frame) is not None
-        boxes = self._hif_frame_boxes(context, image)
+        if snap is not None and snap[0] is image:
+            boxes = snap[1]
+            selected_has_panel = (
+                bool(snap[2])
+                if snap[2] is not None
+                else (bv._is_reference_frame(selected_frame) and bv.panel_title_roi(selected_frame) is not None)
+            )
+        else:
+            selected_has_panel = bv._is_reference_frame(selected_frame) and bv.panel_title_roi(selected_frame) is not None
+            boxes = self._hif_frame_boxes(context, image)
         target = self._hif_preview_box(boxes, index, context=context, image=image)
         if target is None:
             return False
@@ -3713,10 +3757,11 @@ class BattleRecognitionMixin:
         return None
 
     def _wait_until_playable(self, context: Context, confirmation_count=1, *, allow_health_exit: bool = True):
-        """等待 SKIP 连续命中 confirmation_count 次；仅以结算「次へ」连稳退出，不盲点 ProduceButton。"""
+        """等待 SKIP 连续命中 confirmation_count 次；仅以结算「次へ」连稳或末回合 HUD 消失交回主循环。"""
         _ = allow_health_exit  # 保留参数签名兼容调用方；已废除脆弱的 HealthFlag 早退。
         count_playable = 0
         battle_end_count = [0]
+        hud_missing_count = 0
         deadline = _hif_recovery.now() + self.TIME_OUT
         while True:
             if context.tasker.stopping:
@@ -3728,11 +3773,14 @@ class BattleRecognitionMixin:
             if common._hif_retry_network(context, image):
                 count_playable = 0
                 battle_end_count[0] = 0
+                hud_missing_count = 0
                 continue
 
             reco_detail = context.run_recognition("ProduceHIF__ProduceRecognitionSkipRound", image)
-            if reco_detail and reco_detail.hit:
+            skip_hit = bool(reco_detail and reco_detail.hit)
+            if skip_hit:
                 count_playable += 1
+                hud_missing_count = 0
                 if count_playable >= confirmation_count:
                     return True
             else:
@@ -3747,6 +3795,36 @@ class BattleRecognitionMixin:
             if self._handle_move_cards(context, image):
                 count_playable = 0
                 battle_end_count[0] = 0
+                hud_missing_count = 0
+            elif (
+                not skip_hit
+                and battle_end_count[0] == 0
+                and not context.tasker.stopping
+                and self._last_turn_count == 1
+                and self._extra_turn_read_confirmed
+                and self._pending_extra_turns == 0
+                and not self._extra_rollover_reserve
+            ):
+                title = context.run_recognition(
+                    "ProduceHIF__ProduceRecognitionScore",
+                    image,
+                    pipeline_override={
+                        "ProduceHIF__ProduceRecognitionScore": {
+                            "recognition": "OCR",
+                            "expected": "残りターン",
+                            "roi": [0, 0, 150, 45],
+                        }
+                    },
+                )
+                if title and title.hit:
+                    hud_missing_count = 0
+                else:
+                    hud_missing_count += 1
+                    if hud_missing_count >= 3:
+                        logger.info("HIF等待可出牌: 最后一回合HUD已消失，提前交回主循环处理结算/过场")
+                        return False
+            else:
+                hud_missing_count = 0
 
             if not self._wait_running(context, 0.2 if battle_end_count[0] else 1):
                 return False

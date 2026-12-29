@@ -706,7 +706,7 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
                 self._move_drink_source = None  # 出牌后的选卡页不再归到之前用的饮料
                 if self.profession in ("全力", "強気"):
                     self._hold_source = decision.get("key") or None
-                if not self._wait_running(context, 1.0):  # 防止点击过早导致只命中一次
+                if common._hif_stopping(context):
                     return True
                 played = self._play_a_card(context, box)
                 if not played:
