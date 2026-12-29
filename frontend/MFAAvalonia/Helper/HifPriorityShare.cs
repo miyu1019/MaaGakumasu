@@ -64,7 +64,12 @@ public static class HifPriorityShare
         foreach (var optMod in OptionalModules)
         {
             if (selected.Contains(optMod))
-                payload[optMod] = profCfg[optMod]!.DeepClone();
+            {
+                var cloned = profCfg[optMod]!.DeepClone();
+                if (optMod == "drinks" && cloned is JObject drinksClone)
+                    HifStrategyV2Store.NormalizeDrinkLimits(drinksClone);
+                payload[optMod] = cloned;
+            }
         }
 
         return new JObject
@@ -264,10 +269,28 @@ public static class HifPriorityShare
                 var buy = (dr?["shop_buy_drink_ids"] as JArray)?.Count ?? 0;
                 var rules = (dr?["battle_rules"] as JArray)?.Count ?? 0;
                 var preview = pref.Count > 0 ? $"（{string.Join("、", pref.Take(3).Select(catalog.DrinkName))}{(pref.Count > 3 ? "…" : "")}）" : "";
-                return $"单独设置 {pref.Count} 瓶{preview}，商店购买 {buy} 瓶，本战规则 {rules} 条";
+                var summary = $"单独设置 {pref.Count} 瓶{preview}，商店购买 {buy} 瓶，本战规则 {rules} 条";
+                var limitCount = CountEffectiveDrinkLimits(dr?["drink_limits"] as JObject);
+                return limitCount > 0 ? $"{summary}，持有上限 {limitCount} 种" : summary;
             }
             default:
                 return "";
         }
+    }
+
+    private static int CountEffectiveDrinkLimits(JObject? limits)
+    {
+        if (limits == null) return 0;
+        var count = 0;
+        foreach (var prop in limits.Properties())
+        {
+            if (prop.Value is JObject entry
+                && (HifStrategyV2Store.IsInt(entry["max"], out _)
+                    || HifStrategyV2Store.IsInt(entry["pre_battle2_max"], out _)))
+            {
+                count++;
+            }
+        }
+        return count;
     }
 }

@@ -281,8 +281,15 @@ def merge_rows(entries, rows, offset, headers):
     entries.sort(key=lambda e: e['position'])
 
 
-def keep_indices(entries, capacity, priority, disabled=(), profession=''):
-    return drink_policy.rank_keep_drinks(entries, capacity, priority, disabled=disabled, profession=profession)
+def keep_indices(entries, capacity, priority, disabled=(), profession='', max_counts=None):
+    return drink_policy.rank_keep_drinks(
+        entries,
+        capacity,
+        priority,
+        disabled=disabled,
+        profession=profession,
+        max_counts=max_counts,
+    )
 
 
 _icon_templates = drink_vision._cached_square_templates
@@ -321,9 +328,10 @@ class KeepDrinkFlow:
     MAX_SWIPES = 12
     MAX_KEEP_ATTEMPTS = 6
 
-    def __init__(self, action, context, priority=None, disabled=(), profession=''):
+    def __init__(self, action, context, priority=None, disabled=(), profession='', max_counts=None):
         self.action, self.context = action, context
         self.priority, self.disabled, self.profession = priority, disabled, profession
+        self.max_counts = max_counts
         self.entries, self.offset, self.headers = [], 0, {}
         self.capacity = None
         self.step = (VIEW[3] - VIEW[1]) // 6
@@ -524,7 +532,14 @@ class KeepDrinkFlow:
                 if not entry['name']:
                     self.log('身份未全部确认，保留初始选择并转基础补选')
                     return False
-            keep = keep_indices(self.entries, self.capacity, self.priority, self.disabled, profession=self.profession)
+            keep = keep_indices(
+                self.entries,
+                self.capacity,
+                self.priority,
+                self.disabled,
+                profession=self.profession,
+                max_counts=self.max_counts,
+            )
             current_counts = Counter(e['name'] for e in self.entries if e['selected'])
             target_counts = Counter(self.entries[i]['name'] for i in keep)
             if current_counts == target_counts:

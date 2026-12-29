@@ -37,9 +37,9 @@ public sealed class HifStrategyView : UserControl
         (HifStrategyTab.Priority, "出牌优先级", "设置出牌顺序、条件规则与使用限制。"),
         (HifStrategyTab.Customization, "获取与定制", "设置优先获取名单、换出保护与定制目标次数。"),
         (HifStrategyTab.SwapOut, "授业换出卡", "设置授业换出顺位与定制版换出选项。"),
-        (HifStrategyTab.Sequences, "出牌编排", "编排连招衔接、前后/等待用饮与触发条件。"),
+        (HifStrategyTab.Sequences, "出牌编排", "编排连招衔接、前后置/缺后续卡用饮与触发条件。"),
         (HifStrategyTab.Library, "卡库", "筛选全部卡牌，点卡加入或移出名单。"),
-        (HifStrategyTab.Drinks, "饮料", "设置领取顺位、留饮/购买、禁用与本战用饮规则。")
+        (HifStrategyTab.Drinks, "饮料", "设置领取顺位、留饮/购买、持有上限、禁用与本战用饮规则。")
     ];
 
     public static Action? ShowPage { get; set; }

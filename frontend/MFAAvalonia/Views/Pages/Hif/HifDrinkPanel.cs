@@ -11,6 +11,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -27,6 +28,23 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         ("combo_only", "只在出牌编排中使用"),
         ("never", "不自动使用"),
         ("hud_condition", "HUD 条件触发")
+    ];
+    private static readonly string[] OwnedMaxChoices =
+    [
+        "不限",
+        "最多 1 瓶",
+        "最多 2 瓶",
+        "最多 3 瓶",
+        "最多 4 瓶"
+    ];
+    private static readonly string[] PreBattle2OwnedMaxChoices =
+    [
+        "同通用上限",
+        "0 瓶（不补）",
+        "最多 1 瓶",
+        "最多 2 瓶",
+        "最多 3 瓶",
+        "最多 4 瓶"
     ];
 
     private readonly HifStrategyV2Store? _store;
@@ -128,6 +146,53 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             BattleRules(profession).Remove(rule);
     }
 
+    private static (int? Max, int? PreBattle2Max) ReadDrinkLimit(JObject drinks, int drinkId)
+    {
+        if (drinks["drink_limits"] is not JObject limits) return (null, null);
+        var key = drinkId.ToString(CultureInfo.InvariantCulture);
+        if (limits[key] is not JObject entry) return (null, null);
+        int? max = HifStrategyV2Store.IsInt(entry["max"], out var mv) && mv is >= 1 and <= 4 ? mv : null;
+        int? pre2 = HifStrategyV2Store.IsInt(entry["pre_battle2_max"], out var pv) && pv is >= 0 and <= 4 ? pv : null;
+        return (max, pre2);
+    }
+
+    private static void NormalizeDrinkLimits(JObject drinks)
+    {
+        if (drinks["drink_limits"] is not JObject limits) return;
+        foreach (var prop in limits.Properties().ToList())
+        {
+            if (prop.Value is not JObject entry) continue;
+            foreach (var field in new[] { "max", "pre_battle2_max" })
+                if (entry[field]?.Type == JTokenType.Null)
+                    entry.Remove(field);
+            if (!entry.HasValues)
+                limits.Remove(prop.Name);
+        }
+        if (!limits.HasValues)
+            drinks.Remove("drink_limits");
+    }
+
+    private void WriteDrinkLimit(string profession, int drinkId, int? max, int? preBattle2Max)
+    {
+        var drinks = Drinks(profession);
+        var key = drinkId.ToString(CultureInfo.InvariantCulture);
+        if (max == null && preBattle2Max == null)
+        {
+            if (drinks["drink_limits"] is JObject existing)
+            {
+                existing.Remove(key);
+                NormalizeDrinkLimits(drinks);
+            }
+            return;
+        }
+        var limits = drinks["drink_limits"] as JObject ?? (JObject)(drinks["drink_limits"] = new JObject());
+        var entry = new JObject();
+        if (max != null) entry["max"] = max.Value;
+        if (preBattle2Max != null) entry["pre_battle2_max"] = preBattle2Max.Value;
+        limits[key] = entry;
+        NormalizeDrinkLimits(drinks);
+    }
+
     private void BuildLayout()
     {
         var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
@@ -178,7 +243,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
     public override string HelpText =>
         "领取顺位\n单独设置的饮料按从上到下顺序优先领取，可独立配置本战用饮规则。\n\n" +
         "一战上限与默认时机\n限制本战一合计使用瓶数；默认时机作用于未配置或设为「跟随默认」的饮料。定时「剩 1 回合」会等待至无待兑现 +N 额外回合时触发；若需在带 +N 的伪剩 1 回合使用，请改用 HUD 条件（剩余回合 = 1 且待兑现额外回合 ≥ 1）。\n\n" +
-        "保留与购买\n「保留」在饮料栏满时优先留下；「购买」在相谈或定制后优先买入。\n\n" +
+        "保留、购买与持有上限\n「保留」在饮料栏满时优先留下；「购买」在相谈或定制后优先买入。「持有上限」限制该饮料在日常、相谈、定制与领饮中的最高持有瓶数；「二战前上限」仅在本战 1 后中场商店及二战前补充时覆盖通用上限（设为 0 瓶表示一战前照常拿/买、二战前不再补）。\n\n" +
         "HUD 条件触发\n选为「HUD 条件触发」后可内联配置条件（至少保留 1 条），全部满足时自动饮用。\n\n" +
         "禁用与单独设置\n「禁用」或双战均关会暂停领取、购买与自动饮用；打开「单独设置」会自动取消禁用并加入领取顺位。";
 
@@ -333,7 +398,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
         var preferredIds = ReadIntIds(PreferredIds(profession));
         _rows.Children.Add(SectionHeader($"单独设置的饮料 · 领取顺位（{preferredIds.Count}）",
-            "从上到下优先领取；可设保留、购买、一/二战开关与触发时机。"));
+            "从上到下优先领取；可设保留、购买、持有上限、一/二战开关与触发时机。"));
         if (preferredIds.Count == 0)
             _rows.Children.Add(new TextBlock
             {
@@ -415,6 +480,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             for (var i = rules.Count - 1; i >= 0; i--)
                 if (rules[i] is JObject r && HifStrategyV2Store.IsInt(r["drink_id"], out var did) && did == id)
                     rules.RemoveAt(i);
+            WriteDrinkLimit(profession, id, null, null);
             MarkChanged();
             Dispatcher.UIThread.Post(RenderRows);
         };
@@ -444,6 +510,7 @@ public sealed class HifDrinkPanel : HifStrategyPanel
 
         var timingSelector = new ComboBox
         {
+            Name = "drink_timing",
             ItemsSource = TimingModes.Select(m => m.Label).ToList(),
             SelectedIndex = modeIndex,
             Width = 178,
@@ -463,6 +530,36 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             VerticalAlignment = VerticalAlignment.Center
         };
         ToolTip.SetTip(turnNum, "剩余回合精确相等时饮用；设为 1 时会等待至无待兑现 +N 额外回合时触发。");
+
+        var (currentOwnedMax, currentPreBattle2Max) = ReadDrinkLimit(Drinks(profession), id);
+        var ownedMax = new ComboBox
+        {
+            Name = "owned_max",
+            ItemsSource = OwnedMaxChoices,
+            SelectedIndex = currentOwnedMax ?? 0,
+            Width = 108,
+            IsEnabled = firstOn || secondOn,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var preBattle2OwnedMax = new ComboBox
+        {
+            Name = "pre_battle2_owned_max",
+            ItemsSource = PreBattle2OwnedMaxChoices,
+            SelectedIndex = currentPreBattle2Max is { } p2 ? p2 + 1 : 0,
+            Width = 128,
+            IsEnabled = firstOn || secondOn,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        void ApplyOwnedLimits()
+        {
+            if (ownedMax.SelectedIndex < 0 || preBattle2OwnedMax.SelectedIndex < 0) return;
+            int? maxVal = ownedMax.SelectedIndex is >= 1 and <= 4 ? ownedMax.SelectedIndex : null;
+            int? pre2Val = preBattle2OwnedMax.SelectedIndex is >= 1 and <= 5 ? preBattle2OwnedMax.SelectedIndex - 1 : null;
+            WriteDrinkLimit(profession, id, maxVal, pre2Val);
+            MarkChanged();
+        }
+        ownedMax.SelectionChanged += (_, _) => ApplyOwnedLimits();
+        preBattle2OwnedMax.SelectionChanged += (_, _) => ApplyOwnedLimits();
 
         void UpdateReserveText()
         {
@@ -523,6 +620,8 @@ public sealed class HifDrinkPanel : HifStrategyPanel
             turnNum.IsVisible = chosenMode == "remaining_turn";
             turnNum.IsEnabled = (f || s) && chosenMode == "remaining_turn";
             buySwitch.IsEnabled = f || s;
+            ownedMax.IsEnabled = f || s;
+            preBattle2OwnedMax.IsEnabled = f || s;
             UpdateReserveText();
 
             if (chosenMode == "default" && f && s && lim == -1)
@@ -614,7 +713,21 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         timingGroup.Children.Add(turnNum);
         rulesRow.Children.Add(timingGroup);
 
+        var ownedRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(58, 0, 0, 0) };
+        var ownedGroup = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 16, 4) };
+        ownedGroup.Children.Add(new TextBlock { Text = "持有上限", VerticalAlignment = VerticalAlignment.Center });
+        ownedGroup.Children.Add(ownedMax);
+        ToolTip.SetTip(ownedGroup, "通用持有上限（1～4 瓶，不限表示不限制）；达到上限后日常、相谈、定制与领饮不再获取或购买该饮料。");
+        ownedRow.Children.Add(ownedGroup);
+
+        var preBattle2Group = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 4) };
+        preBattle2Group.Children.Add(new TextBlock { Text = "二战前上限", VerticalAlignment = VerticalAlignment.Center });
+        preBattle2Group.Children.Add(preBattle2OwnedMax);
+        ToolTip.SetTip(preBattle2Group, "本战 1 后中场商店及二战前补充时的持有上限（覆盖通用上限；0 瓶表示一战前照常拿/买、二战前不再补，例如黑醋二战前可设为 1 瓶）。");
+        ownedRow.Children.Add(preBattle2Group);
+
         cardBody.Children.Add(rulesRow);
+        cardBody.Children.Add(ownedRow);
         cardBody.Children.Add(condHost);
 
         return new Border
@@ -768,6 +881,8 @@ public sealed class HifDrinkPanel : HifStrategyPanel
         if (!_loaded || _store == null) return;
         try
         {
+            foreach (var prof in Professions)
+                NormalizeDrinkLimits(Drinks(prof));
             _store.Save();
             _save.IsEnabled = false;
             _status.Text = $"{_profession}：饮料配置已保存，下次培育生效。";

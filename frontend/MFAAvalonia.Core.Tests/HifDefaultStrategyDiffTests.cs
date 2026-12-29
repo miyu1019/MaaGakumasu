@@ -201,7 +201,8 @@ public class HifDefaultStrategyDiffTests
         Assert.Equal(HifDefaultStrategyDiff.SectionPlaySequences, addedSeq.Section);
         Assert.Contains("卡163", addedSeq.DisplayName);
         Assert.Contains("卡762", addedSeq.DisplayName);
-        Assert.Contains("饮22", addedSeq.DefaultSummary);
+        Assert.Contains("缺后续饮=饮22", addedSeq.DefaultSummary);
+        Assert.DoesNotContain("等待饮=", addedSeq.DefaultSummary);
 
         var addedDrink = Assert.Single(report.Entries, e => e.Key == "drink_rules:22");
         Assert.Equal(HifDefaultDiffKind.Added, addedDrink.Kind);
@@ -1035,6 +1036,159 @@ public class HifDefaultStrategyDiffTests
         var next = HifDefaultStrategyDiff.BuildDiff(applied, defaultDoc, "集中");
         Assert.DoesNotContain(next.Entries, e => e.Key == "drink_rules:12");
         Assert.Single(next.Entries, e => e.Key == HifDefaultStrategyDiff.KeyDrinkSettings);
+    }
+
+    [Fact]
+    public void DrinkLimits_AddedModifiedApplyAndPreserveCustomLimits()
+    {
+        var defaultDoc = BuildRichDefaultDoc("集中");
+        var defDrinks = (JObject)defaultDoc["professions"]!["集中"]!["drinks"]!;
+        // 22 在既有饮料名单内，28 仅出现在 drink_limits（验证 CollectDefaultDrinkIds 纳入）
+        defDrinks["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 2, ["pre_battle2_max"] = 1 },
+            ["28"] = new JObject { ["pre_battle2_max"] = 0 }
+        };
+
+        var userDoc = CreateBlankStrategyV2();
+        var userDrinks = (JObject)userDoc["professions"]!["集中"]!["drinks"]!;
+        userDrinks["preferred_drink_ids"] = new JArray(22);
+        userDrinks["keep_drink_ids"] = new JArray(22);
+        userDrinks["shop_buy_drink_ids"] = new JArray(22);
+        userDrinks["battle_rules"] = new JArray(
+            new JObject
+            {
+                ["id"] = "dr_22",
+                ["drink_id"] = 22,
+                ["trigger"] = "combo_only",
+                ["conditions"] = new JArray(),
+                ["retrieve_card_ids"] = new JArray()
+            });
+        // 用户 22 已有不同持有上限，且有独有饮料 99 的持有上限
+        userDrinks["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 1 },
+            ["99"] = new JObject { ["max"] = 3 }
+        };
+
+        var report = HifDefaultStrategyDiff.BuildDiff(
+            userDoc, defaultDoc, "集中", drinkNameResolver: id => $"饮{id}");
+
+        var mod22 = Assert.Single(report.Entries, e => e.Key == "drink_rules:22");
+        Assert.Equal(HifDefaultDiffKind.Modified, mod22.Kind);
+        Assert.False(mod22.DefaultSelected);
+        Assert.Contains("持有≤1", mod22.UserSummary);
+        Assert.Contains("持有≤2", mod22.DefaultSummary);
+        Assert.Contains("二战前≤1", mod22.DefaultSummary);
+
+        var add28 = Assert.Single(report.Entries, e => e.Key == "drink_rules:28");
+        Assert.Equal(HifDefaultDiffKind.Added, add28.Kind);
+        Assert.True(add28.DefaultSelected);
+        Assert.Equal("饮28", add28.DisplayName);
+        Assert.Contains("二战前≤0", add28.DefaultSummary);
+
+        // 先仅合入默认勾选（28 新增，不含 22 修改）
+        var appliedAdded = HifDefaultStrategyDiff.ApplySelected(
+            userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "drink_rules:28" });
+        var limitsAfterAdded = Assert.IsType<JObject>(appliedAdded["professions"]!["集中"]!["drinks"]!["drink_limits"]);
+        Assert.Equal(1, (int)limitsAfterAdded["22"]!["max"]!);
+        Assert.Null(limitsAfterAdded["22"]!["pre_battle2_max"]);
+        Assert.Equal(0, (int)limitsAfterAdded["28"]!["pre_battle2_max"]!);
+        Assert.Equal(3, (int)limitsAfterAdded["99"]!["max"]!);
+
+        // 再合入 22 修改：22 同步为默认上限、99 保留、下次比对 22 与 28 均收敛
+        var appliedBoth = HifDefaultStrategyDiff.ApplySelected(
+            appliedAdded, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "drink_rules:22" });
+        var limitsAfterBoth = Assert.IsType<JObject>(appliedBoth["professions"]!["集中"]!["drinks"]!["drink_limits"]);
+        Assert.Equal(2, (int)limitsAfterBoth["22"]!["max"]!);
+        Assert.Equal(1, (int)limitsAfterBoth["22"]!["pre_battle2_max"]!);
+        Assert.Equal(0, (int)limitsAfterBoth["28"]!["pre_battle2_max"]!);
+        Assert.Equal(3, (int)limitsAfterBoth["99"]!["max"]!);
+
+        var next = HifDefaultStrategyDiff.BuildDiff(appliedBoth, defaultDoc, "集中");
+        Assert.DoesNotContain(next.Entries, e => e.Key is "drink_rules:22" or "drink_rules:28");
+    }
+
+    [Fact]
+    public void DrinkLimits_ClearRemovesEmptyContainerAndPreservesOtherUserLimits()
+    {
+        var defaultDoc = CreateBlankStrategyV2();
+        defaultDoc["professions"]!["集中"]!["drinks"]!["preferred_drink_ids"] = new JArray(22);
+
+        // 场景 A：用户仅有 22 的持有上限，合入默认后清空并删除 drink_limits 键
+        var userOnly22 = CreateBlankStrategyV2();
+        userOnly22["professions"]!["集中"]!["drinks"]!["preferred_drink_ids"] = new JArray(22);
+        userOnly22["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 2 }
+        };
+
+        var r1 = HifDefaultStrategyDiff.BuildDiff(userOnly22, defaultDoc, "集中");
+        var e22 = Assert.Single(r1.Entries, e => e.Key == "drink_rules:22");
+        Assert.Equal(HifDefaultDiffKind.Modified, e22.Kind);
+        Assert.False(e22.DefaultSelected);
+        Assert.Contains("持有≤2", e22.UserSummary);
+
+        var applied1 = HifDefaultStrategyDiff.ApplySelected(
+            userOnly22, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "drink_rules:22" });
+        Assert.Null(applied1["professions"]!["集中"]!["drinks"]!["drink_limits"]);
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(applied1, defaultDoc, "集中").HasChanges);
+
+        // 场景 B：用户同时有 22 与独有 99 的持有上限，合入 22 后仅删 22 并保留 99
+        var userWithCustom = (JObject)userOnly22.DeepClone();
+        ((JObject)userWithCustom["professions"]!["集中"]!["drinks"]!["drink_limits"]!)["99"] = new JObject { ["pre_battle2_max"] = 1 };
+        var applied2 = HifDefaultStrategyDiff.ApplySelected(
+            userWithCustom, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "drink_rules:22" });
+        var remainingLimits = Assert.IsType<JObject>(applied2["professions"]!["集中"]!["drinks"]!["drink_limits"]);
+        Assert.Null(remainingLimits["22"]);
+        Assert.Equal(1, (int)remainingLimits["99"]!["pre_battle2_max"]!);
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(applied2, defaultDoc, "集中").HasChanges);
+    }
+
+    [Fact]
+    public void DrinkLimits_NormalizationEquivalenceAndBlankProfessionCompatibility()
+    {
+        // 1. 缺省 / 空对象 / null 子字段在比对中视为等价
+        var defaultDoc = CreateBlankStrategyV2();
+        defaultDoc["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 2 }
+        };
+        var userDoc = CreateBlankStrategyV2();
+        userDoc["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 2, ["pre_battle2_max"] = JValue.CreateNull() },
+            ["12"] = new JObject()
+        };
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中").HasChanges);
+
+        // 2. 空白职业含空 drink_limits: {} 或仅含 null 子字段时仍视为空白默认职业
+        var blankDefaultWithEmptyLimits = CreateBlankStrategyV2();
+        blankDefaultWithEmptyLimits["professions"]!["好调"]!["drinks"]!["drink_limits"] = new JObject();
+        Assert.True(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)blankDefaultWithEmptyLimits["professions"]!["好调"]!, "好调"));
+        var blankReport = HifDefaultStrategyDiff.BuildDiff(userDoc, blankDefaultWithEmptyLimits, "好调");
+        Assert.True(blankReport.IsDefaultEmpty);
+        Assert.False(blankReport.HasChanges);
+
+        blankDefaultWithEmptyLimits["professions"]!["好调"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = JValue.CreateNull() }
+        };
+        Assert.True(HifDefaultStrategyDiff.IsBlankDefaultProfession(
+            (JObject)blankDefaultWithEmptyLimits["professions"]!["好调"]!, "好调"));
+
+        // 3. 空白职业仅配置一条有效 drink_limits 时不再视为空白，正常检出 Added
+        var limitOnlyDefault = CreateBlankStrategyV2();
+        limitOnlyDefault["professions"]!["好调"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["28"] = new JObject { ["pre_battle2_max"] = 0 }
+        };
+        var limitOnlyReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), limitOnlyDefault, "好调");
+        Assert.False(limitOnlyReport.IsDefaultEmpty);
+        var only28 = Assert.Single(limitOnlyReport.Entries, e => e.Key == "drink_rules:28");
+        Assert.Equal(HifDefaultDiffKind.Added, only28.Kind);
+        Assert.True(only28.DefaultSelected);
     }
 
     [Fact]

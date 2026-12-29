@@ -252,6 +252,11 @@ internal static class CrossLangVectorsQa
             ["keep_drink_ids"] = new JArray(21, 12),
             ["shop_buy_drink_ids"] = new JArray(21, 3),
             ["disabled_drink_ids"] = new JArray(19),
+            ["drink_limits"] = new JObject
+            {
+                ["21"] = new JObject { ["max"] = 1, ["pre_battle2_max"] = JValue.CreateNull() },
+                ["12"] = new JObject { ["max"] = JValue.CreateNull() }
+            },
             ["first_battle_policy"] = new JObject { ["enabled"] = true, ["max_uses"] = 2, ["unconfigured_max_uses"] = 1 },
             ["default_timing"] = new JObject { ["mode"] = "remaining_turn", ["turn"] = 5 },
             ["battle_rules"] = new JArray(
@@ -402,6 +407,10 @@ internal static class CrossLangVectorsQa
             ["keep_drink_ids"] = new JArray(22, 12),
             ["shop_buy_drink_ids"] = new JArray(22, 14),
             ["disabled_drink_ids"] = new JArray(19),
+            ["drink_limits"] = new JObject
+            {
+                ["22"] = new JObject { ["max"] = 2, ["pre_battle2_max"] = 1 }
+            },
             ["first_battle_policy"] = new JObject { ["enabled"] = false, ["max_uses"] = 0, ["unconfigured_max_uses"] = 0 },
             ["default_timing"] = new JObject { ["mode"] = "first_turn" },
             ["battle_rules"] = new JArray(
@@ -507,6 +516,10 @@ internal static class CrossLangVectorsQa
             ["keep_drink_ids"] = new JArray(23, 16),
             ["shop_buy_drink_ids"] = new JArray(23),
             ["disabled_drink_ids"] = new JArray(),
+            ["drink_limits"] = new JObject
+            {
+                ["23"] = new JObject()
+            },
             ["first_battle_policy"] = new JObject { ["enabled"] = true, ["max_uses"] = -1, ["unconfigured_max_uses"] = -1 },
             ["default_timing"] = new JObject { ["mode"] = "remaining_turn", ["turn"] = 3 },
             ["battle_rules"] = new JArray(
@@ -722,6 +735,10 @@ internal static class CrossLangVectorsQa
             ["keep_drink_ids"] = new JArray(28, 27),
             ["shop_buy_drink_ids"] = new JArray(28, 26),
             ["disabled_drink_ids"] = new JArray(8),
+            ["drink_limits"] = new JObject
+            {
+                ["28"] = new JObject { ["pre_battle2_max"] = 0 }
+            },
             ["first_battle_policy"] = new JObject { ["enabled"] = true, ["max_uses"] = 3, ["unconfigured_max_uses"] = -1 },
             ["default_timing"] = new JObject { ["mode"] = "remaining_turn", ["turn"] = 4 },
             ["battle_rules"] = new JArray(
@@ -844,7 +861,7 @@ internal static class CrossLangVectorsQa
     {
         var results = new JArray();
 
-        JObject BuildFullRoundtrip(string caseId, string profession, string expectedScheduleToken)
+        JObject BuildFullRoundtrip(string caseId, string profession, string expectedScheduleToken, string? expectedDrinksToken = null)
         {
             var exported = HifPriorityShare.Export(complexDoc, profession, HifPriorityShare.AllModules, catalog);
             var validateErrors = HifPriorityShare.ValidateErrors(exported, profession, catalog);
@@ -860,6 +877,13 @@ internal static class CrossLangVectorsQa
             var schedSummary = (string)summaries["schedule"]!;
             Check(schedSummary.Contains(expectedScheduleToken, StringComparison.Ordinal),
                 $"{caseId}: schedule summary '{schedSummary}' missing '{expectedScheduleToken}'");
+            var drinksSummary = (string)summaries["drinks"]!;
+            if (expectedDrinksToken != null)
+                Check(drinksSummary.Contains(expectedDrinksToken, StringComparison.Ordinal),
+                    $"{caseId}: drinks summary '{drinksSummary}' missing '{expectedDrinksToken}'");
+            else
+                Check(!drinksSummary.Contains("持有上限", StringComparison.Ordinal),
+                    $"{caseId}: drinks summary '{drinksSummary}' unexpectedly contained '持有上限'");
 
             var importedDoc = HifPriorityShare.Import(HifStrategyV2Store.BlankStrategyV2(), exported, profession, HifPriorityShare.AllModules, catalog);
             var reExported = HifPriorityShare.Export(importedDoc, profession, HifPriorityShare.AllModules, catalog);
@@ -878,10 +902,10 @@ internal static class CrossLangVectorsQa
             };
         }
 
-        results.Add(BuildFullRoundtrip("kouchou_full_go_out", "好调", "第3/6天=外出/休息"));
+        results.Add(BuildFullRoundtrip("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种"));
         results.Add(BuildFullRoundtrip("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈"));
         results.Add(BuildFullRoundtrip("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈"));
-        results.Add(BuildFullRoundtrip("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息"));
+        results.Add(BuildFullRoundtrip("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种"));
         results.Add(BuildFullRoundtrip("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息"));
 
         // 必选模块（battle+sequences）导入隔离：未选 schedule/acquisition/drinks 保持原样
@@ -1030,6 +1054,55 @@ internal static class CrossLangVectorsQa
             ["normalized_policy"] = (string)smartPkg["data"]!["battle"]!["unconfigured_card_policy"]!
         });
 
+        // NormalizeDrinkLimits：清理 null 子字段与空条目，全空时省略 drink_limits 键
+        var rawLimitsPrune = new JObject
+        {
+            ["drink_limits"] = new JObject
+            {
+                ["22"] = new JObject { ["max"] = 2, ["pre_battle2_max"] = JValue.CreateNull() },
+                ["28"] = new JObject { ["max"] = JValue.CreateNull(), ["pre_battle2_max"] = 0 },
+                ["21"] = new JObject { ["max"] = JValue.CreateNull(), ["pre_battle2_max"] = JValue.CreateNull() },
+                ["12"] = new JObject()
+            }
+        };
+        var normLimitsPrune = (JObject)rawLimitsPrune.DeepClone();
+        HifStrategyV2Store.NormalizeDrinkLimits(normLimitsPrune);
+        Check(JToken.DeepEquals(normLimitsPrune, new JObject
+        {
+            ["drink_limits"] = new JObject
+            {
+                ["22"] = new JObject { ["max"] = 2 },
+                ["28"] = new JObject { ["pre_battle2_max"] = 0 }
+            }
+        }), "drink_limits_normalize_prune_null_and_empty failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "drink_limits_normalize_prune_null_and_empty",
+            ["kind"] = "drink_limits",
+            ["input"] = rawLimitsPrune,
+            ["normalized"] = normLimitsPrune
+        });
+
+        var rawLimitsEmpty = new JObject
+        {
+            ["drink_limits"] = new JObject
+            {
+                ["21"] = new JObject { ["max"] = JValue.CreateNull() },
+                ["12"] = new JObject()
+            }
+        };
+        var normLimitsEmpty = (JObject)rawLimitsEmpty.DeepClone();
+        HifStrategyV2Store.NormalizeDrinkLimits(normLimitsEmpty);
+        Check(normLimitsEmpty["drink_limits"] == null && normLimitsEmpty.Count == 0,
+            "drink_limits_normalize_omit_when_empty failed");
+        cases.Add(new JObject
+        {
+            ["case_id"] = "drink_limits_normalize_omit_when_empty",
+            ["kind"] = "drink_limits",
+            ["input"] = rawLimitsEmpty,
+            ["normalized"] = normLimitsEmpty
+        });
+
         return cases;
     }
 
@@ -1143,6 +1216,65 @@ internal static class CrossLangVectorsQa
         AddStrategyInvalid("drink_first_battle_max_uses_below_min", "max_uses", d => d["professions"]!["集中"]!["drinks"]!["first_battle_policy"]!["max_uses"] = -2);
         AddStrategyInvalid("drink_hud_condition_empty", "hud_condition", d => d["professions"]!["集中"]!["drinks"]!["battle_rules"] = new JArray(
             new JObject { ["id"] = "dr_empty", ["drink_id"] = 22, ["trigger"] = "hud_condition", ["conditions"] = new JArray() }));
+        AddStrategyInvalid("drink_limits_not_object", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JArray());
+        AddStrategyInvalid("drink_limits_null", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = JValue.CreateNull());
+        AddStrategyInvalid("drink_limits_entry_not_object", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject { ["22"] = 2 });
+        AddStrategyInvalid("drink_limits_unknown_drink_id", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["999"] = new JObject { ["max"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_non_canonical_key", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["022"] = new JObject { ["max"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_non_canonical_key_plus", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["+22"] = new JObject { ["max"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_non_canonical_key_alpha", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["abc"] = new JObject { ["max"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_non_canonical_key_zero", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["0"] = new JObject { ["max"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_unknown_field", "drink_limits", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["foo"] = 1 }
+        });
+        AddStrategyInvalid("drink_limits_max_below_min", "max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 0 }
+        });
+        AddStrategyInvalid("drink_limits_max_over_max", "max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 5 }
+        });
+        AddStrategyInvalid("drink_limits_max_bool", "max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = true }
+        });
+        AddStrategyInvalid("drink_limits_max_float", "max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 2.5 }
+        });
+        AddStrategyInvalid("drink_limits_pre_battle2_max_below_min", "pre_battle2_max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["pre_battle2_max"] = -1 }
+        });
+        AddStrategyInvalid("drink_limits_pre_battle2_max_over_max", "pre_battle2_max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["pre_battle2_max"] = 5 }
+        });
+        AddStrategyInvalid("drink_limits_pre_battle2_max_bool", "pre_battle2_max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["pre_battle2_max"] = false }
+        });
+        AddStrategyInvalid("drink_limits_pre_battle2_max_float", "pre_battle2_max", d => d["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["pre_battle2_max"] = 1.5 }
+        });
 
         AddHudInvalid("failsafe_left_buff_eq_zero", "Fail-Safe", new JObject { ["metric"] = "buff:concentration", ["op"] = "==", ["value"] = 0 });
         AddHudInvalid("failsafe_left_buff_neq_zero", "Fail-Safe", new JObject { ["metric"] = "buff:enthusiasm", ["op"] = "!=", ["value"] = 0 });
@@ -1153,6 +1285,10 @@ internal static class CrossLangVectorsQa
 
         AddShareInvalid("share_missing_required_module", "好调", "必选模块", p => p["modules"] = new JArray("battle"));
         AddShareInvalid("share_invalid_day3_action", "好调", "day3_action", p => p["data"]!["schedule"]!["day3_action"] = "invalid_action");
+        AddShareInvalid("share_invalid_drink_limits", "好调", "max", p => p["data"]!["drinks"]!["drink_limits"] = new JObject
+        {
+            ["22"] = new JObject { ["max"] = 0 }
+        });
         AddShareInvalid("share_profession_mismatch", "集中", "好调", _ => { });
 
         return cases;
@@ -1218,6 +1354,68 @@ internal static class CrossLangVectorsQa
                 .Single(r => (string?)r["id"] == "dr_kouchou_12");
             Check((string?)kouchouFollowDrink["trigger"] == "remaining_turn" && (int?)kouchouFollowDrink["turn"] == 5,
                 "follow_default drink rule was not synced to default_timing.turn=5 on Save");
+            // 校验 drink_limits 正例保留、null 子字段与空条目清理、全空省略该键
+            Check(JToken.DeepEquals(complexReloaded.Drinks("好调")["drink_limits"], new JObject
+                {
+                    ["21"] = new JObject { ["max"] = 1 }
+                }), "好调 drink_limits null/empty pruning mismatch on Save");
+            Check(JToken.DeepEquals(complexReloaded.Drinks("集中")["drink_limits"], new JObject
+                {
+                    ["22"] = new JObject { ["max"] = 2, ["pre_battle2_max"] = 1 }
+                }), "集中 drink_limits mismatch after Save");
+            Check(JToken.DeepEquals(complexReloaded.Drinks("全力")["drink_limits"], new JObject
+                {
+                    ["28"] = new JObject { ["pre_battle2_max"] = 0 }
+                }), "全力 drink_limits mismatch after Save");
+            Check(complexReloaded.Drinks("好印象")["drink_limits"] == null,
+                "好印象 empty drink_limits was not omitted on Save");
+            Check(complexReloaded.Drinks("元気")["drink_limits"] == null
+                && complexReloaded.Drinks("強気")["drink_limits"] == null,
+                "Unconfigured drink_limits key unexpectedly appeared on Save");
+
+            // 验证未保存的空/null drink_limits 在 Export 时同样归一化且不污染源文档，且非法键在 Save 时拒写盘
+            var exportSeed = (JObject)complexSeed.DeepClone();
+            var exportedRawKouchou = HifPriorityShare.Export(exportSeed, "好调", HifPriorityShare.AllModules, catalog);
+            Check(JToken.DeepEquals(exportedRawKouchou["data"]!["drinks"]!["drink_limits"], new JObject
+                {
+                    ["21"] = new JObject { ["max"] = 1 }
+                }), "HifPriorityShare.Export did not normalize drink_limits null/empty entries");
+            Check(exportSeed["professions"]!["好调"]!["drinks"]!["drink_limits"]!["12"] != null,
+                "HifPriorityShare.Export mutated source document drink_limits");
+            var exportedRawKouinsho = HifPriorityShare.Export(exportSeed, "好印象", HifPriorityShare.AllModules, catalog);
+            Check(exportedRawKouinsho["data"]!["drinks"]!["drink_limits"] == null,
+                "HifPriorityShare.Export did not omit empty drink_limits");
+            var exportedShuchuFull = HifPriorityShare.Export(complexReloaded.Document, "集中", HifPriorityShare.AllModules, catalog);
+            Check(HifPriorityShare.SummarizeModule(exportedShuchuFull, "drinks", catalog).Contains("，持有上限 1 种", StringComparison.Ordinal),
+                "集中 drinks share summary missing drink_limits count");
+
+            // 验证非法空条目（未知 drink_id / 未知 null 字段）与空白键拒过，且非优先饮料及 pre_battle2_max > max 合法
+            var invalidEmptyLimit = HifStrategyV2Store.BlankStrategyV2();
+            invalidEmptyLimit["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject { ["999"] = new JObject() };
+            Check(HifStrategyV2Store.ValidateStrategyV2(invalidEmptyLimit, catalog).Count > 0,
+                "Unknown drink_id with empty limit object was unexpectedly accepted");
+            var invalidNullField = HifStrategyV2Store.BlankStrategyV2();
+            invalidNullField["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+            {
+                ["22"] = new JObject { ["foo"] = JValue.CreateNull() }
+            };
+            Check(HifStrategyV2Store.ValidateStrategyV2(invalidNullField, catalog).Count > 0,
+                "Unknown null field in drink_limits was unexpectedly accepted");
+            var invalidSpaceKey = HifStrategyV2Store.BlankStrategyV2();
+            invalidSpaceKey["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+            {
+                [" 22"] = new JObject { ["max"] = 1 }
+            };
+            Check(HifStrategyV2Store.ValidateStrategyV2(invalidSpaceKey, catalog).Count > 0,
+                "Whitespace drink_limits key was unexpectedly accepted");
+            var validUnlistedAndHigherPre2 = HifStrategyV2Store.BlankStrategyV2();
+            validUnlistedAndHigherPre2["professions"]!["集中"]!["drinks"]!["drink_limits"] = new JObject
+            {
+                ["5"] = new JObject { ["max"] = 1, ["pre_battle2_max"] = 3 }
+            };
+            var unlistedErrors = HifStrategyV2Store.ValidateStrategyV2(validUnlistedAndHigherPre2, catalog);
+            Check(unlistedErrors.Count == 0,
+                "Valid unlisted drink_limits with pre_battle2_max > max was rejected: " + string.Join("; ", unlistedErrors));
 
             // 二次保存幂等校验 + 非法修改保存拒写盘校验
             var savedComplexBytes = File.ReadAllBytes(HifStrategyV2Store.StrategyPath);
@@ -1238,6 +1436,21 @@ internal static class CrossLangVectorsQa
             }
             Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
                 "Rejected Save mutated strategy_v2.json on disk");
+
+            // 非法空条目（未知 drink_id）必须被 Save 拦截，不得被归一化吞掉或改写磁盘
+            var complexThird = HifStrategyV2Store.Load();
+            complexThird.Drinks("集中")["drink_limits"] = new JObject { ["999"] = new JObject() };
+            try
+            {
+                complexThird.Save();
+                throw new Exception("HifStrategyV2Store.Save unexpectedly accepted invalid empty drink_limits entry");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.Contains("drink_limits", StringComparison.Ordinal), "Unexpected drink_limits Save rejection: " + ex.Message);
+            }
+            Check(File.ReadAllBytes(HifStrategyV2Store.StrategyPath).SequenceEqual(savedComplexBytes),
+                "Rejected drink_limits Save mutated strategy_v2.json on disk");
 
             var complexNormalized = (JObject)complexReloaded.Document.DeepClone();
 

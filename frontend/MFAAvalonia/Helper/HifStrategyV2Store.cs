@@ -508,7 +508,10 @@ public sealed class HifStrategyV2Store
             throw new InvalidOperationException(string.Join("；", errors.Take(5)));
 
         foreach (var prof in Professions)
+        {
             SyncScheduleRestDays(Schedule(prof));
+            NormalizeDrinkLimits(Drinks(prof));
+        }
 
         AtomicWriteJson(path, Document);
         OriginalHash = Convert.ToHexString(SHA256.HashData(ReadAllBytesShared(path)));
@@ -715,6 +718,29 @@ public sealed class HifStrategyV2Store
             }
         }
     }
+
+    public static void NormalizeDrinkLimits(JObject drinks)
+    {
+        if (drinks["drink_limits"] is not JObject limits) return;
+        foreach (var prop in limits.Properties().ToList())
+        {
+            if (prop.Value is not JObject entry) continue;
+            foreach (var key in new[] { "max", "pre_battle2_max" })
+            {
+                if (entry[key]?.Type == JTokenType.Null)
+                    entry.Remove(key);
+            }
+            if (entry.Count == 0)
+                prop.Remove();
+        }
+        if (limits.Count == 0)
+            drinks.Remove("drink_limits");
+    }
+
+    private static bool IsCanonicalPositiveIntKey(string key, out int value) =>
+        int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out value)
+        && value > 0
+        && string.Equals(value.ToString(CultureInfo.InvariantCulture), key, StringComparison.Ordinal);
 
     public static bool IsInt(JToken? token, out int value)
     {
@@ -1339,6 +1365,53 @@ public sealed class HifStrategyV2Store
         foreach (var f in new[] { "preferred_drink_ids", "keep_drink_ids", "shop_buy_drink_ids", "disabled_drink_ids" })
             if (drinks[f] != null)
                 errors.AddRange(ValidateIdList(drinks[f], catalog.HasDrink, $"{path}.{f}", "drink_id"));
+
+        if (drinks["drink_limits"] is { } dlToken)
+        {
+            if (dlToken is not JObject limits)
+            {
+                errors.Add($"{path}.drink_limits: 必须是对象");
+            }
+            else
+            {
+                foreach (var prop in limits.Properties())
+                {
+                    var lp = $"{path}.drink_limits.{prop.Name}";
+                    if (!IsCanonicalPositiveIntKey(prop.Name, out var did))
+                    {
+                        errors.Add($"{lp}: 键必须是规范正整数 drink_id");
+                        continue;
+                    }
+                    if (!catalog.HasDrink(did))
+                    {
+                        errors.Add($"{lp}: 无效 drink_id {did}");
+                        continue;
+                    }
+                    if (prop.Value is not JObject entry)
+                    {
+                        errors.Add($"{lp}: 值必须是对象");
+                        continue;
+                    }
+                    var unknownKeys = entry.Properties()
+                        .Select(p => p.Name)
+                        .Where(n => n is not ("max" or "pre_battle2_max"))
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                        .ToList();
+                    if (unknownKeys.Count > 0)
+                        errors.Add($"{lp}: 含不支持的字段 [{string.Join(", ", unknownKeys)}]");
+                    if (entry["max"] is { Type: not JTokenType.Null } maxToken
+                        && (!IsInt(maxToken, out var maxVal) || maxVal < 1 || maxVal > 4))
+                    {
+                        errors.Add($"{lp}.max: 必须是 1..4 整数或 null");
+                    }
+                    if (entry["pre_battle2_max"] is { Type: not JTokenType.Null } pre2Token
+                        && (!IsInt(pre2Token, out var pre2Val) || pre2Val < 0 || pre2Val > 4))
+                    {
+                        errors.Add($"{lp}.pre_battle2_max: 必须是 0..4 整数或 null");
+                    }
+                }
+            }
+        }
 
         if (drinks["first_battle_policy"] is { } fbpToken)
         {

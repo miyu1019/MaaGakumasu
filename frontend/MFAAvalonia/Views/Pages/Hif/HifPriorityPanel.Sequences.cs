@@ -46,9 +46,9 @@ public sealed partial class HifPriorityPanel
     public string? SelectedSequence => _selectedSequenceId is { } cid && _store != null ? Catalog.CardName(cid) : null;
 
     private const string SequenceHelp =
-        "前置与后置用饮\n打出起始卡前喝前置饮，打出后仍在同回合再喝后置饮；不加后续卡时即为单卡用饮。\n\n" +
+        "前置与后置用饮\n打出起始卡前喝前置饮，打出后仍在同回合无条件喝后置饮（无论后续卡是否在手）；不加后续卡时即为单卡用饮。\n\n" +
         "触发条件\n可配置 HUD 条件，不满足时按普通出牌处理，不强行触发组合。\n\n" +
-        "后续衔接与等待\n起始卡打出后按顺序衔接首个可用候选；候选不在手且准备空过等待前喝等待用饮。\n\n" +
+        "后续衔接与等待\n起始卡打出后按顺序衔接首个可用候选；若后续卡均不在手、准备空过等待前，喝「缺后续卡用饮」（每轮一次；后续卡已在手则不喝）。\n\n" +
         "循环拦截与清理\n自动拦截循环引用，保存时自动清理无后续卡且无用饮的空编排。";
 
     public IReadOnlyDictionary<int, int> SequenceDrinkUses(string profession)
@@ -298,7 +298,7 @@ public sealed partial class HifPriorityPanel
         BorderThickness = new Thickness(1)
     };
 
-    private static string SlotName(string slot) => slot switch { "before" => "前置", "after" => "后置", _ => "等待" };
+    private static string SlotName(string slot) => slot switch { "before" => "前置", "after" => "后置", _ => "缺后续卡用饮" };
 
     private string PickTitle(int startId)
     {
@@ -307,7 +307,7 @@ public sealed partial class HifPriorityPanel
         {
             { Kind: PickKind.ChangeStart } => $"更换「{start}」起始卡（不可选已有编排或循环卡）",
             { Kind: PickKind.Candidate } => $"选择「{start}」后续卡（点击增删）",
-            { Kind: PickKind.Drink, Slot: "waiting" } => $"选择「{start}」等待用饮（点击增删）",
+            { Kind: PickKind.Drink, Slot: "waiting" } => $"选择「{start}」缺后续卡用饮（仅后续卡不在手时喝，点击增删）",
             { Kind: PickKind.Drink } p => $"选择「{(p.TargetCardId is { } tid ? Catalog.CardName(tid) : start)}」{SlotName(p.Slot!)}饮料（点击增删）",
             _ => ""
         };
@@ -455,14 +455,17 @@ public sealed partial class HifPriorityPanel
     private Control DrinkSlot(JObject rule, string slot, int? targetCardId)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
-        panel.Children.Add(new TextBlock
+        if (slot != "waiting")
         {
-            Text = SlotName(slot),
-            FontSize = 11,
-            Opacity = HifTheme.SecondaryOpacity,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 2, 0)
-        });
+            panel.Children.Add(new TextBlock
+            {
+                Text = SlotName(slot),
+                FontSize = 11,
+                Opacity = HifTheme.SecondaryOpacity,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 2, 0)
+            });
+        }
         var array = HifPlaySequenceConfig.Slot(rule, slot, targetCardId);
         foreach (var drinkId in ReadIntIds(array))
         {
@@ -493,7 +496,7 @@ public sealed partial class HifPriorityPanel
         }
         var open = _pick is { Kind: PickKind.Drink } pick && pick.Slot == slot && pick.TargetCardId == targetCardId;
         var add = new Button { Content = "＋", Classes = { open ? "Flat" : "Basic" }, Padding = new Thickness(8, 2), MinHeight = 0, Tag = $"{slot}:{targetCardId}" };
-        ToolTip.SetTip(add, $"添加{SlotName(slot)}饮料");
+        ToolTip.SetTip(add, slot == "waiting" ? "添加缺后续卡用饮" : $"添加{SlotName(slot)}饮料");
         add.Click += (_, _) => OpenPick(open ? null : new SequencePick(PickKind.Drink, slot, targetCardId));
         panel.Children.Add(add);
         return panel;
@@ -603,7 +606,7 @@ public sealed partial class HifPriorityPanel
         if (HifPlaySequenceConfig.Targets(rule).Count == 0)
             return new TextBlock
             {
-                Text = "添加后续卡后可配置等待回合、再次等待、后续卡出牌方式与等待用饮。",
+                Text = "添加后续卡后可配置等待回合、再次等待、后续卡出牌方式与缺后续卡用饮。",
                 FontSize = 12,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -612,7 +615,7 @@ public sealed partial class HifPriorityPanel
         body.Children.Add(SectionTitle("组合设置", "候选不在手牌时的等待与衔接策略。"));
 
         var waitRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        waitRow.Children.Add(new TextBlock { Text = "等待回合", Width = 84, VerticalAlignment = VerticalAlignment.Center });
+        waitRow.Children.Add(new TextBlock { Text = "等待回合", Width = 96, VerticalAlignment = VerticalAlignment.Center });
         var wait = new NumericUpDown
         {
             Minimum = 0,
@@ -659,9 +662,9 @@ public sealed partial class HifPriorityPanel
         body.Children.Add(repeat);
 
         var policyRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        policyRow.Children.Add(new TextBlock { Text = "后续卡出牌", Width = 84, VerticalAlignment = VerticalAlignment.Center });
+        policyRow.Children.Add(new TextBlock { Text = "后续卡出牌", Width = 96, VerticalAlignment = VerticalAlignment.Center });
         var policy = new HifSegmented(HifPlaySequenceConfig.PolicyLabels) { Name = "target_policy" };
-        var policyHint = new TextBlock { FontSize = 12, Opacity = HifTheme.SecondaryOpacity, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(94, 0, 0, 0) };
+        var policyHint = new TextBlock { FontSize = 12, Opacity = HifTheme.SecondaryOpacity, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(106, 0, 0, 0) };
         void ShowPolicy(int index)
         {
             policy.Select(index);
@@ -680,16 +683,16 @@ public sealed partial class HifPriorityPanel
         body.Children.Add(policyHint);
 
         var waitingRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        waitingRow.Children.Add(new TextBlock { Text = "等待用饮", Width = 84, VerticalAlignment = VerticalAlignment.Center });
+        waitingRow.Children.Add(new TextBlock { Text = "缺后续卡用饮", Width = 96, VerticalAlignment = VerticalAlignment.Center });
         waitingRow.Children.Add(DrinkSlot(rule, "waiting", null));
         body.Children.Add(waitingRow);
         body.Children.Add(new TextBlock
         {
-            Text = "准备空过等待前喝（每轮一次）；选卡页按候选顺位选。",
+            Text = "仅在后续卡均不在手、准备空过等待前喝（每轮一次；后续卡已在手时不喝，与「后置」无条件喝区分）；选卡页按候选顺位选。",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(94, 0, 0, 0)
+            Margin = new Thickness(106, 0, 0, 0)
         });
         return Section(body);
     }

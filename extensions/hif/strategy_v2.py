@@ -84,6 +84,7 @@ VALID_RECALL_SWAP_MODES: frozenset[str] = frozenset({"skip", "first", "always", 
 VALID_UNCONFIGURED_POLICIES: frozenset[str] = frozenset({"default", "smart", "mental", "active", "remaining_turns"})
 VALID_DRINK_TRIGGERS: frozenset[str] = frozenset({"first_turn", "remaining_turn", "combo_only", "never", "hud_condition"})
 VALID_TARGET_POLICIES: frozenset[str] = frozenset({"normal", "reserve_first", "combo_only"})
+VALID_DRINK_LIMIT_FIELDS: frozenset[str] = frozenset({"max", "pre_battle2_max"})
 
 _EXT_DIR = Path(__file__).resolve().parent
 
@@ -94,6 +95,18 @@ def _is_int(value: Any) -> bool:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _parse_canonical_drink_id_key(key: Any) -> Optional[int]:
+    """解析规范正十进制整数字符串键（拒前导零/空白/+号/非 ASCII 数字/超 Int32）。"""
+    if not isinstance(key, str) or not key or not key.isascii() or not key.isdigit():
+        return None
+    if len(key) > 10 or key[0] == "0":
+        return None
+    did = int(key)
+    if did <= 0 or did > 2147483647 or str(did) != key:
+        return None
+    return did
 
 
 def canonical_card_base_name(name_text: str) -> str:
@@ -859,6 +872,34 @@ def _validate_drinks(drinks: Any, catalog: StrategyCatalog, *, path: str) -> lis
     for field in ("preferred_drink_ids", "keep_drink_ids", "shop_buy_drink_ids", "disabled_drink_ids"):
         if field in drinks:
             errors.extend(_validate_id_list(drinks[field], catalog.drink_ids, path=f"{path}.{field}", label="drink_id"))
+    if "drink_limits" in drinks:
+        raw_limits = drinks["drink_limits"]
+        if not isinstance(raw_limits, dict):
+            errors.append(f"{path}.drink_limits: 必须是对象")
+        else:
+            for raw_key, entry in raw_limits.items():
+                ep = f"{path}.drink_limits.{raw_key}"
+                did = _parse_canonical_drink_id_key(raw_key)
+                if did is None:
+                    errors.append(f"{ep}: 键必须是规范正十进制整数 drink_id 字符串")
+                    continue
+                if did not in catalog.drink_ids:
+                    errors.append(f"{ep}: 无效 drink_id {did}")
+                    continue
+                if not isinstance(entry, dict):
+                    errors.append(f"{ep}: 值必须是对象")
+                    continue
+                unknown_fields = set(entry) - VALID_DRINK_LIMIT_FIELDS
+                if unknown_fields:
+                    errors.append(f"{ep}: 含不支持的字段 {sorted(unknown_fields)}")
+                if "max" in entry and entry["max"] is not None:
+                    max_val = entry["max"]
+                    if not _is_int(max_val) or not 1 <= max_val <= 4:
+                        errors.append(f"{ep}.max: 必须是 1..4 整数或 null")
+                if "pre_battle2_max" in entry and entry["pre_battle2_max"] is not None:
+                    pre_val = entry["pre_battle2_max"]
+                    if not _is_int(pre_val) or not 0 <= pre_val <= 4:
+                        errors.append(f"{ep}.pre_battle2_max: 必须是 0..4 整数或 null")
     if "first_battle_policy" in drinks:
         fbp = drinks["first_battle_policy"]
         if not isinstance(fbp, dict):
@@ -1174,6 +1215,32 @@ def _normalize_share_modules(modules: Iterable[str]) -> list[str]:
     return [m for m in ALL_SHARE_MODULES if m in chosen]
 
 
+def normalize_drink_limits(drinks: Any) -> dict[str, Any]:
+    """清理 drinks.drink_limits 中的 null 子字段与空条目；若整体为空则省略该键。"""
+    if not isinstance(drinks, dict) or "drink_limits" not in drinks:
+        return {}
+    raw_limits = drinks["drink_limits"]
+    if not isinstance(raw_limits, dict):
+        return {}
+    cleaned_map: dict[str, Any] = {}
+    for raw_key, entry in raw_limits.items():
+        if not isinstance(entry, dict):
+            cleaned_map[raw_key] = entry
+            continue
+        cleaned_entry = {
+            k: v
+            for k, v in entry.items()
+            if not (k in VALID_DRINK_LIMIT_FIELDS and v is None)
+        }
+        if cleaned_entry:
+            cleaned_map[raw_key] = cleaned_entry
+    if cleaned_map:
+        drinks["drink_limits"] = cleaned_map
+    else:
+        drinks.pop("drink_limits", None)
+    return cleaned_map
+
+
 def export_share_package(
     strategy_data: dict[str, Any],
     profession: str,
@@ -1199,7 +1266,10 @@ def export_share_package(
     data_payload["sequences"] = sequences_copy
     for opt_mod in OPTIONAL_SHARE_MODULES:
         if opt_mod in selected:
-            data_payload[opt_mod] = copy.deepcopy(prof_cfg[opt_mod])
+            mod_copy = copy.deepcopy(prof_cfg[opt_mod])
+            if opt_mod == "drinks":
+                normalize_drink_limits(mod_copy)
+            data_payload[opt_mod] = mod_copy
     return {
         "format": SHARE_FORMAT,
         "version": SHARE_VERSION,
@@ -1302,7 +1372,10 @@ def import_share_package(
     target["battle"] = battle_merged
     for opt_mod in OPTIONAL_SHARE_MODULES:
         if opt_mod in apply_modules:
-            target[opt_mod] = copy.deepcopy(payload[opt_mod])
+            mod_copy = copy.deepcopy(payload[opt_mod])
+            if opt_mod == "drinks":
+                normalize_drink_limits(mod_copy)
+            target[opt_mod] = mod_copy
     return result
 
 
@@ -1562,6 +1635,28 @@ def project_profession_view(
         if name not in disabled_drink_names_set
     ]
 
+    drink_limits_by_id: dict[int, dict[str, int]] = {}
+    drink_limits_by_name: dict[str, dict[str, int]] = {}
+    raw_limits = raw_drinks.get("drink_limits")
+    if isinstance(raw_limits, dict):
+        for raw_key, entry in raw_limits.items():
+            did = _parse_canonical_drink_id_key(raw_key)
+            if did is None or did not in cat.drink_ids or not isinstance(entry, dict):
+                continue
+            cleaned_limit: dict[str, int] = {}
+            max_val = entry.get("max")
+            if _is_int(max_val) and 1 <= max_val <= 4:
+                cleaned_limit["max"] = max_val
+            pre_val = entry.get("pre_battle2_max")
+            if _is_int(pre_val) and 0 <= pre_val <= 4:
+                cleaned_limit["pre_battle2_max"] = pre_val
+            if not cleaned_limit:
+                continue
+            drink_limits_by_id[did] = cleaned_limit
+            dname = cat.drink_name(did)
+            if dname:
+                drink_limits_by_name[dname] = dict(cleaned_limit)
+
     required_metrics = extract_required_hud_metrics(profession_cfg)
     raw_unconfigured_policy = raw_battle.get("unconfigured_card_policy", "default")
     if raw_unconfigured_policy == "smart":
@@ -1609,6 +1704,8 @@ def project_profession_view(
             "disabled_drink_ids": disabled_drink_ids,
             "disabled_drink_names": disabled_drink_names,
             "protected_drink_names": protected_drink_names,
+            "drink_limits_by_id": drink_limits_by_id,
+            "drink_limits_by_name": drink_limits_by_name,
             "first_battle_policy": fbp,
             "default_timing": default_timing,
             "battle_rules": battle_drink_rules,
@@ -1616,6 +1713,96 @@ def project_profession_view(
         },
         "required_hud_metrics": required_metrics,
     }
+
+
+def resolve_drink_owned_limit(
+    view_or_drinks: Any,
+    drink_key: int | str,
+    *,
+    is_pre_battle2: bool = False,
+) -> Optional[int]:
+    """解析单种饮料的生效持有上限（二战前优先 pre_battle2_max，否则回退 max，均无返回 None）。"""
+    if not isinstance(view_or_drinks, dict):
+        return None
+    drinks_obj = (
+        view_or_drinks["drinks"]
+        if isinstance(view_or_drinks.get("drinks"), dict)
+        else view_or_drinks
+    )
+    entry: Any = None
+    if _is_int(drink_key):
+        by_id = drinks_obj.get("drink_limits_by_id")
+        if isinstance(by_id, dict):
+            entry = by_id.get(drink_key)
+        elif isinstance(drinks_obj.get("drink_limits"), dict) and drink_key > 0:
+            entry = drinks_obj["drink_limits"].get(str(drink_key))
+        elif isinstance(drinks_obj.get("drink_limits_by_name"), dict):
+            name = load_catalog().drink_name(drink_key)
+            if name:
+                entry = drinks_obj["drink_limits_by_name"].get(name)
+    elif isinstance(drink_key, str) and drink_key.strip():
+        by_name = drinks_obj.get("drink_limits_by_name")
+        if isinstance(by_name, dict):
+            entry = by_name.get(drink_key)
+            if entry is None:
+                target_key = canonical_drink_key(drink_key)
+                for name, val in by_name.items():
+                    if isinstance(name, str) and canonical_drink_key(name) == target_key:
+                        entry = val
+                        break
+        elif isinstance(drinks_obj.get("drink_limits_by_id"), dict):
+            did = load_catalog().drink_id(drink_key)
+            if did is not None:
+                entry = drinks_obj["drink_limits_by_id"].get(did)
+        elif isinstance(drinks_obj.get("drink_limits"), dict):
+            did = load_catalog().drink_id(drink_key)
+            if did is not None:
+                entry = drinks_obj["drink_limits"].get(str(did))
+    else:
+        return None
+
+    if not isinstance(entry, dict):
+        return None
+    pre_val = entry.get("pre_battle2_max")
+    max_val = entry.get("max")
+    valid_pre = pre_val if (_is_int(pre_val) and 0 <= pre_val <= 4) else None
+    valid_max = max_val if (_is_int(max_val) and 1 <= max_val <= 4) else None
+    if is_pre_battle2 and valid_pre is not None:
+        return valid_pre
+    return valid_max
+
+
+def normalize_strategy_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """返回归一化后的 Schema v2 副本（清理 drink_limits 的 null/空条目并同步 rest_days）。"""
+    normalized = copy.deepcopy(data)
+    professions = normalized.get("professions")
+    if isinstance(professions, dict):
+        for prof_cfg in professions.values():
+            if not isinstance(prof_cfg, dict):
+                continue
+            if isinstance(prof_cfg.get("drinks"), dict):
+                normalize_drink_limits(prof_cfg["drinks"])
+            if isinstance(prof_cfg.get("schedule"), dict):
+                sync_schedule_rest_days(prof_cfg["schedule"])
+    return normalized
+
+
+def save_strategy_v2(
+    root: Path | str,
+    data: dict[str, Any],
+    *,
+    path: Optional[Path | str] = None,
+    catalog: Optional[StrategyCatalog] = None,
+) -> dict[str, Any]:
+    """严格校验、归一化清理后原子保存 strategy_v2.json，返回落盘的配置副本。"""
+    errors = validate_strategy_v2(data, catalog=catalog)
+    if errors:
+        raise ValueError(f"strategy_v2.json 校验失败: {'; '.join(errors)}")
+    normalized = normalize_strategy_v2(data)
+    root_path = Path(root)
+    target_path = Path(path) if path is not None else (root_path / STRATEGY_V2_REL_PATH)
+    _atomic_write_json(target_path, normalized)
+    return normalized
 
 
 def load_strategy_v2(

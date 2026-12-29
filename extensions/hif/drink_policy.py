@@ -147,30 +147,52 @@ def rank_keep_drinks(
     profession: str = "",
     *,
     catalog=None,
+    max_counts: Optional[dict[str, int]] = None,
 ) -> set[int]:
-    """满栏所持上限页保留集选择：用户名单绝对优先 > 未配置按流派效果评分 > 禁用垫底。"""
+    """满栏所持上限页保留集选择：未超上限名单/评分优先 > 超上限多余副本(tier 2) > 禁用垫底(tier 3)。"""
     priority_list = list(priority or ())
     ranks = {_drink_name_key(name): i for i, name in enumerate(priority_list)}
     disabled_keys = {_drink_name_key(name) for name in (disabled or ())}
+    cap_by_key: dict[str, int] = {}
+    if isinstance(max_counts, dict):
+        for raw_name, raw_cap in max_counts.items():
+            if not isinstance(raw_name, str) or type(raw_cap) is not int or raw_cap < 0:
+                continue
+            key = _drink_name_key(raw_name)
+            if key:
+                cap_by_key[key] = raw_cap
+
+    # 同种饮料按 held 优先、列表靠前优先编副本序 copy_idx=0,1,2...，用于判定超上限副本。
+    copy_indices: dict[int, int] = {}
+    if cap_by_key:
+        seen_copies: dict[str, int] = {}
+        for idx in sorted(range(len(entries)), key=lambda i: (entries[i].get("group") != "held", i)):
+            key = _drink_name_key(entries[idx].get("name") or "")
+            if key:
+                copy_indices[idx] = seen_copies.get(key, 0)
+                seen_copies[key] = copy_indices[idx] + 1
 
     def sort_key(i: int):
         entry = entries[i]
         name = entry.get("name") or ""
         key = _drink_name_key(name)
+        is_received = entry.get("group") != "held"
         if key in disabled_keys:
-            tier = 2
-            sub = (0, 0, 0)
-        elif key in ranks:
-            tier = 0
-            sub = (ranks[key], 0, 0)
+            return (3, 0, (0, 0, 0), is_received, i)
+        if key in ranks:
+            base_tier = 0
+            base_sub = (ranks[key], 0, 0)
         else:
-            tier = 1
+            base_tier = 1
             if profession:
                 e_score, r_score, p_score = score_drink(name, profession, catalog=catalog)
-                sub = (-e_score, -r_score, -p_score)
+                base_sub = (-e_score, -r_score, -p_score)
             else:
-                sub = (0, 0, 0)
-        return (tier, sub, entry.get("group") != "held", i)
+                base_sub = (0, 0, 0)
+        cap = cap_by_key.get(key)
+        if cap is not None and copy_indices.get(i, 0) >= cap:
+            return (2, base_tier, base_sub, is_received, i)
+        return (base_tier, 0, base_sub, is_received, i)
 
     return set(sorted(range(len(entries)), key=sort_key)[:capacity])
 
@@ -237,11 +259,22 @@ def rank_keep_drinks_v2(
     profession: str = "",
     *,
     catalog_by_id=None,
+    max_counts: Optional[dict[int | str, int]] = None,
 ) -> set[int]:
     """Schema v2 满栏保留集选择：以整数 drink_id 解析名称后复用 rank_keep_drinks 分层逻辑。"""
     by_id = load_drink_catalog_by_id() if catalog_by_id is None else catalog_by_id
     priority_names = [str(by_id[did]["name"]) for did in keep_drink_ids if did in by_id and by_id[did].get("name")]
     disabled_names = [str(by_id[did]["name"]) for did in disabled_drink_ids if did in by_id and by_id[did].get("name")]
+    resolved_max_counts: Optional[dict[str, int]] = None
+    if isinstance(max_counts, dict):
+        resolved_max_counts = {}
+        for k, cap in max_counts.items():
+            if type(cap) is not int or cap < 0:
+                continue
+            if type(k) is int and k in by_id and by_id[k].get("name"):
+                resolved_max_counts[str(by_id[k]["name"])] = cap
+            elif isinstance(k, str) and k:
+                resolved_max_counts[k] = cap
     normalized_entries = []
     for entry in entries:
         if entry.get("name"):
@@ -257,4 +290,5 @@ def rank_keep_drinks_v2(
         disabled_names,
         profession=profession,
         catalog=list(by_id.values()),
+        max_counts=resolved_max_counts,
     )

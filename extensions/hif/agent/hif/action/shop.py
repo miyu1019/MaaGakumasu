@@ -4,6 +4,7 @@ import re
 import json
 import time
 import unicodedata
+from collections import Counter
 
 import numpy as np
 
@@ -14,13 +15,14 @@ try:
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
     cv2 = None
 
-from typing import Optional
+from typing import Iterable, Optional
 
 from utils import logger
 from maa.context import Context
 from maa.custom_action import CustomAction
 from maa.agent.agent_server import AgentServer
 
+from extensions.hif import drink_policy, strategy_v2
 from extensions.hif.recovery import state as _hif_recovery
 
 from . import common, drinks, ui_ops
@@ -126,7 +128,11 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
     # 从行动页进入商店时，必须先同时看到左上「相谈」和中央兑换说明，才说明真正
     # 进入了商店；随后饮料格仍会播放展开动画。不能从点击相谈起直接计时。
     SHOP_READY_MIN_DELAY = 1.5
+    SHOP_FINISH_ONLY_MIN_DELAY = 1.0
     SHOP_READY_DELAY = 10.0
+    FINISH_CONFIRM_TIMEOUT = 3.5
+    FINISH_RETRY_DELAY = 1.2
+    FINISH_CONFIRM_POLL = 0.25
     SHOP_SHELF_VIEW = (50, 620, 670, 865)
     # 进店动画会压暗价格条：上排 y=610..680，相谈下排 y=760..840，中场下排 y=820..865；
     # 顶部 P 点区 y=92..137, x=354..442 止滚后再读余额与货架。
@@ -460,15 +466,132 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         logger.info("HIF商店饮料: 交换确认弹窗未出现，停止购买")
         return False
 
+    @staticmethod
+    def _v2_drinks_view(context: Context) -> tuple[str, Optional[dict]]:
+        if context is None:
+            return "", None
+        try:
+            profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            return "", None
+        view = common._safe_profession_view(
+            profession,
+            legacy_path=common.HIF_DRINK_PROFILES_PATH,
+            default_legacy_name="hif_drink_profiles.json",
+        )
+        drinks_view = view.get("drinks") if isinstance(view, dict) else None
+        return profession or "", drinks_view if isinstance(drinks_view, dict) else None
+
+    @classmethod
+    def _drink_fallback_buy_enabled(cls, context: Context) -> bool:
+        """读取 Schema v2 schedule.custom_shop.drink_fallback_buy（显式名单无可买项时兜底买饮）；默认关闭。"""
+        shop_cfg = cls._v2_custom_shop(context)
+        return bool(shop_cfg.get("drink_fallback_buy", False)) if isinstance(shop_cfg, dict) else False
+
+    def _count_held_shop_drinks(self, context: Context, image) -> tuple[Counter[str], int]:
+        """零点击读取非战斗页左下饮料栏 (y0=1178) 明确持有数与未知非空槽数；非图像或异常安全降级为空计数。"""
+        from extensions.hif import drink_vision
+
+        ocr_fn = None
+        if context is not None and callable(getattr(context, "run_recognition", None)):
+            ocr_fn = lambda tile, roi: ui_ops.read_ocr_results(
+                context, tile, roi, expected="青汁", log_label="HIF商店饮料"
+            )
+        try:
+            raw_counts, unknown_count = drink_vision.count_held_bar_drinks(
+                image,
+                slot_y=drink_vision.NONBATTLE_BAR_SLOT_Y,
+                ocr_fn=ocr_fn,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF商店饮料: 左下饮料栏持有识别异常，降级忽略上限统计 {exc!r}")
+            return Counter(), 0
+        normalized: Counter[str] = Counter()
+        for name, count in (raw_counts or {}).items():
+            key = common._hif_drink_name_key(name)
+            if key and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                normalized[key] += count
+        return normalized, int(unknown_count or 0)
+
+    @staticmethod
+    def _effective_held_counts(observed: dict[str, int], bought_floor: dict[str, int]) -> dict[str, int]:
+        """合并观测持有数与本次进店乐观已买下界，防止购入后下帧短暂读不清连买超限。"""
+        keys = set(observed) | set(bought_floor)
+        return {key: max(int(observed.get(key, 0)), int(bought_floor.get(key, 0))) for key in keys}
+
+    @staticmethod
+    def _all_drinks_at_cap(
+        priority_names: list[str],
+        held_counts: dict[str, int],
+        drinks_view: Optional[dict],
+        *,
+        is_pre_battle2: bool,
+    ) -> bool:
+        """显式购饮名单非空且每项均已达生效持有上限（含 cap == 0）时返回 True。"""
+        if not priority_names:
+            return False
+        for name in priority_names:
+            cap = strategy_v2.resolve_drink_owned_limit(
+                drinks_view, name, is_pre_battle2=is_pre_battle2
+            )
+            if cap is None:
+                return False
+            if held_counts.get(common._hif_drink_name_key(name), 0) < cap:
+                return False
+        return True
+
+    def _invoke_select_shop_drink(
+        self,
+        context: Context,
+        slots,
+        priority_names: list[str],
+        available_points: Optional[int],
+        drink_reserve: int,
+        *,
+        held_counts: dict[str, int],
+        drinks_view: Optional[dict],
+        is_pre_battle2: bool,
+        fallback_buy: bool,
+        profession: str,
+        disabled_names: Iterable[str],
+    ):
+        """调用选饮方法；若已被单测打桩替换则保持旧位置签名向后兼容。"""
+        selector = self._select_priority_shop_drink
+        if getattr(selector, "__func__", None) is ProduceHIF__ProduceHIFConsultAuto._select_priority_shop_drink:
+            return selector(
+                context,
+                slots,
+                priority_names,
+                available_points,
+                drink_reserve,
+                held_counts=held_counts,
+                drinks_view=drinks_view,
+                is_pre_battle2=is_pre_battle2,
+                fallback_buy=fallback_buy,
+                profession=profession,
+                disabled_names=disabled_names,
+            )
+        if drink_reserve > 0:
+            return selector(context, slots, priority_names, available_points, drink_reserve)
+        return selector(context, slots, priority_names, available_points)
+
     def buy_custom_end_drinks(self, context: Context) -> None:
         """技能卡定制后按名单比较右下两格，买不到时限次刷新。"""
         if common._hif_stopping(context) or not self._buy_custom_end_drinks_enabled(context):
             return
         priority_names = drinks._hif_drink_priority_names(context, purchase_only=True)
-        if not priority_names:
+        fallback_buy = self._drink_fallback_buy_enabled(context)
+        if not priority_names and not fallback_buy:
             logger.info("HIF技能卡定制后购饮: 当前职业饮料名单为空，不购买")
             return
+        profession, drinks_view = self._v2_drinks_view(context)
+        disabled_names = (
+            drinks._v2_effective_disabled_drink_names(drinks_view)
+            if (fallback_buy and isinstance(drinks_view, dict))
+            else ()
+        )
         drink_reserve = self._drink_reserve_points(context)
+        bought_floor: dict[str, int] = {}
         refresh_count = 0
         while not common._hif_stopping(context):
             self._last_selection_price_unknown = False
@@ -477,6 +600,13 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return
             if ProduceHIF__ProduceHIFDrinkAuto._bar_full(image):
                 logger.info("HIF技能卡定制后购饮: 饮料栏已满，停止")
+                return
+            observed_counts, _ = self._count_held_shop_drinks(context, image)
+            held_counts = self._effective_held_counts(observed_counts, bought_floor)
+            if not fallback_buy and self._all_drinks_at_cap(
+                priority_names, held_counts, drinks_view, is_pre_battle2=True
+            ):
+                logger.info("HIF技能卡定制后购饮: 名单饮料均已达本战2前持有上限，停止购买和刷新")
                 return
             points_before = self._wait_shop_points(context, image, interval=True)
             if points_before is None:
@@ -491,14 +621,18 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if points_before < self.CUSTOM_END_MIN_POINTS:
                 logger.info(f"HIF技能卡定制后购饮: P 点={points_before}，不足{self.CUSTOM_END_MIN_POINTS} P，停止")
                 return
-            chosen = (
-                self._select_priority_shop_drink(
-                    context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before, drink_reserve
-                )
-                if drink_reserve > 0
-                else self._select_priority_shop_drink(
-                    context, self.CUSTOM_END_DRINK_SLOTS, priority_names, points_before
-                )
+            chosen = self._invoke_select_shop_drink(
+                context,
+                self.CUSTOM_END_DRINK_SLOTS,
+                priority_names,
+                points_before,
+                drink_reserve,
+                held_counts=held_counts,
+                drinks_view=drinks_view,
+                is_pre_battle2=True,
+                fallback_buy=fallback_buy,
+                profession=profession,
+                disabled_names=disabled_names,
             )
             if common._hif_stopping(context):
                 return
@@ -514,6 +648,9 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 )
                 if not self._confirm_custom_end_exchange(context):
                     return
+                chosen_key = common._hif_drink_name_key(chosen)
+                if chosen_key:
+                    bought_floor[chosen_key] = held_counts.get(chosen_key, 0) + 1
                 if not self._wait_after_custom_end_exchange(context):
                     return
                 continue
@@ -527,6 +664,11 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                     f"HIF技能卡定制后购饮: 当前P点={points_before}P 相对买饮保留下限={drink_reserve}P "
                     f"可用预算={points_before - drink_reserve}P，不足{self.CUSTOM_END_MIN_POINTS} P，停止刷新"
                 )
+                return
+            if not fallback_buy and self._all_drinks_at_cap(
+                priority_names, held_counts, drinks_view, is_pre_battle2=True
+            ):
+                logger.info("HIF技能卡定制后购饮: 名单饮料均已达本战2前持有上限，停止刷新")
                 return
             if refresh_count >= self.CUSTOM_END_MAX_REFRESHES:
                 logger.warning(
@@ -671,22 +813,67 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
         priority_names: list[str],
         available_points: Optional[int] = None,
         drink_reserve: int = 0,
+        *,
+        held_counts: Optional[dict[str, int]] = None,
+        drinks_view: Optional[dict] = None,
+        is_pre_battle2: bool = False,
+        fallback_buy: bool = False,
+        profession: str = "",
+        disabled_names: Optional[Iterable[str]] = None,
     ):
-        """读完本页饮料格并择优；传入 available_points/drink_reserve 时遵守余额与保留下限；None=无可选，False=复选未确认。"""
+        """读完本页饮料格并择优；遵守持有上限、余额/保留下限与可选兜底购饮；None=无可选，False=复选未确认。"""
         priority = {common._hif_drink_name_key(name): rank for rank, name in enumerate(priority_names)}
         candidates = []
+        fallback_candidates = []
         blocked = False
         self._last_selection_price_unknown = False
         reserve = drink_reserve if isinstance(drink_reserve, int) and not isinstance(drink_reserve, bool) and drink_reserve > 0 else 0
+        if drinks_view is None and context is not None:
+            loaded_prof, drinks_view = self._v2_drinks_view(context)
+            if not profession:
+                profession = loaded_prof
+        held_by_key: dict[str, int] = {}
+        if isinstance(held_counts, dict):
+            for raw_name, raw_count in held_counts.items():
+                key = common._hif_drink_name_key(raw_name)
+                if key and isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+                    held_by_key[key] = max(held_by_key.get(key, 0), raw_count)
+        if disabled_names is not None:
+            disabled_list = [str(name) for name in disabled_names if name]
+        elif fallback_buy and isinstance(drinks_view, dict):
+            drinks_obj = drinks_view["drinks"] if isinstance(drinks_view.get("drinks"), dict) else drinks_view
+            disabled_list = drinks._v2_effective_disabled_drink_names(drinks_obj)
+        else:
+            disabled_list = []
+        disabled_keys = {common._hif_drink_name_key(name) for name in disabled_list if name}
+
         for index, pos in enumerate(slots):
             if common._hif_stopping(context):
                 return None
             name, image = self._read_shop_drink(context, pos, index)
             if common._hif_stopping(context):
                 return None
-            rank = priority.get(common._hif_drink_name_key(name))
-            if rank is None or image is None:
+            if not name or image is None:
                 continue
+            name_key = common._hif_drink_name_key(name)
+            rank = priority.get(name_key)
+            if rank is None:
+                if not fallback_buy:
+                    continue
+                if name_key in disabled_keys:
+                    logger.debug(f"HIF商店饮料: 第{index + 1}格「{name}」已禁用，跳过兜底")
+                    continue
+                if drink_policy.score_drink(name, profession)[1] <= 0:
+                    logger.debug(f"HIF商店饮料: 第{index + 1}格「{name}」不在饮料目录中，跳过兜底")
+                    continue
+            cap = strategy_v2.resolve_drink_owned_limit(
+                drinks_view, name, is_pre_battle2=is_pre_battle2
+            )
+            if cap is not None:
+                held = held_by_key.get(name_key, 0)
+                if held >= cap:
+                    logger.info(f"HIF商店饮料: 跳过饮料 {name}: 已持有 {held}/上限 {cap}")
+                    continue
             if reserve > 0:
                 if available_points is None:
                     logger.warning(
@@ -719,7 +906,10 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                         f"HIF商店饮料: 第{index + 1}格「{name}」价格={price}P > 当前P点={available_points}P，余额不足跳过"
                     )
                     continue
-            candidates.append((rank, index, pos, name))
+            if rank is not None:
+                candidates.append((rank, index, pos, name))
+            else:
+                fallback_candidates.append((index, pos, name))
         for rank, index, pos, name in sorted(candidates):
             if common._hif_stopping(context):
                 return None
@@ -731,6 +921,27 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return name
             logger.warning(f"HIF商店饮料: 第{index + 1}格复选未确认「{name}」，尝试下一个候选")
             blocked = True
+        if not candidates and fallback_buy and fallback_candidates:
+            remaining_fb = list(fallback_candidates)
+            while remaining_fb:
+                if common._hif_stopping(context):
+                    return None
+                pick = drink_policy.choose_fallback_drink(
+                    [item[2] for item in remaining_fb],
+                    profession,
+                    disabled_names=disabled_list,
+                )
+                if pick is None:
+                    break
+                index, pos, name = remaining_fb.pop(pick)
+                selected_name, image = self._read_shop_drink(context, pos, index)
+                if common._hif_stopping(context):
+                    return None
+                if image is not None and common._hif_drink_name_key(selected_name) == common._hif_drink_name_key(name):
+                    logger.info(f"HIF商店饮料: 显式名单无可买项，兜底选择第{index + 1}格「{name}」(待交换确认)")
+                    return name
+                logger.warning(f"HIF商店饮料: 兜底第{index + 1}格复选未确认「{name}」，尝试下一个候选")
+                blocked = True
         return False if blocked else None
 
     @classmethod
@@ -807,12 +1018,58 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
                 return
-        # 先打开门控再点击，覆盖点击到实际退场之间仍可见商店标题的动画帧。
+        # 先打开门控再点击，覆盖点击到实际退场之间仍可见商店标题的动画帧；随后做有界离页确认，防动画锁输入导致二次进店。
+        start = time.monotonic()
+        deadline = start + self.FINISH_CONFIRM_TIMEOUT
         self.__class__._shop_finished_until = time.time() + self.SHOP_FINISHED_GUARD_SECONDS
         self._click_ocr_or_fallback(
             context, image, self.END_ROI, self.END_EXPECTED,
             self.END_FALLBACK_POS, "终了",
         )
+        retried = False
+        prev_frame = None
+        max_polls = max(1, int(self.FINISH_CONFIRM_TIMEOUT / self.FINISH_CONFIRM_POLL) + 2)
+        for _ in range(max_polls):
+            if common._hif_stopping(context):
+                return
+            check_image = common._hif_nonbattle_screencap(context)
+            if common._hif_stopping(context):
+                return
+            if not self._shop_visible(context, check_image):
+                return
+            curr_frame = common.normalized_image(check_image)
+            if curr_frame is None:
+                balance_ok = True
+            elif prev_frame is None:
+                balance_ok = False
+            else:
+                balance_ok = self._shop_balance_stable(prev_frame, curr_frame)
+            prev_frame = curr_frame
+            elapsed = time.monotonic() - start
+            if not retried and elapsed >= self.FINISH_RETRY_DELAY and balance_ok:
+                if self._comment_bubble_present(check_image):
+                    if not self._dismiss_comment_bubble(context, image=check_image, interval=False):
+                        return
+                    check_image = common._hif_nonbattle_screencap(context)
+                    if common._hif_stopping(context) or not self._shop_visible(context, check_image):
+                        return
+                retried = True
+                prev_frame = None
+                self.__class__._shop_finished_until = max(
+                    self.__class__._shop_finished_until,
+                    time.time() + self.SHOP_FINISHED_GUARD_SECONDS,
+                )
+                logger.info("HIF相谈: 点击终了后仍在商店且余额止滚，补点一次终了")
+                self._click_ocr_or_fallback(
+                    context, check_image, self.END_ROI, self.END_EXPECTED,
+                    self.END_FALLBACK_POS, "终了",
+                )
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not common.wait_running(context, min(self.FINISH_CONFIRM_POLL, remaining)):
+                return
 
     def _shop_visible(self, context: Context, image) -> bool:
         """左上标题和中央兑换说明必须同时出现，前置事件不算商店。"""
@@ -857,7 +1114,7 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             if prev_bal.size == 0 or prev_bal.shape != curr_bal.shape:
                 return False
             diff_ratio = float(
-                (np.abs(curr_bal.astype(int) - prev_bal.astype(int)) > cls.SHOP_BALANCE_PIXEL_DIFF).mean()
+                (abs(curr_bal.astype(int) - prev_bal.astype(int)) > cls.SHOP_BALANCE_PIXEL_DIFF).mean()
             )
             return diff_ratio < cls.SHOP_BALANCE_CHANGE_RATIO
         except (AttributeError, IndexError, TypeError, ValueError):
@@ -923,8 +1180,8 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                                 else "等待商店商品展开") + "，不再点击跳过")
                 stable = stable + 1 if not finish_only or self._end_visible(context, image) else 0
                 elapsed = time.monotonic() - shop_since
+                frame = common.normalized_image(image)
                 if not finish_only:
-                    frame = common.normalized_image(image)
                     if frame is not None and self._shop_shelf_rendered(frame, interval=interval):
                         if (
                             prev_shelf_image is not None
@@ -943,6 +1200,27 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                             context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
                         )
                         return True
+                elif frame is not None:
+                    # 仅终了模式在真图帧上同样等待 >=1.0s 且顶部 P 点止滚，避开支援被动横幅锁输入；非真图测试桩直通。
+                    if prev_shelf_image is not None and self._shop_balance_stable(prev_shelf_image, frame):
+                        shelf_stable += 1
+                    else:
+                        shelf_stable = 1
+                    prev_shelf_image = frame
+                    if stable >= 3 and shelf_stable >= 3 and elapsed >= self.SHOP_FINISH_ONLY_MIN_DELAY:
+                        logger.debug(f"HIF相谈: 仅终了模式终了按钮与P点余额已稳定（{elapsed:.1f}s），准备退出")
+                        maybe_sample_stamina_max(
+                            context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
+                        )
+                        return True
+                    if stable >= 3 and elapsed >= self.SHOP_READY_DELAY:
+                        maybe_sample_stamina_max(
+                            context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
+                        )
+                        return True
+                    if not common.wait_running(context, self.SHOP_READY_POLL_INTERVAL):
+                        return False
+                    continue
                 if stable >= 3 and elapsed >= ready_delay:
                     maybe_sample_stamina_max(
                         context, image, STAMINA_INTERVAL_SHOP_ROI if interval else STAMINA_SHOP_ROI
@@ -1031,11 +1309,19 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
             self._finish_consult(context)
             return True
         priority_names = drinks._hif_drink_priority_names(context, purchase_only=True)
-        if not priority_names:
+        fallback_buy = self._drink_fallback_buy_enabled(context)
+        if not priority_names and not fallback_buy:
             logger.info("HIF相谈: 当前职业饮料名单为空，不购买")
             self._finish_consult(context)
             return True
+        profession, drinks_view = self._v2_drinks_view(context)
+        disabled_names = (
+            drinks._v2_effective_disabled_drink_names(drinks_view)
+            if (fallback_buy and isinstance(drinks_view, dict))
+            else ()
+        )
         drink_reserve = self._drink_reserve_points(context)
+        bought_floor: dict[str, int] = {}
         for purchase_index in range(self.MAX_PURCHASES):
             if common._hif_stopping(context):
                 return False
@@ -1044,6 +1330,13 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 return False
             if ProduceHIF__ProduceHIFDrinkAuto._bar_full(image):
                 logger.info("HIF相谈: 左下饮料栏已满 → 终了")
+                break
+            observed_counts, _ = self._count_held_shop_drinks(context, image)
+            held_counts = self._effective_held_counts(observed_counts, bought_floor)
+            if not fallback_buy and self._all_drinks_at_cap(
+                priority_names, held_counts, drinks_view, is_pre_battle2=False
+            ):
+                logger.info("HIF相谈: 名单饮料均已达持有上限 → 终了")
                 break
             available_points = self._read_shop_points(context, image)
             if drink_reserve > 0:
@@ -1062,19 +1355,27 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                 f"HIF相谈: 饮料未满，检查商店饮料（第{purchase_index + 1}次购买，当前P点="
                 f"{available_points if available_points is not None else '未知'}{reserve_note}）"
             )
-            chosen = (
-                self._select_priority_shop_drink(
-                    context, self.DRINK_SLOTS, priority_names, available_points, drink_reserve
-                )
-                if drink_reserve > 0
-                else self._select_priority_shop_drink(
-                    context, self.DRINK_SLOTS, priority_names, available_points
-                )
+            chosen = self._invoke_select_shop_drink(
+                context,
+                self.DRINK_SLOTS,
+                priority_names,
+                available_points,
+                drink_reserve,
+                held_counts=held_counts,
+                drinks_view=drinks_view,
+                is_pre_battle2=False,
+                fallback_buy=fallback_buy,
+                profession=profession,
+                disabled_names=disabled_names,
             )
             if common._hif_stopping(context):
                 return False
             if not chosen:
-                logger.info("HIF相谈: 商店无可购买的名单饮料 → 终了")
+                logger.info(
+                    "HIF相谈: 商店无可购买的饮料 → 终了"
+                    if fallback_buy
+                    else "HIF相谈: 商店无可购买的名单饮料 → 终了"
+                )
                 break
             image = common._hif_nonbattle_screencap(context)
             if common._hif_stopping(context):
@@ -1090,6 +1391,9 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
                     return False
                 logger.warning("HIF相谈: 未确认交换弹窗，停止购买")
                 break
+            chosen_key = common._hif_drink_name_key(chosen)
+            if chosen_key:
+                bought_floor[chosen_key] = held_counts.get(chosen_key, 0) + 1
             if purchase_index + 1 < self.MAX_PURCHASES and not self._wait_after_consult_exchange(context):
                 if common._hif_stopping(context):
                     return False
@@ -1103,6 +1407,9 @@ class ProduceHIF__ProduceHIFConsultAuto(CustomAction):
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         common.check_stop(context)
+        if self._shop_finish_guard_active():
+            logger.debug("HIF相谈: 处于退场保护窗内，忽略重复进入相谈")
+            return True
         self._open_consult(context)
         common.check_stop(context)
         return self.run_shop(context, wait_for_ready=True)
@@ -1701,6 +2008,15 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                     return {**last_check, "image": cur_image}
         return last_check or {"ok": False, "reason": "dialog_unverified"}
 
+    @staticmethod
+    def _is_full_health(expected_health: Optional[tuple[int, int]]) -> bool:
+        if not isinstance(expected_health, tuple) or len(expected_health) != 2:
+            return False
+        cur_hp, max_hp = expected_health
+        if isinstance(cur_hp, bool) or isinstance(max_hp, bool):
+            return False
+        return isinstance(cur_hp, int) and isinstance(max_hp, int) and max_hp > 0 and cur_hp >= max_hp
+
     def _heal_before_customization(self, context: Context) -> bool:
         """按中间回血开关执行回血；定制前与离店前各执行一次。优先读 Schema v2 schedule.custom_shop。"""
         if common._hif_stopping(context):
@@ -1720,6 +2036,10 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                 logger.warning(f"HIF中场回血: 读取回退策略开关失败，跳过回血 {e!r}")
                 return True
         if not enabled:
+            return True
+        if self._is_full_health(expected_health):
+            cur_hp, max_hp = expected_health
+            logger.info(f"HIF中场回血: HUD 体力已满 ({cur_hp}/{max_hp})，0点击跳过回血")
             return True
 
         heal_reserve = self._heal_reserve_points(context)
@@ -1743,6 +2063,10 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
             expected_points = current_points
             if expected_health is None and _is_image_array(image):
                 expected_health = read_hud_stamina(context, image, STAMINA_INTERVAL_SHOP_ROI)
+                if self._is_full_health(expected_health):
+                    cur_hp, max_hp = expected_health
+                    logger.info(f"HIF中场回血: HUD 体力已满 ({cur_hp}/{max_hp})，0点击跳过回血")
+                    return True
             logger.debug(
                 f"HIF中场回血: 当前P点={current_points}P > 回血保留下限={heal_reserve}P，允许执行回血"
             )
@@ -1953,7 +2277,8 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                         return "stopped"
                     if _is_image_array(heal_ref_img):
                         self._heal_entry_health = read_hud_stamina(context, heal_ref_img, STAMINA_INTERVAL_SHOP_ROI)
-                        self._heal_entry_points = consult._wait_shop_points(context, heal_ref_img, interval=True)
+                        if not self._is_full_health(self._heal_entry_health):
+                            self._heal_entry_points = consult._wait_shop_points(context, heal_ref_img, interval=True)
                         if common._hif_stopping(context):
                             return "stopped"
                 if not self._heal_before_customization(context):
@@ -3028,9 +3353,10 @@ class ProduceHIF__ProduceHIFCardCustomAuto(CustomAction):
                     pre_heal_img = common._hif_nonbattle_screencap(context)
                     if _is_image_array(pre_heal_img):
                         self._heal_entry_health = read_hud_stamina(context, pre_heal_img, STAMINA_INTERVAL_SHOP_ROI)
-                        self._heal_entry_points = ProduceHIF__ProduceHIFConsultAuto()._wait_shop_points(
-                            context, pre_heal_img, interval=True
-                        )
+                        if not self._is_full_health(self._heal_entry_health):
+                            self._heal_entry_points = ProduceHIF__ProduceHIFConsultAuto()._wait_shop_points(
+                                context, pre_heal_img, interval=True
+                            )
             if not self._heal_before_customization(context):
                 return self._skip_customization(context, '中场回血后商店未恢复')
         stage, step, unknown = "main", 0, 0

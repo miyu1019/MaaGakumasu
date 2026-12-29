@@ -648,6 +648,11 @@ public static class HifDefaultStrategyDiff
 
     #region Drinks Diff & Apply
 
+    private readonly record struct NormalizedDrinkLimit(int? Max, int? PreBattle2Max)
+    {
+        public bool IsEmpty => !Max.HasValue && !PreBattle2Max.HasValue;
+    }
+
     private static void DiffDrinks(
         JObject? userDrinks,
         JObject? defaultDrinks,
@@ -661,12 +666,14 @@ public static class HifDefaultStrategyDiff
         var defBuy = ReadIntIds(defaultDrinks["shop_buy_drink_ids"]);
         var defDisabled = ReadIntIds(defaultDrinks["disabled_drink_ids"]);
         var defRules = ReadObjects(defaultDrinks["battle_rules"]);
+        var defLimits = ReadDrinkLimits(defaultDrinks["drink_limits"]);
 
         var userPref = ReadIntIds(userDrinks?["preferred_drink_ids"]);
         var userKeep = ReadIntIds(userDrinks?["keep_drink_ids"]);
         var userBuy = ReadIntIds(userDrinks?["shop_buy_drink_ids"]);
         var userDisabled = ReadIntIds(userDrinks?["disabled_drink_ids"]);
         var userRules = ReadObjects(userDrinks?["battle_rules"]);
+        var userLimits = ReadDrinkLimits(userDrinks?["drink_limits"]);
 
         var prefLis = ComputeCanonicalLis(userPref, defPref);
         var keepLis = ComputeCanonicalLis(userKeep, defKeep);
@@ -682,7 +689,7 @@ public static class HifDefaultStrategyDiff
         var defDisabledSet = defDisabled.ToHashSet();
         var userDisabledSet = userDisabled.ToHashSet();
 
-        foreach (var drinkId in CollectDefaultDrinkIds(defPref, defKeep, defBuy, defRules, defDisabled))
+        foreach (var drinkId in CollectDefaultDrinkIds(defPref, defKeep, defBuy, defRules, defDisabled, defLimits))
         {
             var defDrinkRules = defRules.Where(r => TryGetInt(r["drink_id"], out var did) && did == drinkId).ToList();
             var userDrinkRules = userRules.Where(r => TryGetInt(r["drink_id"], out var did) && did == drinkId).ToList();
@@ -695,8 +702,10 @@ public static class HifDefaultStrategyDiff
             var inUserBuy = userBuyRank.ContainsKey(drinkId);
             var inDefDisabled = defDisabledSet.Contains(drinkId);
             var inUserDisabled = userDisabledSet.Contains(drinkId);
+            defLimits.TryGetValue(drinkId, out var defLimit);
+            var hasUserLimit = userLimits.TryGetValue(drinkId, out var userLimit);
 
-            var userHasAny = inUserPref || inUserKeep || inUserBuy || inUserDisabled || userDrinkRules.Count > 0;
+            var userHasAny = inUserPref || inUserKeep || inUserBuy || inUserDisabled || userDrinkRules.Count > 0 || hasUserLimit;
             var name = ResolveDrinkName(drinkId, drinkNameResolver);
 
             if (!userHasAny)
@@ -713,7 +722,8 @@ public static class HifDefaultStrategyDiff
                         inDefKeep ? defKeepRank[drinkId] + 1 : 0,
                         inDefBuy ? defBuyRank[drinkId] + 1 : 0,
                         inDefDisabled,
-                        defDrinkRules)));
+                        defDrinkRules,
+                        defLimit)));
                 continue;
             }
 
@@ -721,6 +731,7 @@ public static class HifDefaultStrategyDiff
             var keepMatches = inDefKeep == inUserKeep && (!inDefKeep || keepLis.Contains(drinkId));
             var buyMatches = inDefBuy == inUserBuy && (!inDefBuy || buyLis.Contains(drinkId));
             var disabledMatches = inDefDisabled == inUserDisabled;
+            var limitsMatch = defLimit == userLimit;
             var otherUsedRuleIds = userRules
                 .Where(r => !TryGetInt(r["drink_id"], out var did) || did != drinkId)
                 .Select(r => GetNonEmptyString(r["id"]))
@@ -734,7 +745,7 @@ public static class HifDefaultStrategyDiff
                 userDrinks?["default_timing"] as JObject,
                 defaultDrinks["default_timing"] as JObject);
 
-            if (!prefMatches || !keepMatches || !buyMatches || !disabledMatches || !rulesMatch)
+            if (!prefMatches || !keepMatches || !buyMatches || !disabledMatches || !limitsMatch || !rulesMatch)
             {
                 addEntry(new HifDefaultDiffEntry(
                     $"{PrefixDrinkRules}{drinkId}",
@@ -747,13 +758,15 @@ public static class HifDefaultStrategyDiff
                         inUserKeep ? userKeepRank[drinkId] + 1 : 0,
                         inUserBuy ? userBuyRank[drinkId] + 1 : 0,
                         inUserDisabled,
-                        userDrinkRules),
+                        userDrinkRules,
+                        userLimit),
                     SummarizeDrink(
                         inDefPref ? defPrefRank[drinkId] + 1 : 0,
                         inDefKeep ? defKeepRank[drinkId] + 1 : 0,
                         inDefBuy ? defBuyRank[drinkId] + 1 : 0,
                         inDefDisabled,
-                        defDrinkRules)));
+                        defDrinkRules,
+                        defLimit)));
             }
         }
 
@@ -806,12 +819,14 @@ public static class HifDefaultStrategyDiff
 
             var userRules = userDrinks["battle_rules"] as JArray ?? new JArray();
             var defRules = ReadObjects(defaultDrinks["battle_rules"]);
+            var defLimits = ReadDrinkLimits(defaultDrinks["drink_limits"]);
             var orderedSelection = CollectDefaultDrinkIds(
                 ReadIntIds(defaultDrinks["preferred_drink_ids"]),
                 ReadIntIds(defaultDrinks["keep_drink_ids"]),
                 ReadIntIds(defaultDrinks["shop_buy_drink_ids"]),
                 defRules,
-                ReadIntIds(defaultDrinks["disabled_drink_ids"]))
+                ReadIntIds(defaultDrinks["disabled_drink_ids"]),
+                defLimits)
                 .Where(selectedDrinkIds.Contains)
                 .ToList();
 
@@ -840,6 +855,33 @@ public static class HifDefaultStrategyDiff
                 ReplaceObjectsByIntField(userRules, "drink_id", drinkId, replacements);
             }
             userDrinks["battle_rules"] = userRules;
+
+            var userLimitsObj = userDrinks["drink_limits"] as JObject;
+            var touchedLimits = false;
+            foreach (var drinkId in selectedDrinkIds)
+            {
+                var idKey = drinkId.ToString(CultureInfo.InvariantCulture);
+                if (defLimits.TryGetValue(drinkId, out var defLimit))
+                {
+                    userLimitsObj ??= new JObject();
+                    var entry = new JObject();
+                    if (defLimit.Max.HasValue) entry["max"] = defLimit.Max.Value;
+                    if (defLimit.PreBattle2Max.HasValue) entry["pre_battle2_max"] = defLimit.PreBattle2Max.Value;
+                    userLimitsObj[idKey] = entry;
+                    touchedLimits = true;
+                }
+                else if (userLimitsObj != null && userLimitsObj.Remove(idKey))
+                {
+                    touchedLimits = true;
+                }
+            }
+            if (userLimitsObj != null)
+            {
+                if (userLimitsObj.Count == 0)
+                    userDrinks.Remove("drink_limits");
+                else if (touchedLimits)
+                    userDrinks["drink_limits"] = userLimitsObj;
+            }
         }
 
         if (applySettings)
@@ -854,7 +896,8 @@ public static class HifDefaultStrategyDiff
         List<int> keep,
         List<int> shopBuy,
         List<JObject> battleRules,
-        List<int> disabled)
+        List<int> disabled,
+        Dictionary<int, NormalizedDrinkLimit> drinkLimits)
     {
         var result = new List<int>();
         var seen = new HashSet<int>();
@@ -870,7 +913,45 @@ public static class HifDefaultStrategyDiff
         AddAll(shopBuy);
         AddAll(DistinctCardIdsInOrder(battleRules, "drink_id"));
         AddAll(disabled);
+        AddAll(drinkLimits.Keys);
         return result;
+    }
+
+    private static Dictionary<int, NormalizedDrinkLimit> ReadDrinkLimits(JToken? token)
+    {
+        var result = new Dictionary<int, NormalizedDrinkLimit>();
+        if (token is not JObject obj) return result;
+        foreach (var prop in obj.Properties())
+        {
+            if (!TryParseCanonicalPositiveIntKey(prop.Name, out var did)) continue;
+            if (prop.Value is not JObject entry) continue;
+            int? max = TryGetInt(entry["max"], out var maxVal) ? maxVal : null;
+            int? pre2 = TryGetInt(entry["pre_battle2_max"], out var pre2Val) ? pre2Val : null;
+            var norm = new NormalizedDrinkLimit(max, pre2);
+            if (!norm.IsEmpty)
+                result[did] = norm;
+        }
+        return result;
+    }
+
+    private static bool TryParseCanonicalPositiveIntKey(string key, out int value) =>
+        int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out value)
+        && value > 0
+        && string.Equals(value.ToString(CultureInfo.InvariantCulture), key, StringComparison.Ordinal);
+
+    private static bool IsBlankDrinkLimits(JObject limitsObj)
+    {
+        foreach (var prop in limitsObj.Properties())
+        {
+            if (!TryParseCanonicalPositiveIntKey(prop.Name, out _) || prop.Value is not JObject entry)
+                return false;
+            foreach (var sub in entry.Properties())
+            {
+                if (sub.Name is not ("max" or "pre_battle2_max") || sub.Value.Type != JTokenType.Null)
+                    return false;
+            }
+        }
+        return true;
     }
 
     private static void SyncFollowDefaultDrinkRules(JObject drinks)
@@ -1359,7 +1440,16 @@ public static class HifDefaultStrategyDiff
             foreach (var prop in cObj.Properties())
             {
                 if (bObj[prop.Name] is not { } blankVal)
+                {
+                    if (string.Equals(prop.Name, "drink_limits", StringComparison.Ordinal)
+                        && bObj.ContainsKey("battle_rules")
+                        && prop.Value is JObject limitsObj
+                        && IsBlankDrinkLimits(limitsObj))
+                    {
+                        continue;
+                    }
                     return false;
+                }
                 if (!MatchesBlankSubset(prop.Value, blankVal))
                     return false;
             }
@@ -1933,7 +2023,7 @@ public static class HifDefaultStrategyDiff
             if (before.Count > 0)
                 parts.Add($"前置饮={string.Join("/", before.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
             if (waiting.Count > 0)
-                parts.Add($"等待饮={string.Join("/", waiting.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
+                parts.Add($"缺后续饮={string.Join("/", waiting.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
             if (after.Count > 0)
                 parts.Add($"后置饮={string.Join("/", after.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
         }
@@ -1992,13 +2082,16 @@ public static class HifDefaultStrategyDiff
         int keepRank,
         int buyRank,
         bool disabled,
-        List<JObject> rules)
+        List<JObject> rules,
+        NormalizedDrinkLimit limit)
     {
         var parts = new List<string>();
         if (disabled) parts.Add("禁用");
         if (prefRank > 0) parts.Add($"领取#{prefRank}");
         if (keepRank > 0) parts.Add($"保留#{keepRank}");
         if (buyRank > 0) parts.Add($"购买#{buyRank}");
+        if (limit.Max.HasValue) parts.Add($"持有≤{limit.Max.Value}");
+        if (limit.PreBattle2Max.HasValue) parts.Add($"二战前≤{limit.PreBattle2Max.Value}");
         foreach (var rule in rules.Take(2))
             parts.Add(FormatDrinkRule(rule));
         if (rules.Count > 2) parts.Add($"等{rules.Count}条规则");

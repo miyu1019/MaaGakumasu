@@ -8,7 +8,7 @@ using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
 using Newtonsoft.Json.Linq;
 
-/// <summary>Schema v2 饮料策略与上限：一/二战开关、默认回写与剪枝、购买开关联动、HUD 条件切换清理与非法小数拒绝。</summary>
+/// <summary>Schema v2 饮料策略与上限：一/二战开关、默认回写与剪枝、购买开关联动、单饮持有上限与归约清理、HUD 条件切换清理与非法小数拒绝。</summary>
 internal static class DrinkLimitsQa
 {
     static object Field(object window, string name) => window.GetType()
@@ -73,14 +73,22 @@ internal static class DrinkLimitsQa
             Check(!fallbackLimit.IsEnabled, "Unused fallback limit remains editable");
             unconfiguredUse.IsChecked = true;
 
-            // 首张单独设置卡（id=28 初星湯）：验证默认回写 + 剪枝、购买开关联动与 HUD 条件切离清理。
+            // 首张单独设置卡（id=28 初星湯）：验证默认回写 + 剪枝、购买开关联动、持有上限双下拉与 HUD 条件切离清理。
             var card28 = rows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 28);
             var switches = card28.GetLogicalDescendants().OfType<ToggleSwitch>().ToArray();
             var firstSwitch = switches.Single(c => (string?)c.Tag == "一战使用");
             var secondSwitch = switches.Single(c => (string?)c.Tag == "二战使用");
             var purchase = switches.Single(c => (string?)c.Tag == "购买");
             var bottle = card28.GetLogicalDescendants().OfType<ComboBox>().Single(p => p.Name == "first_battle_max_uses");
-            var timing = card28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name != "first_battle_max_uses");
+            var timing = card28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "drink_timing");
+            var ownedMax = card28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max");
+            var preBattle2OwnedMax = card28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max");
+            Check(ownedMax.SelectedIndex == 0 && preBattle2OwnedMax.SelectedIndex == 0, "Default owned drink limits not unlimited");
+            Check(((IList<string>)ownedMax.ItemsSource!).SequenceEqual(new[] { "不限", "最多 1 瓶", "最多 2 瓶", "最多 3 瓶", "最多 4 瓶" }),
+                "Unexpected owned_max choices");
+            Check(((IList<string>)preBattle2OwnedMax.ItemsSource!).SequenceEqual(new[] { "同通用上限", "0 瓶（不补）", "最多 1 瓶", "最多 2 瓶", "最多 3 瓶", "最多 4 瓶" }),
+                "Unexpected pre_battle2_owned_max choices");
+            Check(store.Drinks("集中")["drink_limits"] == null, "Unedited drinks should omit drink_limits");
 
             Check(firstSwitch.IsChecked == true && secondSwitch.IsChecked == true, "Both battles must default on");
             firstSwitch.IsChecked = false;
@@ -92,14 +100,41 @@ internal static class DrinkLimitsQa
             Check(!((JArray)store.Drinks("集中")["battle_rules"]!).Any(r => (int?)r["drink_id"] == 28),
                 "Restoring pure defaults left stale battle_rules entry behind");
 
-            // 再配置为：一战关闭、限 1 瓶、开启购买；两战皆关时购买按钮禁用但不丢失勾选。
+            // 持有上限：设置 28 为 max=2, pre_battle2_max=1；双战均关时两下拉同步禁用且不丢失已选值。
+            ownedMax.SelectedIndex = 2; // 最多 2 瓶
+            preBattle2OwnedMax.SelectedIndex = 2; // 最多 1 瓶
+            Check((int?)store.Drinks("集中")["drink_limits"]?["28"]?["max"] == 2
+                && (int?)store.Drinks("集中")["drink_limits"]?["28"]?["pre_battle2_max"] == 1,
+                "Editing owned drink limits did not write drink_limits[28]");
+
+            // 第二张卡（id=14）：仅设 pre_battle2_max=0，验证无 max 键、归零清理后再恢复为 pre_battle2_max=0。
+            var card14 = rows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 14);
+            var ownedMax14 = card14.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max");
+            var pre2Max14 = card14.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max");
+            pre2Max14.SelectedIndex = 1; // 0 瓶（不补）
+            var limit14 = store.Drinks("集中")["drink_limits"]?["14"] as JObject;
+            Check(limit14 != null && limit14["max"] == null && (int?)limit14["pre_battle2_max"] == 0,
+                "Setting only pre_battle2_max=0 on drink 14 produced unexpected entry: " + limit14);
+            pre2Max14.SelectedIndex = 0; // 同通用上限 -> 应移除 14 条目
+            Check(store.Drinks("集中")["drink_limits"]?["14"] == null, "Resetting drink 14 limits left empty entry");
+            pre2Max14.SelectedIndex = 1; // 恢复 0 瓶（不补）用于持久化验证
+            Check(ownedMax14.SelectedIndex == 0 && (int?)store.Drinks("集中")["drink_limits"]?["14"]?["pre_battle2_max"] == 0,
+                "Restoring pre_battle2_max=0 on drink 14 failed");
+
+            // 再配置为：一战关闭、限 1 瓶、开启购买；两战皆关时购买按钮与持有上限均禁用但不丢失勾选/数值。
             bottle.SelectedIndex = 2; // 最多 1 瓶
             purchase.IsChecked = true;
             firstSwitch.IsChecked = false;
             secondSwitch.IsChecked = false;
             Check(!purchase.IsEnabled && purchase.IsChecked == true, "Turning both battles off erased purchase preference");
+            Check(!ownedMax.IsEnabled && !preBattle2OwnedMax.IsEnabled
+                && ownedMax.SelectedIndex == 2 && preBattle2OwnedMax.SelectedIndex == 2
+                && (int?)store.Drinks("集中")["drink_limits"]?["28"]?["max"] == 2
+                && (int?)store.Drinks("集中")["drink_limits"]?["28"]?["pre_battle2_max"] == 1,
+                "Turning both battles off failed to disable or preserve owned drink limits");
             secondSwitch.IsChecked = true;
             Check(purchase.IsEnabled && purchase.IsChecked == true, "Purchase preference was not restored");
+            Check(ownedMax.IsEnabled && preBattle2OwnedMax.IsEnabled, "Owned drink limits were not re-enabled");
 
             // 切到 HUD 条件触发，再切到 first_turn 应自动清空残留条件。
             timing.SelectedIndex = 5; // hud_condition
@@ -120,7 +155,8 @@ internal static class DrinkLimitsQa
             totalLimit.SelectedIndex = 3; // 2
             Check(File.ReadAllText(path) == before, "Editing wrote before Save");
 
-            Check(panel.HelpText.Split("\n\n").Count(part => part.Contains('\n')) >= 5 && panel.HelpText.Contains("HUD"), "Drink help text incomplete");
+            Check(panel.HelpText.Split("\n\n").Count(part => part.Contains('\n')) >= 5
+                && panel.HelpText.Contains("HUD") && panel.HelpText.Contains("持有上限"), "Drink help text incomplete");
             Check(!panel.GetLogicalDescendants().OfType<Button>().Any(b => b.Content as string is "使用说明" or "导入饮料"),
                 "Drink panel still has help or import buttons");
 
@@ -131,39 +167,93 @@ internal static class DrinkLimitsQa
             Check(!(bool)savedRule28["first_battle_enabled"]! && (bool)savedRule28["second_battle_enabled"]!
                 && (int)savedRule28["first_battle_max_uses"]! == 1, "Switch or limit round trip failed");
             Check(((JArray)savedDrinks["shop_buy_drink_ids"]!).Select(t => (int)t!).Contains(28), "shop_buy_drink_ids not saved");
+            var savedLimits = savedDrinks["drink_limits"] as JObject;
+            Check(savedLimits != null && savedLimits.Count == 2
+                && (int?)savedLimits["28"]?["max"] == 2 && (int?)savedLimits["28"]?["pre_battle2_max"] == 1
+                && savedLimits["14"]?["max"] == null && (int?)savedLimits["14"]?["pre_battle2_max"] == 0,
+                "drink_limits round trip failed: " + savedLimits);
             Check((int)savedDrinks["first_battle_policy"]!["max_uses"]! == 2
                 && (int)savedDrinks["first_battle_policy"]!["unconfigured_max_uses"]! == 1, "Policy not saved");
-            Check(((JArray)saved["professions"]!["全力"]!["drinks"]!["preferred_drink_ids"]!).Select(t => (int)t!).SequenceEqual(new[] { 27 }),
+            Check(((JArray)saved["professions"]!["全力"]!["drinks"]!["preferred_drink_ids"]!).Select(t => (int)t!).SequenceEqual(new[] { 27 })
+                && saved["professions"]!["全力"]!["drinks"]!["drink_limits"] == null,
                 "Other profession changed");
 
-            // 重开验证 + 非法小数被拒写。
+            // 重开验证（含 Row 3 双下拉复原）+ 非法小数被拒写。
             var reopened = Open();
             var reopenedStore = (HifStrategyV2Store)Field(reopened, "_store");
             Check(JToken.DeepEquals(reopenedStore.Drinks("集中")["first_battle_policy"], savedDrinks["first_battle_policy"]), "Reopen lost limits");
+            Check(JToken.DeepEquals(reopenedStore.Drinks("集中")["drink_limits"], savedDrinks["drink_limits"]), "Reopen lost drink_limits");
+            var reopenedRows = (StackPanel)Field(reopened, "_rows");
+            var reopenedCard28 = reopenedRows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 28);
+            var reopenedCard14 = reopenedRows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 14);
+            Check(reopenedCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max").SelectedIndex == 2
+                && reopenedCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max").SelectedIndex == 2,
+                "Reopen did not restore drink 28 owned limits controls");
+            Check(reopenedCard14.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max").SelectedIndex == 0
+                && reopenedCard14.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max").SelectedIndex == 1,
+                "Reopen did not restore drink 14 owned limits controls");
             reopenedStore.Drinks("集中")["first_battle_policy"]!["max_uses"] = 1.5;
             Call(reopened, "SaveCore");
             Check(JToken.DeepEquals(saved, JObject.Parse(File.ReadAllText(path))), "Fractional cap overwrote settings");
 
-            // 视觉渲染快照。
+            // 视觉渲染快照（在保留已配持有上限状态下测 920px / 800px 双宽，确保控件可见且不溢出卡片）。
             var visual = Open();
             QaHost.Show(visual);
             RunJobs();
             var content = (Control)visual.Content!;
             ((Grid)content).Background = Avalonia.Media.Brushes.White;
+            var visualRows = (StackPanel)Field(visual, "_rows");
+            var visualCard28 = visualRows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 28);
+            var visualOwnedMax = visualCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max");
+            var visualPre2Max = visualCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max");
             foreach (var width in new[] { 920, 800 })
             {
                 QaHost.Window(visual).Width = width;
                 RunJobs();
                 content.Measure(new Size(width, 680));
                 content.Arrange(new Rect(0, 0, width, 680));
+                var ownedRight = visualOwnedMax.TranslatePoint(new Point(visualOwnedMax.Bounds.Width, 0), visualCard28);
+                var pre2Right = visualPre2Max.TranslatePoint(new Point(visualPre2Max.Bounds.Width, 0), visualCard28);
+                Check(visualOwnedMax.Bounds.Width > 0 && visualPre2Max.Bounds.Width > 0
+                    && ownedRight is { } orPt && orPt.X <= visualCard28.Bounds.Width + 1
+                    && pre2Right is { } prPt && prPt.X <= visualCard28.Bounds.Width + 1,
+                    $"Owned limit ComboBoxes collapsed or overflowed card at width {width}");
                 using var bitmap = new RenderTargetBitmap(new PixelSize(width, 680));
                 bitmap.Render(content);
                 bitmap.Save(Path.Combine(root, width == 920 ? "drink-limits.png" : "drink-limits-min-width.png"), new PngBitmapEncoderOptions());
             }
+
+            // 验证：清空归约删除 drink_limits 键、关闭「单独设置」清除条目、null/空对象在保存时被归一化清理。
+            var cleanup = Open();
+            var cleanupStore = (HifStrategyV2Store)Field(cleanup, "_store");
+            var cleanupRows = (StackPanel)Field(cleanup, "_rows");
+            var cleanupCard14 = cleanupRows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 14);
+            cleanupCard14.GetLogicalDescendants().OfType<ToggleSwitch>().Single(t => (string?)t.Tag == "单独设置").IsChecked = false;
+            RunJobs();
+            Check(cleanupStore.Drinks("集中")["drink_limits"]?["14"] == null
+                && cleanupStore.Drinks("集中")["drink_limits"]?["28"] != null,
+                "Turning off 单独设置 did not clear drink_limits[14] cleanly");
+            var cleanupCard28 = cleanupRows.Children.OfType<Border>().Single(b => b.Tag is int id && id == 28);
+            cleanupCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "owned_max").SelectedIndex = 0;
+            cleanupCard28.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "pre_battle2_owned_max").SelectedIndex = 0;
+            Check(cleanupStore.Drinks("集中")["drink_limits"] == null,
+                "Clearing all drink limits did not remove drink_limits key");
+            // 注入含 null 与空对象的脏条目，确认 SaveCore 归一化后省略整个 drink_limits 键。
+            cleanupStore.Drinks("集中")["drink_limits"] = new JObject
+            {
+                ["28"] = new JObject { ["max"] = JValue.CreateNull(), ["pre_battle2_max"] = JValue.CreateNull() },
+                ["14"] = new JObject()
+            };
+            Call(cleanup, "SaveCore");
+            var cleanedSaved = JObject.Parse(File.ReadAllText(path));
+            Check(cleanedSaved["professions"]!["集中"]!["drinks"]!["drink_limits"] == null,
+                "SaveCore did not prune null/empty drink_limits entries and remove key");
+
+            QaHost.Close(cleanup);
             QaHost.Close(visual);
             QaHost.Close(panel);
             QaHost.Close(reopened);
-            Console.WriteLine("Drink limits (Schema v2): defaults/pruning, battle & purchase switches, HUD condition cleanup, save/reopen, professions and invalid cap rejection passed.");
+            Console.WriteLine("Drink limits (Schema v2): defaults/pruning, battle & purchase switches, owned drink limits (max/pre_battle2_max), cleanup/normalization, HUD condition cleanup, save/reopen, dual-width layout, professions and invalid cap rejection passed.");
         }
         finally
         {

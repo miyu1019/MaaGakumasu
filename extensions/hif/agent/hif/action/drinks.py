@@ -4,18 +4,120 @@ import json
 import time
 from typing import Optional
 from pathlib import Path
+from collections import Counter
 
 from utils import logger
 from maa.context import Context
 from maa.custom_action import CustomAction
 from maa.agent.agent_server import AgentServer
 
-from extensions.hif import drink_policy
+from extensions.hif import strategy_v2, drink_policy
 from extensions.hif.recovery import state as _hif_recovery
 
 from . import common, ui_ops
 from .battle import ProduceHIF__ProduceCardsAuto
 from .common import HifDrinkFlowError, _hif_date_interrupt
+
+_UNSET = object()
+
+
+def _normalize_drink_cap_map(max_counts: Optional[dict]) -> dict[str, int]:
+    """将 {饮料名: cap} 规范化为按 _hif_drink_name_key 索引的有效非负整数上限表。"""
+    cap_by_key: dict[str, int] = {}
+    if isinstance(max_counts, dict):
+        for raw_name, raw_cap in max_counts.items():
+            if isinstance(raw_name, str) and type(raw_cap) is int and raw_cap >= 0:
+                key = common._hif_drink_name_key(raw_name)
+                if key:
+                    cap_by_key[key] = raw_cap
+    return cap_by_key
+
+
+def _normalize_drink_count_map(held_counts: Optional[dict]) -> Counter[str]:
+    """将 {饮料名: 持有数} 聚合为按 _hif_drink_name_key 索引的正整数计数表。"""
+    counts: Counter[str] = Counter()
+    if isinstance(held_counts, dict):
+        for raw_name, raw_cnt in held_counts.items():
+            if isinstance(raw_name, str) and type(raw_cnt) is int and raw_cnt > 0:
+                key = common._hif_drink_name_key(raw_name)
+                if key:
+                    counts[key] += raw_cnt
+    return counts
+
+
+def _extract_drink_max_counts(
+    view_or_drinks: Optional[dict],
+    *,
+    is_pre_battle2: bool = False,
+) -> Optional[dict[str, int]]:
+    """从职业视图提取生效持有上限 {饮料名: cap}；仅含有效整数上限，无配置返回 None。"""
+    if not isinstance(view_or_drinks, dict):
+        return None
+    drinks_cfg = (
+        view_or_drinks["drinks"]
+        if isinstance(view_or_drinks.get("drinks"), dict)
+        else view_or_drinks
+    )
+    if not isinstance(drinks_cfg, dict):
+        return None
+    names: list[str] = []
+    by_name = drinks_cfg.get("drink_limits_by_name")
+    if isinstance(by_name, dict) and by_name:
+        names.extend(name for name in by_name if isinstance(name, str) and name)
+    else:
+        raw_ids: list[int] = []
+        by_id = drinks_cfg.get("drink_limits_by_id")
+        raw_limits = drinks_cfg.get("drink_limits")
+        if isinstance(by_id, dict):
+            raw_ids.extend(did for did in by_id if type(did) is int and did > 0)
+        elif isinstance(raw_limits, dict):
+            for raw_key in raw_limits:
+                if (
+                    isinstance(raw_key, str)
+                    and raw_key.isascii()
+                    and raw_key.isdigit()
+                    and raw_key[0] != "0"
+                ):
+                    raw_ids.append(int(raw_key))
+        if raw_ids:
+            try:
+                catalog = common.load_strategy_catalog()
+            except Exception:  # pylint: disable=broad-except
+                catalog = None
+            if catalog is not None:
+                for did in raw_ids:
+                    name = catalog.drink_name(did)
+                    if name:
+                        names.append(name)
+    max_counts: dict[str, int] = {}
+    for name in dict.fromkeys(names):
+        cap = strategy_v2.resolve_drink_owned_limit(
+            drinks_cfg, name, is_pre_battle2=is_pre_battle2,
+        )
+        if type(cap) is int and cap >= 0:
+            max_counts[name] = cap
+    return max_counts or None
+
+
+def _hif_drink_max_counts(
+    context: Context,
+    *,
+    profession: Optional[str] = None,
+    is_pre_battle2: bool = False,
+) -> Optional[dict[str, int]]:
+    """按当前职业读取 Schema v2 生效持有上限；未配置或非 v2 环境返回 None。"""
+    resolved_profession = profession
+    if not resolved_profession:
+        try:
+            resolved_profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
+        except Exception:  # pylint: disable=broad-except
+            resolved_profession = None
+    view = common._safe_profession_view(
+        resolved_profession,
+        legacy_path=common.HIF_DRINK_PROFILES_PATH,
+        default_legacy_name="hif_drink_profiles.json",
+    )
+    return _extract_drink_max_counts(view, is_pre_battle2=is_pre_battle2)
 
 
 def _v2_effective_disabled_drink_names(drinks_cfg: dict) -> list[str]:
@@ -424,15 +526,21 @@ class ProduceHIF__ProduceHIFKeepDrinkAuto(CustomAction):
                 disabled_set = set(disabled)
                 raw_priority = list(drinks_cfg.get("keep_drink_names") or drinks_cfg.get("preferred_drink_names") or [])
                 priority = [name for name in raw_priority if name not in disabled_set]
+                max_counts = _extract_drink_max_counts(drinks_cfg, is_pre_battle2=False)
             else:
                 priority = _hif_drink_priority_names(context)
                 disabled = _hif_drink_priority_names(context, disabled_only=True)
+                max_counts = None
         else:
             priority = None
             disabled = ()
-        logger.info(f'HIF饮料所持上限页: 优先级保留={enabled}，关闭时仅补缺位')
+            max_counts = None
+        limits_hint = f"，持有上限={len(max_counts)}种" if max_counts else ""
+        logger.info(f'HIF饮料所持上限页: 优先级保留={enabled}{limits_hint}，关闭时仅补缺位')
         try:
-            return KeepDrinkFlow(self, context, priority, disabled, profession=profession).run()
+            return KeepDrinkFlow(
+                self, context, priority, disabled, profession=profession, max_counts=max_counts,
+            ).run()
         except (KeepPageError, ValueError, OSError) as error:
             common.check_stop(context)
             logger.error(f'HIF饮料所持上限页: {error}；停止本次操作，不再补点')
@@ -566,17 +674,60 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         ]
         return max(names, key=lambda result: result.box[3]).text if names else ""
 
+    def _count_held_bar_drinks(self, context: Context, image) -> tuple[Counter[str], int]:
+        """零点击统计非战斗左下饮料栏明确持有计数与未知槽数（非真图安全降级）。"""
+        try:
+            from extensions.hif import drink_vision
+        except Exception:  # pylint: disable=broad-except
+            return Counter(), 0
+        ocr_fn = None
+        if context is not None and callable(getattr(context, "run_recognition", None)):
+            def ocr_fn(tile, roi):
+                return ui_ops.read_ocr_results(
+                    context, tile, roi, expected="青汁", log_label="HIF饮料领取页",
+                )
+        slot_y = getattr(drink_vision, "NONBATTLE_BAR_SLOT_Y", 1178)
+        try:
+            counts, unknown = drink_vision.count_held_bar_drinks(
+                image,
+                slot_y=slot_y,
+                ocr_fn=ocr_fn,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"HIF饮料领取页: 左下饮料栏视觉统计异常，降级忽略持有上限 {exc!r}")
+            return Counter(), 0
+        return Counter(counts), int(unknown or 0)
+
     def _select_priority_supply_drink(
-        self, context: Context, priority_names: list[str], disabled_names=(), *, profession: Optional[str] = None,
+        self,
+        context: Context,
+        priority_names: list[str],
+        disabled_names=(),
+        *,
+        profession: Optional[str] = None,
+        held_counts: Optional[dict[str, int]] = None,
+        max_counts: Optional[dict[str, int]] = None,
     ):
-        """读完三瓶后择优；禁用饮料不参与兜底；未命中显式名单且提供职业时按流派效果评分兜底。"""
+        """读完三瓶后择优；禁用不参与兜底；已达持有上限的候选降权至未满上限优先与流派兜底之后。"""
         priority = {common._hif_drink_name_key(name): rank for rank, name in enumerate(priority_names)}
         disabled = {common._hif_drink_name_key(name) for name in disabled_names}
+        if profession is None:
+            profession = getattr(self, "_receive_profession", None)
+        if held_counts is None:
+            held_counts = getattr(self, "_receive_held_counts", None)
+        if max_counts is None:
+            cached_caps = getattr(self, "_receive_max_counts", _UNSET)
+            max_counts = None if cached_caps is _UNSET else cached_caps
+        held_by_key = _normalize_drink_count_map(held_counts)
+        cap_by_key = _normalize_drink_cap_map(max_counts)
+
         self._supply_fallback_pos = None
         self._supply_target_name = None
-        candidates = []
-        allowed_positions = []
-        allowed_entries = []
+        uncapped_priority = []
+        at_cap_priority = []
+        uncapped_named_fallback = []
+        at_cap_fallback = []
+        unnamed_fallback = []
         for index, pos in enumerate(self.SUPPLY_DRINK_SLOTS):
             common.check_stop(context)
             self._click(context, pos)
@@ -591,16 +742,37 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             if not key and disabled:
                 logger.warning(f"HIF饮料领取页: 第{index + 1}瓶名称不明，不能排除不使用，跳过")
                 continue
-            if self._supply_fallback_pos is None:
-                self._supply_fallback_pos = pos
-            allowed_positions.append(pos)
-            allowed_entries.append((pos, name))
+            cap = cap_by_key.get(key)
+            at_cap = cap is not None and held_by_key.get(key, 0) >= cap
             rank = priority.get(key)
             if rank is not None:
-                candidates.append((rank, index, pos, name))
-        if candidates:
-            rank, index, pos, name = min(candidates)
-            logger.info(f"HIF饮料领取页: 三瓶比较后选择第{index + 1}瓶「{name}」(名单第{rank + 1}位)")
+                (at_cap_priority if at_cap else uncapped_priority).append((rank, index, pos, name))
+            elif key:
+                (at_cap_fallback if at_cap else uncapped_named_fallback).append((pos, name))
+            else:
+                unnamed_fallback.append(pos)
+
+        def _format_at_cap(entries) -> str:
+            labels = []
+            for item in entries:
+                entry_name = item[-1]
+                k = common._hif_drink_name_key(entry_name)
+                labels.append(f"{entry_name}({held_by_key.get(k, 0)}/{cap_by_key[k]})")
+            return ", ".join(dict.fromkeys(labels))
+
+        def _choose_fallback(entries) -> tuple[object, str]:
+            if profession:
+                pick = drink_policy.choose_fallback_drink(
+                    [entry_name for _, entry_name in entries],
+                    profession,
+                    disabled_names=disabled_names,
+                )
+                if pick is not None:
+                    return entries[pick]
+            return entries[0]
+
+        def _confirm_priority(index: int, pos, name: str, log_msg: str, fallback_pool: list):
+            logger.info(log_msg)
             self._click(context, pos)
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
@@ -608,21 +780,64 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             if common._hif_drink_name_key(confirmed) == common._hif_drink_name_key(name):
                 self._supply_target_name = name
                 return pos
-            self._supply_fallback_pos = next((other for other in allowed_positions if other != pos), None)
+            self._supply_fallback_pos = next((other for other in fallback_pool if other != pos), None)
             logger.warning(f"HIF饮料领取页: 复选第{index + 1}瓶后名称=[{confirmed}]，未确认目标，改用可选兜底")
             return None
-        if profession is None:
-            profession = getattr(self, "_receive_profession", None)
-        if profession and allowed_entries:
-            pick = drink_policy.choose_fallback_drink(
-                [entry_name for _, entry_name in allowed_entries],
-                profession,
-                disabled_names=disabled_names,
-            )
-            if pick is not None:
-                self._supply_fallback_pos, chosen_name = allowed_entries[pick]
+
+        fallback_order = [
+            *(pos for _, _, pos, _ in sorted(uncapped_priority)),
+            *(pos for pos, _ in uncapped_named_fallback),
+            *unnamed_fallback,
+            *(pos for _, _, pos, _ in sorted(at_cap_priority)),
+            *(pos for pos, _ in at_cap_fallback),
+        ]
+
+        if uncapped_priority:
+            rank, index, pos, name = min(uncapped_priority)
+            demoted = [item for item in at_cap_priority if item[0] < rank]
+            if demoted:
+                msg = (
+                    f"HIF饮料领取页: 持有上限降权[{_format_at_cap(demoted)}]，"
+                    f"改选第{index + 1}瓶「{name}」(名单第{rank + 1}位)"
+                )
+            else:
+                msg = f"HIF饮料领取页: 三瓶比较后选择第{index + 1}瓶「{name}」(名单第{rank + 1}位)"
+            return _confirm_priority(index, pos, name, msg, fallback_order)
+
+        if uncapped_named_fallback:
+            chosen_pos, chosen_name = _choose_fallback(uncapped_named_fallback)
+            self._supply_fallback_pos = chosen_pos
+            demoted_all = [*at_cap_priority, *at_cap_fallback]
+            if demoted_all:
+                logger.info(
+                    f"HIF饮料领取页: 持有上限降权[{_format_at_cap(demoted_all)}]，"
+                    f"改选未满上限兜底「{chosen_name}」"
+                )
+            elif profession:
                 logger.info(f"HIF饮料领取页: 三瓶均未命中当前职业名单，按流派效果评分兜底「{chosen_name}」")
-                return None
+            else:
+                logger.info("HIF饮料领取页: 三瓶均未命中当前职业名单，改选首个未禁用候选")
+            return None
+
+        if at_cap_priority:
+            rank, index, pos, name = min(at_cap_priority)
+            msg = (
+                f"HIF饮料领取页: 可选候选均已达持有上限[{_format_at_cap(at_cap_priority)}]，"
+                f"仍按优先级选择第{index + 1}瓶「{name}」(名单第{rank + 1}位)"
+            )
+            return _confirm_priority(index, pos, name, msg, fallback_order)
+
+        if at_cap_fallback:
+            chosen_pos, chosen_name = _choose_fallback(at_cap_fallback)
+            self._supply_fallback_pos = chosen_pos
+            logger.info(
+                f"HIF饮料领取页: 可选候选均已达持有上限[{_format_at_cap(at_cap_fallback)}]，"
+                f"仍按兜底选择「{chosen_name}」"
+            )
+            return None
+
+        if unnamed_fallback:
+            self._supply_fallback_pos = unnamed_fallback[0]
         logger.info("HIF饮料领取页: 三瓶均未命中当前职业名单，改选首个未禁用候选")
         return None
 
@@ -703,36 +918,50 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         profession = ProduceHIF__ProduceCardsAuto._load_hif_profession(context)
         priority_names = _hif_drink_priority_names(context)
         disabled_names = _hif_drink_priority_names(context, disabled_only=True)
+        max_counts = _hif_drink_max_counts(context, profession=profession, is_pre_battle2=False)
+        held_bar_counts: Counter[str] = Counter()
+        if max_counts:
+            held_bar_counts, unknown_slots = self._count_held_bar_drinks(context, first_image)
+            if held_bar_counts or unknown_slots:
+                summary = ", ".join(f"{name}×{cnt}" for name, cnt in held_bar_counts.items()) or "无"
+                unknown_part = f"，未知槽={unknown_slots}" if unknown_slots else ""
+                logger.info(f"HIF饮料领取页: 左下栏视觉统计=[{summary}]{unknown_part}")
         self._receive_profession = profession
+        self._receive_held_counts = held_bar_counts
+        self._receive_max_counts = max_counts
         try:
             target_pos = self._select_priority_supply_drink(
                 context, priority_names, disabled_names,
             )
+            self._receive_profession = None
+            self._receive_held_counts = None
+            common.check_stop(context)
+            target_selected = target_pos is not None
+            if not target_selected and self._supply_fallback_pos is None:
+                logger.warning("HIF饮料领取页: 三瓶均不可确认可领，尝试拒领后停止")
+                return self._try_decline(context)
+
+            if bar_full:
+                if not target_selected:
+                    logger.info('HIF满栏换饮料: 待领取栏没有已确认的面板目标，不舍弃手持饮料')
+                    return self._try_decline(context)
+                incoming = self._supply_target_name
+                if not incoming or not self._make_inventory_room(context, incoming, priority_names, disabled_names):
+                    common.check_stop(context)
+                    logger.info('HIF满栏换饮料: 未执行腾位，保留手持并拒领')
+                    return self._try_decline(context)
+                # 舍弃会清空待领取栏的选中态；必须复选原目标并重新核对名称。
+                self._click(context, target_pos)
+                image = common._hif_nonbattle_screencap(context)
+                common.check_stop(context)
+                confirmed = self._read_supply_drink_ocr(context, image, self.SUPPLY_DRINK_NAME_ROI)
+                if common._hif_drink_name_key(confirmed) != common._hif_drink_name_key(incoming):
+                    self._stop_inventory_flow(context, 'HIF满栏换饮料: 舍弃后复选的新饮料名称未确认，停止领取')
+                logger.debug(f'HIF满栏换饮料: 已重新选中并确认待领取「{incoming}」')
         finally:
             self._receive_profession = None
-        common.check_stop(context)
-        target_selected = target_pos is not None
-        if not target_selected and self._supply_fallback_pos is None:
-            logger.warning("HIF饮料领取页: 三瓶均不可确认可领，尝试拒领后停止")
-            return self._try_decline(context)
-
-        if bar_full:
-            if not target_selected:
-                logger.info('HIF满栏换饮料: 待领取栏没有已确认的面板目标，不舍弃手持饮料')
-                return self._try_decline(context)
-            incoming = self._supply_target_name
-            if not incoming or not self._make_inventory_room(context, incoming, priority_names, disabled_names):
-                common.check_stop(context)
-                logger.info('HIF满栏换饮料: 没有可舍弃的未购买保护饮料，保留手持并拒领')
-                return self._try_decline(context)
-            # 舍弃会清空待领取栏的选中态；必须复选原目标并重新核对名称。
-            self._click(context, target_pos)
-            image = common._hif_nonbattle_screencap(context)
-            common.check_stop(context)
-            confirmed = self._read_supply_drink_ocr(context, image, self.SUPPLY_DRINK_NAME_ROI)
-            if common._hif_drink_name_key(confirmed) != common._hif_drink_name_key(incoming):
-                self._stop_inventory_flow(context, 'HIF满栏换饮料: 舍弃后复选的新饮料名称未确认，停止领取')
-            logger.debug(f'HIF满栏换饮料: 已重新选中并确认待领取「{incoming}」')
+            self._receive_held_counts = None
+            self._receive_max_counts = _UNSET
 
         if not target_selected:
             self._click(context, self._supply_fallback_pos)
@@ -863,18 +1092,44 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
         return False
 
     @staticmethod
-    def _replacement_slot(held: list[str], incoming: str, priority_names: list[str], disabled_names=(), protected_names=()) -> Optional[int]:
+    def _replacement_slot(
+        held: list[str],
+        incoming: str,
+        priority_names: list[str],
+        disabled_names=(),
+        protected_names=(),
+        *,
+        max_counts: Optional[dict[str, int]] = None,
+    ) -> Optional[int]:
         ranks = {common._hif_drink_name_key(name): i for i, name in enumerate(priority_names)}
         disabled = {common._hif_drink_name_key(name) for name in disabled_names}
         protected = {common._hif_drink_name_key(name) for name in protected_names}
         if not incoming or not held or any(not name for name in held):
             return None
+        incoming_key = common._hif_drink_name_key(incoming)
+        if incoming_key not in ranks:
+            return None
+        cap_by_key = _normalize_drink_cap_map(max_counts)
+        held_counts = Counter(common._hif_drink_name_key(name) for name in held)
+        incoming_cap = cap_by_key.get(incoming_key)
+        if incoming_cap is not None and held_counts[incoming_key] >= incoming_cap:
+            return None
+
         def rank(name):
             key = common._hif_drink_name_key(name)
             return len(ranks) + 1 if key in disabled else ranks.get(key, len(ranks))
-        # 只保护勾选购买的饮料；其余取最低优先级，同级时取最右一瓶。
+
+        # 优先淘汰手持中超自身上限的多余副本（即使勾选购买保护）；同类按优先级从低到高/末槽淘汰。
+        over_cap_candidates = [
+            i for i, name in enumerate(held)
+            if (held_cap := cap_by_key.get(common._hif_drink_name_key(name))) is not None
+            and held_counts[common._hif_drink_name_key(name)] > held_cap
+        ]
+        if over_cap_candidates:
+            return max(over_cap_candidates, key=lambda i: (rank(held[i]), i))
+        # 无超上限副本时只保护勾选购买的饮料；其余取最低优先级，同级时取最右一瓶。
         candidates = [i for i, name in enumerate(held) if common._hif_drink_name_key(name) not in protected]
-        if common._hif_drink_name_key(incoming) not in ranks or not candidates:
+        if not candidates:
             return None
         return max(candidates, key=lambda i: (rank(held[i]), i))
 
@@ -948,7 +1203,15 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
             return True
         self._stop_inventory_flow(context, 'HIF满栏换饮料: 舍弃后未确认数量减少，停止，避免重复舍弃')
 
-    def _make_inventory_room(self, context, incoming: str, priority_names: list[str], disabled_names=()) -> bool:
+    def _make_inventory_room(
+        self,
+        context,
+        incoming: str,
+        priority_names: list[str],
+        disabled_names=(),
+        *,
+        max_counts: Optional[dict[str, int]] = None,
+    ) -> bool:
         held = []
         for i, x in enumerate(self.BAR_SLOT_X):
             common.check_stop(context)
@@ -965,9 +1228,38 @@ class ProduceHIF__ProduceHIFDrinkAuto(CustomAction):
                 logger.warning(f'HIF满栏换饮料: 第{i + 1}瓶名称未确认，保留全部手持饮料')
                 return False
             held.append(detail['name'])
+        resolved_max_counts = max_counts
+        if resolved_max_counts is None:
+            cached_caps = getattr(self, "_receive_max_counts", _UNSET)
+            resolved_max_counts = _hif_drink_max_counts(context) if cached_caps is _UNSET else cached_caps
+        cap_by_key = _normalize_drink_cap_map(resolved_max_counts)
+        held_counts = Counter(common._hif_drink_name_key(name) for name in held)
+        incoming_key = common._hif_drink_name_key(incoming)
+        incoming_cap = cap_by_key.get(incoming_key)
+        if incoming_cap is not None and held_counts[incoming_key] >= incoming_cap:
+            logger.info(
+                f'HIF满栏换饮料: 待领取「{incoming}」已达通用持有上限({held_counts[incoming_key]}/{incoming_cap})，拒领不换'
+            )
+            return False
         protected_names = _hif_drink_priority_names(context, purchase_only=True, include_disabled=False)
-        index = self._replacement_slot(held, incoming, priority_names, disabled_names, protected_names)
-        logger.info(f'HIF满栏换饮料: 持有={held}，新饮料={incoming}，待舍弃槽={index + 1 if index is not None else "无"}')
+        index = self._replacement_slot(
+            held,
+            incoming,
+            priority_names,
+            disabled_names,
+            protected_names,
+            max_counts=resolved_max_counts,
+        )
+        over_cap_tag = ""
+        if index is not None:
+            chosen_key = common._hif_drink_name_key(held[index])
+            chosen_cap = cap_by_key.get(chosen_key)
+            if chosen_cap is not None and held_counts[chosen_key] > chosen_cap:
+                over_cap_tag = f"（超上限副本 {held_counts[chosen_key]}/{chosen_cap}）"
+        logger.info(
+            f'HIF满栏换饮料: 持有={held}，新饮料={incoming}，'
+            f'待舍弃槽={index + 1 if index is not None else "无"}{over_cap_tag}'
+        )
         if index is None:
             return False
         return self._discard_inventory_drink(context, (self.BAR_SLOT_X[index], self.BAR_SLOT_Y), held[index])

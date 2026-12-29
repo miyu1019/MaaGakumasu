@@ -283,6 +283,9 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "keep_drink_ids": [21, 12],
             "shop_buy_drink_ids": [21, 3],
             "disabled_drink_ids": [19],
+            "drink_limits": {
+                "21": {"max": 1},
+            },
             "first_battle_policy": {"enabled": True, "max_uses": 2, "unconfigured_max_uses": 1},
             "default_timing": {"mode": "remaining_turn", "turn": 5},
             "battle_rules": [
@@ -419,6 +422,9 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "keep_drink_ids": [22, 12],
             "shop_buy_drink_ids": [22, 14],
             "disabled_drink_ids": [19],
+            "drink_limits": {
+                "22": {"max": 2, "pre_battle2_max": 1},
+            },
             "first_battle_policy": {"enabled": False, "max_uses": 0, "unconfigured_max_uses": 0},
             "default_timing": {"mode": "first_turn"},
             "battle_rules": [
@@ -720,6 +726,9 @@ def _build_golden_complex_strategy(catalog: strategy_v2.StrategyCatalog) -> dict
             "keep_drink_ids": [28, 27],
             "shop_buy_drink_ids": [28, 26],
             "disabled_drink_ids": [8],
+            "drink_limits": {
+                "28": {"pre_battle2_max": 0},
+            },
             "first_battle_policy": {"enabled": True, "max_uses": 3, "unconfigured_max_uses": -1},
             "default_timing": {"mode": "remaining_turn", "turn": 4},
             "battle_rules": [
@@ -842,13 +851,13 @@ def _build_golden_vector_bundle() -> dict:
 
     share_roundtrips = []
     full_specs = [
-        ("kouchou_full_go_out", "好调", "第3/6天=外出/休息"),
-        ("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈"),
-        ("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈"),
-        ("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息"),
-        ("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息"),
+        ("kouchou_full_go_out", "好调", "第3/6天=外出/休息", "，持有上限 1 种"),
+        ("genki_full_go_out_consult", "元気", "第3/6天=外出/相谈", ""),
+        ("kouinsho_full_all_modules", "好印象", "第3/6天=休息/相谈", ""),
+        ("zenryoku_full_all_modules", "全力", "第3/6天=支给/休息", "，持有上限 1 种"),
+        ("tsuyoki_full_all_modules", "強気", "第3/6天=外出/休息", ""),
     ]
-    for case_id, prof, sched_token in full_specs:
+    for case_id, prof, sched_token, drinks_token in full_specs:
         pkg = strategy_v2.export_share_package(complex_doc, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=catalog)
         imported = strategy_v2.import_share_package(
             strategy_v2.blank_strategy_v2(), pkg, target_profession=prof, catalog=catalog
@@ -858,7 +867,7 @@ def _build_golden_vector_bundle() -> dict:
             "profession": prof,
             "modules": list(strategy_v2.ALL_SHARE_MODULES),
             "package": pkg,
-            "module_summaries": {"schedule": sched_token},
+            "module_summaries": {"schedule": sched_token, "drinks": drinks_token},
             "imported_profession": imported["professions"][prof],
             "roundtrip_equal": True,
         })
@@ -951,6 +960,35 @@ def _build_golden_vector_bundle() -> dict:
             "kind": "smart_policy",
             "input_policy": "smart",
             "normalized_policy": "default",
+        },
+        {
+            "case_id": "drink_limits_normalize_prune_null_and_empty",
+            "kind": "drink_limits",
+            "input": {
+                "drink_limits": {
+                    "22": {"max": 2, "pre_battle2_max": None},
+                    "28": {"max": None, "pre_battle2_max": 0},
+                    "21": {"max": None, "pre_battle2_max": None},
+                    "12": {},
+                }
+            },
+            "normalized": {
+                "drink_limits": {
+                    "22": {"max": 2},
+                    "28": {"pre_battle2_max": 0},
+                }
+            },
+        },
+        {
+            "case_id": "drink_limits_normalize_omit_when_empty",
+            "kind": "drink_limits",
+            "input": {
+                "drink_limits": {
+                    "21": {"max": None},
+                    "12": {},
+                }
+            },
+            "normalized": {},
         },
     ]
 
@@ -1103,6 +1141,74 @@ def _build_golden_vector_bundle() -> dict:
             "battle_rules", [{"id": "dr_empty", "drink_id": 22, "trigger": "hud_condition", "conditions": []}]
         ),
     )
+    add_strat_invalid(
+        "drink_limits_not_object", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", []),
+    )
+    add_strat_invalid(
+        "drink_limits_null", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", None),
+    )
+    add_strat_invalid(
+        "drink_limits_entry_not_object", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": 2}),
+    )
+    add_strat_invalid(
+        "drink_limits_unknown_drink_id", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"999": {"max": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_non_canonical_key", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"022": {"max": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_non_canonical_key_plus", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"+22": {"max": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_non_canonical_key_alpha", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"abc": {"max": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_non_canonical_key_zero", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"0": {"max": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_unknown_field", "drink_limits",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"foo": 1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_max_below_min", "max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"max": 0}}),
+    )
+    add_strat_invalid(
+        "drink_limits_max_over_max", "max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"max": 5}}),
+    )
+    add_strat_invalid(
+        "drink_limits_max_bool", "max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"max": True}}),
+    )
+    add_strat_invalid(
+        "drink_limits_max_float", "max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"max": 2.5}}),
+    )
+    add_strat_invalid(
+        "drink_limits_pre_battle2_max_below_min", "pre_battle2_max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"pre_battle2_max": -1}}),
+    )
+    add_strat_invalid(
+        "drink_limits_pre_battle2_max_over_max", "pre_battle2_max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"pre_battle2_max": 5}}),
+    )
+    add_strat_invalid(
+        "drink_limits_pre_battle2_max_bool", "pre_battle2_max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"pre_battle2_max": False}}),
+    )
+    add_strat_invalid(
+        "drink_limits_pre_battle2_max_float", "pre_battle2_max",
+        lambda d: d["professions"]["集中"]["drinks"].__setitem__("drink_limits", {"22": {"pre_battle2_max": 1.5}}),
+    )
 
     add_hud_invalid("failsafe_left_buff_eq_zero", "Fail-Safe", {"metric": "buff:concentration", "op": "==", "value": 0})
     add_hud_invalid("failsafe_left_buff_neq_zero", "Fail-Safe", {"metric": "buff:enthusiasm", "op": "!=", "value": 0})
@@ -1115,6 +1221,10 @@ def _build_golden_vector_bundle() -> dict:
     add_share_invalid(
         "share_invalid_day3_action", "好调", "day3_action",
         lambda p: p["data"]["schedule"].__setitem__("day3_action", "invalid_action"),
+    )
+    add_share_invalid(
+        "share_invalid_drink_limits", "好调", "max",
+        lambda p: p["data"]["drinks"].__setitem__("drink_limits", {"22": {"max": 0}}),
     )
     add_share_invalid("share_profession_mismatch", "集中", "好调", lambda _p: None)
 
@@ -1310,8 +1420,54 @@ class _VectorParityMixin:
                     rules, _state = followups.followups_from_v2(complex_doc["professions"][prof]["battle"]["play_sequences"], catalog=cat)
                     self.assertEqual(set(rules), set(via_common["battle"]["followup_rules"]), f"{label}:{prof}:seq")
 
+                # 0. 与 CrossLangVectorsQa.BuildComplexStrategySeed 一致的原始 drink_limits 种子经 Python 保存/分享归一化逐字对账
+                raw_seed = copy.deepcopy(complex_doc)
+                raw_seed["professions"]["好调"]["drinks"]["drink_limits"] = {
+                    "21": {"max": 1, "pre_battle2_max": None},
+                    "12": {"max": None},
+                }
+                raw_seed["professions"]["集中"]["drinks"]["drink_limits"] = {
+                    "22": {"max": 2, "pre_battle2_max": 1},
+                }
+                raw_seed["professions"]["好印象"]["drinks"]["drink_limits"] = {"23": {}}
+                raw_seed["professions"]["全力"]["drinks"]["drink_limits"] = {
+                    "28": {"pre_battle2_max": 0},
+                }
+                raw_seed_snapshot = copy.deepcopy(raw_seed)
+                self.assertEqual(strategy_v2.validate_strategy_v2(raw_seed, catalog=cat), [], f"{label}:raw_seed")
+                raw_v2_path = Path(tmp) / "raw_seed_strategy_v2.json"
+                saved_from_raw = strategy_v2.save_strategy_v2(tmp, raw_seed, path=raw_v2_path, catalog=cat)
+                reloaded_from_raw = json.loads(raw_v2_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_from_raw, complex_doc, f"{label}:raw_seed_save")
+                self.assertEqual(reloaded_from_raw, complex_doc, f"{label}:raw_seed_reload")
+                self.assertEqual(
+                    _canonical_sha256(saved_from_raw), bundle["complex_strategy"]["sha256"], f"{label}:raw_seed_sha256"
+                )
+                self.assertEqual(raw_seed, raw_seed_snapshot, f"{label}:raw_seed_save_mutated")
+                raw_saved_bytes = raw_v2_path.read_bytes()
+                bad_empty = copy.deepcopy(complex_doc)
+                bad_empty["professions"]["集中"]["drinks"]["drink_limits"] = {"999": {}}
+                with self.assertRaisesRegex(ValueError, "drink_limits"):
+                    strategy_v2.save_strategy_v2(tmp, bad_empty, path=raw_v2_path, catalog=cat)
+                self.assertEqual(raw_v2_path.read_bytes(), raw_saved_bytes, f"{label}:rejected_save_mutated_disk")
+                for prof in ("好调", "集中", "好印象", "全力"):
+                    raw_pkg = strategy_v2.export_share_package(
+                        raw_seed, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat
+                    )
+                    norm_pkg = strategy_v2.export_share_package(
+                        complex_doc, prof, modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat
+                    )
+                    self.assertEqual(raw_pkg, norm_pkg, f"{label}:{prof}:raw_seed_share")
+                self.assertEqual(raw_seed, raw_seed_snapshot, f"{label}:raw_seed_export_mutated")
+
                 # 1. 好调视图与决策验证
                 vk = views["好调"]
+                self.assertEqual(vk["drinks"]["drink_limits_by_id"], {21: {"max": 1}}, f"{label}:kouchou_limits")
+                self.assertEqual(
+                    vk["drinks"]["drink_limits_by_name"], {"初星ブーストエナジー": {"max": 1}}, f"{label}:kouchou_limits_name"
+                )
+                self.assertEqual(strategy_v2.resolve_drink_owned_limit(vk, 21), 1)
+                self.assertEqual(strategy_v2.resolve_drink_owned_limit(vk, 21, is_pre_battle2=True), 1)
                 self.assertEqual(vk["schedule"]["day3_action"], "go_out")
                 self.assertEqual(vk["schedule"]["rest_days"], [2, 6])
                 self.assertEqual(vk["schedule"]["custom_shop"]["heal_reserve"], 150)
@@ -1372,6 +1528,11 @@ class _VectorParityMixin:
                 # 2. 集中视图与决策验证
                 vs = views["集中"]
                 self.assertEqual(
+                    vs["drinks"]["drink_limits_by_id"], {22: {"max": 2, "pre_battle2_max": 1}}, f"{label}:shuchu_limits"
+                )
+                self.assertEqual(strategy_v2.resolve_drink_owned_limit(vs, 22), 2)
+                self.assertEqual(strategy_v2.resolve_drink_owned_limit(vs, 22, is_pre_battle2=True), 1)
+                self.assertEqual(
                     (vs["schedule"]["day3_action"], vs["schedule"]["day6_action"], vs["schedule"]["rest_days"]),
                     ("supply", "consult", []),
                 )
@@ -1401,6 +1562,7 @@ class _VectorParityMixin:
 
                 # 3. 好印象视图与决策验证
                 vi = views["好印象"]
+                self.assertEqual(vi["drinks"]["drink_limits_by_id"], {}, f"{label}:kouinsho_limits")
                 self.assertEqual(
                     (vi["schedule"]["day3_action"], vi["schedule"]["day6_action"], vi["schedule"]["rest_days"]),
                     ("rest", "consult", [3]),
@@ -1421,6 +1583,7 @@ class _VectorParityMixin:
 
                 # 4. 元気视图与决策验证
                 vg = views["元気"]
+                self.assertEqual(vg["drinks"]["drink_limits_by_id"], {}, f"{label}:genki_limits")
                 self.assertEqual(
                     (vg["schedule"]["day3_action"], vg["schedule"]["day6_action"], vg["schedule"]["rest_days"]),
                     ("go_out", "consult", [1]),
@@ -1436,6 +1599,9 @@ class _VectorParityMixin:
 
                 # 5. 全力视图与决策验证
                 vz = views["全力"]
+                self.assertEqual(vz["drinks"]["drink_limits_by_id"], {28: {"pre_battle2_max": 0}}, f"{label}:zenryoku_limits")
+                self.assertIsNone(strategy_v2.resolve_drink_owned_limit(vz, 28))
+                self.assertEqual(strategy_v2.resolve_drink_owned_limit(vz, 28, is_pre_battle2=True), 0)
                 self.assertEqual(
                     (vz["schedule"]["day3_action"], vz["schedule"]["day6_action"], vz["schedule"]["rest_days"]),
                     ("supply", "rest", [6]),
@@ -1471,6 +1637,7 @@ class _VectorParityMixin:
 
                 # 6. 強気视图与决策验证
                 vt = views["強気"]
+                self.assertEqual(vt["drinks"]["drink_limits_by_id"], {}, f"{label}:tsuyoki_limits")
                 self.assertEqual(
                     (vt["schedule"]["day3_action"], vt["schedule"]["day6_action"], vt["schedule"]["rest_days"]),
                     ("go_out", "rest", [6]),
@@ -1519,13 +1686,24 @@ class _VectorParityMixin:
 
             if cid == "kouchou_full_go_out":
                 self.assertIn("外出", item["module_summaries"]["schedule"], f"{label}:{cid}")
+                self.assertIn("，持有上限 1 种", item["module_summaries"]["drinks"], f"{label}:{cid}")
             elif cid == "genki_full_go_out_consult":
                 self.assertIn("外出/相谈", item["module_summaries"]["schedule"], f"{label}:{cid}")
+                self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
+            elif cid == "kouinsho_full_all_modules":
+                self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
+            elif cid == "zenryoku_full_all_modules":
+                self.assertIn("，持有上限 1 种", item["module_summaries"]["drinks"], f"{label}:{cid}")
+            elif cid == "tsuyoki_full_all_modules":
+                self.assertNotIn("持有上限", item["module_summaries"]["drinks"], f"{label}:{cid}")
         self.assertGreaterEqual(len(seen_share_ids), 6, label)
 
         # 规范化用例对账
+        self.assertGreaterEqual(len(bundle["normalization_cases"]), 8, label)
+        seen_norm_ids = set()
         for item in bundle["normalization_cases"]:
             cid = item["case_id"]
+            seen_norm_ids.add(cid)
             kind = item["kind"]
             if kind == "schedule_rest_days":
                 sched = copy.deepcopy(item["input"])
@@ -1551,9 +1729,53 @@ class _VectorParityMixin:
                 smart_doc["professions"]["集中"]["battle"]["unconfigured_card_policy"] = item["input_policy"]
                 pkg = strategy_v2.export_share_package(smart_doc, "集中", catalog=cat)
                 self.assertEqual(pkg["data"]["battle"]["unconfigured_card_policy"], item["normalized_policy"], f"{label}:{cid}")
+            elif kind == "drink_limits":
+                drinks_in = copy.deepcopy(item["input"])
+                strategy_v2.normalize_drink_limits(drinks_in)
+                self.assertEqual(drinks_in, item["normalized"], f"{label}:{cid}:normalize")
+
+                doc = strategy_v2.blank_strategy_v2()
+                doc["professions"]["集中"]["drinks"]["drink_limits"] = copy.deepcopy(item["input"]["drink_limits"])
+                self.assertEqual(strategy_v2.validate_strategy_v2(doc, catalog=cat), [], f"{label}:{cid}:validate")
+                with tempfile.TemporaryDirectory() as tmp:
+                    saved_path = Path(tmp) / "strategy_v2.json"
+                    saved_doc = strategy_v2.save_strategy_v2(tmp, doc, path=saved_path, catalog=cat)
+                    reloaded_doc = json.loads(saved_path.read_text(encoding="utf-8"))
+                expected_limits = item["normalized"].get("drink_limits")
+                for step_label, target_doc in (("save", saved_doc), ("reload", reloaded_doc)):
+                    target_drinks = target_doc["professions"]["集中"]["drinks"]
+                    if expected_limits is None:
+                        self.assertNotIn("drink_limits", target_drinks, f"{label}:{cid}:{step_label}")
+                    else:
+                        self.assertEqual(target_drinks.get("drink_limits"), expected_limits, f"{label}:{cid}:{step_label}")
+
+                doc_before_export = copy.deepcopy(doc)
+                pkg = strategy_v2.export_share_package(doc, "集中", modules=strategy_v2.ALL_SHARE_MODULES, catalog=cat)
+                self.assertEqual(doc, doc_before_export, f"{label}:{cid}:export_mutated_source")
+                pkg_drinks = pkg["data"]["drinks"]
+                if expected_limits is None:
+                    self.assertNotIn("drink_limits", pkg_drinks, f"{label}:{cid}:share_export")
+                else:
+                    self.assertEqual(pkg_drinks.get("drink_limits"), expected_limits, f"{label}:{cid}:share_export")
+                imported_doc = strategy_v2.import_share_package(
+                    strategy_v2.blank_strategy_v2(),
+                    pkg,
+                    target_profession="集中",
+                    modules=strategy_v2.ALL_SHARE_MODULES,
+                    catalog=cat,
+                )
+                imp_drinks = imported_doc["professions"]["集中"]["drinks"]
+                if expected_limits is None:
+                    self.assertNotIn("drink_limits", imp_drinks, f"{label}:{cid}:share_import")
+                else:
+                    self.assertEqual(imp_drinks.get("drink_limits"), expected_limits, f"{label}:{cid}:share_import")
+            else:
+                self.fail(f"Unknown normalization case kind: {kind}")
+        self.assertIn("drink_limits_normalize_prune_null_and_empty", seen_norm_ids, label)
+        self.assertIn("drink_limits_normalize_omit_when_empty", seen_norm_ids, label)
 
         # 边界非法输入对账：C# 与 Python 必须全部拒绝并命中同类关键原因
-        self.assertGreaterEqual(len(bundle["invalid_cases"]), 25, label)
+        self.assertGreaterEqual(len(bundle["invalid_cases"]), 49, label)
         for item in bundle["invalid_cases"]:
             cid = item["case_id"]
             target = item["target"]
@@ -1864,6 +2086,7 @@ class TestLiveCSharpExportParity(_VectorParityMixin, unittest.TestCase):
         self.assertEqual(live_bundle["blank_strategy_v2"], golden["blank_strategy_v2"])
         self.assertEqual(live_bundle["default_strategy"]["document"], golden["default_strategy"]["document"])
         self.assertEqual(live_bundle["complex_strategy"]["document"], golden["complex_strategy"]["document"])
+        self.assertEqual(live_bundle["complex_strategy"]["sha256"], golden["complex_strategy"]["sha256"])
         self.assertEqual(
             [item["case_id"] for item in live_bundle["share_roundtrips"]],
             [item["case_id"] for item in golden["share_roundtrips"]],
@@ -1877,6 +2100,8 @@ class TestLiveCSharpExportParity(_VectorParityMixin, unittest.TestCase):
         )
         for live_norm, golden_norm in zip(live_bundle["normalization_cases"], golden["normalization_cases"]):
             self.assertEqual(live_norm["kind"], golden_norm["kind"], live_norm["case_id"])
+            if live_norm["kind"] == "drink_limits":
+                self.assertEqual(live_norm["input"], golden_norm["input"], live_norm["case_id"])
             if "normalized" in golden_norm:
                 self.assertEqual(live_norm["normalized"], golden_norm["normalized"], live_norm["case_id"])
             if "normalized_policy" in golden_norm:
@@ -1885,7 +2110,11 @@ class TestLiveCSharpExportParity(_VectorParityMixin, unittest.TestCase):
             [item["case_id"] for item in live_bundle["invalid_cases"]],
             [item["case_id"] for item in golden["invalid_cases"]],
         )
-        for live_inv in live_bundle["invalid_cases"]:
+        for live_inv, golden_inv in zip(live_bundle["invalid_cases"], golden["invalid_cases"]):
+            self.assertEqual(live_inv["target"], golden_inv["target"], live_inv["case_id"])
+            self.assertEqual(live_inv["expected_profession"], golden_inv["expected_profession"], live_inv["case_id"])
+            self.assertEqual(live_inv["expected_error_keyword"], golden_inv["expected_error_keyword"], live_inv["case_id"])
+            self.assertEqual(live_inv["payload"], golden_inv["payload"], live_inv["case_id"])
             self.assertTrue(live_inv["csharp_rejected"], live_inv["case_id"])
             self.assertGreater(live_inv["csharp_error_count"], 0, live_inv["case_id"])
 

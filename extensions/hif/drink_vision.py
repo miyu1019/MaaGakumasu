@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
@@ -37,6 +39,20 @@ BATTLE_TARGET_SCORE_GAP = 0.12
 BATTLE_TARGET_ABS_CEIL = 0.72
 AOJIRU_SKIP_MIN_SCORE = 0.90
 AOJIRU_SKIP_MIN_MARGIN = 0.12
+
+# 左下饮料栏 4 槽几何（720×1280 基准：战斗页 y0=1165，非战斗相谈/中场/支给页 y0=1178）。
+BATTLE_BAR_SLOT_Y = 1165
+NONBATTLE_BAR_SLOT_Y = 1178
+BAR_SLOT_XS: tuple[int, ...] = (27, 111, 197, 282)
+BAR_SLOT_SIZE = 70
+BAR_SLOT_INSET = 3
+BAR_COUNT_MIN_SCORE = 0.80
+BAR_COUNT_MIN_MARGIN = 0.08
+BAR_COLLISION_MIN_MARGIN = 0.14
+BAR_COLLISION_SECOND_CEIL = 0.75
+BAR_SLOT_SAT_RADIUS = 20
+BAR_SLOT_SAT_THRESH = 60
+BAR_SLOT_SAT_FRAC = 0.10
 
 _CIRCLE_MASK_CACHE = None
 _CIRCLE_COORDS_CACHE = None
@@ -222,6 +238,15 @@ def _in_collision_pair(name_a: str, name_b: str) -> bool:
     return any(pair == blocked for blocked in HIGH_COLLISION_PAIRS)
 
 
+def _collision_partners(name: str) -> set[str]:
+    partners: set[str] = set()
+    for pair in HIGH_COLLISION_PAIRS:
+        if name in pair:
+            partners.update(pair)
+    partners.discard(name)
+    return partners
+
+
 def _is_dark_can(crop_bgr) -> bool:
     try:
         h, w = crop_bgr.shape[:2]
@@ -295,6 +320,9 @@ def classify_battle_slot_drink(
         "matched_name": None,
         "score": 0.0,
         "margin": 0.0,
+        "second_name": None,
+        "second_score": 0.0,
+        "collision_ambiguous": False,
         "can_skip": False,
         "is_aojiru_candidate": False,
         "reason": "unavailable",
@@ -322,7 +350,19 @@ def classify_battle_slot_drink(
     ranked = sorted(((all_scores[entry["name"]], entry["name"]) for entry in pool), reverse=True)
     top_score, top_name = ranked[0]
     second_score = ranked[1][0] if len(ranked) > 1 else -1.0
+    second_name = ranked[1][1] if len(ranked) > 1 else None
     margin = float(top_score - second_score) if len(ranked) > 1 else float(top_score)
+
+    partners = _collision_partners(top_name)
+    partner_scores = [all_scores[p] for p in partners if p in all_scores]
+    max_partner_score = max(partner_scores) if partner_scores else -1.0
+    collision_ambiguous = bool(
+        partner_scores
+        and (
+            top_score - max_partner_score < BAR_COLLISION_MIN_MARGIN
+            or max_partner_score >= BAR_COLLISION_SECOND_CEIL
+        )
+    )
 
     matched_name = top_name if top_score >= 0.75 else None
     dark_can = _is_dark_can(slot_crop_bgr)
@@ -337,6 +377,9 @@ def classify_battle_slot_drink(
         "matched_name": matched_name,
         "score": round(float(top_score), 4),
         "margin": round(float(margin), 4),
+        "second_name": second_name,
+        "second_score": round(float(second_score), 4) if second_name is not None else 0.0,
+        "collision_ambiguous": collision_ambiguous,
         "can_skip": False,
         "is_aojiru_candidate": is_aojiru_candidate,
         "reason": "unconfirmed",
@@ -478,3 +521,129 @@ def read_juice_label_crop(slot_crop_bgr, ocr_fn: Callable, catalog=None) -> Opti
     if len(matches) != 1 or matches[0].get("actions") != AOJIRU_ACTION:
         return None
     return str(matches[0]["name"])
+
+
+def _bar_slot_crop(
+    image,
+    slot_x: int,
+    slot_y: int,
+    *,
+    size: int = BAR_SLOT_SIZE,
+    inset: int = BAR_SLOT_INSET,
+) -> Optional[np.ndarray]:
+    if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] < 3 or image.size == 0:
+        return None
+    inner = int(size) - int(inset) * 2
+    if inner <= 0:
+        return None
+    x0 = int(slot_x) + int(inset)
+    y0 = int(slot_y) + int(inset)
+    x1 = x0 + inner
+    y1 = y0 + inner
+    height, width = int(image.shape[0]), int(image.shape[1])
+    if x0 < 0 or y0 < 0 or x1 > width or y1 > height:
+        return None
+    crop = image[y0:y1, x0:x1, :3]
+    return crop if crop.shape[:2] == (inner, inner) else None
+
+
+def _slot_crop_has_drink(
+    crop_bgr: np.ndarray,
+    *,
+    radius: int = BAR_SLOT_SAT_RADIUS,
+    sat_thresh: int = BAR_SLOT_SAT_THRESH,
+    frac_thresh: float = BAR_SLOT_SAT_FRAC,
+) -> bool:
+    """用内碟彩色饱和像素占比区分实瓶与空灰杯占位（纯 numpy，避开外圈光环）。"""
+    if not isinstance(crop_bgr, np.ndarray) or crop_bgr.ndim != 3 or crop_bgr.shape[2] < 3 or crop_bgr.size == 0:
+        return False
+    h, w = int(crop_bgr.shape[0]), int(crop_bgr.shape[1])
+    yy, xx = np.ogrid[:h, :w]
+    disc = (xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2 <= float(radius) ** 2
+    if not bool(disc.any()):
+        return False
+    pixels = crop_bgr[disc, :3].astype(np.int16)
+    sat = pixels.max(axis=1) - pixels.min(axis=1)
+    return bool(float((sat > sat_thresh).mean()) > frac_thresh)
+
+
+def _is_bar_collision_ambiguous(verdict: dict, matched_name: str, score: float, margin: float) -> bool:
+    if verdict.get("collision_ambiguous"):
+        return True
+    second_name = verdict.get("second_name")
+    if isinstance(second_name, str) and second_name and _in_collision_pair(matched_name, second_name):
+        raw_second = verdict.get("second_score")
+        second_score = float(raw_second) if raw_second is not None else float(score - margin)
+        if margin < BAR_COLLISION_MIN_MARGIN or second_score >= BAR_COLLISION_SECOND_CEIL:
+            return True
+    return False
+
+
+def count_held_bar_drinks(
+    image,
+    *,
+    slot_y: int = NONBATTLE_BAR_SLOT_Y,
+    slot_xs: tuple[int, ...] = BAR_SLOT_XS,
+    templates=None,
+    ocr_fn: Optional[Callable] = None,
+    min_score: float = BAR_COUNT_MIN_SCORE,
+    min_margin: float = BAR_COUNT_MIN_MARGIN,
+) -> tuple[Counter[str], int]:
+    """零点击统计左下饮料栏各槽持有的明确饮料计数与未知非空槽数（严格保守，宁计未知绝不误判满上限）。"""
+    counts: Counter[str] = Counter()
+    unknown_count = 0
+    if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] < 3 or image.size == 0:
+        return counts, unknown_count
+
+    frame = image
+    height, width = int(frame.shape[0]), int(frame.shape[1])
+    xs = tuple(int(x) for x in slot_xs)
+    target_y = int(slot_y)
+    if (
+        (width, height) != (720, 1280)
+        and target_y in (NONBATTLE_BAR_SLOT_Y, BATTLE_BAR_SLOT_Y)
+        and xs == BAR_SLOT_XS
+        and abs(width / height - 720.0 / 1280.0) <= 0.005
+        and _has_cv2()
+    ):
+        frame = cv2.resize(frame[:, :, :3], (720, 1280))
+
+    loaded = templates if templates is not None else load_drink_templates()
+    for sx in xs:
+        crop = _bar_slot_crop(frame, sx, target_y)
+        if crop is None or not _slot_crop_has_drink(crop):
+            continue
+        verdict = classify_battle_slot_drink(
+            crop,
+            target_names=set(),
+            templates=loaded,
+        )
+        if isinstance(verdict, dict) and verdict.get("is_aojiru_candidate") and ocr_fn is not None:
+            juice = read_juice_label_crop(crop, ocr_fn)
+            if juice:
+                counts[juice] += 1
+                continue
+        if not isinstance(verdict, dict):
+            unknown_count += 1
+            continue
+        matched_name = verdict.get("matched_name")
+        try:
+            score = float(verdict.get("score") or 0.0)
+            margin = float(verdict.get("margin") or 0.0)
+        except (TypeError, ValueError):
+            unknown_count += 1
+            continue
+        if (
+            not isinstance(matched_name, str)
+            or not matched_name
+            or not math.isfinite(score)
+            or not math.isfinite(margin)
+            or score < min_score
+            or margin < min_margin
+            or _is_bar_collision_ambiguous(verdict, matched_name, score, margin)
+        ):
+            unknown_count += 1
+            continue
+        counts[matched_name] += 1
+
+    return counts, unknown_count
