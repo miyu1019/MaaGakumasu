@@ -30,12 +30,17 @@ internal static class CustomCountsQa
         var backup = File.ReadAllBytes(path);
         try
         {
-            // 回归检查：默认集中仅 preferred_card_ids=[111]、customizations=[] 时，「换出时保护定制版」初始态必须为 false。
+            // 回归检查：默认集中仅 preferred_card_ids=[111]、customizations=[] 时，「换出时保护定制版」初始态必须为 false，且提示明确优先于换出页。
             var defaultPanel = Open("集中");
             var defaultGrid = ((StackPanel)Field(defaultPanel, "_rows")).Children.OfType<HifTileGrid>().Single(g => g.Name == "cards");
             var tile111 = defaultGrid.Children.OfType<Border>().Single(b => b.Tag is int id && id == 111);
             var protect111 = tile111.GetLogicalDescendants().OfType<ToggleSwitch>().Single(t => (string?)t.Tag == "保护定制版");
             Assert(protect111.IsChecked == false, "Card only in preferred_card_ids falsely showed protect_from_swap_out=true");
+            Assert((ToolTip.GetTip(protect111) as string ?? "").Contains("允许换出定制版"),
+                "protect_from_swap_out tooltip did not clarify priority over swap-out allow-customized");
+            var defaultStatus = ((TextBlock)Field(defaultPanel, "_status")).Text ?? "";
+            Assert(defaultStatus.Contains("共 ") && defaultStatus.Contains("已设定定制次数"),
+                "Custom card status summary did not use deduplicated total format: " + defaultStatus);
             QaHost.Close(defaultPanel);
 
             // 空列表（全力）提供「打开卡库添加」，加入卡 547 后隐藏该按钮并展示 3 项定制次数与保护开关。
@@ -96,7 +101,8 @@ internal static class CustomCountsQa
             File.WriteAllText(path, saved + "\n");
             Call(panel, "SaveCore");
             Assert(File.ReadAllText(path) == saved + "\n", "Concurrent edit was overwritten");
-            Assert(((TextBlock)Field(panel, "_status")).Text!.Contains("其他窗口"), "Conflict feedback missing");
+            var conflictStatus = ((TextBlock)Field(panel, "_status")).Text ?? "";
+            Assert(conflictStatus.Contains("外部"), "Conflict feedback missing: " + conflictStatus);
             File.WriteAllText(path, saved);
 
             // 损坏的磁盘 JSON 加载失败而非静默放行。

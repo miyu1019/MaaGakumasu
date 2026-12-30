@@ -26,15 +26,15 @@ public sealed class HifCardLibraryView : UserControl
 
     public HifLibraryTarget Target { get; private set; } = HifLibraryTarget.Priority;
 
-    public const string Legend = "角标：出=优先级 · 获=优先获取 · 定=定制 · 换=换出 · 蓝框=已选";
+    public const string Legend = "角标：出=优先级 · 获=优先获取 · 定=定制 · 换=换出 · 高亮框=已选";
 
     public IReadOnlyList<HifLibraryCard> Visible => _picker.Visible;
 
     public static string HelpText =>
         "点卡增删\n先选择目标名单，点卡加入、再点移出；出牌编排请在「出牌编排」标签配置。\n\n" +
         "获取与定制\n可定制卡加入后默认关闭「优先获取」，无定制项的卡默认开启；再次点击同时移出获取与定制名单。\n\n" +
-        "默认筛选\n默认只显示当前职业对应计划与不限卡，关闭右上开关可查看全部卡牌。\n\n" +
-        "排序与保存\n同计划另一职业已用卡排在最前，其余按稀有度与类型排序；修改后请点击顶部「保存」。";
+        "默认筛选\n默认只显示当前职业对应计划与不限卡；关闭筛选栏中的「只看XX与不限」开关可查看全部卡牌。\n\n" +
+        "分区与排序\n默认仿官方 P図鑑 按「稀有度 → 来源（基本/培育 → 支援 → 偶像卡）」分区排列（烦恼卡归入末尾）：培育/基本卡区内按「卡种（A→M）→ 计划（不限→感性→理性→非凡）→ 编号」排序，支援/偶像卡区内按「计划 → 编号」排序以保持同偶像/同系列成组卡紧挨；开启「同计划已用置顶」时，当前职业与同计划另一职业已用卡作为顶部独立小节置顶且不与下方重复（两侧均未配卡时自动隐藏该开关）；切换排序为「最新优先」可在各分区内直接按新卡编号靠前排列。修改后请点击顶部「保存」。";
 
     public HifCardLibraryView(HifPriorityPanel cards, HifCustomCardPanel custom, Func<string> profession)
     {
@@ -44,8 +44,11 @@ public sealed class HifCardLibraryView : UserControl
         _all = cards.LibraryCards();
         _picker = new HifCardPicker(_all, profession)
         {
+            PreferredSectionTitle = "同计划已用",
             Allowed = card => _cards.CanAdd(Target, card),
-            Preferred = card => Targets.Any(item => Contains(card, item.Target, Sibling(_profession()))),
+            Preferred = card =>
+                Targets.Any(item => Contains(card, item.Target))
+                || Targets.Any(item => Contains(card, item.Target, Sibling(_profession()))),
             Describe = DescribeTile,
             Clicked = Toggle,
             Failure = () => _cards.Status,
@@ -108,16 +111,25 @@ public sealed class HifCardLibraryView : UserControl
         var inTarget = Contains(card, Target);
         var marks = new (bool On, string Badge, string Label)[]
         {
-            (_cards.InList(HifLibraryTarget.Priority, card.Id), "出", "优先级"),
+            (_cards.InList(HifLibraryTarget.Priority, card.Id), "出", "出牌优先级"),
             (_cards.InList(HifLibraryTarget.Acquisition, card.Id), "获", "优先获取"),
             (_custom.InList(card.Id), "定", "定制"),
-            (_cards.InList(HifLibraryTarget.SwapOut, card.Id), "换", "换出")
+            (_cards.InList(HifLibraryTarget.SwapOut, card.Id), "换", "授业换出卡")
         }.Where(mark => mark.On).ToList();
         var detail = HifCardPicker.CardDetail(card);
         if (marks.Count > 0) detail += "\n已在：" + string.Join("、", marks.Select(mark => mark.Label));
         if (Target == HifLibraryTarget.Acquisition && !inTarget)
             detail += _custom.Customizable(card.Id) ? "\n加入后默认关闭「优先获取」" : "\n无定制项，加入后仅用于优先获取";
-        detail += inTarget ? "\n点击移出" : "\n点击加入";
+        if (inTarget)
+        {
+            detail += Target == HifLibraryTarget.Acquisition && _custom.InList(card.Id)
+                ? "\n点击同时移出获取与定制名单（会清空已设定制次数）"
+                : "\n点击移出";
+        }
+        else
+        {
+            detail += "\n点击加入";
+        }
         return new HifCardPicker.TileState(inTarget, false, string.Join(" ", marks.Select(mark => mark.Badge)), detail);
     }
 

@@ -135,7 +135,7 @@ public static class HifUpdateService
         if (!OperationIdRegex.IsMatch(id)
             || !string.Equals(Path.GetFullPath(op.Value<string>("root") ?? ""), Path.GetFullPath(dataRoot), StringComparison.OrdinalIgnoreCase)
             || !string.Equals(full, Path.Combine(Path.GetFullPath(tempDirectory), "hif-updates", id, "operation.json"), StringComparison.OrdinalIgnoreCase))
-            throw new IOException("更新操作不属于当前程序目录。");
+            throw new IOException("更新任务不属于当前程序目录。");
         return op;
     }
 
@@ -205,13 +205,16 @@ public static class HifUpdateService
                     var result = await ReadOperationWithRetryAsync(restartOperation);
                     if (result.Value<string>("state") == "failed")
                     {
-                        SetStatus("更新未安装，当前版本未改动：" + result.Value<string>("error"));
-                        ToastHelper.Info("HIF 更新未安装", Status, 15000);
+                        var errorReason = result.Value<string>("error")?.Trim();
+                        SetStatus(string.IsNullOrEmpty(errorReason)
+                            ? "更新未安装，当前版本未改动。"
+                            : "更新未安装，当前版本未改动：" + errorReason);
+                        ToastHelper.Info("HIF 更新未安装", Status, 15);
                     }
                     else
                     {
                         SetStatus("更新失败，已恢复旧版和个人配置。备份与诊断记录已保留。");
-                        ToastHelper.Info("HIF 更新已恢复", Status, 15000);
+                        ToastHelper.Info("HIF 更新已恢复", Status, 15);
                     }
                     return;
                 }
@@ -232,7 +235,7 @@ public static class HifUpdateService
                 ValidateStartupConfigFiles();
                 var stage = Path.GetDirectoryName(restartOperation)!;
                 WriteTextAtomic(Path.Combine(stage, "startup.ok"), op.Value<string>("id") + ":" + op.Value<string>("version"));
-                SetStatus("HIF 新版启动验证通过，配置已恢复。本次重启不自动运行任务。");
+                SetStatus("HIF 新版启动验证通过，正在等待安装程序确认完成…");
                 var confirmedComplete = false;
                 for (var attempt = 0; attempt < 480; attempt++)
                 {
@@ -251,10 +254,14 @@ public static class HifUpdateService
                         break;
                     }
                     if (currentState is "failed" or "rolled_back" or "rollback_failed")
-                        throw new IOException("安装程序未确认完成，当前状态：" + currentState);
+                        throw new IOException(FormatInstallFailureState(currentState));
                     await Task.Delay(250);
                 }
                 if (!confirmedComplete) throw new IOException("安装程序尚未确认成功。");
+                var installedVersion = op.Value<string>("display_version") ?? op.Value<string>("version");
+                SetStatus(string.IsNullOrWhiteSpace(installedVersion)
+                    ? "HIF 更新已完成，个人配置已恢复（本次重启不会自动开始任务）。"
+                    : $"已更新至 HIF {installedVersion}，个人配置已恢复（本次重启不会自动开始任务）。");
                 _lastCheck = DateTime.UtcNow;
                 return;
             }
@@ -270,13 +277,13 @@ public static class HifUpdateService
                         if (op.Value<string>("state") == "prepared")
                         {
                             _pending = pointer;
-                            SetStatus("新版已下载；点击更新继续安装。上次退出未安装。");
-                            ToastHelper.Info("HIF 更新待安装", Status, 15000);
+                            SetStatus("上次退出时有已下载的新版尚未安装，点击「更新」即可继续安装。");
+                            ToastHelper.Info("HIF 更新待安装", Status, 15);
                         }
                         else if (op.Value<string>("state") is "installing" or "starting" or "rollback_failed" or "recovering")
                         {
-                            SetStatus("上次更新未完成，请退出 Maa 后运行“恢复更新”。");
-                            ToastHelper.Info("HIF 更新需要恢复", Status, 15000);
+                            SetStatus("上次更新未完成，请退出程序后双击程序根目录下的「recover_update_恢复更新.bat」恢复。");
+                            ToastHelper.Info("HIF 更新需要恢复", Status, 15);
                             return;
                         }
                     }
@@ -366,7 +373,7 @@ public static class HifUpdateService
         var path = pending?.Value<string>("operation");
         if (string.IsNullOrWhiteSpace(path))
         {
-            invalidReason = "缺少安装操作，请重新下载。";
+            invalidReason = "缺少更新安装任务，请重新下载。";
             return false;
         }
 
@@ -509,8 +516,11 @@ public static class HifUpdateService
             content.Children.Add(notes);
             content.Children.Add(new TextBlock
             {
-                Text = automaticInstall ? "自动更新已开启：后台下载后等待所有实例任务结束再安装，可取消本次更新。"
-                    : _pending == null ? "是否下载并更新？安装会等待所有实例任务结束。" : "已下载此版本，是否继续更新？",
+                Text = automaticInstall
+                    ? "已开启自动更新：正在后台准备更新，完成后等待所有实例任务结束并自动安装重启（点击「关闭说明」不影响后台进行，点击「取消更新」可中止）。"
+                    : _pending == null
+                        ? "是否下载并更新？安装会等待所有实例任务结束并自动重启。"
+                        : "此版本已下载，是否继续安装？安装会等待所有实例任务结束并自动重启。",
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap
             });
             var builder = Instances.DialogManager.CreateDialog().WithTitle(automaticInstall ? "HIF 自动更新说明" : "HIF 更新确认").WithContent(content)
@@ -544,7 +554,7 @@ public static class HifUpdateService
             _confirmationOpen = true;
             var shown = Instances.DialogManager.CreateDialog().WithTitle("重新安装 HIF").WithContent(new TextBlock
                 {
-                    Text = "重新下载当前更新渠道里不低于当前版本的最新完整包，只替换缺失或被改动的程序文件，个人配置保留。安装会等待所有实例任务结束。",
+                    Text = "从当前更新渠道重新获取不低于当前版本的最新版本，仅修复缺失或变动的程序文件，保留个人配置与战绩数据（data/）。安装会等待所有实例任务结束并自动重启。",
                     TextWrapping = Avalonia.Media.TextWrapping.Wrap, MaxWidth = 620
                 })
                 .OnDismissed(dialog => _confirmationOpen = false)
@@ -577,7 +587,7 @@ public static class HifUpdateService
                 info.Environment["http_proxy"] = proxyUrl!;
                 info.Environment["https_proxy"] = proxyUrl!;
             }
-            LoggerHelper.Info($"HIF 更新器已透传 HTTP 代理：{safeDisplay}");
+            LoggerHelper.Info($"HIF 更新器将使用 HTTP 代理：{safeDisplay}");
         }
         else if (!string.IsNullOrWhiteSpace(warning))
         {
@@ -661,6 +671,57 @@ public static class HifUpdateService
         return joined.Length > 500 ? joined[..500] + "…" : joined;
     }
 
+    internal static string FormatInstallFailureState(string? state) => state switch
+    {
+        "failed" => "安装程序未确认完成（安装失败）。",
+        "rolled_back" => "安装程序未确认完成（已自动回滚至旧版）。",
+        "rollback_failed" => "安装失败且自动回滚未完成，请退出程序后双击程序根目录下的「recover_update_恢复更新.bat」恢复。",
+        _ => "安装程序未确认完成，当前状态异常。"
+    };
+
+    internal static string FormatToolCommandLabel(string? command) => command switch
+    {
+        "check" => "检查更新",
+        "prepare-update" => "准备更新",
+        "init-defaults" => "初始化默认配置",
+        _ => string.IsNullOrWhiteSpace(command) ? "更新操作" : command
+    };
+
+    internal static string FormatToolErrorForUser(string? rawError)
+    {
+        if (string.IsNullOrWhiteSpace(rawError))
+            return "更新工具发生未知错误，详情请查看运行日志。";
+
+        var text = rawError.Trim();
+        var strippedPrefix = false;
+        var match = PythonExceptionLineRegex.Match(text);
+        if (match.Success)
+        {
+            strippedPrefix = true;
+            var exceptionType = match.Value.TrimEnd(':');
+            var remainder = text[match.Length..].Trim();
+            var friendlyPrefix = exceptionType switch
+            {
+                var t when t.EndsWith("URLError", StringComparison.Ordinal)
+                        || t.EndsWith("HTTPError", StringComparison.Ordinal)
+                        || t.EndsWith("ConnectionError", StringComparison.Ordinal)
+                        || t.EndsWith("SSLError", StringComparison.Ordinal) => "网络连接失败",
+                var t when t.EndsWith("TimeoutError", StringComparison.Ordinal) => "操作超时",
+                var t when t.EndsWith("PermissionError", StringComparison.Ordinal) => "文件访问权限不足",
+                var t when t.EndsWith("FileNotFoundError", StringComparison.Ordinal) => "缺少必要文件",
+                var t when t.EndsWith("DiskSpaceError", StringComparison.Ordinal) => string.Empty,
+                _ => string.Empty
+            };
+            text = string.IsNullOrEmpty(remainder)
+                ? (string.IsNullOrEmpty(friendlyPrefix) ? "更新工具发生异常" : friendlyPrefix)
+                : (string.IsNullOrEmpty(friendlyPrefix) ? remainder : $"{friendlyPrefix}：{remainder}");
+        }
+
+        if (strippedPrefix && !text.Contains("运行日志", StringComparison.Ordinal))
+            text = text.TrimEnd('。') + "（详情请查看运行日志）。";
+        return text;
+    }
+
     internal static JObject ParseToolOutput(string? stdout, string command)
     {
         var lastLine = (stdout ?? string.Empty)
@@ -670,8 +731,9 @@ public static class HifUpdateService
             .Select(line => line.Trim())
             .LastOrDefault(line => line.Length > 0);
 
+        var commandLabel = FormatToolCommandLabel(command);
         if (string.IsNullOrEmpty(lastLine))
-            throw new IOException($"更新工具（{command}）未返回任何结果。");
+            throw new IOException($"更新工具（{commandLabel}）未返回任何结果。");
 
         try
         {
@@ -679,7 +741,7 @@ public static class HifUpdateService
         }
         catch (JsonException ex)
         {
-            throw new IOException($"更新工具（{command}）返回内容无法解析。", ex);
+            throw new IOException($"更新工具（{commandLabel}）返回内容无法解析。", ex);
         }
     }
 
@@ -849,7 +911,11 @@ public static class HifUpdateService
             await process.WaitForExitAsync(token);
             var result = await output;
             var diagnostics = await errors;
-            if (process.ExitCode != 0) throw new IOException(ExtractToolErrorMessage(diagnostics, process.ExitCode));
+            if (process.ExitCode != 0)
+            {
+                var rawError = ExtractToolErrorMessage(diagnostics, process.ExitCode);
+                throw new IOException(FormatToolErrorForUser(rawError));
+            }
             return ParseToolOutput(result, command);
         }
         catch (OperationCanceledException) when (command == "prepare-update")
@@ -916,22 +982,34 @@ public static class HifUpdateService
             var progressPath = Path.Combine(directory, "progress.json");
             if (!File.Exists(progressPath)) return;
             var data = JObject.Parse(ReadAllTextShared(progressPath));
-            var label = data.Value<string>("state") switch
-            {
-                "downloading" when data.Value<string>("mode") == "incremental" => "正在下载变化的文件 "
-                    + Megabytes(data.Value<long>("downloaded")) + " / " + Megabytes(data.Value<long>("total")) + " MB",
-                "downloading" => "正在下载完整包 " + (data.Value<long>("downloaded") / 1048576) + " MB"
-                    + (data.Value<long>("total") > 0 ? " / " + (data.Value<long>("total") / 1048576) + " MB" : ""),
-                "inspecting" => "正在读取新版文件清单",
-                "comparing" => $"正在比对已安装文件 {data.Value<long>("compared")} / {data.Value<long>("total")}",
-                "verifying" => "正在校验安装包", "extracting" => "正在解压准备新版", "validating" => "正在检查新版运行环境",
-                _ => "正在准备 HIF 更新"
-            };
-            SetStatus(label, log: false);
+            SetStatus(FormatPreparationProgress(data), log: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
         }
+    }
+
+    internal static string FormatPreparationProgress(JObject data)
+    {
+        var downloaded = Math.Max(0L, data.Value<long>("downloaded"));
+        var total = data.Value<long>("total");
+        var sizeText = total > 0
+            ? $"{Megabytes(downloaded)} / {Megabytes(total)} MB"
+            : $"{Megabytes(downloaded)} MB";
+
+        return data.Value<string>("state") switch
+        {
+            "downloading" when data.Value<string>("mode") == "incremental" => $"正在下载变化的文件 {sizeText}…",
+            "downloading" => $"正在下载完整包 {sizeText}…",
+            "inspecting" => "正在读取新版文件清单…",
+            "comparing" => total > 0
+                ? $"正在比对已安装文件 {Math.Max(0L, data.Value<long>("compared"))} / {total}…"
+                : "正在比对已安装文件…",
+            "verifying" => "正在校验安装包…",
+            "extracting" => "正在解压准备新版…",
+            "validating" => "正在检查新版运行环境…",
+            _ => "正在准备 HIF 更新…"
+        };
     }
 
     private static string Megabytes(long bytes) => (bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
@@ -959,10 +1037,10 @@ public static class HifUpdateService
         }
         catch (Exception ex)
         {
-            throw new IOException($"无法读取已安装的 MaaFramework 原生版本：{ex.Message}", ex);
+            throw new IOException($"无法读取已安装的 MaaFramework 组件版本：{ex.Message}", ex);
         }
         if (!string.Equals(actualFramework, expectedFramework, StringComparison.Ordinal))
-            throw new IOException($"MaaFramework 原生版本不匹配：预期 {expectedFramework}，实际 {actualFramework}。");
+            throw new IOException($"MaaFramework 组件版本不匹配：预期 {expectedFramework}，实际 {actualFramework}。");
     }
 
     public static bool AllInstancesIdle() => MaaProcessor.Processors.All(p =>
@@ -992,7 +1070,7 @@ public static class HifUpdateService
             {
                 preparing = true;
                 _pending = null;
-                SetStatus("正在准备 HIF 更新");
+                SetStatus("正在准备 HIF 更新…");
                 _pending = await RunToolAsync("prepare-update", package, token, expectedVersion, reinstall);
                 if (_pending.Value<bool>("skipped"))
                 {

@@ -12,6 +12,7 @@ static class FullUpdateQa
     {
         CheckUpdateConfirmation();
         CheckRequestFeedback();
+        CheckLocalizedMessagesAndProgress();
         var check = typeof(HifUpdateService).GetMethod("ShouldCheckAutomatically", BindingFlags.Static | BindingFlags.NonPublic)!;
         var now = DateTime.UtcNow;
         bool Should(bool enabled, bool install, double hours) => (bool)check.Invoke(null, [enabled, install, now, now.AddHours(-hours)])!;
@@ -144,6 +145,8 @@ static class FullUpdateQa
             if (!versions.Contains("v261009.1") || !versions.Contains("v261009.2")) throw new Exception("Confirmation lost version numbers");
             var notes = panel.Children[1].GetType().GetProperty("Markdown")!.GetValue(panel.Children[1]) as string;
             if (notes != (string?)data["release_notes"]) throw new Exception("Release notes were not shown");
+            var prompt = ((Avalonia.Controls.TextBlock)panel.Children[2]).Text!;
+            if (!prompt.Contains("自动重启")) throw new Exception("Update confirmation did not mention automatic restart: " + prompt);
             if (typeof(HifUpdateService).GetField("_cancellation", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null) != null)
                 throw new Exception("Download started before confirmation");
             ((Avalonia.Controls.Button)shown.ActionButtons[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
@@ -155,5 +158,41 @@ static class FullUpdateQa
         Avalonia.Threading.Dispatcher.UIThread.RunJobs();
         if (count != 2 || !HifUpdateService.Status.Contains("无更新")) throw new Exception("No-update result incorrectly opened a confirmation");
         Console.WriteLine("Update confirmation passed: manual and automatic checks show versions/notes, no download before confirmation, cancel, and no-update feedback.");
+    }
+
+    private static void CheckLocalizedMessagesAndProgress()
+    {
+        var formatState = typeof(HifUpdateService).GetMethod("FormatInstallFailureState", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var rollbackFailedMsg = (string)formatState.Invoke(null, ["rollback_failed"])!;
+        if (!rollbackFailedMsg.Contains("recover_update_恢复更新.bat") || rollbackFailedMsg.Contains("rollback_failed"))
+            throw new Exception("rollback_failed message must guide user to recover_update_恢复更新.bat in Chinese: " + rollbackFailedMsg);
+
+        var formatErr = typeof(HifUpdateService).GetMethod("FormatToolErrorForUser", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var friendlyErr = (string)formatErr.Invoke(null, ["ValueError: 运行包 SHA-256 校验失败，未安装更新。"])!;
+        if (friendlyErr.Contains("ValueError") || !friendlyErr.Contains("运行日志"))
+            throw new Exception("Python exception prefix was not stripped for user display: " + friendlyErr);
+
+        var parseOut = typeof(HifUpdateService).GetMethod("ParseToolOutput", BindingFlags.Static | BindingFlags.NonPublic)!;
+        try
+        {
+            parseOut.Invoke(null, ["", "prepare-update"]);
+            throw new Exception("Empty tool output did not throw");
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is IOException ioEx)
+        {
+            if (!ioEx.Message.Contains("准备更新") || ioEx.Message.Contains("prepare-update"))
+                throw new Exception("Tool command was not localized in ParseToolOutput error: " + ioEx.Message);
+        }
+
+        var formatProgress = typeof(HifUpdateService).GetMethod("FormatPreparationProgress", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var fullUnknownTotal = (string)formatProgress.Invoke(null, [Newtonsoft.Json.Linq.JObject.Parse("""{"state":"downloading","downloaded":1572864,"total":0}""")])!;
+        if (fullUnknownTotal != "正在下载完整包 1.5 MB…")
+            throw new Exception("Unexpected full-download unknown-total progress label: " + fullUnknownTotal);
+        var incProgress = (string)formatProgress.Invoke(null, [Newtonsoft.Json.Linq.JObject.Parse("""{"state":"downloading","mode":"incremental","downloaded":1572864,"total":10485760}""")])!;
+        if (incProgress != "正在下载变化的文件 1.5 / 10.0 MB…")
+            throw new Exception("Unexpected incremental progress label: " + incProgress);
+        var verifyProgress = (string)formatProgress.Invoke(null, [Newtonsoft.Json.Linq.JObject.Parse("""{"state":"verifying"}""")])!;
+        if (verifyProgress != "正在校验安装包…")
+            throw new Exception("Unexpected verifying progress label: " + verifyProgress);
     }
 }

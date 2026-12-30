@@ -460,8 +460,8 @@ public class HifProduceCountTests
         Assert.True(runInf.IsInfiniteChecked);
         Assert.False(runInf.IsInfiniteButtonEnabled);
         Assert.True(runInf.ShowRuntimeBadge);
-        Assert.Equal("已完 2 局 · ∞", runInf.RuntimeBadgeText);
-        Assert.Equal("已完 2 局 · ∞", HifProduceCountLogic.FormatIterationLabel(true, true, 2, 0));
+        Assert.Equal("已完成 2 局 · ∞", runInf.RuntimeBadgeText);
+        Assert.Equal("已完成 2 局 · ∞", HifProduceCountLogic.FormatIterationLabel(true, true, 2, 0));
 
         var decision = tracker.TryFinalize();
         Assert.False(decision.ShouldWriteBack);

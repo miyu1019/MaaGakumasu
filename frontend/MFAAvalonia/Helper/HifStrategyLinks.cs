@@ -16,16 +16,26 @@ public static class HifStrategyLinks
         _ => null
     };
 
-    public static Control Create(Func<string> profession)
+    public static Control Create(Func<string> profession) => Create(profession, labelPanel: null);
+
+    public static Control Create(Func<string> profession, Control? labelPanel)
     {
         // 不绑定 Idle 禁用，允许任务运行中打开策略页。
         var button = new Button { Content = "HIF 策略", Padding = new Thickness(16, 4), VerticalAlignment = VerticalAlignment.Center };
         ToolTip.SetTip(button, "打开「HIF 策略」页编辑当前职业策略；运行中也可修改，下次重新开始任务时生效。");
         button.Click += (_, _) => HifStrategyView.Navigate(profession());
-        var section = new DockPanel { Margin = new Thickness(10, 8), Tag = Tag };
+        var section = new DockPanel { Margin = new Thickness(12, 6), Tag = Tag };
         DockPanel.SetDock(button, Dock.Right);
         section.Children.Add(button);
-        section.Children.Add(new TextBlock { Text = "策略配置", VerticalAlignment = VerticalAlignment.Center });
+        if (labelPanel != null)
+        {
+            labelPanel.VerticalAlignment = VerticalAlignment.Center;
+            section.Children.Add(labelPanel);
+        }
+        else
+        {
+            section.Children.Add(new TextBlock { Text = "HIF 策略配置", VerticalAlignment = VerticalAlignment.Center });
+        }
         return section;
     }
 }

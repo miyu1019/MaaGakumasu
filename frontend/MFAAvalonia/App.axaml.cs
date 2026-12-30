@@ -30,6 +30,7 @@ using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Net.Http;
@@ -117,6 +118,12 @@ public partial class App : Application
     /// 内存优化器实例（保存引用以便在退出时释放）
     /// </summary>
     private static AvaloniaMemoryCracker? _memoryCracker;
+
+    /// <summary>
+    /// 仅在显式传入 <c>--local-control</c> 时启用的本机控制服务实例。
+    /// </summary>
+    private static HifLocalControlServer? _localControlServer;
+    private static int _localControlProcessExitHooked;
 
     /// <summary>
     /// 标记是否已经显示过启动错误对话框（确保只显示一次）
@@ -238,6 +245,7 @@ public partial class App : Application
 
                 desktop.MainWindow = window;
                 StartupDiagnostics.Stage("等待主窗口显示");
+                TryStartLocalControlServer(desktop.Args);
 
                 if (GlobalConfiguration.HasFileAccessError)
                 {
@@ -317,6 +325,7 @@ public partial class App : Application
 
     private void OnShutdownRequested(object sender, ShutdownRequestedEventArgs e)
     {
+        ShutdownLocalControlServer();
         TelemetryService.Shutdown();
         TrayIconManager.DisposeTrayIcon(this);
 
@@ -660,6 +669,7 @@ public partial class App : Application
     /// </summary>
     public static void ShowStartupErrorAndExit(Exception exception, string stage = "启动")
     {
+        ShutdownLocalControlServer();
         StartupDiagnostics.Failed(exception, stage);
         // 使用原子操作检查并设置标志，确保只有一个线程能进入
         if (System.Threading.Interlocked.CompareExchange(ref _hasShownStartupError, 1, 0) != 0)
@@ -1110,5 +1120,217 @@ public partial class App : Application
         }
 
         return Array.Empty<string>();
+    }
+
+    private static void TryStartLocalControlServer(string[]? args)
+    {
+        if (!HifLocalControlOptions.TryParseArgs(args, out var options, out var parseError))
+        {
+            LoggerHelper.Warning($"HIF 本地控制参数无效，已保持关闭：{parseError}");
+            return;
+        }
+
+        if (!options.Enabled)
+            return;
+
+        try
+        {
+            var server = HifLocalControlServer.Start(
+                new AvaloniaHifLocalControlBackend(),
+                requestedPort: options.Port);
+            var previous = Interlocked.Exchange(ref _localControlServer, server);
+            previous?.Dispose();
+
+            if (Interlocked.Exchange(ref _localControlProcessExitHooked, 1) == 0)
+                AppDomain.CurrentDomain.ProcessExit += OnLocalControlProcessExit;
+        }
+        catch (Exception ex)
+        {
+            LoggerHelper.Error($"HIF 本地控制服务启动失败：原因={ex.Message}", ex);
+        }
+    }
+
+    private static void OnLocalControlProcessExit(object? sender, EventArgs e)
+    {
+        ShutdownLocalControlServer();
+    }
+
+    private static void ShutdownLocalControlServer()
+    {
+        var server = Interlocked.Exchange(ref _localControlServer, null);
+        server?.Dispose();
+    }
+
+    private sealed class AvaloniaHifLocalControlBackend : IHifLocalControlBackend
+    {
+        private static readonly TimeSpan UiDispatchTimeout = TimeSpan.FromSeconds(10);
+
+        private static Task<T> RunOnUiAsync<T>(Func<T> action, CancellationToken cancellationToken)
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.FromResult(action());
+            }
+
+            return HifLocalControlServer.RunDispatchedWithTimeoutAsync(
+                callback => Dispatcher.UIThread.InvokeAsync(callback, DispatcherPriority.Normal).GetTask(),
+                action,
+                UiDispatchTimeout,
+                cancellationToken);
+        }
+
+        private static TaskQueueViewModel? TryResolveActiveViewModel()
+        {
+            if (!MaaProcessorManager.IsInstanceCreated || !MaaProcessorManager.Instance.HasLoadedConfiguration)
+                return null;
+
+            if (Instances.TryGetResolved<InstanceTabBarViewModel>(out var tabBar)
+                && tabBar?.ActiveTab?.TaskQueueViewModel is { } activeVm)
+            {
+                return activeVm;
+            }
+
+            return MaaProcessorManager.Instance.Current?.ViewModel;
+        }
+
+        private static TaskQueueViewModel ResolveRequiredViewModel(string? requestedInstanceId)
+        {
+            if (!MaaProcessorManager.IsInstanceCreated || !MaaProcessorManager.Instance.HasLoadedConfiguration)
+                throw new HifLocalControlBackendException(503, "ui_not_ready", "主界面或实例列表尚未就绪，请稍后重试。");
+
+            var manager = MaaProcessorManager.Instance;
+            if (string.IsNullOrWhiteSpace(requestedInstanceId))
+            {
+                return TryResolveActiveViewModel()
+                    ?? throw new HifLocalControlBackendException(503, "ui_not_ready", "当前活跃实例尚未就绪，请稍后重试。");
+            }
+
+            var resolvedId = manager.ResolveInstanceId(requestedInstanceId.Trim());
+            if (resolvedId == null)
+                throw new HifLocalControlBackendException(404, "instance_not_found", $"未找到指定实例：{requestedInstanceId}");
+
+            manager.EnsureInstanceLoaded(resolvedId);
+            return manager.GetViewModel(resolvedId)
+                ?? throw new HifLocalControlBackendException(404, "instance_not_found", $"指定实例不可用：{resolvedId}");
+        }
+
+        public Task<HifLocalControlStatus> GetStatusAsync(CancellationToken cancellationToken) =>
+            RunOnUiAsync(() =>
+            {
+                var strategyPath = HifStrategyV2Store.StrategyPath;
+                var vm = TryResolveActiveViewModel();
+                if (vm == null)
+                {
+                    return new HifLocalControlStatus(
+                        InstanceId: string.Empty,
+                        InstanceName: string.Empty,
+                        Running: false,
+                        IsStarting: false,
+                        ProduceCount: null,
+                        StrategyPath: strategyPath);
+                }
+
+                var processor = vm.Processor;
+                var instanceId = processor.InstanceId;
+                var instanceName = MaaProcessorManager.Instance.GetInstanceName(instanceId);
+                var stopRequested = processor.CancellationTokenSource?.IsCancellationRequested == true;
+                var isTaskRunActive = processor.IsTaskRunActive;
+                var running = vm.IsRunning || isTaskRunActive;
+                var isStarting = isTaskRunActive
+                    && !stopRequested
+                    && processor.TaskQueue.Count == 0
+                    && processor.MaaTasker?.IsRunning != true;
+
+                HifLocalControlProduceCount? produceCount = null;
+                var hifTask = vm.TaskItemViewModels?.FirstOrDefault(HifProduceCountControl.IsHifTask);
+                if (hifTask != null)
+                {
+                    var (isInfinite, targetCount, rawValue) = HifProduceCountControl.ParseCountSpec(hifTask);
+                    var tracking = hifTask.IsHifCountTracking;
+                    var effectiveInfinite = tracking ? hifTask.IsInfiniteRun : isInfinite;
+                    var effectiveTotal = tracking
+                        ? hifTask.TotalRunCount
+                        : (isInfinite ? 0 : targetCount);
+                    var effectiveCompleted = tracking ? hifTask.CompletedRunCount : 0;
+                    var effectiveRemaining = tracking
+                        ? hifTask.RemainingRunCount
+                        : (isInfinite ? -1 : targetCount);
+                    var label = tracking
+                        ? hifTask.IterationLabel
+                        : HifProduceCountLogic.FormatIterationLabel(true, isInfinite, 0, targetCount);
+
+                    produceCount = new HifLocalControlProduceCount(
+                        Configured: rawValue,
+                        Infinite: effectiveInfinite,
+                        Target: isInfinite ? 0 : targetCount,
+                        Tracking: tracking,
+                        Completed: effectiveCompleted,
+                        Total: effectiveTotal,
+                        Remaining: effectiveRemaining,
+                        Label: label);
+                }
+
+                return new HifLocalControlStatus(
+                    InstanceId: instanceId,
+                    InstanceName: instanceName,
+                    Running: running,
+                    IsStarting: isStarting,
+                    ProduceCount: produceCount,
+                    StrategyPath: strategyPath);
+            }, cancellationToken);
+
+        public Task<HifLocalControlStartResult> StartTaskAsync(bool resume, string? instanceId, CancellationToken cancellationToken) =>
+            RunOnUiAsync(() =>
+            {
+                var vm = ResolveRequiredViewModel(instanceId);
+                var targetId = vm.Processor.InstanceId;
+                var alreadyRunning = vm.IsRunning || vm.Processor.IsTaskRunActive;
+                if (!alreadyRunning)
+                    vm.StartTask(resume);
+
+                return new HifLocalControlStartResult(alreadyRunning, targetId);
+            }, cancellationToken);
+
+        public Task<HifLocalControlStopResult> StopTaskAsync(string? instanceId, CancellationToken cancellationToken) =>
+            RunOnUiAsync(() =>
+            {
+                var vm = ResolveRequiredViewModel(instanceId);
+                var targetId = vm.Processor.InstanceId;
+                var wasRunning = vm.IsRunning || vm.Processor.IsTaskRunActive;
+                if (wasRunning)
+                    vm.StopTask();
+
+                return new HifLocalControlStopResult(wasRunning, targetId);
+            }, cancellationToken);
+
+        public Task<bool> ReloadStrategyAsync(CancellationToken cancellationToken) =>
+            RunOnUiAsync(() =>
+            {
+                var view = Views.Pages.Hif.HifStrategyView.Current;
+                return view != null && view.ReloadFromDisk();
+            }, cancellationToken);
+
+        public Task<HifLocalControlLogsResult> GetLogsAsync(int limit, string? instanceId, CancellationToken cancellationToken) =>
+            RunOnUiAsync(() =>
+            {
+                var vm = ResolveRequiredViewModel(instanceId);
+                var logs = vm.LogItemViewModels;
+                var clampedLimit = Math.Clamp(limit, HifLocalControlServer.MinLogLimit, HifLocalControlServer.MaxLogLimit);
+                var total = logs.Count;
+                var start = Math.Max(0, total - clampedLimit);
+                var items = new List<HifLocalControlLogEntry>(total - start);
+                for (var i = start; i < total; i++)
+                {
+                    var entry = logs[i];
+                    if (entry == null)
+                        continue;
+                    items.Add(new HifLocalControlLogEntry(
+                        entry.Time ?? string.Empty,
+                        entry.Content ?? string.Empty));
+                }
+
+                return new HifLocalControlLogsResult(vm.Processor.InstanceId, items);
+            }, cancellationToken);
     }
 }

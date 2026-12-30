@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using MFAAvalonia.Helper;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SukiUI.Controls;
@@ -33,7 +34,7 @@ public sealed class HifStrategyView : UserControl
 {
     private static readonly (HifStrategyTab Tab, string Label, string Description)[] Tabs =
     [
-        (HifStrategyTab.Schedule, "本战流程", "授业方向、SP 顺位、日程重抽、二次换卡与商店设置。"),
+        (HifStrategyTab.Schedule, "本战流程", "授业与 SP 顺位、第 3/6 天行动、再抽选、二次换卡、随机事件撤回与商店设置。"),
         (HifStrategyTab.Priority, "出牌优先级", "设置出牌顺序、条件规则与使用限制。"),
         (HifStrategyTab.Customization, "获取与定制", "设置优先获取名单、换出保护与定制目标次数。"),
         (HifStrategyTab.SwapOut, "授业换出卡", "设置授业换出顺位与定制版换出选项。"),
@@ -52,7 +53,7 @@ public sealed class HifStrategyView : UserControl
 
     private readonly HifSegmented _professions = new(HifStrategyPanel.Professions);
     private readonly HifSegmented _tabs = new(Tabs.Select(item => item.Label));
-    private readonly TextBlock _description = new() { FontSize = 12, Opacity = HifTheme.SecondaryOpacity, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TooltipBlock _tabDescriptionTip = new() { Name = "TabDescriptionTooltip", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _unsaved = new() { Text = "● 未保存", VerticalAlignment = VerticalAlignment.Center, IsVisible = false };
     private readonly Button _save = new() { Content = "保存", Classes = { "Flat" }, MinWidth = 96, IsEnabled = false };
     private readonly Button _discard = new() { Content = "放弃修改", Classes = { "Basic" }, IsVisible = false };
@@ -98,12 +99,12 @@ public sealed class HifStrategyView : UserControl
 
         var export = new MenuItem { Header = "导出当前职业策略…" };
         export.Click += async (_, _) => await EnsureCards().ExportProfessionAsync();
-        var import = new MenuItem { Header = "导入职业策略…" };
+        var import = new MenuItem { Header = "导入当前职业策略…" };
         import.Click += async (_, _) => await EnsureCards().ImportProfessionAsync();
         var compareDefault = new MenuItem { Name = "CompareDefaultStrategyMenuItem", Header = "对比内置默认策略…" };
         compareDefault.Click += async (_, _) => await CompareDefaultStrategyAsync();
         _shareMenu.Flyout = new MenuFlyout { Items = { export, import, compareDefault } };
-        ToolTip.SetTip(_shareMenu, "导出/导入当前职业策略，或对比合入内置默认策略。");
+        ToolTip.SetTip(_shareMenu, "导出/导入当前职业策略，或对比应用内置默认策略。");
         Grid.SetColumn(_shareMenu, 3);
         header.Children.Add(_shareMenu);
 
@@ -114,7 +115,7 @@ public sealed class HifStrategyView : UserControl
         Grid.SetColumn(_unsaved, 5);
         header.Children.Add(_unsaved);
 
-        ToolTip.SetTip(_save, "保存全部标签修改；下次重新开始任务时生效。");
+        ToolTip.SetTip(_save, "保存全部职业与全部标签的策略修改；本次运行中的任务不受影响，下次重新开始任务时生效。");
         _save.Click += (_, _) => SaveAll();
         ToolTip.SetTip(_discard, "放弃所有未保存修改。");
         _discard.Click += (_, _) => DiscardAll();
@@ -131,7 +132,7 @@ public sealed class HifStrategyView : UserControl
             CornerRadius = new CornerRadius(8),
             Child = new TextBlock
             {
-                Text = "任务运行中：可正常修改并保存策略，当前局不受影响，新配置下次重新开始任务时生效。",
+                Text = "任务运行中：可正常修改并保存策略，本次运行中的任务不受影响，下次重新开始任务时生效。",
                 TextWrapping = TextWrapping.Wrap
             }
         };
@@ -192,10 +193,18 @@ public sealed class HifStrategyView : UserControl
         Grid.SetRow(notices, 1);
         root.Children.Add(notices);
 
-        var tabs = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 16 };
+        for (var i = 0; i < Tabs.Length; i++)
+            ToolTip.SetTip(_tabs.Items[i], Tabs[i].Description);
+
+        var tabs = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         tabs.Children.Add(_tabs);
-        Grid.SetColumn(_description, 1);
-        tabs.Children.Add(_description);
+        tabs.Children.Add(_tabDescriptionTip);
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
@@ -235,7 +244,10 @@ public sealed class HifStrategyView : UserControl
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
-            _errorBannerText.Text = $"无法加载策略配置：{error.Message}";
+            var displayError = error is InvalidOperationException
+                ? HifStrategyV2Store.FormatValidationErrorForUser(error.Message, _store?.Catalog)
+                : error.Message;
+            _errorBannerText.Text = $"无法加载策略配置：{displayError}";
             _errorBanner.IsVisible = true;
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifStrategyPage");
             LoggerHelper.Error("HIF 策略页加载 strategy_v2.json 失败", error);
@@ -251,11 +263,11 @@ public sealed class HifStrategyView : UserControl
             return;
         }
         var filesText = marker.LegacyFiles.Count > 0 ? string.Join("、", marker.LegacyFiles) : "旧版策略文件";
-        _legacyBannerTitle.Text = "已升级至 Schema v2，旧版 v1 策略已自动归档";
+        _legacyBannerTitle.Text = "已升级至新版策略格式，旧版策略已自动归档";
         _legacyBannerBody.Text =
             $"归档文件：{filesText}\n" +
             $"归档路径：{marker.ArchiveRelDir}\n" +
-            $"旧配置已原样保留，请在新版中重新配置并保存。";
+            $"旧配置已原样保留。如需迁入旧版配置，可关闭程序后运行根目录的「convert_legacy_config_转换旧版配置.bat」；也可直接在新版中重新配置并保存。";
         _legacyBanner.IsVisible = true;
     }
 
@@ -351,7 +363,7 @@ public sealed class HifStrategyView : UserControl
         _host.Content = content;
         var index = Array.FindIndex(Tabs, item => item.Tab == tab);
         _tabs.Select(index);
-        _description.Text = Tabs[index].Description;
+        _tabDescriptionTip.TooltipText = $"{Tabs[index].Label}：{Tabs[index].Description}";
         UpdateHelp();
     }
 
@@ -406,7 +418,7 @@ public sealed class HifStrategyView : UserControl
             var defaultErrors = HifStrategyV2Store.ValidateStrategyV2(defaultDoc, _store.Catalog);
             if (defaultErrors.Count > 0)
             {
-                OnShareFeedback(false, "内置默认策略校验失败：" + string.Join("；", defaultErrors.Take(3)));
+                OnShareFeedback(false, "内置默认策略检查失败：" + HifStrategyV2Store.FormatValidationErrorsForUser(defaultErrors, _store.Catalog, maxCount: 3));
                 return;
             }
 
@@ -416,7 +428,8 @@ public sealed class HifStrategyView : UserControl
                 defaultDoc,
                 profession,
                 _store.Catalog.CardName,
-                _store.Catalog.DrinkName);
+                _store.Catalog.DrinkName,
+                _store.Catalog.CustomOptionName);
 
             if (report.IsDefaultEmpty)
             {
@@ -432,7 +445,7 @@ public sealed class HifStrategyView : UserControl
             var owner = TopLevel.GetTopLevel(this) as Window ?? Instances.RootView;
             if (owner == null)
             {
-                OnShareFeedback(false, "无法打开对比窗口：未找到宿主窗口。");
+                OnShareFeedback(false, "无法打开对比窗口，请重试。");
                 return;
             }
 
@@ -447,12 +460,12 @@ public sealed class HifStrategyView : UserControl
                 return;
             if (_store == null || _profession != profession)
             {
-                OnShareFeedback(false, "职业已切换，未合入所选内置默认策略，请重新对比。");
+                OnShareFeedback(false, "职业已切换，未应用所选内置默认策略，请重新对比。");
                 return;
             }
             if (dialog.MergedDocument["professions"]?[profession] is not JObject mergedProf)
             {
-                OnShareFeedback(false, $"合入失败：缺少 {profession} 职业配置。");
+                OnShareFeedback(false, $"应用失败：缺少 {profession} 职业配置。");
                 return;
             }
 
@@ -468,14 +481,17 @@ public sealed class HifStrategyView : UserControl
                 _store.MarkDirty("battle", profession);
 
             RefreshAllPanels();
-            OnShareFeedback(true, $"已合入 {dialog.AppliedKeys.Count} 项内置默认策略（{profession}），请点顶部「保存」生效。");
-            LoggerHelper.UserAction("合入 HIF 内置默认策略", $"职业={profession}, 项数={dialog.AppliedKeys.Count}", operation: "HifStrategyPage");
+            OnShareFeedback(true, $"已应用 {dialog.AppliedKeys.Count} 项内置默认策略（{profession}），请点顶部「保存」生效。");
+            LoggerHelper.UserAction("应用 HIF 内置默认策略", $"职业={profession}, 项数={dialog.AppliedKeys.Count}", operation: "HifStrategyPage");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
         {
-            OnShareFeedback(false, $"对比内置默认策略失败：{error.Message}");
+            var displayError = error is InvalidOperationException
+                ? HifStrategyV2Store.FormatValidationErrorForUser(error.Message, _store?.Catalog)
+                : error.Message;
+            OnShareFeedback(false, $"对比内置默认策略失败：{displayError}");
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifStrategyPage");
-            LoggerHelper.Error("对比或合入 HIF 内置默认策略失败", error);
+            LoggerHelper.Error("对比或应用 HIF 内置默认策略失败", error);
         }
         finally
         {
@@ -518,10 +534,10 @@ public sealed class HifStrategyView : UserControl
     {
         var merged = HifDefaultStrategyDiff.ApplySelected(currentDoc, defaultDoc, profession, selectedKeys);
         if (merged["professions"]?[profession] is not JObject mergedProf)
-            throw new InvalidOperationException($"合入结果缺少 {profession} 职业配置。");
+            throw new InvalidOperationException($"应用结果缺少 {profession} 职业配置。");
         var errors = HifStrategyV2Store.ValidateProfessionStrategy(mergedProf, store.Catalog, $"professions.{profession}");
         if (errors.Count > 0)
-            throw new InvalidOperationException("合入后的配置校验失败：" + string.Join("；", errors.Take(3)));
+            throw new InvalidOperationException("应用后的配置检查失败：" + HifStrategyV2Store.FormatValidationErrorsForUser(errors, store.Catalog, maxCount: 3));
         return merged;
     }
 
@@ -573,21 +589,28 @@ public sealed class HifStrategyView : UserControl
         if (_store == null) return;
         try
         {
+            var dirtyProfs = _store.DirtyProfessions
+                .OrderBy(p => Array.IndexOf(HifStrategyPanel.Professions, p))
+                .ToList();
             _store.Save();
             _errorBanner.IsVisible = false;
             _infoBanner.IsVisible = false;
+            var savedLabel = dirtyProfs.Count > 0 ? string.Join("、", dirtyProfs) : _profession;
             var isRunning = !Instances.RootViewModel.Idle;
             var msg = isRunning
-                ? $"已保存（{_profession}）；当前局不受影响，新配置下次重新开始任务时生效。"
-                : $"已保存（{_profession}）；下次重新开始任务时生效。";
+                ? $"已保存（{savedLabel}）；本次运行中的任务不受影响，下次重新开始任务时生效。"
+                : $"已保存（{savedLabel}）；下次重新开始任务时生效。";
             foreach (var panel in Panels) panel.OnStoreSaved(msg);
             RefreshAllPanels();
-            LoggerHelper.UserAction("保存 HIF Schema v2 全部策略", $"职业={_profession}", operation: "HifStrategyPage");
+            LoggerHelper.UserAction("保存 HIF 全部策略", $"职业={savedLabel}", operation: "HifStrategyPage");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
             _infoBanner.IsVisible = false;
-            _errorBannerText.Text = $"保存失败：{error.Message}";
+            var displayError = error is InvalidOperationException
+                ? HifStrategyV2Store.FormatValidationErrorForUser(error.Message, _store.Catalog)
+                : error.Message;
+            _errorBannerText.Text = $"保存失败：{displayError}";
             _errorBanner.IsVisible = true;
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifStrategyPage");
             LoggerHelper.Error("HIF 策略页统一保存失败", error);
@@ -601,6 +624,20 @@ public sealed class HifStrategyView : UserControl
         _errorBanner.IsVisible = false;
         ResetStoreAndPanels();
         ShowTab(_tab);
+    }
+
+    public bool ReloadFromDisk()
+    {
+        _infoBanner.IsVisible = false;
+        _errorBanner.IsVisible = false;
+        ResetStoreAndPanels();
+        if (_store == null)
+        {
+            UpdateSaveState();
+            return false;
+        }
+        ShowTab(_tab);
+        return true;
     }
 
     private void UpdateSaveState()

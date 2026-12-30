@@ -45,11 +45,20 @@ public class HifTaskLoopGuardTests
         Assert.True(verdict.Elapsed >= HifTaskLoopGuard.DefaultLoopDuration);
 
         var formatted = HifTaskLoopGuard.FormatTriggerMessage(verdict);
-        Assert.Contains("循环卡死", formatted);
+        Assert.Contains("HIF 防卡死保护", formatted);
+        Assert.Contains("3 分钟", formatted);
         if (period == 1)
-            Assert.Contains($"单条日志重复 {verdict.Repeats} 次", formatted);
+        {
+            Assert.Contains($"重复出现 {verdict.Repeats} 次", formatted);
+        }
         else
-            Assert.Contains($"周期 {period} 连续命中 {verdict.Repeats} 条", formatted);
+        {
+            var expectedCycles = (period * 3 + verdict.Repeats - 3) / period;
+            Assert.Contains($"{period} 条日志", formatted);
+            Assert.Contains($"约 {expectedCycles} 轮", formatted);
+            Assert.DoesNotContain("周期", formatted);
+            Assert.DoesNotContain("连续命中", formatted);
+        }
     }
 
     [Fact]
@@ -230,7 +239,54 @@ public class HifTaskLoopGuardTests
         Assert.Contains("HIF战斗开始", verdict.Summary);
 
         var formatted = HifTaskLoopGuard.FormatTriggerMessage(verdict);
-        Assert.Contains("长时间无响应", formatted);
+        Assert.Contains("HIF 防卡死保护", formatted);
+        Assert.Contains("5 分钟", formatted);
+        Assert.Contains("无进展", formatted);
+    }
+
+    [Fact]
+    public void Summary_PreservesReadableTextWithoutNormalizationArtifacts()
+    {
+        var now = TimeSpan.Zero;
+        var guard = new HifTaskLoopGuard(() => now);
+
+        for (var i = 0; i <= 185; i++)
+        {
+            now = At(i);
+            guard.Record(
+                $"\x1B[33m[2026-12-29 12:{i / 60:00}:{i % 60:00}.123] warn:HIF点击: 第1张 @ (312, 980)（第{i + 1}次）\x1B[0m");
+        }
+
+        var verdict = guard.Check();
+        Assert.Equal(HifLoopGuardTriggerKind.Loop, verdict.Kind);
+        Assert.Contains("HIF点击: 第1张 @ (312, 980)（第3次）", verdict.Summary);
+        Assert.DoesNotContain("（第次）", verdict.Summary);
+
+        var formatted = HifTaskLoopGuard.FormatTriggerMessage(verdict);
+        Assert.Contains("HIF点击: 第1张 @ (312, 980)（第3次）", formatted);
+        Assert.DoesNotContain("（第次）", formatted);
+        Assert.DoesNotContain(" @ ", formatted.Replace("@ (312, 980)", string.Empty));
+    }
+
+    [Fact]
+    public void FormatTriggerMessage_FormatsShortExactAndMixedDurationsAndTrueCycleCount()
+    {
+        var shortSilent = new HifLoopGuardVerdict(HifLoopGuardTriggerKind.Silent, TimeSpan.FromSeconds(45), 0, 0, "等待加载");
+        var shortText = HifTaskLoopGuard.FormatTriggerMessage(shortSilent);
+        Assert.Contains("45 秒", shortText);
+        Assert.DoesNotContain("0分", shortText);
+
+        var exactMin = new HifLoopGuardVerdict(HifLoopGuardTriggerKind.Silent, TimeSpan.FromMinutes(5), 0, 0, string.Empty);
+        var exactMinText = HifTaskLoopGuard.FormatTriggerMessage(exactMin);
+        Assert.Contains("5 分钟", exactMinText);
+        Assert.DoesNotContain("5分 ", exactMinText);
+
+        var mixed = new HifLoopGuardVerdict(HifLoopGuardTriggerKind.Loop, TimeSpan.FromSeconds(192), Period: 3, Repeats: 30, Summary: "步骤A / 步骤B / ...");
+        var mixedText = HifTaskLoopGuard.FormatTriggerMessage(mixed);
+        Assert.Contains("3 分 12 秒", mixedText);
+        // period=3, repeats=30 => 3*3 + (30-3) = 36 lines => 12 cycles
+        Assert.Contains("3 条日志", mixedText);
+        Assert.Contains("约 12 轮", mixedText);
     }
 
     [Theory]

@@ -313,7 +313,7 @@ internal static class HistoryViewQa
             var dialogMessage = confirmDialog.GetLogicalDescendants().OfType<TextBlock>()
                 .Single(t => t.Name == "ConfirmDeleteMessageText").Text ?? string.Empty;
             Check(dialogMessage.Contains("不可撤销", StringComparison.Ordinal)
-                && dialogMessage.Contains("任务运行中，仅删除已落盘记录，不影响当前培育", StringComparison.Ordinal),
+                && dialogMessage.Contains("任务运行中，仅删除已保存的历史记录，不影响当前运行中的任务", StringComparison.Ordinal),
                 "Confirm dialog missing irreversibility or running-task hint: " + dialogMessage);
             var cancelDialogBtn = confirmDialog.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "CancelDeleteButton");
             var confirmDialogBtn = confirmDialog.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "ConfirmDeleteButton");
@@ -359,19 +359,21 @@ internal static class HistoryViewQa
             Check(!File.Exists(validShotPath), "Legitimate finish screenshot was not deleted with run-001");
             Check(File.Exists(outsideShotPath), "Outside secret.png must remain untouched");
 
-            // 9.3 批量模式：全选当前 / 取消全选 / 独立点击看详情 / 切换筛选自动裁掉不可见勾选 / 批量删除。
+            // 9.3 批量模式：全选当前 / 清空选择 / 独立点击看详情 / 切换筛选自动裁掉不可见勾选 / 批量删除。
             Instances.RootViewModel.Idle = true;
             Pump();
             batchManageBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Pump();
             Check(view.IsBatchMode && batchBar.IsVisible, "Entering batch mode did not reveal BatchActionBar");
-            Check(!deleteSelBtn.IsEnabled && batchCountText.Text == "已选 0 项", "Initial batch state should have 0 selected");
+            Check((clearSelBtn.Content as string) == "清空选择" && (exitBatchBtn.Content as string) == "退出批量",
+                $"Batch button labels mismatch: clear={clearSelBtn.Content}, exit={exitBatchBtn.Content}");
+            Check(!deleteSelBtn.IsEnabled && batchCountText.Text == "已选 0 条", "Initial batch state should have 0 selected");
 
             selectAllBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Pump();
             Check(view.CheckedRunIds.Count == 5 && deleteSelBtn.IsEnabled
-                && batchCountText.Text == "已选 5 项"
-                && (deleteSelBtn.Content as string) == "删除所选 (5)",
+                && batchCountText.Text == "已选 5 条"
+                && (deleteSelBtn.Content as string) == "删除所选（5）",
                 $"SelectAllVisible failed: checked={view.CheckedRunIds.Count}, btn={deleteSelBtn.Content}");
 
             // 等待 SukiUI 200ms 过渡动画落稳后再截图，便于人工目视核验勾选与按钮终态。
@@ -395,6 +397,10 @@ internal static class HistoryViewQa
             Pump();
             Check(view.CheckedRunIds.Count == 2 && view.SelectedRecord?.RunId == "run-005",
                 "Batch checkbox selection interfered with viewing detail for run-005");
+            // 选停机未结算记录 run-005 时，最终评价分卡应显示「未结算」而非「未识别评级」。
+            var stoppedDetailTexts = view.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+            Check(stoppedDetailTexts.Contains("未结算") && !stoppedDetailTexts.Contains("未识别评级"),
+                "Stopped unsettled run should show 「未结算」 instead of 「未识别评级」");
 
             // 切换筛选为「集中」：全力 的 run-003 离开可见列表，必须自动从勾选集中裁掉防误删！
             view.SetFilters(profession: "集中");
@@ -402,13 +408,13 @@ internal static class HistoryViewQa
             Check(view.CheckedRunIds.Count == 1
                 && view.CheckedRunIds.Contains(evilId)
                 && !view.CheckedRunIds.Contains("run-003")
-                && (deleteSelBtn.Content as string) == "删除所选 (1)",
+                && (deleteSelBtn.Content as string) == "删除所选（1）",
                 "Filter change failed to prune hidden checked run-003: " + string.Join(",", view.CheckedRunIds));
 
-            // 再勾选 run-005 并批量删除所选 2 项。
+            // 再勾选 run-005 并批量删除所选 2 条。
             SetItemCheckBox(runListBox, "run-005", true);
             Pump();
-            Check(view.CheckedRunIds.Count == 2 && (deleteSelBtn.Content as string) == "删除所选 (2)",
+            Check(view.CheckedRunIds.Count == 2 && (deleteSelBtn.Content as string) == "删除所选（2）",
                 "Expected 2 checked items before batch delete");
 
             capturedPrompts.Clear();
@@ -453,6 +459,9 @@ internal static class HistoryViewQa
                 $"ClearAll did not empty history (remaining={view.AllRecords.Count})");
             Check(view.SelectedRecord == null && !view.IsBatchMode && !batchManageBtn.IsEnabled && !clearAllBtn.IsEnabled,
                 "Empty state controls not disabled after ClearAll");
+            var emptyTexts = view.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+            Check(!emptyTexts.Any(t => t.Contains("再挑战 0.0%", StringComparison.Ordinal) || t.Contains("总再挑战 0 次", StringComparison.Ordinal)),
+                "Empty state KPI cards must not show 0.0% retry rate or unrelated 0 counters");
             Check(!File.Exists(historyPath), "run_history.jsonl was not deleted by ClearAll");
             Check(File.Exists(outsideShotPath), "Outside secret.png must remain untouched after ClearAll");
 

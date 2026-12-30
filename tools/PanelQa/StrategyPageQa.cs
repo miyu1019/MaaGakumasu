@@ -10,6 +10,7 @@ using Avalonia.Threading;
 using Avalonia.Controls.Primitives;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json.Linq;
 
 /// <summary>「HIF 策略」页（Schema v2）：七个标签（含本战流程）、职业切换、共享 Store 无弹窗切签、HUD 规则与不改动磁盘配置。</summary>
@@ -25,6 +26,52 @@ internal static class StrategyPageQa
         ((HifSegmented)Field(view, "_tabs")).Items.Single(b => ((string?)b.Content ?? "").Split(' ')[0] == label);
 
     static void Click(Button button) { button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Run(); }
+
+    static string CheckPickerLayout(HifCardPicker picker, string label, double minScrollHeight, double maxCountHeight = 120)
+    {
+        var statusRow = (WrapPanel)Field(picker, "_statusRow");
+        var countText = (TextBlock)Field(picker, "_count");
+        var scroll = (ScrollViewer)Field(picker, "_scroll");
+        var tiles = (HashSet<Border>)Field(picker, "_tiles");
+
+        scroll.BringIntoView();
+        Run();
+
+        Check(statusRow.Bounds.Width > 0 && statusRow.Bounds.Height > 0,
+            $"{label}: statusRow collapsed ({statusRow.Bounds.Size})");
+        Check(statusRow.Children.Count == 3,
+            $"{label}: expected 3 statusRow children, got {statusRow.Children.Count}");
+        Check(countText.Bounds.Height > 0 && countText.Bounds.Height <= maxCountHeight,
+            $"{label}: _count vertical wrap exploded ({countText.Bounds.Size})");
+
+        var rects = new List<(string Name, Rect Rect)>(statusRow.Children.Count);
+        foreach (var child in statusRow.Children)
+        {
+            var childName = string.IsNullOrEmpty(child.Name) ? child.GetType().Name : child.Name;
+            Check(child.Bounds.Width > 0 && child.Bounds.Height > 0,
+                $"{label}: statusRow child {childName} collapsed ({child.Bounds.Size})");
+            var tl = child.TranslatePoint(new Point(0, 0), statusRow);
+            var br = child.TranslatePoint(new Point(child.Bounds.Width, child.Bounds.Height), statusRow);
+            Check(tl is { } p0 && br is { } p1
+                  && p0.X >= -0.5 && p0.Y >= -0.5
+                  && p1.X <= statusRow.Bounds.Width + 1.0 && p1.Y <= statusRow.Bounds.Height + 1.0,
+                $"{label}: statusRow child {childName} overflowed statusRow ({statusRow.Bounds.Size}): tl={tl}, br={br}");
+            rects.Add((childName, new Rect(tl!.Value, br!.Value)));
+        }
+        for (var i = 0; i < rects.Count; i++)
+        {
+            for (var j = i + 1; j < rects.Count; j++)
+            {
+                Check(!rects[i].Rect.Intersects(rects[j].Rect),
+                    $"{label}: statusRow children overlapped ({rects[i].Name} {rects[i].Rect} vs {rects[j].Name} {rects[j].Rect})");
+            }
+        }
+        Check(scroll.Bounds.Height >= minScrollHeight,
+            $"{label}: _scroll height collapsed ({scroll.Bounds.Height:0.0} < {minScrollHeight:0.0}, picker={picker.Bounds.Size}, statusH={statusRow.Bounds.Height:0.0})");
+        Check(tiles.Count > 0,
+            $"{label}: no card tiles rendered (_tiles=0, _scroll={scroll.Bounds.Size})");
+        return $"{label}[w={picker.Bounds.Width:0},statusH={statusRow.Bounds.Height:0},countH={countText.Bounds.Height:0},scrollH={scroll.Bounds.Height:0},tiles={tiles.Count}]";
+    }
 
     static void Snapshot(Window window, string path)
     {
@@ -100,9 +147,16 @@ internal static class StrategyPageQa
             var scheduleCards = ((StackPanel)Field(schedulePanel, "_content")).Children.OfType<Border>().ToList();
             Check(scheduleCards.Count == 3, $"Expected 3 profession cards in HifSchedulePanel, got {scheduleCards.Count}");
             var scheduleTexts = schedulePanel.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
-            Check(scheduleTexts.Contains("日程行动、事件与重抽")
-                  && scheduleTexts.Contains("设置第 3/6 天行动、再抽选、二次换卡及随机事件撤回。"),
-                "Card 2 header/subtitle missing random revert wording");
+            Check(scheduleTexts.Contains("授业与 SP 训练")
+                  && scheduleTexts.Contains("日程行动、事件与再抽选")
+                  && scheduleTexts.Contains("相谈与中场定制商店")
+                  && !scheduleTexts.Contains("设置两次授业方向及 SP 训练顺位。")
+                  && !scheduleTexts.Contains("设置第 3/6 天行动、再抽选、二次换卡及随机事件撤回。")
+                  && !scheduleTexts.Contains("「启用中场技能卡定制」仅控制是否执行中场技能卡定制，不影响下方回体、购饮、留饮与 P 点下限。"),
+                "Schedule card headers/folded subtitles mismatch");
+            Check(scheduleCards[2].GetLogicalDescendants().OfType<TooltipBlock>()
+                .Any(t => t.TooltipText.Contains("仅控制是否执行中场技能卡定制")),
+                "Card 3 custom shop note was not folded into TooltipBlock");
             foreach (var removedText in new[] { "本战与选拔回忆", "携带培育道具", "本战 1 再挑战分数线", "本战 2 败退处理", "选拔回忆切换", "买饮兜底购买", "当前休息日" })
                 Check(!scheduleTexts.Any(t => t.Contains(removedText, StringComparison.Ordinal)),
                     "Removed schedule UI text still rendered: " + removedText);
@@ -219,9 +273,35 @@ internal static class StrategyPageQa
             var customShopToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
                 .Single(t => (string?)t.Tag == "启用中场技能卡定制");
             var intervalHealToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
-                .Single(t => (string?)t.Tag == "中场低体力回血");
+                .Single(t => (string?)t.Tag == "中场未满体力自动回体");
             var consultBuyToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
                 .Single(t => (string?)t.Tag == "相谈购买饮料");
+            var customEndBuyToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
+                .Single(t => (string?)t.Tag == "定制结束后购买饮料");
+            var keepDrinkToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
+                .Single(t => (string?)t.Tag == "饮料栏满按优先级留饮");
+            var teacherToggle = schedulePanel.GetLogicalDescendants().OfType<ToggleSwitch>()
+                .Single(t => (string?)t.Tag == "老师活动（4 选 1 候选卡）");
+            Check((ToolTip.GetTip(teacherToggle) as string ?? "").Contains("平时请保持关闭"),
+                "teacher_event tooltip missing keep-off warning");
+            Check((ToolTip.GetTip(intervalHealToggle) as string ?? "").Contains("回满体力"),
+                "interval_heal tooltip missing full-heal description");
+            Check((ToolTip.GetTip(consultBuyToggle) as string ?? "").Contains("第 6 天行动")
+                  && (ToolTip.GetTip(customEndBuyToggle) as string ?? "").Contains("二战前上限")
+                  && (ToolTip.GetTip(keepDrinkToggle) as string ?? "").Contains("领取顺位"),
+                "Shop drink switches missing linked tooltips");
+            var secondSwapCombo = schedulePanel.GetLogicalDescendants().OfType<StackPanel>()
+                .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == "二次换卡模式"))
+                .Children.OfType<ComboBox>().Single();
+            var consultWarn = schedulePanel.GetLogicalDescendants().OfType<TextBlock>()
+                .Single(t => t.Name == "second_swap_consult_warning");
+            Check(!consultWarn.IsVisible, "second_swap_consult_warning should be hidden by default");
+            secondSwapCombo.SelectedIndex = 2; // consult_delete while day6 is rest
+            Run();
+            Check(consultWarn.IsVisible, "second_swap_consult_warning should show when consult_delete is paired with day6=rest");
+            secondSwapCombo.SelectedIndex = 0; // restore none
+            Run();
+            Check(!consultWarn.IsVisible, "second_swap_consult_warning did not hide after restoring second_swap_mode");
             customShopToggle.IsChecked = false; Run();
             Check(intervalHealToggle.IsEnabled && consultBuyToggle.IsEnabled,
                 "Disabling 启用中场技能卡定制 locked independent shop switches");
@@ -305,6 +385,208 @@ internal static class StrategyPageQa
             library.Open(HifLibraryTarget.SwapOut); library.Toggle(pick); library.Open(HifLibraryTarget.Priority); Run();
             library.Toggle(pick); Run();
             Check(!cards.InList(HifLibraryTarget.Priority, pick.Id), "Library did not remove from the priority list");
+
+            // 仿官方 P図鑑 排序与分区：同偶像成组卡紧挨、produce → support → pIdol、最新优先、独立「同计划已用」分区与虚拟化小标题行。
+            var sortSeg = (HifSegmented)Field(picker, "_sort");
+            var preferFirst = (ToggleSwitch)Field(picker, "_preferFirst");
+            Check(picker.PreferredSectionTitle == "同计划已用" && preferFirst.IsChecked == true && sortSeg.SelectedIndex == 0,
+                "Library picker defaults mismatch for PreferredSectionTitle / PreferFirst / SortMode");
+            Check((ToolTip.GetTip(sortSeg) as string ?? "").Contains("最新优先"),
+                "Sort mode segmented control missing expected tooltip");
+
+            // 切至「集中」（自身有默认卡、同计划「好调」默认空）：验证「同计划已用」同样涵盖当前职业，置顶开关可见且生效；同时默认感性计划内 947 / 949 / 951（M/M/A）紧挨不被 A/M 拆散。
+            var preferControl = (Control)Field(picker, "_preferControl");
+            Click(professions.Items.Single(b => (string?)b.Content == "集中"));
+            Check(preferControl.IsVisible && picker.SectionTitles.Count >= 2 && picker.SectionTitles[0].StartsWith("同计划已用（", StringComparison.Ordinal),
+                "集中 library should show 同计划已用 section for current profession cards: " + string.Join(" | ", picker.SectionTitles));
+            var senseIds = library.Visible.Select(c => c.Id).ToList();
+            var idx947 = senseIds.IndexOf(947);
+            var idx949 = senseIds.IndexOf(949);
+            var idx951 = senseIds.IndexOf(951);
+            Check(idx947 >= 0 && idx949 == idx947 + 1 && idx951 == idx949 + 1,
+                $"Sense default sort split 947/949/951: indices=({idx947}, {idx949}, {idx951})");
+            var idx937 = senseIds.IndexOf(937);
+            var idx939 = senseIds.IndexOf(939);
+            Check(idx937 >= 0 && idx939 == idx937 + 1,
+                $"Sense default sort split 937/939: indices=({idx937}, {idx939})");
+
+            // 切至空计划「好印象」（同计划「元気」也为空）：两侧均无已用卡时自动隐藏置顶开关，避免无效开关。
+            Click(professions.Items.Single(b => (string?)b.Content == "好印象"));
+            Check(!preferControl.IsVisible && !picker.SectionTitles.Any(t => t.StartsWith("同计划已用", StringComparison.Ordinal)),
+                "Empty plan 好印象/元気 should auto-hide 同计划已用置顶 toggle");
+            Click(professions.Items.Single(b => (string?)b.Content == "集中"));
+
+            // 关闭置顶与计划限制检查全量卡库纯官方排序：稀有度顺序、同稀有度 produce → support → pIdol、烦恼卡独立末尾、区块标题与虚拟化渲染。
+            preferFirst.IsChecked = false;
+            planOnly.IsChecked = false; Run();
+            var allDefault = library.Visible.ToList();
+            Check(allDefault.Count == cards.LibraryCards().Count && allDefault.Select(c => c.Id).Distinct().Count() == allDefault.Count,
+                $"Full library count/distinct mismatch: {allDefault.Count} vs {cards.LibraryCards().Count}");
+            var allDefaultIds = allDefault.Select(c => c.Id).ToList();
+            var all947 = allDefaultIds.IndexOf(947);
+            var all949 = allDefaultIds.IndexOf(949);
+            var all951 = allDefaultIds.IndexOf(951);
+            Check(all947 >= 0 && all949 == all947 + 1 && all951 == all949 + 1,
+                $"Full default sort split 947/949/951: indices=({all947}, {all949}, {all951})");
+            var all937 = allDefaultIds.IndexOf(937);
+            var all939 = allDefaultIds.IndexOf(939);
+            Check(all937 >= 0 && all939 == all937 + 1,
+                $"Full default sort split 937/939: indices=({all937}, {all939})");
+            var all953 = allDefaultIds.IndexOf(953);
+            var all955 = allDefaultIds.IndexOf(955);
+            Check(all953 >= 0 && all955 == all953 + 1,
+                $"Full default sort split 953/955: indices=({all953}, {all955})");
+
+            // 官方 P図鑑 实机校准：R · 培育卡「競争原理」邻接 10 卡严格逐格连续一致。
+            var expectedRProduceSlice = new[] { 746, 49, 51, 53, 55, 57, 289, 890, 892, 59 };
+            var pos746 = allDefaultIds.IndexOf(746);
+            Check(pos746 >= 0
+                  && pos746 + expectedRProduceSlice.Length <= allDefaultIds.Count
+                  && allDefaultIds.GetRange(pos746, expectedRProduceSlice.Length).SequenceEqual(expectedRProduceSlice),
+                "Official P-Zukan R produce slice mismatch: " +
+                (pos746 >= 0 ? string.Join(",", allDefaultIds.Skip(pos746).Take(expectedRProduceSlice.Length)) : "746 not found"));
+
+            static int QaRarityOrder(HifLibraryCard c) =>
+                c.Type == "trouble" || c.Source == "trouble" ? 5
+                : c.Rarity switch { "L" or "LR" => 0, "SSR" => 1, "SR" => 2, "R" => 3, "N" => 4, _ => 6 };
+            static int QaSourceOrder(HifLibraryCard c) =>
+                c.Type == "trouble" || c.Source == "trouble" ? 0
+                : c.Source switch { "support" => 1, "pIdol" => 2, _ => 0 };
+            static int QaTypeOrder(HifLibraryCard c) =>
+                QaSourceOrder(c) != 0 ? 0
+                : c.Type switch { "active" => 0, "mental" => 1, "trouble" => 2, _ => 3 };
+            static int QaPlanOrder(HifLibraryCard c) => c.Plan switch
+            {
+                "" or "free" => 0, "sense" => 1, "logic" => 2, "anomaly" => 3, _ => 4
+            };
+            static (int Rarity, int Source, int Type, int Plan, int Id) QaDefaultKey(HifLibraryCard c) =>
+                (QaRarityOrder(c), QaSourceOrder(c), QaTypeOrder(c), QaPlanOrder(c), c.Id);
+
+            for (var i = 1; i < allDefault.Count; i++)
+            {
+                var prev = allDefault[i - 1];
+                var cur = allDefault[i];
+                var prevKey = QaDefaultKey(prev);
+                var curKey = QaDefaultKey(cur);
+                Check(prevKey.CompareTo(curKey) < 0,
+                    $"Default sort violated P-Zukan order at #{i}: {prev.Id} {prevKey} before {cur.Id} {curKey}");
+            }
+            foreach (var rarity in new[] { "SSR", "SR" })
+            {
+                var prodIdx = allDefault.Select((c, i) => (c, i)).Where(x => x.c.Rarity == rarity && x.c.Source == "produce").Select(x => x.i).ToList();
+                var suppIdx = allDefault.Select((c, i) => (c, i)).Where(x => x.c.Rarity == rarity && x.c.Source == "support").Select(x => x.i).ToList();
+                var idolIdx = allDefault.Select((c, i) => (c, i)).Where(x => x.c.Rarity == rarity && x.c.Source == "pIdol").Select(x => x.i).ToList();
+                Check(prodIdx.Count > 0 && suppIdx.Count > 0 && idolIdx.Count > 0
+                      && prodIdx.Max() < suppIdx.Min() && suppIdx.Max() < idolIdx.Min(),
+                    $"{rarity} source order wrong: produce=[{prodIdx.Min()}..{prodIdx.Max()}], support=[{suppIdx.Min()}..{suppIdx.Max()}], pIdol=[{idolIdx.Min()}..{idolIdx.Max()}]");
+            }
+            var nDefaultCount = allDefault.Count(c => c.Rarity == "N" && c.Source == "default");
+            var troubleCount = allDefault.Count(c => c.Type == "trouble" || c.Source == "trouble");
+            var ssrProduceCount = allDefault.Count(c => c.Rarity == "SSR" && c.Source == "produce");
+            var ssrSupportCount = allDefault.Count(c => c.Rarity == "SSR" && c.Source == "support");
+            var ssrIdolCount = allDefault.Count(c => c.Rarity == "SSR" && c.Source == "pIdol");
+            Check(nDefaultCount > 0 && troubleCount > 0, "Expected N default and trouble cards in catalog");
+            Check(picker.SectionTitles.Contains($"SSR · 培育卡（{ssrProduceCount}）")
+                  && picker.SectionTitles.Contains($"SSR · 支援卡（{ssrSupportCount}）")
+                  && picker.SectionTitles.Contains($"SSR · 偶像卡（{ssrIdolCount}）")
+                  && picker.SectionTitles.Contains($"N · 基本卡（{nDefaultCount}）")
+                  && picker.SectionTitles.Last() == $"烦恼卡（{troubleCount}）",
+                "Unexpected section titles: " + string.Join(" | ", picker.SectionTitles));
+
+            // 虚拟化分区标题行渲染正常且列宽变化正确重排。
+            var realizedHeaders = picker.GetLogicalDescendants().OfType<TextBlock>()
+                .Where(t => t.Name == "CardSectionHeaderText").ToList();
+            Check(realizedHeaders.Count > 0 && realizedHeaders.All(h => h.Bounds.Width > 0 && h.Bounds.Height > 0 && !string.IsNullOrEmpty(h.Text)),
+                "Virtualized section header rows did not render with valid bounds");
+            var sectionCountBeforeResize = picker.SectionTitles.Count;
+            host.Width = 1500; Run();
+            host.Width = 820; Run();
+            host.Width = 1100; Run();
+            Check(picker.SectionTitles.Count == sectionCountBeforeResize && library.Visible.Select(c => c.Id).SequenceEqual(allDefaultIds),
+                "Resizing window broke section layout or Visible order");
+
+            // 切换「最新优先」：分区顺序不变，各分区内 ID 降序（新卡靠前），且不丢卡、不重复，并自动归顶。
+            var pickerScroll = (ScrollViewer)Field(picker, "_scroll");
+            pickerScroll.Offset = new Vector(0, 1200); Run();
+            Check(pickerScroll.Offset.Y > 0, $"Library picker failed to scroll down before sort toggle: offset={pickerScroll.Offset}");
+            Click(sortSeg.Items.Single(b => (string?)b.Content == "最新优先"));
+            Check(sortSeg.SelectedIndex == 1 && picker.NewestFirst, "Switching to 最新优先 did not update picker state");
+            Check(pickerScroll.Offset.Y == 0, $"Switching to 最新优先 did not reset scroll to top: offset={pickerScroll.Offset}");
+            var allNewest = library.Visible.ToList();
+            Check(allNewest.Count == allDefault.Count && allNewest.Select(c => c.Id).ToHashSet().SetEquals(allDefaultIds),
+                "最新优先 dropped or duplicated cards");
+            for (var i = 1; i < allNewest.Count; i++)
+            {
+                var prev = allNewest[i - 1];
+                var cur = allNewest[i];
+                var prevGroup = (QaRarityOrder(prev), QaSourceOrder(prev));
+                var curGroup = (QaRarityOrder(cur), QaSourceOrder(cur));
+                Check(prevGroup.CompareTo(curGroup) <= 0,
+                    $"最新优先 broke group order at #{i}: {prev.Id} {prevGroup} before {cur.Id} {curGroup}");
+                if (prevGroup == curGroup)
+                    Check(prev.Id > cur.Id, $"最新优先 not descending by Id inside {curGroup}: {prev.Id} before {cur.Id}");
+            }
+            var newestSsrIdolIds = allNewest.Where(c => c.Rarity == "SSR" && c.Source == "pIdol").Select(c => c.Id).ToList();
+            var maxSsrIdolId = allDefault.Where(c => c.Rarity == "SSR" && c.Source == "pIdol").Max(c => c.Id);
+            Check(newestSsrIdolIds[0] == maxSsrIdolId
+                  && newestSsrIdolIds.IndexOf(951) < newestSsrIdolIds.IndexOf(949)
+                  && newestSsrIdolIds.IndexOf(949) < newestSsrIdolIds.IndexOf(947),
+                "最新优先 did not place newest SSR pIdol cards first: " + string.Join(",", newestSsrIdolIds.Take(6)));
+            pickerScroll.Offset = new Vector(0, 1200); Run();
+            Check(pickerScroll.Offset.Y > 0, $"Library picker failed to scroll down before restoring 默认: offset={pickerScroll.Offset}");
+            Click(sortSeg.Items.Single(b => (string?)b.Content == "默认"));
+            Check(pickerScroll.Offset.Y == 0, $"Switching back to 默认 did not reset scroll to top: offset={pickerScroll.Offset}");
+            Check(library.Visible.Select(c => c.Id).SequenceEqual(allDefaultIds), "Switching back to 默认 did not restore ascending order");
+
+            // 筛选 T 卡 / N 卡分别验证「烦恼卡」与「N · 基本卡」虚拟化标题行渲染。
+            Pick("_type", "T 卡"); Run();
+            Check(picker.GetLogicalDescendants().OfType<TextBlock>()
+                .Any(t => t.Name == "CardSectionHeaderText" && t.Text == $"烦恼卡（{troubleCount}）" && t.Bounds.Width > 0 && t.Bounds.Height > 0),
+                "Trouble section header did not render");
+            Pick("_type", "全部"); Pick("_rarity", "N"); Run();
+            Check(picker.GetLogicalDescendants().OfType<TextBlock>()
+                .Any(t => t.Name == "CardSectionHeaderText" && t.Text == $"N · 基本卡（{nDefaultCount}）" && t.Bounds.Width > 0 && t.Bounds.Height > 0),
+                "N basic card section header did not render");
+            Pick("_rarity", "全部"); Run();
+
+            // 切至「好调」（同计划「集中」有默认卡）：恢复置顶开关开启，验证独立「同计划已用」顶部小节、不与主分区重复、开关关闭后严格回落主分区。
+            preferFirst.IsChecked = true;
+            planOnly.IsChecked = true;
+            Click(professions.Items.Single(b => (string?)b.Content == "好调"));
+            var kouchouPinned = library.Visible.ToList();
+            Check(picker.SectionTitles.Count >= 2 && picker.SectionTitles[0].StartsWith("同计划已用（", StringComparison.Ordinal),
+                "好调 library missing leading 同计划已用 section: " + string.Join(" | ", picker.SectionTitles));
+            Check(kouchouPinned.Select(c => c.Id).Distinct().Count() == kouchouPinned.Count,
+                "Preferred cards were duplicated in main sections");
+            var preferredCount = kouchouPinned.Count(card => picker.Preferred(card));
+            Check(preferredCount > 0 && kouchouPinned.Take(preferredCount).All(card => picker.Preferred(card)),
+                "Preferred cards were not grouped at top of 同计划已用 section");
+            for (var i = 1; i < preferredCount; i++)
+                Check(QaDefaultKey(kouchouPinned[i - 1]).CompareTo(QaDefaultKey(kouchouPinned[i])) < 0,
+                    $"Preferred section violated calibrated P-Zukan order at #{i}");
+            Check(picker.GetLogicalDescendants().OfType<TextBlock>()
+                .Any(t => t.Name == "CardSectionHeaderText" && (string?)t.Tag == "preferred-section-header"
+                          && (t.Text ?? "").StartsWith("同计划已用（", StringComparison.Ordinal) && t.Bounds.Width > 0 && t.Bounds.Height > 0),
+                "Preferred section header row did not render properly");
+            pickerScroll.Offset = new Vector(0, 600); Run();
+            Check(pickerScroll.Offset.Y > 0, $"Library picker failed to scroll down before toggling PreferFirst: offset={pickerScroll.Offset}");
+            preferFirst.IsChecked = false; Run();
+            Check(pickerScroll.Offset.Y == 0, $"Toggling PreferFirst off did not reset scroll to top: offset={pickerScroll.Offset}");
+            var kouchouUnpinned = library.Visible.ToList();
+            Check(!picker.SectionTitles.Any(t => t.StartsWith("同计划已用", StringComparison.Ordinal))
+                  && kouchouUnpinned.Count == kouchouPinned.Count
+                  && kouchouUnpinned.Select(c => c.Id).ToHashSet().SetEquals(kouchouPinned.Select(c => c.Id)),
+                "Disabling PreferFirst did not collapse 同计划已用 cleanly without dropping cards");
+            for (var i = 1; i < kouchouUnpinned.Count; i++)
+            {
+                Check(QaDefaultKey(kouchouUnpinned[i - 1]).CompareTo(QaDefaultKey(kouchouUnpinned[i])) < 0,
+                    "Unpinned 好调 library did not strictly follow calibrated P-Zukan order");
+            }
+            pickerScroll.Offset = new Vector(0, 600); Run();
+            Check(pickerScroll.Offset.Y > 0, $"Library picker failed to scroll down before re-enabling PreferFirst: offset={pickerScroll.Offset}");
+            preferFirst.IsChecked = true; Run();
+            Check(pickerScroll.Offset.Y == 0, $"Toggling PreferFirst on did not reset scroll to top: offset={pickerScroll.Offset}");
+            Click(professions.Items.Single(b => (string?)b.Content == "全力"));
 
             // 获取与定制：可定制卡加入后优先获取默认关闭、保护定制版默认开启；不可定制卡优先获取锁定开启。
             library.Open(HifLibraryTarget.Acquisition); Run();
@@ -397,9 +679,10 @@ internal static class StrategyPageQa
             Click(cardDetail.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string is "编辑出牌编排" or "为这张卡新建出牌编排"));
             Check((HifStrategyTab)Field(view, "_tab") == HifStrategyTab.Sequences && cards.SelectedSequenceCardId.HasValue, "Detail did not open the card's sequence");
             var startId = cards.SelectedSequenceCardId!.Value;
-            Check(((StackPanel)Field(cards, "_rows")).Children.OfType<Button>().Any(b => b.Content as string == "＋ 新建组合"), "Sequence tab missing 新建组合");
+            Check(((StackPanel)Field(cards, "_rows")).Children.OfType<Button>().Any(b => b.Content as string == "＋ 新建编排"), "Sequence tab missing 新建编排");
             cards.OpenSequencePick("candidate"); Run();
             var sequencePicker = (HifCardPicker)Field(cards, "_cardPicker");
+            Check(sequencePicker.PreferredSectionTitle == "当前卡表已配", "Sequence picker missing PreferredSectionTitle 当前卡表已配");
             var followPick = sequencePicker.Visible.First(card => card.Id != startId);
             Check(cards.PickCard(followPick), "Sequence follow-up was not added"); Run();
             var sequences = (JArray)Store(view).Battle("全力")["play_sequences"]!;
@@ -442,11 +725,139 @@ internal static class StrategyPageQa
             Snapshot(host, Path.Combine(root, "strategy-page-sequences-help.png"));
             Click(Tab(view, "卡库"));
             Check(((TextBlock)sections.Children[0]).Text!.StartsWith("卡库") && sections.Children.Count >= 4, "Library help missing");
+            var libraryHelpJoined = string.Join("\n", sections.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? ""));
+            Check(libraryHelpJoined.Contains("P図鑑") && libraryHelpJoined.Contains("同计划已用") && libraryHelpJoined.Contains("最新优先"),
+                "Library help drawer wording out of sync");
             helpToggle.IsChecked = false; Run();
             Check(!drawer.IsVisible && !host.OwnedWindows.Any(), "Help drawer did not close or opened a window");
             Check(((Button)Field(view, "_shareMenu")).Flyout is MenuFlyout menu && menu.Items.Count == 3
                 && menu.Items.OfType<MenuItem>().Any(item => ((string?)item.Header ?? "").Contains("对比内置默认策略", StringComparison.Ordinal)),
                 "Profession share menu missing");
+
+            // 窄宽嵌入选卡器回归：RuleHandCardPicker / BuildCardPickerBox（ListViewportHeight=260）、Sequences 1100+抽屉、320px/240px 独立窄宽挂载。
+            var layoutMetrics = new List<string>();
+            Click(professions.Items.Single(b => (string?)b.Content == "集中"));
+
+            // 1) 出牌编排选卡器在 1100px + 说明抽屉下 statusRow 零重叠且视口正常。
+            Click(Tab(view, "出牌编排"));
+            cards.OpenSequencePick("candidate"); Run();
+            var seqEmbeddedPicker = (HifCardPicker)Field(cards, "_cardPicker");
+            helpToggle.IsChecked = true;
+            host.Width = 1100; Run();
+            layoutMetrics.Add(CheckPickerLayout(seqEmbeddedPicker, "Sequences(1100+drawer)", minScrollHeight: 100));
+            cards.OpenSequencePick("");
+            helpToggle.IsChecked = false; Run();
+
+            // 2) 出牌优先级规则手牌选卡器（RuleHandCardPicker）：PreferredSectionTitle 统一 + ListViewportHeight=260，宽/窄/抽屉下视口始终 >= 220 且零重叠。
+            Click(Tab(view, "出牌优先级"));
+            var prioDetail = (StackPanel)Field(cards, "_detail");
+            var addHandContainsBtn = prioDetail.GetLogicalDescendants().OfType<Button>()
+                .FirstOrDefault(b => b.Name == "AddHandContainsButton");
+            if (addHandContainsBtn == null)
+            {
+                Click(prioDetail.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == "＋ 添加条件规则"));
+                addHandContainsBtn = prioDetail.GetLogicalDescendants().OfType<Button>().First(b => b.Name == "AddHandContainsButton");
+            }
+            Click(addHandContainsBtn);
+            var ruleHandPicker = (HifCardPicker)Field(cards, "_ruleHandCardPicker");
+            Check(ruleHandPicker.PreferredSectionTitle == "当前卡表已配" && ruleHandPicker.ListViewportHeight == 260,
+                $"RuleHandCardPicker properties mismatch: title={ruleHandPicker.PreferredSectionTitle}, viewport={ruleHandPicker.ListViewportHeight}");
+            foreach (var (w, drawerOpen, tag) in new[]
+                     {
+                         (1100, false, "RuleHand(1100)"),
+                         (960, false, "RuleHand(960)"),
+                         (1100, true, "RuleHand(1100+drawer)"),
+                         (960, true, "RuleHand(960+drawer)"),
+                         (800, true, "RuleHand(800+drawer)")
+                     })
+            {
+                helpToggle.IsChecked = drawerOpen;
+                host.Width = w; Run();
+                layoutMetrics.Add(CheckPickerLayout(ruleHandPicker, tag, minScrollHeight: 220));
+            }
+            Click(prioDetail.GetLogicalDescendants().OfType<Button>().First(b => b.Content as string == "完成"));
+            helpToggle.IsChecked = false;
+            host.Width = 1100; Run();
+
+            // 3) 饮料规则选卡器（BuildCardPickerBox）：PreferredSectionTitle 统一 + ListViewportHeight=260，800px+抽屉（pickerW≈240px）下视口始终 >= 220 且零重叠。
+            Click(Tab(view, "饮料"));
+            var drinkRowsPanel = (StackPanel)Field(drinks, "_rows");
+            var addDrinkCondBtn = drinkRowsPanel.GetLogicalDescendants().OfType<Button>()
+                .FirstOrDefault(b => b.Name == "add_condition_rule");
+            if (addDrinkCondBtn == null)
+            {
+                var otherGrid = drinkRowsPanel.Children.OfType<HifTileGrid>().Single(p => p.Name == "others");
+                otherGrid.Children.OfType<Border>().First().GetLogicalDescendants().OfType<ToggleSwitch>()
+                    .Single(t => (string?)t.Tag == "单独设置").IsChecked = true;
+                Run();
+                addDrinkCondBtn = drinkRowsPanel.GetLogicalDescendants().OfType<Button>()
+                    .First(b => b.Name == "add_condition_rule");
+            }
+            Click(addDrinkCondBtn);
+            var drinkContainsRow = drinkRowsPanel.GetLogicalDescendants().OfType<WrapPanel>()
+                .First(w => w.Name == "hand_contains_row");
+            Click(drinkContainsRow.Children.OfType<Button>().Last());
+            var drinkCardPicker = (HifCardPicker)Field(drinks, "_cardPicker");
+            Check(drinkCardPicker.PreferredSectionTitle == "当前卡表已配" && drinkCardPicker.ListViewportHeight == 260,
+                $"Drink BuildCardPickerBox properties mismatch: title={drinkCardPicker.PreferredSectionTitle}, viewport={drinkCardPicker.ListViewportHeight}");
+            foreach (var (w, drawerOpen, tag) in new[]
+                     {
+                         (1100, false, "DrinkPicker(1100)"),
+                         (960, true, "DrinkPicker(960+drawer)"),
+                         (800, true, "DrinkPicker(800+drawer)")
+                     })
+            {
+                helpToggle.IsChecked = drawerOpen;
+                host.Width = w; Run();
+                layoutMetrics.Add(CheckPickerLayout(drinkCardPicker, tag, minScrollHeight: 220));
+            }
+            Click(drinkRowsPanel.GetLogicalDescendants().OfType<Button>().First(b => b.Content as string == "完成"));
+            helpToggle.IsChecked = false;
+            host.Width = 1100; Run();
+
+            // 4) 独立窄宽 320px / 240px 挂载布局回归（ListViewportHeight=260 与重置为 null 恢复 * 拉伸）。
+            var focusPrioSet = ((JArray)Store(view).Battle("集中")["priority_card_ids"]!).Select(t => (int)t!).ToHashSet();
+            var narrowPicker = new HifCardPicker(cards.LibraryCards(), () => "集中")
+            {
+                ListViewportHeight = 260,
+                PreferredSectionTitle = "当前卡表已配",
+                Preferred = card => focusPrioSet.Contains(card.Id),
+                CountText = (vis, allow) => $"手牌包含（已选 2 张） · 显示 {vis}/{allow} 张"
+            };
+            var narrowBorder = new Border { Padding = new Thickness(8), Child = narrowPicker };
+            var narrowHost = new Window
+            {
+                Width = 320,
+                Height = 720,
+                Background = Brushes.White,
+                Content = new ScrollViewer { Content = narrowBorder }
+            };
+            narrowHost.Show();
+            try
+            {
+                narrowPicker.Refresh(); Run();
+                foreach (var w in new[] { 320, 240 })
+                {
+                    narrowHost.Width = w; Run();
+                    layoutMetrics.Add(CheckPickerLayout(narrowPicker, $"StandaloneNarrow({w}px)", minScrollHeight: 220));
+                    var narrowScroll = (ScrollViewer)Field(narrowPicker, "_scroll");
+                    Check(Math.Abs(narrowScroll.Bounds.Height - 260) <= 1.0,
+                        $"StandaloneNarrow({w}px): expected _scroll height 260, got {narrowScroll.Bounds.Height:0.0}");
+                }
+
+                // 置空 ListViewportHeight 后恢复 * 填满可用高度行为。
+                narrowBorder.Child = null;
+                narrowPicker.ListViewportHeight = null;
+                narrowHost.Content = new Border { Padding = new Thickness(8), Child = narrowPicker };
+                narrowHost.Width = 320;
+                narrowHost.Height = 620; Run();
+                layoutMetrics.Add(CheckPickerLayout(narrowPicker, "StandaloneNarrowStar(320x620)", minScrollHeight: 220));
+            }
+            finally
+            {
+                narrowHost.Close();
+            }
+            Console.WriteLine("CardPicker narrow/embedded layout QA: " + string.Join("; ", layoutMetrics));
 
             // 放弃修改：重新读取 strategy_v2.json，所有未保存状态归零。
             Click((Button)Field(view, "_discard"));

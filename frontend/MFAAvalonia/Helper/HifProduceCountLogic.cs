@@ -253,7 +253,7 @@ public static class HifProduceCountLogic
             return $"{completedRunCount}/{totalRunCount}";
 
         if (isInfiniteRun)
-            return $"已完 {completedRunCount} 局 · {InfiniteValue}";
+            return $"已完成 {completedRunCount} 局 · {InfiniteValue}";
 
         var remaining = ComputeRemainingRunCount(false, completedRunCount, totalRunCount);
         return $"剩余 {remaining}/{totalRunCount} 局";
@@ -275,7 +275,7 @@ public static class HifProduceCountLogic
         {
             if (isInfiniteRun)
             {
-                var infiniteText = $"已完 {completedRunCount} 局 · {InfiniteValue}";
+                var infiniteText = $"已完成 {completedRunCount} 局 · {InfiniteValue}";
                 return new HifProduceCountViewState(
                     Minimum: MinCount,
                     Maximum: MaxCount,

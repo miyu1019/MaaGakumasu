@@ -1353,11 +1353,11 @@ public class MaaProcessor
         {
             Interlocked.Exchange(ref _hifLastScreenshotTicks, Stopwatch.GetTimestamp());
             if (Interlocked.Exchange(ref _hifScreenshotFailureTicks, 0) != 0)
-                AddLog("HIF 主截图已恢复，继续当前任务。", Brushes.LimeGreen);
+                AddLog("HIF 游戏画面截图已恢复，继续当前任务。", Brushes.LimeGreen);
             _screenshots.ResetFailures();
         }
         else if (Interlocked.CompareExchange(ref _hifScreenshotFailureTicks, Stopwatch.GetTimestamp(), 0) == 0)
-            AddLog("HIF 主截图暂不可用，等待恢复（最多120秒）。", Brushes.Orange);
+            AddLog("HIF 游戏画面截图暂不可用，等待恢复（最多120秒）。", Brushes.Orange);
     }
 
     private int _hifScreenshotRecoveryFailed;
@@ -1375,7 +1375,7 @@ public class MaaProcessor
                 vm.ClearLiveViewFrame();
                 if (!IsMainControllerConnected()) vm.SetConnected(false);
             }
-            AddLog("HIF 主截图120秒未恢复，任务停止，请检查模拟器连接。", Brushes.OrangeRed);
+            AddLog("HIF 游戏画面截图120秒未恢复，任务停止，请检查模拟器连接。", Brushes.OrangeRed);
         });
         tasker.Stop(); // Do not wait on the worker being stopped.
     }

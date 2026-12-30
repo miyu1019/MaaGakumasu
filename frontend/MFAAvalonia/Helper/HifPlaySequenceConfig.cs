@@ -11,7 +11,7 @@ public static class HifPlaySequenceConfig
     public const string ConfigKey = "play_sequences";
     public static readonly string[] Professions = HifStrategyV2Store.Professions;
     public static readonly string[] Policies = ["normal", "reserve_first", "combo_only"];
-    public static readonly string[] PolicyLabels = ["可单独出", "首次组合前保留", "只用于衔接"];
+    public static readonly string[] PolicyLabels = ["可单独出", "首次组合前先不出", "只用于衔接"];
 
     public static JObject NewRule(int sourceCardId, HifStrategyCatalog catalog)
     {
@@ -125,6 +125,8 @@ public static class HifPlaySequenceConfig
             steps.Add(new JObject { ["kind"] = "drink", ["drink_id"] = d });
         rule["steps"] = steps;
 
+        HifStrategyV2Store.NormalizePullSource(rule, removeWhenIncomplete: true);
+
         if (catalog != null && source > 0)
         {
             var startName = catalog.CardName(source);
@@ -150,6 +152,60 @@ public static class HifPlaySequenceConfig
         return tArr;
     }
 
+    public static JObject? GetPullSource(JObject rule) =>
+        rule["pull_source"] as JObject;
+
+    public static List<int> PullSourceDrinkIds(JObject rule)
+    {
+        var result = new List<int>();
+        var seen = new HashSet<int>();
+        foreach (var id in IntIds(GetPullSource(rule)?["drink_ids"]))
+        {
+            if (id > 0 && seen.Add(id))
+                result.Add(id);
+        }
+        return result;
+    }
+
+    public static JArray PullSourceConditions(JObject rule)
+    {
+        if (GetPullSource(rule) is not { } ps)
+            return new JArray();
+        if (ps["conditions"] is not JArray arr)
+            ps["conditions"] = arr = new JArray();
+        return arr;
+    }
+
+    public static bool PullSourceMakeHandRoom(JObject rule) =>
+        GetPullSource(rule)?["make_hand_room"] is { Type: JTokenType.Boolean } tok && (bool)tok!;
+
+    public static void SetPullSource(JObject rule, IEnumerable<int> drinkIds, JArray? conditions = null, bool makeHandRoom = false)
+    {
+        var cleanDrinks = new List<int>();
+        var seen = new HashSet<int>();
+        foreach (var id in drinkIds)
+        {
+            if (id > 0 && seen.Add(id))
+                cleanDrinks.Add(id);
+        }
+        if (Targets(rule).Count == 0 || cleanDrinks.Count == 0)
+        {
+            ClearPullSource(rule);
+            return;
+        }
+        var ps = new JObject
+        {
+            ["drink_ids"] = new JArray(cleanDrinks),
+            ["conditions"] = conditions != null ? (JArray)conditions.DeepClone() : new JArray()
+        };
+        if (makeHandRoom)
+            ps["make_hand_room"] = true;
+        rule["pull_source"] = ps;
+    }
+
+    public static void ClearPullSource(JObject rule) =>
+        rule.Remove("pull_source");
+
     public static bool IsEmpty(JObject rule) =>
         Targets(rule).Count == 0 && Slot(rule, "before").Count == 0 && Slot(rule, "after").Count == 0;
 
@@ -160,6 +216,8 @@ public static class HifPlaySequenceConfig
         foreach (var tid in Targets(rule))
             foreach (var slot in new[] { "before", "after" })
                 foreach (var id in IntIds(Slot(rule, slot, tid))) yield return id;
+        foreach (var id in PullSourceDrinkIds(rule))
+            yield return id;
     }
 
     public static JObject? FindBySource(JArray sequences, int sourceCardId) =>

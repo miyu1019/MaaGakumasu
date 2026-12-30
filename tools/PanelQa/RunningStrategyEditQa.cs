@@ -129,9 +129,12 @@ internal static class RunningStrategyEditQa
             Check(discardBtn.IsEnabled, "_discard was disabled while Idle == false");
             Check(shareMenuBtn.IsEnabled, "_shareMenu was disabled while Idle == false");
             Check(runningBanner.IsVisible, "RunningEditHintBanner was not visible while Idle == false");
-            Check(!runningText.Contains("只读", StringComparison.Ordinal) && !runningText.Contains("停止任务后", StringComparison.Ordinal),
-                "RunningEditHintBanner still contains read-only wording: " + runningText);
-            Check(runningText.Contains("运行中", StringComparison.Ordinal) && runningText.Contains("下次重新开始任务时生效", StringComparison.Ordinal),
+            Check(!runningText.Contains("只读", StringComparison.Ordinal) && !runningText.Contains("停止任务后", StringComparison.Ordinal)
+                  && !runningText.Contains("当前局", StringComparison.Ordinal),
+                "RunningEditHintBanner still contains read-only or single-run wording: " + runningText);
+            Check(runningText.Contains("运行中", StringComparison.Ordinal)
+                  && runningText.Contains("本次运行中的任务", StringComparison.Ordinal)
+                  && runningText.Contains("下次重新开始任务时生效", StringComparison.Ordinal),
                 "RunningEditHintBanner missing expected next-run hint: " + runningText);
 
             // 3. T=0 快照：先放入一个已退出 PID 的陈旧快照，调用 TryCreateForRun 时应清扫陈旧文件并锁定当前 strategy_v2.json。
@@ -264,8 +267,10 @@ internal static class RunningStrategyEditQa
             Check(updatedSha != originalSha, "Saved strategy_v2.json hash did not change");
 
             var panelStatus = ((TextBlock)Field((HifStrategyPanel)Field(view, "_panel"), "_status")).Text ?? "";
-            Check(panelStatus.Contains("下次重新开始任务时生效", StringComparison.Ordinal),
-                "Save confirmation while Idle == false missing next-run wording: " + panelStatus);
+            Check(panelStatus.Contains("本次运行中的任务", StringComparison.Ordinal)
+                  && panelStatus.Contains("下次重新开始任务时生效", StringComparison.Ordinal)
+                  && !panelStatus.Contains("当前局", StringComparison.Ordinal),
+                "Save confirmation while Idle == false missing unified multi-run wording: " + panelStatus);
 
             // 5. 核心不变量：磁盘 strategy_v2.json 已更新，但 T=0 快照 snap1 内容与 SHA-256 仍保持启动时旧版，且清扫绝不误删活跃快照！
             var snap1AfterEditBytes = HifStrategyV2Store.ReadAllBytesShared(snap1.SnapshotPath);
