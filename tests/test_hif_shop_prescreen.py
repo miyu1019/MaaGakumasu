@@ -124,7 +124,8 @@ class IntervalShopPrescreenTest(unittest.TestCase):
         )
         action = Consult()
         action._read_shop_drink = Mock(side_effect=AssertionError("高置信非目标不应点击进详情"))
-        with patch.object(SHOP.logger, "info", create=True) as info_log:
+        with patch.object(SHOP.logger, "debug", create=True) as debug_log, \
+                patch.object(SHOP.logger, "info", create=True) as info_log:
             chosen = action._select_priority_shop_drink(
                 _make_context(),
                 action.CUSTOM_END_DRINK_SLOTS,
@@ -134,9 +135,10 @@ class IntervalShopPrescreenTest(unittest.TestCase):
                 prescreen_image=frame_non_targets,
             )
         self.assertIsNone(chosen)
-        logged = [str(call.args[0]) for call in info_log.call_args_list]
+        logged = [str(call.args[0]) for call in debug_log.call_args_list]
         self.assertTrue(any("スタミナ爆発ドリンク" in m and "0点击跳过" in m for m in logged), logged)
         self.assertTrue(any("ミックススムージー" in m and "0点击跳过" in m for m in logged), logged)
+        self.assertEqual(info_log.call_args_list, [])
 
         # 2) 左格非目标、右格目标 -> 左格 0 点击跳过，右格必须点击 OCR 复核且免复点重读
         frame_mixed = _make_interval_shelf_frame(
@@ -169,7 +171,8 @@ class IntervalShopPrescreenTest(unittest.TestCase):
         }
         action3 = Consult()
         action3._read_shop_drink = Mock(side_effect=AssertionError("已达上限饮料不应点击进详情"))
-        with patch.object(SHOP.logger, "info", create=True) as info_log3:
+        with patch.object(SHOP.logger, "debug", create=True) as debug_log3, \
+                patch.object(SHOP.logger, "info", create=True) as info_log3:
             chosen3 = action3._select_priority_shop_drink(
                 _make_context(),
                 action3.CUSTOM_END_DRINK_SLOTS,
@@ -181,9 +184,10 @@ class IntervalShopPrescreenTest(unittest.TestCase):
                 prescreen_image=frame_capped,
             )
         self.assertIsNone(chosen3)
-        logged3 = [str(call.args[0]) for call in info_log3.call_args_list]
+        logged3 = [str(call.args[0]) for call in debug_log3.call_args_list]
         self.assertTrue(any("初星湯" in m and "0/上限 0" in m and "0点击" in m for m in logged3), logged3)
         self.assertTrue(any("初星黒酢" in m and "1/上限 1" in m and "0点击" in m for m in logged3), logged3)
+        self.assertEqual(info_log3.call_args_list, [])
 
     def test_prescreen_respects_fallback_buy_disabled_collision_low_confidence_and_non_720p(self):
         """兜底候选、高碰撞目标伙伴、低分/低分差、非 720p 与测试桩一律照旧点击 OCR 复核。"""
@@ -342,12 +346,12 @@ class SelectedSlotReuseTest(unittest.TestCase):
         # 2) 兜底购饮命中最后一格 -> 同样复用当前选中态
         action_fb = Consult()
         calls_fb = []
-        names_fb = {slots[0]: "初星水", slots[1]: "初星スペシャル青汁"}
+        names_fb = {slots[0]: "初星水", slots[1]: "初星ホエイプロテイン"}
         action_fb._read_shop_drink = lambda _c, pos, _i: (calls_fb.append(pos) or names_fb[pos], object())
         chosen_fb = action_fb._select_priority_shop_drink(
             None, slots, [], fallback_buy=True, profession="集中"
         )
-        self.assertEqual(chosen_fb, "初星スペシャル青汁")
+        self.assertEqual(chosen_fb, "初星ホエイプロテイン")
         self.assertEqual(calls_fb, [slots[0], slots[1]])
 
         # 3) 命中第 1 格且第 2 格也被点过 -> 当前选中为第 2 格，必须复点第 1 格
@@ -437,7 +441,7 @@ class SiblingRescanSkipTest(unittest.TestCase):
 
         def fake_click(_c, pos, delay=None):
             if pos == action.CUSTOM_END_REFRESH_POS:
-                self.assertEqual(delay, 2.0)
+                self.assertEqual(delay, action.CUSTOM_END_REFRESH_CLICK_DELAY)
                 refreshes.append(shelf_idx[0])
                 shelf_idx[0] += 1
                 points_state[0] -= 20
@@ -638,7 +642,7 @@ class RefreshCostGateTest(unittest.TestCase):
 
                 def fake_click(_c, pos, delay=None):
                     if pos == action.CUSTOM_END_REFRESH_POS:
-                        self.assertEqual(delay, 2.0)
+                        self.assertEqual(delay, action.CUSTOM_END_REFRESH_CLICK_DELAY)
                         refreshes.append(pos)
                         pts_state[0] = 0  # 刷新一次后余额归零结束循环
 
@@ -646,7 +650,7 @@ class RefreshCostGateTest(unittest.TestCase):
                 action._click = fake_click
                 ctx = _make_context(run_recognition=fake_rec)
 
-                with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢"]), \
+                with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星水"]), \
                         patch.object(COMMON, "_hif_nonbattle_screencap", return_value=object()), \
                         patch.object(DRINKS.ProduceHIF__ProduceHIFDrinkAuto, "_bar_full", return_value=False), \
                         patch.object(SHOP.logger, "info", create=True) as info_log:
@@ -677,7 +681,7 @@ class RefreshCostGateTest(unittest.TestCase):
         ]
         frames = [_make_interval_shelf_frame(pair, by_name=self.by_name) for pair, _, _ in shelves]
         round_idx = [0]
-        points = [215]
+        points = [225]
         reads = []
         bought = []
         refreshes = []
@@ -714,7 +718,7 @@ class RefreshCostGateTest(unittest.TestCase):
 
         def fake_click(_c, pos, delay=None):
             if pos == action.CUSTOM_END_REFRESH_POS:
-                self.assertEqual(delay, 2.0)
+                self.assertEqual(delay, action.CUSTOM_END_REFRESH_CLICK_DELAY)
                 cost = shelves[round_idx[0]][2]
                 refreshes.append((round_idx[0], points[0], cost))
                 points[0] -= cost
@@ -729,14 +733,15 @@ class RefreshCostGateTest(unittest.TestCase):
         action._click = fake_click
 
         with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢", "ブーストエキス"]), \
-                patch.object(COMMON, "_hif_nonbattle_screencap", side_effect=lambda _c: frames[round_idx[0]]):
+                patch.object(COMMON, "_hif_nonbattle_screencap", side_effect=lambda _c: frames[round_idx[0]]), \
+                patch.object(COMMON.time, "sleep"):
             action.buy_custom_end_drinks(_make_context(run_recognition=fake_rec))
 
         self.assertEqual(bought, ["初星黒酢"])
-        # 3 轮共 6 个货架格仅 1 次进详情 OCR（即实际买入的 初星黒酢），零冗余复点、零买后重扫
+        # 3 轮共 6 个货架格仅 1 次进详情 OCR（即实际买入的 初星黒酢），零冗余复点、零买后重扫；R3 80-50=30 < SR(75) 停刷
         self.assertEqual(reads, [(1, 1, "初星黒酢")])
-        self.assertEqual(refreshes, [(0, 215, 10), (1, 105, 35)])
-        self.assertEqual(points[0], 70)
+        self.assertEqual(refreshes, [(0, 225, 10), (1, 115, 35)])
+        self.assertEqual(points[0], 80)
 
     def test_refresh_continues_past_ten_until_cost_gate_stops_naturally(self):
         """放宽刷新上限至 40：超过 10 次后只要满足 points - refresh_cost >= 50 + reserve 必须继续刷新直至费用门禁收口。"""
@@ -780,7 +785,7 @@ class RefreshCostGateTest(unittest.TestCase):
 
         def fake_click(_c, pos, delay=None):
             if pos == action.CUSTOM_END_REFRESH_POS:
-                self.assertEqual(delay, 2.0)
+                self.assertEqual(delay, action.CUSTOM_END_REFRESH_CLICK_DELAY)
                 cost = refresh_costs[min(len(refreshes), len(refresh_costs) - 1)]
                 refreshes.append((len(refreshes) + 1, points[0], cost))
                 points[0] -= cost
@@ -792,7 +797,7 @@ class RefreshCostGateTest(unittest.TestCase):
         action._wait_after_custom_end_exchange = lambda _c: True
         action._click = fake_click
 
-        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["ブーストエキス", "初星黒酢"]), \
+        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["ブーストエキス", "初星黒酢", "初星水"]), \
                 patch.object(COMMON, "_hif_nonbattle_screencap", return_value=object()), \
                 patch.object(DRINKS.ProduceHIF__ProduceHIFDrinkAuto, "_bar_full", return_value=False), \
                 patch.object(SHOP.logger, "info", create=True) as info_log:
@@ -828,7 +833,7 @@ class RefreshCostGateTest(unittest.TestCase):
 
         def fake_click2(_c, pos, delay=None):
             if pos == action2.CUSTOM_END_REFRESH_POS:
-                self.assertEqual(delay, 2.0)
+                self.assertEqual(delay, action2.CUSTOM_END_REFRESH_CLICK_DELAY)
                 cost = costs2[min(len(refreshes2), len(costs2) - 1)]
                 refreshes2.append((len(refreshes2) + 1, points2[0], cost))
                 points2[0] -= cost
@@ -836,7 +841,7 @@ class RefreshCostGateTest(unittest.TestCase):
         action2._wait_shop_points = lambda _c, _img, interval=False: points2[0]
         action2._click = fake_click2
 
-        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢"]), \
+        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢", "初星水"]), \
                 patch.object(COMMON, "_hif_nonbattle_screencap", return_value=object()), \
                 patch.object(DRINKS.ProduceHIF__ProduceHIFDrinkAuto, "_bar_full", return_value=False), \
                 patch.object(SHOP.logger, "info", create=True) as info_log2:
@@ -873,11 +878,11 @@ class RefreshCostGateTest(unittest.TestCase):
         action._select_priority_shop_drink = lambda *_a, **_kw: scans.append(1) or None
         action._wait_shop_points = lambda _c, _img, interval=False: 145
         action._click = lambda _c, pos, delay=None: (
-            self.assertEqual(delay, 2.0) or refreshes.append(pos)
+            self.assertEqual(delay, action.CUSTOM_END_REFRESH_CLICK_DELAY) or refreshes.append(pos)
             if pos == action.CUSTOM_END_REFRESH_POS
             else None
         )
-        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢"]), \
+        with patch.object(DRINKS, "_hif_drink_priority_names", return_value=["初星黒酢", "初星水"]), \
                 patch.object(COMMON, "_hif_nonbattle_screencap", return_value=object()), \
                 patch.object(DRINKS.ProduceHIF__ProduceHIFDrinkAuto, "_bar_full", return_value=False), \
                 patch.object(SHOP.logger, "warning", create=True) as warn_log:
@@ -902,7 +907,7 @@ class RefreshCostGateTest(unittest.TestCase):
 
         def click_drop(_c, pos, delay=None):
             if pos == action_drop.CUSTOM_END_REFRESH_POS:
-                self.assertEqual(delay, 2.0)
+                self.assertEqual(delay, action_drop.CUSTOM_END_REFRESH_CLICK_DELAY)
                 refreshes_drop.append(points_drop[0])
                 if len(refreshes_drop) == 2:
                     points_drop[0] -= 50  # 第 2 次刷新成功扣费，应复位 stale_refresh_count
@@ -944,7 +949,7 @@ class RefreshCostGateTest(unittest.TestCase):
         action_buy._confirm_custom_end_exchange = lambda _c: True
         action_buy._wait_after_custom_end_exchange = lambda _c: True
         action_buy._click = lambda _c, pos, delay=None: (
-            self.assertEqual(delay, 2.0) or refreshes_buy.append(points_buy[0])
+            self.assertEqual(delay, action_buy.CUSTOM_END_REFRESH_CLICK_DELAY) or refreshes_buy.append(points_buy[0])
             if pos == action_buy.CUSTOM_END_REFRESH_POS
             else None
         )

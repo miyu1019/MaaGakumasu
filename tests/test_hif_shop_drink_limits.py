@@ -190,7 +190,7 @@ class ShopDrinkOwnedLimitsTest(unittest.TestCase):
             self.assertEqual(bought, ["初星湯", "ブーストエキス"])
             self.assertEqual(finished, [True])
             self.assertTrue(
-                any("跳过饮料 初星黒酢: 已持有 2/上限 2" in str(c.args[0]) for c in info_log.call_args_list),
+                any("第1格「初星黒酢」已达持有上限（2/2），跳过" in str(c.args[0]) for c in info_log.call_args_list),
                 [c.args[0] for c in info_log.call_args_list],
             )
 
@@ -255,7 +255,8 @@ class ShopDrinkOwnedLimitsTest(unittest.TestCase):
             self.assertEqual(bought, ["初星黒酢"])
             self.assertEqual(refreshes, [])
             self.assertTrue(
-                any("跳过饮料 初星湯: 已持有 0/上限 0" in str(c.args[0]) for c in info_log.call_args_list)
+                any("第1格「初星湯」已达持有上限（0/0），跳过" in str(c.args[0]) for c in info_log.call_args_list),
+                [c.args[0] for c in info_log.call_args_list],
             )
 
         # 场景 B：进店时显式名单全部 pre_battle2_max=0（无兜底）-> 0 扫格、0 刷新、不花 30P
@@ -419,8 +420,11 @@ class ShopDrinkOwnedLimitsTest(unittest.TestCase):
             weird_colored = np.zeros((64, 64, 3), dtype=np.uint8)
             weird_colored[:, :32] = (15, 220, 20)
             weird_colored[:, 32:] = (220, 15, 220)
+            weird_colored[::4, :] = (25, 45, 25)
             dark_green_can = np.full((64, 64, 3), (22, 95, 22), dtype=np.uint8)
             dark_green_can[14:50, 18:46] = (18, 125, 28)
+            dark_green_can[14:50:4, 18:46] = (10, 45, 12)
+            dark_green_can[14:50, 18:46:4] = (32, 160, 40)
             frame = _make_bar_frame([weird_colored, dark_green_can, None, None], by_name=self.by_name)
 
             ocr_calls = []
@@ -617,7 +621,7 @@ class ShopDrinkOwnedLimitsTest(unittest.TestCase):
         action_prio = Consult()
         slots = action_prio.DRINK_SLOTS[:2]
         action_prio._read_shop_drink = lambda _c, pos, _i: (
-            ("初星スペシャル青汁", object()) if pos == slots[0] else ("初星水", object())
+            ("初星ホエイプロテイン", object()) if pos == slots[0] else ("初星水", object())
         )
         self.assertEqual(
             action_prio._select_priority_shop_drink(
@@ -637,7 +641,7 @@ class ShopDrinkOwnedLimitsTest(unittest.TestCase):
                 fallback_buy=True,
                 profession="集中",
             ),
-            "初星スペシャル青汁",
+            "初星ホエイプロテイン",
         )
         # 默认 fallback_buy=False 时不兜底
         self.assertIsNone(
@@ -677,7 +681,9 @@ class HealFullHealthSkipTest(unittest.TestCase):
                         patch.object(SHOP.logger, "info", create=True) as info_log:
                     self.assertTrue(action._heal_before_customization(ctx))
                 self.assertIsNone(action._heal_entry_health)
-                self.assertTrue(any("0点击跳过回血" in str(c.args[0]) for c in info_log.call_args_list))
+                self.assertTrue(
+                    any("当前体力已满" in str(c.args[0]) and "跳过回体" in str(c.args[0]) for c in info_log.call_args_list)
+                )
 
         # heal_reserve > 0 且入店未预读 _heal_entry_health，但在余额校验截图中读出满血 -> 同样 0 点击跳过
         action_res = Custom()

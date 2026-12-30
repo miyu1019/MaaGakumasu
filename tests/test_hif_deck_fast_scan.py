@@ -445,7 +445,7 @@ class DeckFastScanTimingTests(unittest.TestCase):
 
         rounds = [
             {slots[0]: "やる気は満点", slots[1]: "ラブリーウインク", slots[2]: "ラブリーウインク"},
-            {slots[0]: "私がスター", slots[1]: "やる気は満点", slots[2]: "ラブリーウインク"},
+            {slots[0]: "私がスター+", slots[1]: "やる気は満点", slots[2]: "ラブリーウインク"},
         ]
         round_idx = [0]
         click_delays = []
@@ -517,8 +517,8 @@ class DeckFastScanTimingTests(unittest.TestCase):
         # 第 1 轮第 3 格（同名）保守档
         self.assertGreaterEqual(per_slot_stats[2][3], 3)
         self.assertGreaterEqual(per_slot_stats[2][4], 0.75)
-        # 第 2 轮首格（重抽后必须重置 _scan_prev_name 为空串走首格保守档）
-        self.assertEqual(per_slot_stats[3][2], "私がスター")
+        # 第 2 轮首格（重抽后必须重置 _scan_prev_name 为空串走首格保守档，且保留末尾 +）
+        self.assertEqual(per_slot_stats[3][2], "私がスター+")
         self.assertGreaterEqual(per_slot_stats[3][3], 3)
         self.assertGreaterEqual(per_slot_stats[3][4], 0.75)
 
@@ -584,7 +584,7 @@ class DeckFastScanTimingTests(unittest.TestCase):
             stopping=False,
             controller=NS(post_click=lambda x, y: ex_clicks.append((x, y)) or NS(wait=lambda: None)),
         )
-        ex_names = iter(["其他卡", "表現の基本+"])
+        ex_names = iter(["其他卡", "表現の基本"])
         exchange._replacement_targets = lambda _ctx: [exchange.TARGET]
         exchange._swap_out_options = lambda _ctx: {}
         exchange._customized_card = lambda _img: False
@@ -594,7 +594,7 @@ class DeckFastScanTimingTests(unittest.TestCase):
                 patch.object(COMMON.time, "sleep", return_value=None):
             self.assertTrue(exchange.run(ex_ctx, None))
         self.assertEqual(ex_clicks, [(10, 10), (20, 20)])
-        self.assertEqual(exchange._scan_prev_name, "表現の基本+")
+        self.assertEqual(exchange._scan_prev_name, "表現の基本")
 
         # 3) SupplyCardAuto: 1 参 _wait_supply_card_name + 2 参 _click
         supply = SUPPLY_CLS()

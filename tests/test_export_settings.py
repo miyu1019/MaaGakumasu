@@ -37,7 +37,14 @@ class ExportSettingsTests(unittest.TestCase):
                            'data/hif/run_history.jsonl': b'{"run":1,"score":12345}\n',
                            'data/hif/finish_001.png': b'png-bytes',
                            'backup/old.zip': b'previous backup', 'MaaGakumasu.exe': b'program',
-                           'config/instances/hif.json.before-task-state-v1.bak': b'{"legacy_task_state":true}'}.items():
+                           'config/instances/hif.json.before-task-state-v1.bak': b'{"legacy_task_state":true}',
+                           'config/config.json.before-background-defaults-v1.bak': b'{"legacy_bg":true}',
+                           'config/hif/.local_control.json': b'{"port":18765,"token":"secret"}',
+                           'config/hif/.local_control.json.lock': b'lock',
+                           'config/hif/.legacy_v1_archived.json': b'{"archive_dir":"C:\\\\Users\\\\private\\\\backup\\\\legacy_v1_20261229"}',
+                           'config/hif/strategy_v2.json.tmp': b'{"partial":true}',
+                           'config/config.json.tmp': b'partial',
+                           'config/.write_probe': b'probe'}.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -137,8 +144,8 @@ class ExportSettingsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return next((self.root / 'backup').glob('maa-settings-*.zip'))
 
-    def destination(self):
-        target = Path(self.directory.name) / '新版 with spaces [3] !'
+    def destination(self, name='新版 with spaces [3] !'):
+        target = Path(self.directory.name) / name
         (target / 'config').mkdir(parents=True)
         (target / 'config/config.json').write_bytes(b'{"newer_theme":"green"}')
         (target / 'config/new-setting.json').write_bytes(b'{"new_default":true}')
@@ -224,6 +231,62 @@ class ExportSettingsTests(unittest.TestCase):
                                 capture_output=True, text=True, errors='replace', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((target / 'config/hif/cards_priority.json').read_bytes(), self.settings['config/hif/cards_priority.json'])
+
+    def _write_manifest_zip(self, path, entries):
+        manifest = {'format': 1, 'created_utc': '2026-12-29T00:00:00Z', 'files': {}}
+        with zipfile.ZipFile(path, 'w') as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+                manifest['files'][name] = {
+                    'bytes': len(data),
+                    'sha256': hashlib.sha256(data).hexdigest(),
+                }
+            archive.writestr('backup-manifest.json', json.dumps(manifest))
+
+    def test_import_skips_ephemeral_and_temp_entries_from_older_backups_after_manifest_check(self):
+        target = self.destination()
+        legacy_zip = Path(self.directory.name) / 'v261229-legacy.zip'
+        skipped_entries = {
+            'config/hif/.local_control.json': b'{"port":18765,"token":"secret"}',
+            'config/hif/.local_control.json.tmp': b'tmp-token',
+            'config/hif/.legacy_v1_archived.json': b'{"archive_dir":"D:\\\\old\\\\backup\\\\legacy_v1_1"}',
+            'config/hif/strategy_v2.json.tmp': b'{"partial":true}',
+            'config/.write_probe': b'probe',
+            'config/config.json.before-background-defaults-v1.bak': b'{"old_bg":true}',
+        }
+        kept_entries = {
+            'config/config.json': b'{"theme":"imported"}',
+            'config/hif/strategy_v2.json': b'{"schema_version":2,"professions":{}}',
+        }
+        self._write_manifest_zip(legacy_zip, {**kept_entries, **skipped_entries})
+
+        result = self.run_import(target, legacy_zip)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name, data in kept_entries.items():
+            self.assertEqual((target / name).read_bytes(), data, name)
+        for name in skipped_entries:
+            self.assertFalse((target / name).exists(), f'ephemeral entry should not be written: {name}')
+
+        # Tampering even a skipped entry must still fail SHA-256 verification before changing destination.
+        target_tampered = self.destination('新版 tampered [4] !')
+        tampered_zip = Path(self.directory.name) / 'v261229-tampered.zip'
+        self._write_manifest_zip(tampered_zip, {**kept_entries, **skipped_entries})
+        tampered_bad = Path(self.directory.name) / 'v261229-tampered-bad.zip'
+        with zipfile.ZipFile(tampered_zip) as src, zipfile.ZipFile(tampered_bad, 'w') as dst:
+            for name in src.namelist():
+                dst.writestr(name, b'corrupted' if name == 'config/hif/.legacy_v1_archived.json' else src.read(name))
+        res_tampered = self.run_import(target_tampered, tampered_bad)
+        self.assertNotEqual(res_tampered.returncode, 0)
+        self.assertIn('verification failed', res_tampered.stderr)
+        self.assertEqual((target_tampered / 'config/config.json').read_bytes(), b'{"newer_theme":"green"}')
+        self.assertFalse((target_tampered / 'backup').exists())
+
+        # A backup containing only skipped entries has no real config files and must be rejected.
+        only_skipped_zip = Path(self.directory.name) / 'only-skipped.zip'
+        self._write_manifest_zip(only_skipped_zip, skipped_entries)
+        res_empty = self.run_import(target_tampered, only_skipped_zip)
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn('no config files', res_empty.stderr)
 
 
 if __name__ == '__main__':

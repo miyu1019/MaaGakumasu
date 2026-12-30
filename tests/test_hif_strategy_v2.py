@@ -36,7 +36,7 @@ class _DummyContext:
 class TestStrategyV2CatalogAndDefaults(unittest.TestCase):
     def test_catalog_489_cards_and_28_drinks_bidirectional_zero_renames(self):
         cat = strategy_v2.load_catalog()
-        self.assertEqual(len(cat.card_ids), 489)
+        self.assertEqual(len(cat.card_ids), 490)
         self.assertEqual(len(cat.drink_ids), 28)
         self.assertEqual(len(cat.custom_options_by_card_id), 249)
         self.assertTrue(all(type(cid) is int and cid > 0 for cid in cat.card_ids))
@@ -79,7 +79,7 @@ class TestStrategyV2CatalogAndDefaults(unittest.TestCase):
             self.assertFalse((cat_dir / "hif_card_renames.json").exists())
 
             cat = strategy_v2.load_catalog(cat_dir)
-            self.assertEqual(len(cat.card_ids), 489)
+            self.assertEqual(len(cat.card_ids), 490)
             self.assertEqual(len(cat.drink_ids), 28)
 
             default_data = json.loads(
@@ -145,8 +145,11 @@ class TestStrategyV2CatalogAndDefaults(unittest.TestCase):
             self.assertEqual(cfg["drinks"]["preferred_drink_ids"], [], msg=prof)
             self.assertEqual(cfg["drinks"]["battle_rules"], [], msg=prof)
 
-        # 默认配置未引用任何 HUD 条件，必须 0 扫描开销
-        self.assertEqual(strategy_v2.extract_required_hud_metrics(data), set())
+        # 默认集中策略含国民手牌条件与反向检索条件，静态声明 3 项指标（无关手牌运行时仍惰性 0 扫描）
+        self.assertEqual(
+            strategy_v2.extract_required_hud_metrics(data),
+            {"buff:good_condition", "hand_card_count", "remaining_card_uses"},
+        )
 
 
 class TestStrategyV2ValidationAndFailSafe(unittest.TestCase):
@@ -682,7 +685,7 @@ class TestPureHelperV2Bridges(unittest.TestCase):
 
     def test_card_fallback_v2_integer_ids(self):
         meta_by_id = card_fallback.load_card_metadata_by_id()
-        self.assertEqual(len(meta_by_id), 489)
+        self.assertEqual(len(meta_by_id), 490)
         choice = card_fallback.choose_removal_candidate_v2(
             ["わたしだけの思い出+", "思考の基本+"],
             profession="集中",

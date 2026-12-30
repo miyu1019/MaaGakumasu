@@ -529,7 +529,7 @@ class HealReserveBudgetTest(unittest.TestCase):
                 action._read_p_points.assert_called_once()
                 self.assertTrue(
                     any(
-                        f"当前P点={current_points}P ≤ 回血保留下限=120P，跳过回血" in str(c.args[0])
+                        f"当前P点={current_points}P ≤ 回体保留下限=120P，跳过回体" in str(c.args[0])
                         for c in info_log.call_args_list
                     )
                 )
@@ -545,7 +545,7 @@ class HealReserveBudgetTest(unittest.TestCase):
         action._read_p_points.assert_called_once()
         self.assertTrue(
             any(
-                "设置了回血保留下限=120P，但无法确认当前P点，保守跳过回血" in str(c.args[0])
+                "设置了回体保留下限=120P，但无法确认当前P点，保守跳过回体" in str(c.args[0])
                 for c in warn_log.call_args_list
             )
         )

@@ -210,8 +210,9 @@ class RewardSceneTest(unittest.TestCase):
             self.assertFalse(run_action.run(run_ctx, None))
         self.assertEqual(run_clicks, [(600, 915)])
         self.assertEqual(run_stops, [])
-        self.assertTrue(any('HIF安全停止' in msg for msg in run_errors))
-        self.assertTrue(any('HIF饮料领取页' in msg for msg in run_errors))
+        self.assertEqual(len(run_errors), 1, run_errors)
+        self.assertIn('HIF安全停止', run_errors[0])
+        self.assertIn('舍弃后未确认数量减少', run_errors[0])
 
 
 if __name__ == '__main__':

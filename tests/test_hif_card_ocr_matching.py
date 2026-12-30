@@ -44,7 +44,7 @@ class CardOcrMatching489Test(unittest.TestCase):
     def test_489_catalog_exact_confusable_and_punctuation_layers_have_zero_collisions(self):
         from extensions.hif import card_fallback as cf
 
-        self.assertEqual(len(self.all_keys), 489)
+        self.assertEqual(len(self.all_keys), 490)
         for layer_fn in (
             cf.normalize_card_ocr_exact,
             cf.fold_card_ocr_confusables,
@@ -199,6 +199,7 @@ class CardOcrMatching489Test(unittest.TestCase):
             (self.id_to_name[421], self.id_to_name[629]),
             (self.id_to_name[607], self.id_to_name[833]),
             (self.id_to_name[756], self.id_to_name[758]),
+            (self.id_to_name[949], self.id_to_name[951]),
         }
         self.assertEqual(set(prefix_pairs), expected_prefix_pairs)
 

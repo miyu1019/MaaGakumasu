@@ -1239,8 +1239,8 @@ class BattleDecisionHudIntegrationTest(unittest.TestCase):
             action._load_hif_sequences()
             action._load_hif_battle_drink_policy()
 
-        # 1) battle 投影：489 张卡完整 ID 映射、card_name / priority_boost=None / priority_override=0 / followup_rules
-        self.assertEqual(len(action._card_id_to_key), 489)
+        # 1) battle 投影：490 张卡完整 ID 映射、card_name / priority_boost=None / priority_override=0 / followup_rules
+        self.assertEqual(len(action._card_id_to_key), 490)
         self.assertEqual(action._card_id_to_key[163], "国民的アイドル+")
         self.assertEqual(action.priority_index, {"国民的アイドル+": 0, "魅惑の視線+": 2})
         self.assertEqual(action.no_extra_turn_keys, {"国民的アイドル+"})

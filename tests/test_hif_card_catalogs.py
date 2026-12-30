@@ -67,6 +67,7 @@ class CardCatalogTests(unittest.TestCase):
             941: ('海底のゆりかご+', 'SSR', 'logic', 'active', 'pIdol', True),
             947: ('叶えた夢は、いまも+', 'SSR', 'sense', 'mental', 'pIdol', True),
             949: ('皆さんを夢中に+', 'SSR', 'sense', 'mental', 'pIdol', True),
+            951: ('皆さんを夢中に（輝）+', 'SSR', 'sense', 'active', 'pIdol', True),
             953: ('夢みたいな現実+', 'SSR', 'logic', 'mental', 'pIdol', True),
             955: ('伝われ～～～っ！+', 'SSR', 'logic', 'mental', 'pIdol', True),
         }

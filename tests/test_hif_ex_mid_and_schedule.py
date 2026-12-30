@@ -790,7 +790,7 @@ class CardGetAndStrengthenHardeningTest(unittest.TestCase):
         action = MID.ProduceHIFCardGetAuto()
         slot_centers = action.CARD_SLOTS
         slot_boxes = [[cx - 62, cy - 62, 124, 124] for cx, cy in slot_centers]
-        slot_names = ["表現の基本", "静かな意志", "愛嬌"]
+        slot_names = ["表現の基本", "静かな意志+", "愛嬌"]
         state = {"detail_open": True, "mid_detail_triggered": False, "selected": None, "confirmed": False}
         clicks = []
 
@@ -1053,10 +1053,10 @@ class ScheduleDay3AndTrainRegexTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(clicks, [])
         self.assertEqual(mock_defer.call_count, 1)
-        self.assertIn("兄弟槽可见", mock_defer.call_args.args[2])
+        self.assertIn("同排其他行动按钮可见", mock_defer.call_args.args[2])
         self.assertEqual(SCHEDULE.ProduceHIF__ProduceHIFRestAuto._confirm_until, 0.0)
 
-        # 2) 目标 supply 始终未命中，但兄弟槽 おでかけ 可见 -> 拒休并 _hif_defer
+        # 2) 目标 supply 始终未命中，但同排其他行动按钮 おでかけ 可见 -> 拒休并 _hif_defer
         ok2, clicks2, mock_defer2, _ = self._run_rest_action(
             day_text="4日",
             day3_action="supply",
@@ -1065,7 +1065,7 @@ class ScheduleDay3AndTrainRegexTest(unittest.TestCase):
         self.assertTrue(ok2)
         self.assertEqual(clicks2, [])
         self.assertEqual(mock_defer2.call_count, 1)
-        self.assertIn("兄弟槽可见", mock_defer2.call_args.args[2])
+        self.assertIn("同排其他行动按钮可见", mock_defer2.call_args.args[2])
 
     def test_rest_exhausted_halfwidth_and_fullwidth_zero_refuses_rest_and_defers(self):
         for badge_text in ("あと0回", "あと０回"):
@@ -1245,7 +1245,7 @@ class LessonOptionDynamicFlowTest(unittest.TestCase):
         self.assertEqual(SCHEDULE.ProduceHIF__ProduceHIFOptionAuto._detect_choice_rows(f_unchanged_miss), [])
         self.assertFalse(SCHEDULE.ProduceHIF__ProduceHIFOptionAuto._frame_region_changed(f_white, f_unchanged_miss))
 
-        frames = [f_white, f_anim, f_white, f_white, f_unchanged_miss, f_exit, f_exit]
+        frames = [f_white, f_anim, f_white, f_white, f_white, f_unchanged_miss, f_exit, f_exit]
         idx = [0]
         clicks = []
 
@@ -1264,9 +1264,9 @@ class LessonOptionDynamicFlowTest(unittest.TestCase):
             self.assertTrue(
                 SCHEDULE.ProduceHIF__ProduceHIFOptionAuto().run(ctx, NS(node_name="ProduceHIF__ProduceHIFOptionFlag"))
             )
-        # 选中第 2 行（集中 -> center=(360, 800)）双击，并严格等待 2 帧变化离页
+        # 选中第 2 行（集中 -> center=(360, 800)）双击（含首击后基准刷新截屏），并严格等待 2 帧变化离页
         self.assertEqual(clicks, [(360, 800), (360, 800)])
-        self.assertEqual(idx[0], 7)
+        self.assertEqual(idx[0], 8)
 
     def test_option_auto_dynamic_already_selected_single_clicks_and_bounded_retry_on_linger(self):
         # 1) 紫幕预览目标行 1 已选中 -> 首击即提交（仅 1 击），随后双帧离页
@@ -1289,10 +1289,10 @@ class LessonOptionDynamicFlowTest(unittest.TestCase):
             )
         self.assertEqual(clicks1, [(360, 800)])
 
-        # 2) 白条两击后三横条仍稳定滞留 2 帧 -> 有界补点第 3 击后双帧离页
+        # 2) 白条两击（含首击后基准刷新截屏）后三横条仍稳定滞留 2 帧 -> 有界补点第 3 击后双帧离页
         f_white = _make_base_frame(60)
         _paint_lesson_bars(f_white, mode="white")
-        frames2 = [f_white, f_white, f_white, f_white, f_exit, f_exit]
+        frames2 = [f_white, f_white, f_white, f_white, f_white, f_exit, f_exit]
         idx2 = [0]
         clicks2 = []
         ctx2 = _make_context(

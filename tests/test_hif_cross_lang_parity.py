@@ -1506,7 +1506,11 @@ class _VectorParityMixin:
         self.assertEqual(strategy_v2.validate_strategy_v2(default_doc, catalog=cat), [], label)
         repo_defaults = json.loads((ROOT / "extensions" / "hif" / "defaults" / "strategy_v2.json").read_text(encoding="utf-8"))
         self.assertEqual(default_doc, repo_defaults, label)
-        self.assertEqual(strategy_v2.extract_required_hud_metrics(default_doc), set(), label)
+        self.assertEqual(
+            strategy_v2.extract_required_hud_metrics(default_doc),
+            {"buff:good_condition", "hand_card_count", "remaining_card_uses"},
+            label,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             v2_path = Path(tmp) / "strategy_v2.json"
@@ -2259,7 +2263,12 @@ class TestStaticCSharpSourceParity(unittest.TestCase):
         for flag_key in strategy_v2.SCHEDULE_OPTIONAL_BOOL_FLAGS:
             self.assertIn(f'"{flag_key}"', store_src, f"HifStrategyV2Store.cs missing schedule flag: {flag_key}")
             self.assertIn(f'"{flag_key}"', share_src, f"HifPriorityShare.cs missing schedule flag: {flag_key}")
-        for token in ("，随机撤回=强化/换卡", "，随机撤回=强化", "，随机撤回=换卡"):
+        for token in (
+            '"随机撤回=强化/换卡"',
+            '"随机撤回=强化"',
+            '"随机撤回=换卡"',
+            'string.Join("，", parts)',
+        ):
             self.assertIn(token, share_src, f"HifPriorityShare.cs missing revert summary token: {token}")
         for token in (
             "ReadPriorityValue(",

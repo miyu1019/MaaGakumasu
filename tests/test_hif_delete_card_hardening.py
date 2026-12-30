@@ -10,7 +10,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from extensions.hif import strategy_v2
+from extensions.hif import battle_vision, strategy_v2
 from tests.test_hif_behavior import (
     COMMON,
     MODULES,
@@ -70,10 +70,88 @@ def _paint_orange_ring(frame: np.ndarray, pos: tuple[int, int], bgr: tuple[int, 
     frame[y - 56:y + 56, x + 56:x + 62] = bgr
 
 
-def _paint_custom_badge(frame: np.ndarray, roi: tuple[int, int, int, int]) -> None:
+def _paint_custom_badge(frame: np.ndarray, roi: tuple[int, int, int, int], digit: str = "1") -> None:
+    """绘制 detail_thumb 翠绿同心圆（BGR 108,199,56）与居中白字。"""
     x0, y0, x1, y1 = roi
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-    cv2.circle(frame, (cx, cy), 12, (40, 200, 20), -1)
+    cv2.circle(frame, (cx, cy), 13, (136, 218, 86), -1)
+    cv2.circle(frame, (cx, cy), 12, (108, 199, 56), -1)
+    cv2.putText(
+        frame,
+        str(digit),
+        (cx - 5, cy + 5),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+
+def _fallback_detect_custom_badge(image, box, *, card_kind: str = "hand", yolo_label=None):
+    if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] < 3 or box is None or len(box) < 4:
+        return None, None
+    bx, by, bw, bh = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+    if bw <= 0 or bh <= 0:
+        return None, None
+    if battle_vision.is_card_flashing(image, [bx, by, bw, bh], ratio=0.90):
+        return None, None
+    if card_kind == "detail_thumb":
+        rx, ry, half, r_in, r_lo, r_hi, o_lo, o_hi, min_em, d_lo, d_hi = (
+            0.510, 0.787, 20, 7.0, 7.0, 12.5, 15.0, 18.0, 140, 18, 130
+        )
+    elif card_kind == "grid":
+        rx, ry, half, r_in, r_lo, r_hi, o_lo, o_hi, min_em, d_lo, d_hi = (
+            0.515, 0.708, 20, 6.8, 6.8, 12.0, 14.5, 17.5, 130, 16, 120
+        )
+    else:
+        rx, ry, half, r_in, r_lo, r_hi, o_lo, o_hi, min_em, d_lo, d_hi = (
+            0.505, 0.724, 24, 8.5, 8.5, 14.5, 17.5, 20.5, 200, 25, 170
+        )
+    h_img, w_img = image.shape[:2]
+    cx_e, cy_e = int(round(bx + rx * bw)), int(round(by + ry * bh))
+    x0, y0, x1, y1 = cx_e - half, cy_e - half, cx_e + half, cy_e + half
+    if x0 < 0 or y0 < 0 or x1 > w_img or y1 > h_img:
+        return None, None
+    patch = image[y0:y1, x0:x1, :3]
+    b_ch, g_ch, r_ch = patch[:, :, 0].astype(np.int16), patch[:, :, 1].astype(np.int16), patch[:, :, 2].astype(np.int16)
+    pre = ((g_ch - r_ch) >= 25) & ((b_ch - r_ch) >= 5) & (g_ch >= 45)
+    if int(pre.sum()) < min_em:
+        return False, 0
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0].astype(np.int16), hsv[:, :, 1].astype(np.int16), hsv[:, :, 2].astype(np.int16)
+    em = pre & (h_ch >= 63) & (h_ch <= 81) & (s_ch >= 80) & (v_ch >= 45)
+    ys, xs = np.indices(em.shape)
+    m1 = em & (np.hypot(xs - half, ys - half) <= r_hi + 4.5)
+    if int(m1.sum()) < min_em:
+        return False, 0
+    cx, cy = float(xs[m1].mean()), float(ys[m1].mean())
+    if abs(cx - half) > 7.5 or abs(cy - half) > 7.5:
+        return False, 0
+    m2 = em & (np.hypot(xs - cx, ys - cy) <= r_hi + 2.0)
+    if int(m2.sum()) < min_em:
+        return False, 0
+    cx, cy = float(xs[m2].mean()), float(ys[m2].mean())
+    dist = np.hypot(xs - cx, ys - cy)
+    ring = (dist >= r_lo) & (dist <= r_hi)
+    outer = (dist >= o_lo) & (dist <= o_hi)
+    if float(em[ring].mean()) < 0.70 or float(em[outer].mean()) > 0.55:
+        return False, 0
+    angles = np.arctan2(ys - cy, xs - cx)
+    for k in range(8):
+        lo_a = -np.pi + k * np.pi / 4.0
+        hi_a = lo_a + np.pi / 4.0
+        oct_mask = ring & (angles >= lo_a) & (angles < hi_a)
+        if oct_mask.any() and float(em[oct_mask].mean()) < 0.45:
+            return False, 0
+    ring_em = ring & em
+    ring_v = float(np.median(v_ch[ring_em]))
+    ring_s = float(np.median(s_ch[ring_em]))
+    digit_mask = (dist <= r_in) & (~em) & ((v_ch >= ring_v + 6) | (v_ch >= 220)) & (s_ch <= max(85.0, ring_s - 45.0))
+    digit_px = int(digit_mask.sum())
+    if not (d_lo <= digit_px <= d_hi):
+        return False, 0
+    return True, 1
 
 
 def _delete_deck_image(offset: int, rows: int = 6, seed: int = 11) -> np.ndarray:
@@ -121,6 +199,10 @@ def _ocr_miss():
 class _HardeningBase(unittest.TestCase):
     def setUp(self):
         self.enterContext(hif_patch("STRATEGY_V2_CONFIG_PATH", str(_ABSENT_V2_PATH)))
+        if not hasattr(battle_vision, "detect_custom_badge"):
+            self.enterContext(
+                patch.object(battle_vision, "detect_custom_badge", _fallback_detect_custom_badge, create=True)
+            )
         SWAP_CLS.reset_delete_card_state()
         self.addCleanup(SWAP_CLS.reset_delete_card_state)
 
@@ -389,7 +471,7 @@ class CardDeleteFullDeckScrollTest(_HardeningBase):
         # 为每格分配不同卡名，目标卡仅位于第 5 行（第 18 / 19 格）。
         names_offset0 = {pos: f"一页卡{idx}" for idx, pos in enumerate(action.CARD_GRID)}
         names_offset147 = {(x, row5_y): f"二页卡{col}" for col, x in enumerate(action.COLUMN_X)}
-        names_offset147[target_pos] = "記録カードB+" if from_consult else "優先削除卡+"
+        names_offset147[target_pos] = "記録カードB" if from_consult else "優先削除卡"
 
         def read_name(_ctx):
             pos = clicks[-1]
@@ -809,6 +891,52 @@ class CardDeleteSelectionGuardAndCustomizationTest(_HardeningBase):
                     hif_patch("cv2", cv2), hif_patch("np", np), patch.object(COMMON.time, "sleep"):
                 self.assertTrue(action_consult.delete_remembered_card(ctx_c, name0))
 
+    def test_custom_badge_rejects_sprechchor_glowstick_and_catalog_hard_negatives(self):
+        # H≈53 黄绿荧光棒斜条（旧宽阈值误报 >150px）
+        yg_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[53, 180, 220]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        for cls in (EXCHANGE_CLS, DELETE_CLS):
+            with self.subTest(surface=cls.__name__, kind="sprechchor_glowstick"):
+                x0, y0, x1, y1 = cls.CUSTOM_BADGE_ROI
+                frame = _blank_frame(30)
+                cv2.line(frame, (x0 - 8, y1 + 6), (x1 + 8, y0 - 6), yg_bgr, 12)
+                roi_hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+                legacy_hits = cv2.countNonZero(cv2.inRange(roi_hsv, np.array([35, 100, 100]), np.array([90, 255, 255])))
+                self.assertGreater(legacy_hits, 150)
+                with hif_patch("cv2", cv2), hif_patch("np", np):
+                    self.assertFalse(cls._customized_card(frame))
+
+            with self.subTest(surface=cls.__name__, kind="solid_emerald_and_digitless"):
+                x0, y0, x1, y1 = cls.CUSTOM_BADGE_ROI
+                cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                solid = _blank_frame(30)
+                solid[y0 - 40 : y1 + 40, x0 - 40 : x1 + 40] = (108, 199, 56)
+                no_digit = _blank_frame(30)
+                cv2.circle(no_digit, (cx, cy), 13, (108, 199, 56), -1)
+                with hif_patch("cv2", cv2), hif_patch("np", np):
+                    self.assertFalse(cls._customized_card(solid))
+                    self.assertFalse(cls._customized_card(no_digit))
+
+        icons_dir = ROOT / "assets" / "resource" / "base" / "image" / "hif" / "hif_card_icons"
+        for cid, thumb_box, cls in (
+            (87, (35, 266, 143, 143), EXCHANGE_CLS),
+            (419, (35, 266, 143, 143), EXCHANGE_CLS),
+            (788, (35, 266, 143, 143), EXCHANGE_CLS),
+            (926, (35, 266, 143, 143), EXCHANGE_CLS),
+            (87, (35, 111, 143, 143), DELETE_CLS),
+            (419, (35, 111, 143, 143), DELETE_CLS),
+        ):
+            icon_path = icons_dir / f"{cid}.webp"
+            if not icon_path.is_file():
+                continue
+            icon = cv2.imdecode(np.frombuffer(icon_path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(icon, str(icon_path))
+            resized = cv2.resize(icon, (143, 143), interpolation=cv2.INTER_AREA)
+            frame = _blank_frame(30)
+            tx, ty, tw, th = thumb_box
+            frame[ty : ty + th, tx : tx + tw] = resized
+            with self.subTest(card_id=cid, surface=cls.__name__), hif_patch("cv2", cv2), hif_patch("np", np):
+                self.assertFalse(cls._customized_card(frame))
+
     def test_event_delete_prefers_uncustomized_version_in_target_and_fallback(self):
         base = _blank_frame(35)
         for idx, pos in enumerate(DELETE_CLS.CARD_GRID[:2]):
@@ -1082,7 +1210,7 @@ class CardCopyAutoInheritanceHardeningTest(_HardeningBase):
         # 1) 即使存在 swap_out_options 保护，复制卡事件仍允许复制已定制卡，且支持第 5 行滚动 + 防 toggle 双击。
         action = COPY_CLS()
         row5_y = action.ROW_CENTER_Y0 + 4 * action.ROW_PITCH - 147
-        target_pos = (action.COLUMN_X[0], row5_y)
+        target_pos = (action.COLUMN_X[3], row5_y)
         btn_box = [280, 1135, 160, 50]
         page0 = _delete_deck_image(0, seed=21)
         page1 = _delete_deck_image(147, seed=21)
@@ -1154,7 +1282,8 @@ class CardCopyAutoInheritanceHardeningTest(_HardeningBase):
                 patch.object(SWAP_CLS, "_load_swap_want", return_value=[{"name": "脚光+"}]), \
                 patch.object(COMMON.time, "sleep"):
             self.assertTrue(action.run(context, None))
-        self.assertEqual(swipes, [1])
+        # 非最高 3 次定制须滑至列表底确认无更高副本，末格命中仍防 toggle 双击
+        self.assertEqual(swipes, [1, 1])
         self.assertEqual(clicks.count(target_pos), 1)
         self.assertEqual(clicks.count((360, 1160)), 2)
 
@@ -1301,7 +1430,7 @@ class ExchangeAutoHardeningAndIsolationTest(_HardeningBase):
 
         action = EXCHANGE_CLS()
         action.CARD_GRID = [(10, 10), (20, 20)]
-        names = {(10, 10): "脚光+", (20, 20): "パフォーマンスの基本+"}
+        names = {(10, 10): "脚光+", (20, 20): "パフォーマンスの基本"}
         action._wait_stable_name = lambda _ctx: (object(), names[clicks[-1]])
         action._customized_card = lambda _img: False
         action._click_text = lambda *_a: True
@@ -1376,7 +1505,7 @@ class ExchangeAutoHardeningAndIsolationTest(_HardeningBase):
         ctx_ex.tasker = SimpleNamespace(stopping=False, controller=_make_controller(object(), clicks))
         exchange = EXCHANGE_CLS()
         exchange.CARD_GRID = [(10, 10), (20, 20)]
-        names = {(10, 10): "脚光+", (20, 20): "パフォーマンスの基本+"}
+        names = {(10, 10): "脚光+", (20, 20): "パフォーマンスの基本"}
         exchange._wait_stable_name = lambda _ctx: (object(), names[clicks[-1]])
         exchange._customized_card = lambda _img: False
         exchange._click_text = lambda *_a: True

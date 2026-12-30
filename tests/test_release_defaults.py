@@ -26,6 +26,37 @@ class PublicDefaultsTests(unittest.TestCase):
         conc = data['professions']['集中']
         self.assertTrue(conc['battle']['priority_card_ids'])
         self.assertTrue(conc['drinks']['preferred_drink_ids'])
+        self.assertEqual(
+            conc['battle']['card_rules'],
+            [
+                {
+                    'card_id': 163,
+                    'gate': False,
+                    'priority_boost': 20,
+                    'priority_override': None,
+                    'max_uses_per_battle': None,
+                    'hand_contains_card_ids': [762],
+                    'conditions': [{'metric': 'buff:good_condition', 'op': '>', 'value': 3}],
+                }
+            ],
+        )
+        self.assertEqual(
+            conc['battle']['play_sequences'][0]['pull_source'],
+            {
+                'drink_ids': [22],
+                'conditions': [
+                    {'metric': 'buff:good_condition', 'op': '>', 'value': 3},
+                    {'metric': 'hand_card_count', 'op': '<=', 'value': 4},
+                    {'metric': 'remaining_card_uses', 'op': '>=', 'value': 1},
+                ],
+                'make_hand_room': True,
+            },
+        )
+        self.assertEqual(
+            strategy_v2.extract_required_hud_metrics(data),
+            {'buff:good_condition', 'hand_card_count', 'remaining_card_uses'},
+        )
+        self.assertEqual(strategy_v2.normalize_strategy_v2(data), data)
         for profession in strategy_v2.PROFESSIONS:
             if profession == '集中':
                 continue
