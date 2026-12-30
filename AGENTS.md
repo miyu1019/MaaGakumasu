@@ -6,7 +6,7 @@ HIF 路线 AI 协作规则。使用与构建见 `docs/hif/使用与构建.md`，
 
 - MaaGakumasu Fork，聚焦 **HIF 本战培育**（`HIF本战` / `entry: ProduceHIF`、「HIF 策略」与「HIF 战绩」页、定制前台、独立发行包/更新器），保留日常与 `IdolRoad`。
 - **不做**：非 HIF 剧本（初 / NIA / 上游 `开始培育` 与培育库）、HIF 预选拔、插件汉化（`zh_CN/`）、原版支援卡识别。
-- 目标环境：Windows x64、MuMu、`1280×720 (240DPI)` 基准；不构建 Linux 包。自动培育属测试性质，勿描述为稳定功能。
+- 目标环境：Windows x64、MuMu、`1280×720 (240DPI)` 基准；不构建 Linux 包。
 
 ## 分支与发布
 
