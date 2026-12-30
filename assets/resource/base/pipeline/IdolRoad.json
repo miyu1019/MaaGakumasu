@@ -171,6 +171,74 @@
             }
         }
     },
+    "IdolRoadRankingPtPopup": {
+        "recognition": {
+            "type": "And",
+            "param": {
+                "all_of": [
+                    {
+                        "recognition": "TemplateMatch",
+                        "roi": [
+                            200,
+                            1100,
+                            320,
+                            120
+                        ],
+                        "template": [
+                            "hif/produce/ok_1.png"
+                        ],
+                        "threshold": 0.85
+                    },
+                    {
+                        "recognition": "Or",
+                        "any_of": [
+                            {
+                                "recognition": "OCR",
+                                "roi": [
+                                    120,
+                                    570,
+                                    480,
+                                    60
+                                ],
+                                "expected": "合計プロデューサーランキング"
+                            },
+                            {
+                                "recognition": "OCR",
+                                "roi": [
+                                    100,
+                                    230,
+                                    520,
+                                    85
+                                ],
+                                "expected": "ランキング\\s*Pt\\s*更新"
+                            }
+                        ]
+                    }
+                ],
+                "box_index": 0
+            }
+        },
+        "pre_wait_freezes": {
+            "time": 300,
+            "target": [
+                220,
+                1110,
+                280,
+                100
+            ],
+            "threshold": 0.98,
+            "rate_limit": 100,
+            "timeout": 2000
+        },
+        "action": {
+            "type": "Click",
+            "param": {}
+        },
+        "post_delay": 800,
+        "focus": {
+            "Node.Action.Succeeded": "[color:LimeGreen]事件: 制作人排名Pt更新弹窗-点击OK[/color]"
+        }
+    },
     "IdolRoadAutoNext": {
         "recognition": {
             "type": "TemplateMatch",
@@ -183,6 +251,7 @@
             "param": {}
         },
         "next": [
+            "[JumpBack]IdolRoadRankingPtPopup",
             "IdolRoadBackToList"
         ],
         "focus": {
@@ -201,6 +270,7 @@
             "param": {}
         },
         "next": [
+            "[JumpBack]IdolRoadRankingPtPopup",
             "IdolRoadStartNextFlag"
         ],
         "post_wait_freezes": 500
@@ -217,6 +287,7 @@
             "param": {}
         },
         "next": [
+            "[JumpBack]IdolRoadRankingPtPopup",
             "IdolRoadStartNext",
             "IdolRoadStartNextNo"
         ],

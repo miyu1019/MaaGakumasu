@@ -77,11 +77,11 @@
         {
           "name": "rechallenge_threshold",
           "label": "本战1再挑战分数线",
-          "description": "分数低于此则重开本战1",
+          "description": "分数低于此则再挑战本战1",
           "default": "700000",
           "pipeline_type": "int",
           "verify": "^\\d{6,}$",
-          "pattern_msg": "请输入6位以上数字(如700000)"
+          "pattern_msg": "请输入 6 位以上数字（如 700000）"
         }
       ],
       "pipeline_override": {
@@ -93,7 +93,7 @@
     "HIF.本战1再挑战": {
       "type": "switch",
       "default_case": "No",
-      "description": "本战1分数低于「重开分数线」时自动再挑战",
+      "description": "本战1分数低于「本战1再挑战分数线」时自动再挑战（无剩余次数或开启 SKIP本战1 时自动跳过并继续）。",
       "label": "本战1再挑战",
       "cases": [
         {
@@ -113,7 +113,7 @@
       "type": "switch",
       "default_case": "No",
       "label": "SKIP本战2",
-      "description": "开启后本战2每回合直接 SKIP，不出牌。",
+      "description": "开启后本战2每回合直接 SKIP，不出牌、不用饮，并忽略本战2自动再挑战。",
       "cases": [
         {
           "name": "Yes",
@@ -132,7 +132,7 @@
       "type": "switch",
       "default_case": "No",
       "label": "SKIP本战1",
-      "description": "开启后本战1每回合直接 SKIP，不出牌。",
+      "description": "开启后本战1每回合直接 SKIP，不出牌、不用饮，并忽略本战1再挑战。",
       "cases": [
         {
           "name": "Yes",
@@ -149,9 +149,9 @@
     },
     "HIF.HIF战斗出牌优先级配置": {
       "type": "select",
-      "label": "HIF战斗出牌优先级配置",
+      "label": "HIF 策略配置",
       "default_case": "打开原生面板",
-      "description": "打开左侧「HIF 策略」页编辑当前职业策略；保存后下次启动任务生效。",
+      "description": "打开左侧「HIF 策略」页编辑当前职业策略；运行中也可修改保存，下次重新开始任务时生效。",
       "cases": [
         {
           "name": "打开原生面板"
@@ -264,6 +264,7 @@
     "HIF.使用体力药": {
       "type": "switch",
       "default_case": "No",
+      "description": "$使用体力药说明",
       "cases": [
         {
           "name": "Yes",
@@ -295,7 +296,7 @@
           "default": "1",
           "pipeline_type": "string",
           "verify": "^(?:[1-9]\\d{0,2}|∞)$",
-          "pattern_msg": "$培育次数说明"
+          "pattern_msg": "$培育次数格式提示"
         }
       ],
       "pipeline_override": {}

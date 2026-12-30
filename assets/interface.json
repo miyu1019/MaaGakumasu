@@ -517,7 +517,7 @@
           "name": "自动",
           "label": "$自动",
           "pipeline_override": {
-            "WorkChooseShow": {
+            "WorkChooseLive": {
               "custom_recognition": "WorkChooseAuto"
             }
           }

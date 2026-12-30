@@ -52,10 +52,19 @@ _PROFESSION_BY_MAX_HIT = {
 }
 _RECALL_MODE_NODE = 'ProduceHIF__ProduceHIFRecallSwapModeFlag'
 _RECALL_MODE_BY_MAX_HIT = {0: 'skip', 1: 'first', 2: 'always'}
+_RECALL_MODE_LABELS = {'skip': '不更换', 'first': '首局暂停', 'always': '每次暂停'}
+_OUTCOME_LABELS = {
+    'win': '本战通关',
+    'exam1_fail': '本战1败退',
+    'exam2_fail': '本战2败退',
+    'stopped': '已中断',
+    'error': '异常结束',
+}
 _DEFEAT_POLICY_NODE = 'ProduceHIF__ProduceHIFFinalDefeatPolicyFlag'
 _DEFEAT_POLICY_BY_MAX_HIT = {1: 'stop', 2: 'retry', 3: 'continue'}
 _LOOP_NODE = 'ProduceHIF__ProduceLoop'
 _ROUND_PROGRESS_NODE = 'ProduceHIF__ProduceRoundProgress'
+_RANKING_PT_POPUP_NODE = 'ProduceHIF__ProduceHIFRankingPtPopup'
 
 # 完结/评价页零点击 OCR 区域（严格位于底部「完了する」「プロデュース履歴」按钮上方，绝不点击任何按钮）。
 _SETTLEMENT_OCR_ROI = [0, 120, 720, 860]
@@ -195,12 +204,29 @@ def _zero_click_ocr_results(context, image, roi: list[int], expected: str) -> li
             },
         )
     except Exception as error:  # pylint: disable=broad-except
-        logger.warning(f'HIF战绩采集: 只读OCR异常 roi={roi} {error!r}')
+        logger.debug(f'HIF战绩采集: 只读OCR异常 roi={roi} error={error!r}')
+        logger.warning(f'HIF战绩采集: 识别异常: {error}')
         return []
     if not (reco and getattr(reco, 'hit', False)):
         return []
     results = getattr(reco, 'filtered_results', None) or ()
     return list(results)
+
+
+def _is_ranking_pt_popup(context, image) -> bool:
+    """只读复核当前帧是否命中制作人排名Pt更新弹窗（干净帧模板短路零 OCR 开销）。"""
+    if image is None or common._hif_stopping(context):
+        return False
+    runner = getattr(context, 'run_recognition', None)
+    if not callable(runner):
+        return False
+    try:
+        reco = runner(_RANKING_PT_POPUP_NODE, image)
+    except Exception as error:  # pylint: disable=broad-except
+        logger.debug(f'HIF战绩采集: 排名Pt弹窗复核异常详情 {error!r}')
+        logger.warning(f'HIF战绩采集: 排名Pt弹窗复核异常: {error}')
+        return False
+    return bool(reco and getattr(reco, 'hit', False))
 
 
 def _capture_settlement_metrics(context, image) -> dict[str, Any]:
@@ -213,23 +239,26 @@ def _capture_settlement_metrics(context, image) -> dict[str, Any]:
 def _capture_final_evaluation_metrics(context, image) -> dict[str, Any]:
     """在「最終プロデュース評価」页按标题 y 偏移零点击预采培育评价分与评级（绝不点击 プロデュース履歴）。"""
     headings = _zero_click_ocr_results(context, image, list(_FINAL_EVAL_HEADING_ROI), _FINAL_EVAL_HEADING_EXPECT)
-    valid_headings = [
-        item for item in headings
-        if getattr(item, 'box', None)
-        and getattr(item, 'score', 1.0) >= 0.8
-        and 80 <= item.box[1] <= 270
-        and re.search(_FINAL_EVAL_HEADING_EXPECT, re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')))
-    ]
+    valid_headings = []
+    for item in headings:
+        box = common.coerce_box4(getattr(item, 'box', None))
+        if (
+            box is not None
+            and getattr(item, 'score', 1.0) >= 0.8
+            and 80 <= box[1] <= 270
+            and re.search(_FINAL_EVAL_HEADING_EXPECT, re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')))
+        ):
+            valid_headings.append(box)
     offset = 0
     if len(valid_headings) == 1:
-        offset = max(-45, min(45, int(valid_headings[0].box[1]) - 165))
+        offset = max(-45, min(45, int(valid_headings[0][1]) - 165))
     score_roi = [175, _FINAL_EVAL_SCORE_BASE_Y + offset, 370, 115]
     rank_roi = [165, _FINAL_EVAL_RANK_BASE_Y + offset, 390, 420]
     score_items = _zero_click_ocr_results(context, image, score_roi, r'[^\n]+')
     rank_items = _zero_click_ocr_results(context, image, rank_roi, r'[^\n]+')
     parsed = run_history.parse_final_evaluation_ocr(score_items, rank_items)
     if parsed.get('ocr_rank') and parsed.get('rank') and parsed['ocr_rank'] != parsed['rank']:
-        logger.info(
+        logger.debug(
             f"HIF最终评价预采: OCR评级={parsed['ocr_rank']} 按评价分={parsed['final_score']} 校验修正为 {parsed['rank']}"
         )
     return {'final_score': parsed.get('final_score'), 'rank': parsed.get('rank')}
@@ -248,13 +277,13 @@ def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = 
     if not results:
         return None
     log_boxes = [
-        item.box
+        box
         for item in results
-        if getattr(item, 'box', None)
+        if (box := common.coerce_box4(getattr(item, 'box', None))) is not None
         and getattr(item, 'score', 1.0) >= 0.8
         and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
-        and item.box[0] >= _DEFEAT_LOG_MIN_X
-        and 250 < item.box[1] < 1080
+        and box[0] >= _DEFEAT_LOG_MIN_X
+        and 250 < box[1] < 1080
     ]
     if len(log_boxes) != 1:
         return None
@@ -262,8 +291,8 @@ def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = 
     log_cy = log_box[1] + log_box[3] / 2.0
     row_items = []
     for item in results:
-        box = getattr(item, 'box', None)
-        if not box or getattr(item, 'score', 1.0) < 0.8:
+        box = common.coerce_box4(getattr(item, 'box', None))
+        if box is None or getattr(item, 'score', 1.0) < 0.8:
             continue
         if (
             195 <= box[0]
@@ -303,24 +332,16 @@ def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = 
 
 
 def _retry_button_enabled(image, box) -> bool:
-    """校验「再挑戦」按钮非置灰（高亮白或高亮橙底色），防灰度模板误匹配置灰按钮。"""
-    if image is None or not box:
+    """校验「再挑戦」按钮非置灰（委托 ui_vision 720p 统一重试按钮门禁，先正规化 4 元组兼容 Rect）。"""
+    if image is None or box is None:
         return True
-    shape = getattr(image, 'shape', None)
-    if not isinstance(shape, tuple) or len(shape) != 3 or shape[2] != 3:
-        return True
-    height, width = int(shape[0]), int(shape[1])
-    x, y, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
-    region = image[max(0, y):min(height, y + max(1, bh)), max(0, x):min(width, x + max(1, bw))]
-    if region.size == 0:
+    norm_box = common.coerce_box4(box, require_positive=True)
+    if norm_box is None:
         return False
-    bright_white_ratio = float((region.min(axis=2) >= 220).mean())
-    if bright_white_ratio >= 0.45:
+    from extensions.hif import ui_vision
+    if not ui_vision.is_ndarray(image):
         return True
-    red = region[:, :, 2].astype(int)
-    blue = region[:, :, 0].astype(int)
-    orange_ratio = float(((red >= 210) & ((red - blue) >= 40)).mean())
-    return orange_ratio >= 0.25
+    return ui_vision.is_retry_button_enabled(image, norm_box, inset=True, allow_white=True)
 
 
 def _read_retry_remaining_count(context, image) -> Optional[int]:
@@ -334,15 +355,18 @@ def _read_retry_remaining_count(context, image) -> Optional[int]:
 
 
 def _click_argv_box(context, argv, *, delay: float = 0.5) -> bool:
-    box = getattr(argv, 'box', None)
-    if not box:
+    raw_box = getattr(argv, 'box', None)
+    if raw_box is None:
         return True
-    try:
-        cx = int(box[0]) + int(box[2]) // 2
-        cy = int(box[1]) + int(box[3]) // 2
-    except Exception:  # pylint: disable=broad-except
-        cx, cy = int(box[0]), int(box[1])
-    return common.click_running(context, cx, cy, delay=delay)
+    box = common.coerce_box4(raw_box, require_positive=True)
+    if box is not None:
+        cx = box[0] + box[2] // 2
+        cy = box[1] + box[3] // 2
+        return common.click_running(context, cx, cy, delay=delay)
+    coords = common.coerce_coords(raw_box, min_len=2)
+    if coords is not None and len(coords) == 2:
+        return common.click_running(context, coords[0], coords[1], delay=delay)
+    return True
 
 
 def _emit_round_progress(context, argv, written: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -377,10 +401,38 @@ def _emit_round_progress(context, argv, written: dict[str, Any]) -> Optional[dic
                 },
             )
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF培育次数: 上报进度失败: {error!r}')
+            logger.debug(f'HIF培育次数: 上报进度失败详情 {error!r}')
+            logger.warning(f'HIF培育次数: 上报进度失败（前台剩余培育次数显示可能未同步 -1）: {error}')
     else:
         logger.info(event['log_text'])
     return event['payload']
+
+
+def _format_duration_zh(duration_sec: Any) -> str:
+    try:
+        total = max(0, int(round(float(duration_sec))))
+    except (TypeError, ValueError):
+        return '-'
+    minutes, seconds = divmod(total, 60)
+    if minutes > 0:
+        return f'{minutes}分{seconds}秒'
+    return f'{seconds}秒'
+
+
+def _format_step_stage(step: Any) -> str:
+    if step is None:
+        return '当前阶段'
+    if isinstance(step, tuple) and len(step) == 2:
+        kind, value = step
+        if kind == '行动日期':
+            if isinstance(value, int) and 1 <= value <= 6:
+                return f'第{7 - value}天行动'
+            return f'距本战{value}天'
+        if kind == '已确认场景':
+            return '培育界面'
+        return str(kind)
+    text = str(step).strip()
+    return text if text and text != 'None' else '当前阶段'
 
 
 def _flush_active_run(
@@ -421,14 +473,23 @@ def _flush_active_run(
     try:
         written = run.flush(outcome=outcome, root=target_root)
     except Exception as error:  # pylint: disable=broad-except
-        logger.warning(f'HIF战绩落盘失败（不影响正常结算流程）: {error!r}')
+        logger.debug(f'HIF战绩保存失败详情: {error!r}')
+        logger.warning(f'HIF战绩: 保存失败（不影响正常结算流程）: {error}')
         return None
     _active_run_entered_gameplay = False
     if written is not None:
-        logger.info(
-            f"HIF战绩已记录: run_id={written['run_id']} profession={written['profession']} "
+        logger.debug(
+            f"HIF战绩详情: run_id={written['run_id']} profession={written['profession']} "
             f"outcome={written['outcome']} rank={written['rank']} final_score={written['final_score']} "
             f"duration={written['duration_sec']}s"
+        )
+        outcome_label = _OUTCOME_LABELS.get(str(written.get('outcome') or ''), str(written.get('outcome') or '未知'))
+        rank_text = written.get('rank') or '-'
+        score_text = written.get('final_score') if written.get('final_score') is not None else '-'
+        duration_text = _format_duration_zh(written.get('duration_sec'))
+        logger.info(
+            f"HIF战绩: 已记录本局结果（{written['profession']}｜{outcome_label}｜"
+            f"最终评价 {rank_text}｜评价分 {score_text}｜用时 {duration_text}）"
         )
         _emit_round_progress(context, argv, written)
     return written
@@ -466,14 +527,17 @@ def _flush_abandoned_run(
     try:
         written = run.flush(outcome='stopped', root=target_root)
     except Exception as error:  # pylint: disable=broad-except
-        logger.warning(f'HIF战绩补录中断局失败（不影响新局启动）: {error!r}')
+        logger.debug(f'HIF战绩补录中断局失败详情: {error!r}')
+        logger.warning(f'HIF战绩: 补录上局中断记录失败（不影响新局启动）: {error}')
         return None
     _active_run_entered_gameplay = False
     if written is not None:
-        logger.info(
-            f"HIF战绩已补录中断局: run_id={written['run_id']} prev_task_id={run.task_id} "
+        logger.debug(
+            f"HIF战绩补录详情: run_id={written['run_id']} prev_task_id={run.task_id} "
             f"profession={written['profession']} outcome={written['outcome']} duration={written['duration_sec']}s"
         )
+        duration_text = _format_duration_zh(written.get('duration_sec'))
+        logger.info(f"HIF战绩: 已补录上局中断记录（{written['profession']}｜已中断｜用时 {duration_text}）")
     return written
 
 
@@ -485,7 +549,7 @@ def _clear_click_1_hit_count(context) -> None:
     try:
         clear('ProduceHIF__Click_1')
     except Exception as error:  # pylint: disable=broad-except
-        logger.warning(f'HIF入口状态重置: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}')
+        logger.debug(f'HIF入口状态重置: 清理 ProduceHIF__Click_1 命中计数失败 {error!r}')
 
 
 def _clear_loop_page_hit_counts(context) -> None:
@@ -502,7 +566,7 @@ def _clear_loop_page_hit_counts(context) -> None:
         try:
             clear(node)
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF入口循环重置: 清理 {node} 命中计数失败 {error!r}')
+            logger.debug(f'HIF入口循环重置: 清理 {node} 命中计数失败 {error!r}')
 
 
 @AgentServer.custom_action('ProduceHIF__ProduceLoopResetAuto')
@@ -517,7 +581,7 @@ class ProduceHIF__ProduceLoopResetAuto(CustomAction):
         # 先落盘上一局战绩并在本战2败退非继续策略下拦截新开局。
         task_id = _extract_task_id(argv)
         if task_id is not None:
-            for clear_name in ('clear_task_stamina_max', 'clear_task_battle_session'):
+            for clear_name in ('clear_task_stamina_max', 'clear_task_battle_session', 'clear_task_custom_registry'):
                 clear_fn = getattr(common, clear_name, None)
                 if callable(clear_fn):
                     clear_fn(task_id=task_id)
@@ -535,7 +599,10 @@ class ProduceHIF__ProduceLoopResetAuto(CustomAction):
                                 ['ProduceHIF__ProduceHIFFinalDefeatStop'],
                             )
                         except Exception as error:  # pylint: disable=broad-except
-                            logger.warning(f'HIF入口循环重置: 本战2败退停止覆盖失败: {error!r}')
+                            logger.debug(f'HIF本战2败退: 循环入口切换停止流程失败详情 {error!r}')
+                            logger.warning(
+                                f'HIF本战2败退: 切换停止任务流程失败，任务可能继续新开培育，请留意: {error}'
+                            )
                     return True
             elif _active_run.task_id is not None and task_id != _active_run.task_id:
                 _flush_abandoned_run(_active_run)
@@ -556,14 +623,15 @@ class ProduceHIF__RecallSwapPauseAuto(CustomAction):
         if _recall_swap_state.should_pause(mode, task_id):
             count = _recall_swap_state.mark_paused(task_id)
             run.record_event('recall_swap_pause', mode=mode, count=count)
-            logger.info(f'HIF选拔回忆: 已完成手动更换确认（模式={mode}，本任务第{count}次暂停）')
+            mode_label = _RECALL_MODE_LABELS.get(mode, mode)
+            logger.info(f'HIF选拔回忆: 已完成手动更换确认（模式：{mode_label}，本任务第{count}次暂停）')
         if mode == 'first':
             override = getattr(context, 'override_pipeline', None)
             if callable(override):
                 try:
                     override({'ProduceHIF__RecallSwapPause': {'enabled': False}})
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF选拔回忆: 关闭后续局暂停覆盖失败（仍由 max_hit=1 兜底）: {error!r}')
+                    logger.warning(f'HIF选拔回忆: 关闭后续局暂停失败（首局单次暂停限制仍生效）: {error}')
         return True
 
 
@@ -581,7 +649,8 @@ class ProduceHIF__ProduceHIFDefeatObserveAuto(CustomAction):
             image = common._hif_nonbattle_screencap(context)
             score = _capture_defeat_exam2_score(context, image, exam1_score=run.exam1_score)
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF本战2败退采集异常（继续正常点击推进）: {error!r}')
+            logger.debug(f'HIF战绩采集: 本战2败退分数采集异常详情 {error!r}')
+            logger.warning(f'HIF战绩采集: 本战2败退分数采集异常（继续正常点击推进）: {error}')
         if score is not None:
             run.record_exam2_score(score)
         run.record_event('exam2_defeat', score=score)
@@ -628,12 +697,12 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                     )
                     _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF本战1失败隔离覆盖失败: {error!r}')
+                    logger.warning(f'HIF本战2再挑战: 本战1失败后切换结算流程失败: {error}')
             return True
 
         # SKIP本战2 优先级高于本战2自动再挑战，避免循环烧光全部再挑战次数。
         if ProduceHIF__ProduceCardsAuto._load_hif_battle_skip(context, 2):
-            logger.info('HIF本战2再挑战: SKIP本战2已开启，忽略再挑战并转入終了结算')
+            logger.info('HIF本战2再挑战: SKIP本战2已开启，忽略再挑战并转入「終了」结算')
             run.set_outcome('exam2_fail')
             run.record_event('exam2_retry_skipped_by_battle2_skip')
             if callable(override_next):
@@ -650,24 +719,27 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                     )
                     _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF本战2再挑战SKIP覆盖失败: {error!r}')
+                    logger.warning(f'HIF本战2再挑战: 跳过本战2后切换结算流程失败: {error}')
             return True
 
         image = None
         try:
             image = common._hif_nonbattle_screencap(context)
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF本战2再挑战: 按钮状态复核截图失败: {error!r}')
+            logger.debug(f'HIF本战2再挑战: 按钮状态复核截图失败详情 {error!r}')
+            logger.warning(f'HIF本战2再挑战: 按钮状态复核截图失败（仍将尝试再挑战）: {error}')
         common.check_stop(context)
 
-        box = getattr(argv, 'box', None)
+        raw_box = getattr(argv, 'box', None)
+        box = common.coerce_box4(raw_box, require_positive=True) if raw_box is not None else None
         remaining = _read_retry_remaining_count(context, image) if image is not None else None
-        enabled = _retry_button_enabled(image, box)
+        enabled = _retry_button_enabled(image, box) if (raw_box is None or box is not None) else False
         if remaining == 0 or not enabled:
-            logger.warning(
-                f'HIF本战2再挑战: 按钮已置灰或剩余0次（remaining={remaining}, enabled={enabled}），'
-                '不累加计数，保留 exam2_fail 并转入終了结算'
-            )
+            logger.debug(f'HIF本战2再挑战按钮状态详情: remaining={remaining}, enabled={enabled}')
+            if remaining == 0:
+                logger.warning('HIF本战2再挑战: 再挑战剩余次数为 0，转入「終了」结算')
+            else:
+                logger.warning('HIF本战2再挑战: 再挑战按钮已置灰不可用，转入「終了」结算')
             run.set_outcome('exam2_fail')
             run.record_event('exam2_retry_exhausted', remaining=remaining)
             if callable(override_next):
@@ -684,7 +756,7 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                     )
                     _DIRTY_DEFEAT_RETRY_NEXT.add(dirty_key)
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF本战2再挑战降级转終了覆盖失败: {error!r}')
+                    logger.warning(f'HIF本战2再挑战: 切换「終了」结算流程失败: {error}')
             return True
 
         # 多局同任务中若前序局曾覆写过本节点 next（如 exam1_fail/降级），正常重试前必须显式还原默认重战等待链。
@@ -705,14 +777,15 @@ class ProduceHIF__ProduceHIFRetryRecordAuto(CustomAction):
                 override_next(node_name, list(self._DEFAULT_RETRY_NEXT))
                 _DIRTY_DEFEAT_RETRY_NEXT.discard(dirty_key)
             except Exception as error:  # pylint: disable=broad-except
-                logger.warning(f'HIF本战2再挑战恢复默认等待链覆盖失败: {error!r}')
+                logger.warning(f'HIF本战2再挑战: 恢复默认再挑战流程失败: {error}')
 
         run.increment_exam2_retries(1)
         run.set_outcome(None)
         run.record_event('exam2_retry', attempt=run.exam2_retries)
-        logger.info(f'HIF本战2再挑战: 第{run.exam2_retries}次自动重试')
-        _click_argv_box(context, argv, delay=0.5)
+        clicked = _click_argv_box(context, argv, delay=0.5)
         common.check_stop(context)
+        if clicked:
+            logger.info(f'HIF本战2再挑战: 已点击「再挑戦」（本局第{run.exam2_retries}次自动再挑战）')
         return True
 
 
@@ -755,6 +828,10 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
         'ProduceHIF__ProduceHIFMainScreenRecord',
         'ProduceHIF__ProduceHIFMainScreenFlag',
     })
+    _FINISHED_FLAG_NODES = frozenset({
+        'ProduceHIF__ProduceHIFFinishedFlag',
+        'ProduceHIF__ProduceHIFDefeatFinishedFlag',
+    })
 
     def run(self, context, argv):
         if common._hif_stopping(context):
@@ -779,7 +856,8 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                             run.record_exam1_score(score)
                             run.record_event('exam1_result', score=score)
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF本战1结果采集异常（继续点击次へ）: {error!r}')
+                    logger.debug(f'HIF战绩采集: 本战1分数采集异常详情 {error!r}')
+                    logger.warning(f'HIF战绩采集: 本战1分数采集异常（继续点击「次へ」）: {error}')
             common.check_stop(context)
             _clear_click_1_hit_count(context)
             _click_argv_box(context, argv, delay=0.5)
@@ -797,7 +875,8 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                     common.check_stop(context)
                 score = _capture_defeat_exam2_score(context, image, exam1_score=run.exam1_score)
             except Exception as error:  # pylint: disable=broad-except
-                logger.warning(f'HIF本战2优胜采集异常（继续正常点击推进）: {error!r}')
+                logger.debug(f'HIF战绩采集: 本战2优胜分数采集异常详情 {error!r}')
+                logger.warning(f'HIF战绩采集: 本战2优胜分数采集异常（继续正常点击推进）: {error}')
             if score is not None:
                 run.record_exam2_score(score)
             run.record_event('exam2_victory', score=score)
@@ -831,7 +910,7 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                         try:
                             retry_image = common._hif_nonbattle_screencap(context)
                         except Exception as retry_err:  # pylint: disable=broad-except
-                            logger.warning(f'HIF最终评价预采第{retries}次重截屏失败: {retry_err!r}')
+                            logger.warning(f'HIF最终评价: 第{retries}次重新截图失败（不影响正常结算）: {retry_err}')
                             break
                         if common._hif_stopping(context):
                             _flush_stopped_run_if_active(context, argv)
@@ -858,12 +937,12 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                         try:
                             run.save_checkpoint(outcome=precapture_outcome, root=target_root)
                         except Exception as error:  # pylint: disable=broad-except
-                            logger.warning(f'HIF最终评价预采落盘失败: {error!r}')
-                        logger.info(
+                            logger.warning(f'HIF最终评价: 暂存评价记录失败（不影响正常结算）: {error}')
+                        logger.debug(
                             f"HIF最终评价预采: rank={run.rank} final_score={run.final_score}"
                         )
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF最终评价预采异常: {error!r}')
+                    logger.warning(f'HIF最终评价: 识别评价信息异常（不影响正常结算）: {error}')
             common.check_stop(context)
             _clear_click_1_hit_count(context)
             _click_argv_box(context, argv, delay=0.3)
@@ -885,28 +964,41 @@ class ProduceHIF__ProduceHIFRecordHistoryAuto(CustomAction):
                 try:
                     override_next(node_name, ['ProduceHIF__ProduceHIFFinalDefeatStop'])
                 except Exception as error:  # pylint: disable=broad-except
-                    logger.warning(f'HIF本战2败退停止兜底覆盖失败: {error!r}')
+                    logger.warning(f'HIF本战2败退: 切换停止任务流程失败: {error}')
 
         if _active_run is not None and _active_run.finalized:
             _clear_click_1_hit_count(context)
             return True
 
         image = None
+        save_screenshot = not is_home_fallback
         if not is_home_fallback:
             try:
                 image = common._hif_nonbattle_screencap(context)
             except Exception as error:  # pylint: disable=broad-except
-                logger.warning(f'HIF战绩采集截图失败（仍落盘已有字段）: {error!r}')
+                logger.debug(f'HIF战绩采集: 结算截图失败详情 {error!r}')
+                logger.warning(f'HIF战绩采集: 结算截图失败（仍会记录本局战绩）: {error}')
             if common._hif_stopping(context):
                 _flush_stopped_run_if_active(context, argv)
                 common.check_stop(context)
+            if image is not None and node_name in self._FINISHED_FLAG_NODES:
+                run = _ensure_active_run(context, argv, force_new=False)
+                need_backfill = (
+                    run.finish_screenshot is None
+                    or run.final_score is None
+                    or run.rank is None
+                )
+                if need_backfill and _is_ranking_pt_popup(context, image):
+                    logger.debug('HIF战绩采集: 检测到制作人排名Pt更新弹窗，跳过本帧补采截图与OCR')
+                    image = None
+                    save_screenshot = False
 
         _flush_active_run(
             context,
             argv,
             default_outcome=default_outcome,
             image=image,
-            save_screenshot=not is_home_fallback,
+            save_screenshot=save_screenshot,
         )
         _clear_click_1_hit_count(context)
         return True
@@ -927,19 +1019,23 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
             cls._recognition_screen_snapshot = None
         ProduceHIF__ProduceHIFConsultAuto._shop_finished_until = 0.0
         deck.ProduceHIF__ProduceHIFExchangeAuto._clear_active_exchange_guard()
-        logger.warning('HIF日期变更: 返回标题并登录；从主界面正常继续育成，不跳过准备入口')
+        logger.warning('HIF日期恢复: 检测到游戏跨日，将重新登录并继续当前培育')
+        action_failed_node: Optional[str] = None
 
         def hit(node, image):
             result = context.run_recognition(node, image)
             return result if result and result.hit else None
 
         def act(node, result):
+            nonlocal action_failed_node
             if common._hif_stopping(context) or time.monotonic() >= deadline:
                 return False
             action = context.run_action(node, result.box)
             if not action or not action.success:
-                logger.error(f'HIF日期恢复: 动作未成功 {node}: {action}')
-            return bool(action and action.success)
+                action_failed_node = node
+                logger.debug(f'HIF日期恢复: 动作未成功 node={node} action={action!r}')
+                return False
+            return True
 
         try:
             while not common._hif_stopping(context) and time.monotonic() < deadline:
@@ -957,7 +1053,7 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                         # Bypass ProduceLoop (max_hit) and SkipPreparation without overriding saved options.
                         result = hit('ProduceHIF__ProduceContinue', image)
                         if not result:
-                            return common._hif_failure(context, argv.node_name, '日期恢复', '主界面没有继续育成入口，不新开育成')
+                            return common._hif_failure(context, argv.node_name, '日期恢复', '主界面没有继续培育入口，不新开培育')
                         if not act('ProduceHIF__ProduceContinue', result):
                             break
                         phase = 'continue'
@@ -970,8 +1066,10 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                         # HIF tasks load only their isolated resources, never the upstream startup bundle.
                         startup = context.get_node_data('ProduceHIF__StartUpTestScreen')
                         if not startup:
-                            return common._hif_failure(context, argv.node_name, '日期恢复',
-                                                'HIF登录恢复节点 ProduceHIF__StartUpTestScreen 不存在')
+                            logger.debug('HIF日期恢复: 缺少登录恢复节点 ProduceHIF__StartUpTestScreen')
+                            return common._hif_failure(
+                                context, argv.node_name, '日期恢复', '缺少自动登录流程配置，请检查资源文件是否完整'
+                            )
                         for candidate in startup.get('next', []):
                             node = candidate['name'] if isinstance(candidate, dict) else candidate.split(']')[-1]
                             if node == 'ProduceHIF__ClickCenter' and date != 'ProduceHIF__DateTitle':
@@ -979,7 +1077,13 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                             result = hit(node, image)
                             if result:
                                 if not act(node, result):
-                                    return common._hif_failure(context, argv.node_name, '日期恢复', f'登录动作失败: {node}')
+                                    if common._hif_stopping(context):
+                                        return False
+                                    if action_failed_node is not None:
+                                        return common._hif_failure(
+                                            context, argv.node_name, '日期恢复', '自动登录步骤执行失败'
+                                        )
+                                    break
                                 if node == 'ProduceHIF__StartUpGetFriendPoints':
                                     phase = 'friend_close'
                                 break
@@ -1005,16 +1109,20 @@ class ProduceHIF__DateRecoverAuto(CustomAction):
                         if time.monotonic() >= deadline or common._hif_stopping(context):
                             break
                         state.reset(state.task_id)
-                        logger.info(f'HIF日期恢复成功: 已确认育成画面 {scene}，重新进入HIF识别')
+                        logger.debug(f'HIF日期恢复成功: 已确认培育画面 scene={scene}')
+                        logger.info('HIF日期恢复: 已回到培育画面，继续运行')
                         return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not common.wait_running(context, min(0.5, remaining)):
                     break
         except Exception as error:
-            return common._hif_failure(context, argv.node_name, '日期恢复', f'恢复异常: {error!r}')
+            logger.debug(f'HIF日期恢复异常详情: {error!r}')
+            return common._hif_failure(context, argv.node_name, '日期恢复', f'恢复过程异常: {error}')
         if common._hif_stopping(context):
             return False
-        return common._hif_failure(context, argv.node_name, '日期恢复', '180秒内未能完成登录及续育')
+        if action_failed_node is not None:
+            return common._hif_failure(context, argv.node_name, '日期恢复', '自动登录或继续培育步骤执行失败')
+        return common._hif_failure(context, argv.node_name, '日期恢复', '180秒内未能完成登录及继续培育')
 
 
 @AgentServer.custom_action('ProduceHIF__ProduceHIFEntryObserveAuto')
@@ -1031,7 +1139,9 @@ class ProduceHIF__ProduceHIFEntryObserveAuto(CustomAction):
         _ensure_active_run(context, argv, force_new=False)
         _active_run_entered_gameplay = True
         if _hif_recovery.pending:
-            return common._hif_failure(context, argv.node_name, _hif_recovery.pending, '提交结果未确认，禁止入口重放')
+            return common._hif_failure(
+                context, argv.node_name, _hif_recovery.pending, '上一步操作结果待确认，为防重复执行已安全停止'
+            )
         if _hif_recovery.deadline is not None and _hif_recovery.now() >= _hif_recovery.deadline:
             return True  # The expiration candidate terminates without another scene recovery.
         cleared_loop = False
@@ -1063,7 +1173,7 @@ class ProduceHIF__ProduceHIFEntryObserveAuto(CustomAction):
 @_hif_date_interrupt
 class ProduceHIF__ProduceHIFRecoveryExpiredAction(CustomAction):
     def run(self, context, argv):
-        return common._hif_timeout(context, argv.node_name, '点击前重识别', '30秒恢复预算耗尽')
+        return common._hif_timeout(context, argv.node_name, '操作前画面确认', '连续30秒未能确认当前画面')
 
 
 @AgentServer.custom_action('ProduceHIF__ProduceHIFEntryRecoveryAuto')
@@ -1074,10 +1184,14 @@ class ProduceHIF__ProduceHIFEntryRecoveryAuto(CustomAction):
         if common._hif_stopping(context):
             return True
         if state.pending:
-            return common._hif_failure(context, argv.node_name, state.pending, '禁止重放提交')
+            return common._hif_failure(
+                context, argv.node_name, state.pending, '上一步操作结果待确认，为防重复执行已安全停止'
+            )
         if state.entry_recovered:
             # 同一步骤再次入口超时：只读宽限，次数由 grace 限制。
-            return common._hif_timeout(context, argv.node_name, str(state.step), '主入口重复超时')
+            return common._hif_timeout(
+                context, argv.node_name, _format_step_stage(state.step), '页面长时间无进展（再次超时）'
+            )
         state.entry_recovered = True
         deadline, previous, stable = state.now() + 30, None, 0
         while not common._hif_stopping(context) and state.now() < deadline:
@@ -1089,13 +1203,16 @@ class ProduceHIF__ProduceHIFEntryRecoveryAuto(CustomAction):
             previous = scene
             if stable >= 3:
                 state.entry_scene = scene
-                logger.warning(f'HIF重新识别: 主入口超时后已稳定确认 {scene}，返回入口；不执行恢复点击')
+                logger.debug(f'HIF重新识别: 主入口超时后已稳定确认 scene={scene}，返回入口；不执行恢复点击')
+                logger.warning('HIF等待恢复: 长时间未推进后已重新识别到培育画面，继续运行')
                 return True
             if not common.wait_running(context, 0.5):
                 break
         if common._hif_stopping(context):
             return True
-        return common._hif_timeout(context, argv.node_name, str(state.step), '主入口30秒恢复未确认安全页面')
+        return common._hif_timeout(
+            context, argv.node_name, _format_step_stage(state.step), '等待30秒仍未识别到可继续的培育画面'
+        )
 
 
 @_RecoServer.custom_recognition('ProduceHIF__ProduceChangeResultAuto')
@@ -1126,28 +1243,31 @@ class ProduceHIF__ProduceChangeResultAuto(CustomRecognition):
                 },
             )
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF换牌结果浮层识别异常: {error!r}')
-            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': f'异常:{error!r}'})
+            logger.debug(f'HIF换卡结果: 浮层识别异常详情 {error!r}')
+            logger.warning(f'HIF换卡结果: 浮层识别异常: {error}')
+            return CustomRecognition.AnalyzeResult(box=None, detail={'detail': f'异常:{error}'})
         if not reco:
             return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '未识别到文字'})
         items = list(getattr(reco, 'filtered_results', None) or getattr(reco, 'all_results', None) or ())
         if not items:
             return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '无OCR候选'})
         eligible = [
-            item for item in items
-            if getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE and getattr(item, 'box', None)
+            (box, item)
+            for item in items
+            if getattr(item, 'score', 1.0) >= self.MIN_OCR_SCORE
+            and (box := common.coerce_box4(getattr(item, 'box', None))) is not None
         ]
-        eligible.sort(key=lambda item: (item.box[1], item.box[0]))
+        eligible.sort(key=lambda pair: (pair[0][1], pair[0][0]))
         joined = ''.join(
             ''.join(unicodedata.normalize('NFKC', getattr(item, 'text', '') or '').split())
-            for item in eligible
+            for _, item in eligible
         )
         if 'にチェンジしました' in joined:
             return CustomRecognition.AnalyzeResult(
                 box=list(self.DISMISS_BOX),
-                detail={'detail': '识别到换牌完成浮层', 'text': joined, 'roi': list(self.ROI)},
+                detail={'detail': '识别到换卡完成浮层', 'text': joined, 'roi': list(self.ROI)},
             )
-        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '非换牌完成浮层', 'text': joined})
+        return CustomRecognition.AnalyzeResult(box=None, detail={'detail': '非换卡完成浮层', 'text': joined})
 
 
 def _lookup_final_next_box_cache(context, argv, image):
@@ -1197,8 +1317,9 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
             except Exception:  # pylint: disable=broad-except
                 had_error = True
                 hit_next = None
-            if hit_next and getattr(hit_next, 'hit', False) and getattr(hit_next, 'box', None):
-                next_box = list(hit_next.box)
+            hit_box = common.coerce_box4(getattr(hit_next, 'box', None)) if hit_next and getattr(hit_next, 'hit', False) else None
+            if hit_box is not None:
+                next_box = list(hit_box)
                 break
         if cache_meta is not None and not had_error:
             ctx_ref, scope_key, shape, roi_bytes = cache_meta
@@ -1220,7 +1341,9 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
         if getattr(item, 'score', 1.0) >= min_score
     ]
     eligible_heading.sort(
-        key=lambda item: (item.box[1], item.box[0]) if getattr(item, 'box', None) else (0, 0)
+        key=lambda item: (
+            (b[1], b[0]) if (b := common.coerce_box4(getattr(item, 'box', None))) is not None else (0, 0)
+        )
     )
     heading_texts = [
         re.sub(r'\s+', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or ''))
@@ -1240,13 +1363,13 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
 
     log_items = _zero_click_ocr_results(context, image, list(_DEFEAT_SCORE_ROI), r'ロ\s*グ|日\s*志|日\s*誌')
     log_boxes = [
-        item.box
+        box
         for item in log_items
-        if getattr(item, 'box', None)
+        if (box := common.coerce_box4(getattr(item, 'box', None))) is not None
         and getattr(item, 'score', 1.0) >= min_score
         and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
-        and item.box[0] >= _DEFEAT_LOG_MIN_X
-        and 250 < item.box[1] < 1080
+        and box[0] >= _DEFEAT_LOG_MIN_X
+        and 250 < box[1] < 1080
     ]
     if len(log_boxes) != 1:
         return CustomRecognition.AnalyzeResult(

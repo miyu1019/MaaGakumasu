@@ -68,7 +68,8 @@ def _load_profession(context: Context) -> str:
             if prof:
                 return prof
     except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(f"HIF中间事件: 读取职业异常 {exc!r}，使用默认职业{DEFAULT_PROFESSION}")
+        logger.debug(f"HIF中间事件: 读取职业异常详情 {exc!r}")
+        logger.warning(f"HIF中间事件: 读取职业异常（{exc}），将使用默认职业{DEFAULT_PROFESSION}")
     return DEFAULT_PROFESSION
 
 
@@ -204,7 +205,8 @@ def _run_ocr_results(
             },
         )
     except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(f"{log_label}: OCR异常 roi={roi} {exc!r}")
+        logger.debug(f"{log_label}: OCR异常 roi={roi} exc={exc!r}")
+        logger.warning(f"{log_label}: 文字识别异常: {exc}")
         return []
     return _extract_reco_results(reco)
 
@@ -248,25 +250,23 @@ def _run_template_results(
             pipeline_override={SCORE_NODE: cfg},
         )
     except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(f"{log_label}: 模板匹配异常 tpl={template} roi={roi} {exc!r}")
+        logger.debug(f"{log_label}: 模板匹配异常 tpl={template} roi={roi} exc={exc!r}")
+        logger.warning(f"{log_label}: 画面识别异常: {exc}")
         return []
     return _extract_reco_results(reco)
 
 
 def _box_tuple(box) -> Optional[tuple[int, int, int, int]]:
-    if box is None:
-        return None
-    try:
-        x, y, w, h = int(box[0]), int(box[1]), int(box[2]), int(box[3])
-    except (TypeError, ValueError, IndexError):
-        return None
-    if w <= 0 or h <= 0:
-        return None
-    return x, y, w, h
+    return common.coerce_box4(box, require_positive=True)
 
 
 def _box_center(box) -> tuple[int, int]:
-    return int(box[0]) + int(box[2]) // 2, int(box[1]) + int(box[3]) // 2
+    parsed = _box_tuple(box)
+    if parsed is None:
+        parsed = common.coerce_box4(box, require_positive=False)
+    if parsed is None:
+        raise ValueError(f"invalid box for _box_center: {box!r}")
+    return parsed[0] + parsed[2] // 2, parsed[1] + parsed[3] // 2
 
 
 def _boxes_overlap(box_a, box_b, *, margin: int = 0) -> bool:
@@ -395,45 +395,40 @@ def _detect_recommended_slot(
     return None
 
 
-def _is_card_cell_dimmed(image, pos: tuple[int, int], *, bright_ratio: float = 0.05, mean_threshold: float = 155.0) -> bool:
-    """判定卡格是否明显压暗（不可选/不可强化卡或空位）；测试桩图像一律返回 False。"""
+def _ui_vision():
+    from extensions.hif import ui_vision
+
+    return ui_vision
+
+
+def _is_flat_transition(image) -> bool:
+    """判断真实图像是否为黑/白/彩色/带噪淡入淡出过渡帧；非数组桩帧与精确常量中灰单测桩返回 False。"""
+    return common._is_live_flat_transition_frame(image)
+
+
+def _is_card_cell_dimmed(image, pos: tuple[int, int]) -> bool:
+    """判定卡格是否明显压暗（委托 common.deck_card_disabled 720p 统一判定，防暗插画误判）。"""
     frame = _norm_frame(image)
     if frame is None:
         return False
     x, y = int(pos[0]), int(pos[1])
-    y0, y1 = max(0, y - 32), min(1280, y + 32)
-    x0, x1 = max(0, x - 32), min(720, x + 32)
-    region = frame[y0:y1, x0:x1]
-    if getattr(region, "size", 0) == 0:
-        return False
-    # 均匀纯色桩帧不误判为灰态卡，避免干扰单测。
-    if float(region.std()) < 2.0:
-        return False
-    ratio = float((region.max(axis=2) > 180).mean())
-    return ratio < bright_ratio and float(region.mean()) < mean_threshold
+    return common.deck_card_disabled(frame, [x - 56, y - 56, 112, 112])
 
 
 def _is_button_active(image, box) -> Optional[bool]:
-    """根据按钮底色鲜艳度判断主按钮是否已高亮激活；无法判断时返回 None。"""
-    frame = _norm_frame(image)
+    """校验主按钮是否处于亮橙可点击态（委托 ui_vision 720p 内缩判定）；非图像或均匀灰桩帧返回 None。"""
     b = _box_tuple(box)
-    if frame is None or b is None:
+    if b is None or image is None or not hasattr(image, "dtype") or getattr(image, "ndim", None) != 3:
         return None
-    x, y, w, h = b
-    x0, y0 = max(0, x - 24), max(0, y - 12)
-    x1, y1 = min(720, x + w + 24), min(1280, y + h + 12)
-    patch = frame[y0:y1, x0:x1]
-    if getattr(patch, "size", 0) == 0 or float(patch.std()) < 2.0:
-        return None
-    cmax = patch.max(axis=2)
-    cmin = patch.min(axis=2)
-    chroma = cmax.astype(int) - cmin.astype(int)
-    vivid_ratio = float(((chroma >= 45) & (cmax >= 145)).mean())
-    if vivid_ratio >= 0.12:
-        return True
-    if vivid_ratio < 0.05:
+    uv = _ui_vision()
+    frame = uv.normalize_720p(image)
+    if frame is None:
         return False
-    return None
+    # 均匀纯灰单测桩帧（排除全黑/全白过渡帧与彩色平帧）返回 None，兼容纯色单测桩。
+    if uv.is_flat_transition_frame(frame, max_span=0) and int(frame.min()) == int(frame.max()):
+        val = int(frame.flat[0])
+        return None if 10 < val < 245 else False
+    return uv.is_bright_orange_button_enabled(frame, b, inset=True)
 
 
 def _extract_first_line_card_name(results, *, y_min: int = 0, y_max: int = 1280, strip_plus: bool = False) -> str:
@@ -493,67 +488,38 @@ def _np_ready(image) -> Optional[object]:
     return _norm_frame(image)
 
 
-def _orange_option_mask(band: np.ndarray) -> np.ndarray:
-    """外出/通用选项第 1 击整行高亮橙底像素掩码（BGR）。"""
-    b = band[:, :, 0].astype(np.int16)
-    g = band[:, :, 1].astype(np.int16)
-    r = band[:, :, 2].astype(np.int16)
-    return (r >= 240) & (g >= 120) & (g <= 195) & (b <= 110)
-
-
 def _detect_orange_option_bands(image) -> list[tuple[int, int, int, int]]:
-    """在 720×1280 选项区 [640:960, 210:545] 定位整行橙色已选条（高 55..100px）。"""
+    """在 720×1280 选项区定位整行橙色已选条（委托 ui_vision，兼容 0.80x 压暗与长白字）。"""
     frame = _np_ready(image)
     if frame is None:
         return []
-    pixels = frame[640:960, 210:545, :3]
-    if getattr(pixels, "size", 0) == 0:
-        return []
-    active = _orange_option_mask(pixels).mean(axis=1) > 0.7
-    edges = np.diff(np.r_[False, active, False].astype(np.int8))
-    bands: list[tuple[int, int, int, int]] = []
-    for top, bottom in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
-        height = int(bottom - top)
-        if 55 <= height <= 100:
-            bands.append((52, 640 + int(top), 616, height))
-    return bands
+    return _ui_vision().detect_orange_option_bands(frame)
 
 
 def _is_row_orange_selected(image, box) -> bool:
-    """判断单个选项行是否处于整行橙色已选预览态。"""
+    """判断单个选项行是否处于整行橙色已选预览态（委托 ui_vision）。"""
     frame = _np_ready(image)
     b = _box_tuple(box)
     if frame is None or b is None:
         return False
-    _x, y, _w, h = b
-    y0, y1 = max(0, y + 12), min(1280, y + h - 12)
-    band = frame[y0:y1, 210:545, :3]
-    return bool(getattr(band, "size", 0) > 0 and float(_orange_option_mask(band).mean()) > 0.7)
+    return _ui_vision().is_row_orange_selected(frame, b)
+
+
+def _has_upper_option_slot(image) -> bool:
+    """检测 3 选项布局顶部行槽位是否存在（委托 ui_vision，抗压暗且排斥局部白衣误判）。"""
+    frame = _np_ready(image)
+    if frame is None:
+        return False
+    return _ui_vision().has_upper_option_slot(frame)
 
 
 def _selected_card_box_matches(image, box) -> bool:
-    """校验候选卡外缘四角是否均出现橙色选中框（对齐 EX removal.py 四角判定）。"""
+    """校验候选卡外缘四角是否均出现橙色选中框（委托 ui_vision，抗 0.80x 轻暗与渗色）。"""
     frame = _np_ready(image)
     b = _box_tuple(box)
     if frame is None or b is None:
         return False
-    x, y, width, height = b
-    if min(width, height) < 30:
-        return False
-    frame_height, frame_width = frame.shape[:2]
-    for corner_x, corner_y in ((x, y), (x + width, y), (x, y + height), (x + width, y + height)):
-        left, top = corner_x - 14, corner_y - 14
-        right, bottom = corner_x + 20, corner_y + 20
-        if left < 0 or top < 0 or right > frame_width or bottom > frame_height:
-            return False
-        crop = frame[top:bottom, left:right, :3]
-        rows, cols = np.ogrid[top:bottom, left:right]
-        outside = (cols < x + 2) | (cols >= x + width - 2) | (rows < y + 2) | (rows >= y + height - 2)
-        blue, green, red = crop[..., 0], crop[..., 1], crop[..., 2]
-        orange = (blue < 110) & (green >= 95) & (green <= 210) & (red > 225)
-        if int(np.count_nonzero(orange & outside)) < 35:
-            return False
-    return True
+    return _ui_vision().is_card_orange_selected(frame, b)
 
 
 def _reward_card_row(candidates: list[dict]) -> list[dict]:
@@ -639,7 +605,7 @@ class OutingOffer:
     def rank(self, low_health: bool) -> tuple:
         benefits = tuple(
             name in self.rewards
-            for name in ("强化已有牌", "删基础牌", "获得强化牌", "获得技能牌", "获得饮料", "概率强化")
+            for name in ("强化已有卡", "删基本卡", "获得已强化卡", "获得技能卡", "获得饮料", "概率强化")
         )
         return (
             not self.trouble,
@@ -656,7 +622,7 @@ class OutingOffer:
             parts.append(f"回复{self.heal}体力")
         parts.extend(self.rewards)
         if self.trouble:
-            parts.append("追加麻烦牌")
+            parts.append("追加烦恼卡")
         return "，".join(parts)
 
 
@@ -705,18 +671,18 @@ def _parse_outing_offer(
         r"|强化(?:一张|技能卡|所选)|強化(?:一張|技能卡|所選)|技能卡.*?进行强化",
         compact_text,
     ):
-        rewards.append("概率强化" if re.search(r"確率|概率|機率", compact_text) else "强化已有牌")
+        rewards.append("概率强化" if re.search(r"確率|概率|機率", compact_text) else "强化已有卡")
     if re.search(r"基本.*?(?:削除|除去)|(?:删除|刪除|移除).*?(?:基本|基础|基礎)", compact_text):
-        rewards.append("删基础牌")
+        rewards.append("删基本卡")
     if re.search(r"強化済|强化过|已强化|已強化|强化后的", compact_text):
-        rewards.append("获得强化牌")
+        rewards.append("获得已强化卡")
     if re.search(
         r"(?<!強化済みの)(?<!強化済み)スキルカードを(?:選択して)?獲得|(?:获得|獲得)(?:一张|一張)?技能卡",
         compact_text,
     ):
-        rewards.append("获得技能牌")
+        rewards.append("获得技能卡")
     if re.search(r"カードにチェンジ|替换技能卡|替換技能卡", compact_text):
-        rewards.append("替换技能牌")
+        rewards.append("替换技能卡")
     if re.search(r"ドリンク|饮料|飲料", compact_text):
         rewards.append("获得饮料")
 
@@ -819,16 +785,23 @@ class ProduceHIFCardGetAuto(CustomAction):
             ):
                 close_pos = self.CARD_DETAIL_CLOSE_FALLBACK
             if close_pos is None:
-                logger.warning(f"{self.LOG_LABEL}: スキルカード詳細 未定位安全关闭钮，放弃盲点")
+                logger.error(
+                    f"{self.LOG_LABEL}: 未能定位技能卡详情关闭按钮，将安全停止任务并保留当前培育现场，请手动处理"
+                )
                 return False
-            logger.info(f"{self.LOG_LABEL}: 检测到スキルカード詳細详情页，点击关闭 @ {close_pos}")
+            logger.debug(f"{self.LOG_LABEL}: 检测到スキルカード詳細详情页，点击关闭 @ {close_pos}")
             common.click_running(context, close_pos[0], close_pos[1], delay=0.5)
             common.check_stop(context)
             cur = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
             if not self._is_card_detail_open(context, cur):
                 return True
-        return not self._is_card_detail_open(context, cur)
+        if self._is_card_detail_open(context, cur):
+            logger.error(
+                f"{self.LOG_LABEL}: 多次尝试关闭技能卡详情页均未关闭，将安全停止任务并保留当前培育现场，请手动处理"
+            )
+            return False
+        return True
 
     def _detect_card_slots(self, context: Context, image) -> tuple[list[tuple[int, int]], list[list[int]], bool]:
         """优先用 YOLO 动态识别 3 卡 (220,360,500) 或 4 卡 (150,290,430,570) 行；未命中回退默认 3 卡位。"""
@@ -927,10 +900,11 @@ class ProduceHIFCardGetAuto(CustomAction):
         slot_boxes: list[list[int]],
         *,
         expected_name: str = "",
+        expected_upgraded: Optional[bool] = None,
         already_clicked: bool = False,
         last_image=None,
     ) -> tuple[object, str, bool]:
-        """点击候选卡并校验选中橙框与标题反馈；误点开详情页时自动关闭并重试。"""
+        """点击候选卡并校验选中橙框、标题与强化 + 状态；误点开详情页时自动关闭并重试。"""
         target_box = slot_boxes[idx]
         cur_image = last_image
         name = ""
@@ -961,16 +935,30 @@ class ProduceHIFCardGetAuto(CustomAction):
                 other_idx != idx and _selected_card_box_matches(cur_image, other_box)
                 for other_idx, other_box in enumerate(slot_boxes)
             )
-            name_ok = bool(name) and (not expected_name or _card_names_match(name, expected_name))
+            base_ok = bool(name) and (not expected_name or _card_names_match(name, expected_name))
+            upgrade_ok = (
+                expected_upgraded is None
+                or not name
+                or (card_fallback.is_upgraded_card_name(name) == expected_upgraded)
+            )
+            name_ok = base_ok and upgrade_ok
+            has_more_retries = attempt < self.SELECTION_VERIFY_RETRIES
+            retry_suffix = "，将重试选中" if has_more_retries else "，重试均未确认"
             if other_orange:
-                logger.warning(f"{self.LOG_LABEL}: 第{idx + 1}槽选中橙框仍在其他卡位，重试选卡")
+                logger.warning(f"{self.LOG_LABEL}: 第{idx + 1}张卡未成功选中{retry_suffix}")
+                already_clicked = False
+                continue
+            if expected_name and not name:
+                logger.warning(f"{self.LOG_LABEL}: 未读到选中卡名（期望「{expected_name}」）{retry_suffix}")
                 already_clicked = False
                 continue
             if expected_name and name and not name_ok:
-                logger.warning(f"{self.LOG_LABEL}: 复核槽位卡名不一致([{name}] != [{expected_name}])，补点一次")
+                logger.warning(
+                    f"{self.LOG_LABEL}: 选中卡名或强化状态不符（当前识别为「{name}」，期望「{expected_name}」）{retry_suffix}"
+                )
                 already_clicked = False
                 continue
-            if orange_ok or name_ok or not self._has_textured_card_area(cur_image):
+            if orange_ok or name_ok or (not self._has_textured_card_area(cur_image) and not _is_flat_transition(cur_image)):
                 return cur_image, name, True
             already_clicked = False
         return cur_image, name, False
@@ -1022,7 +1010,7 @@ class ProduceHIFCardGetAuto(CustomAction):
                 continue
             pos = self._find_confirm_button(context, last_image)
             if pos is not None:
-                logger.info(f"{self.LOG_LABEL}: 点击受け取る @ {pos}")
+                logger.debug(f"{self.LOG_LABEL}: 点击受け取る @ {pos}")
                 common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
                 common.check_stop(context)
                 return True
@@ -1033,11 +1021,14 @@ class ProduceHIFCardGetAuto(CustomAction):
         if last_image is not None and self._is_prompt_visible(context, last_image):
             revert_boxes = _find_revert_boxes(context, last_image, log_label=self.LOG_LABEL)
             if not any(_point_in_box(self.RECEIVE_FALLBACK_POS, rbox, margin=20) for rbox in revert_boxes):
-                logger.warning(f"{self.LOG_LABEL}: 未识别受け取る按钮，安全回退点击 @ {self.RECEIVE_FALLBACK_POS}")
+                logger.debug(f"{self.LOG_LABEL}: 未识别受け取る按钮，使用默认位置 @ {self.RECEIVE_FALLBACK_POS}")
+                logger.warning(f"{self.LOG_LABEL}: 未识别到「受け取る」按钮，点击默认位置")
                 common.click_running(context, *self.RECEIVE_FALLBACK_POS, delay=self.CLICK_DELAY)
                 common.check_stop(context)
                 return True
-        logger.warning(f"{self.LOG_LABEL}: 未找到可用受け取る按钮，不盲点取消/跳过")
+        logger.error(
+            f"{self.LOG_LABEL}: 未找到可用「受け取る」按钮（不盲点取消/跳过），将安全停止任务并保留当前培育现场，请手动处理"
+        )
         return False
 
     def _wait_prompt_closed(self, context: Context, before_frame) -> bool:
@@ -1045,6 +1036,8 @@ class ProduceHIFCardGetAuto(CustomAction):
         retry_at = time.monotonic() + 2.5
         retried = False
         closed_count = 0
+        refreshed_count = 0
+        prev_refreshed_cards = None
         before_norm = _norm_frame(before_frame)
         before_cards = before_norm[800:980, 80:640].copy() if before_norm is not None else None
         while time.monotonic() < deadline:
@@ -1054,26 +1047,43 @@ class ProduceHIFCardGetAuto(CustomAction):
             if self._is_card_detail_open(context, image):
                 self._close_card_detail(context, image)
                 closed_count = 0
+                refreshed_count = 0
+                prev_refreshed_cards = None
                 continue
             if not self._is_prompt_visible(context, image):
                 closed_count += 1
+                refreshed_count = 0
+                prev_refreshed_cards = None
                 if closed_count >= self.CLOSE_STABLE_COUNT:
                     return True
             else:
                 closed_count = 0
-                # 连续领卡（如外出连弹 3 选 1）卡面已刷新时直接交回主流程处理下一轮。
+                # 连续领卡（如外出连弹 3 选 1）须连续 2 帧变化且画面已稳定且非过渡平帧，才判定新轮刷新。
                 cur_norm = _norm_frame(image)
-                if before_cards is not None and cur_norm is not None:
+                if before_cards is not None and cur_norm is not None and not _is_flat_transition(cur_norm):
                     cur_cards = cur_norm[800:980, 80:640]
                     diff = float(abs(cur_cards.astype(int) - before_cards.astype(int)).mean())
                     if diff >= 12.0:
-                        logger.info(f"{self.LOG_LABEL}: 检测到新一轮领卡候选刷新，交回流程继续")
-                        return True
+                        settled = (
+                            prev_refreshed_cards is not None
+                            and float(abs(cur_cards.astype(int) - prev_refreshed_cards.astype(int)).mean()) <= 2.5
+                        )
+                        refreshed_count = (refreshed_count + 1) if settled else 1
+                        prev_refreshed_cards = cur_cards.copy()
+                        if refreshed_count >= 2:
+                            logger.debug(f"{self.LOG_LABEL}: 检测到新一轮领卡候选刷新并稳定，交回流程继续")
+                            return True
+                    else:
+                        refreshed_count = 0
+                        prev_refreshed_cards = None
+                else:
+                    refreshed_count = 0
+                    prev_refreshed_cards = None
                 if not retried and time.monotonic() >= retry_at:
                     retried = True
                     pos = self._find_confirm_button(context, image)
                     if pos is not None:
-                        logger.info(f"{self.LOG_LABEL}: 领卡页未离开，补点一次受け取る @ {pos}")
+                        logger.debug(f"{self.LOG_LABEL}: 领卡页未离开，补点一次受け取る @ {pos}")
                         common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             if not common.wait_running(context, self.POLL_INTERVAL):
                 raise common.HifTaskStopped()
@@ -1096,7 +1106,7 @@ class ProduceHIFCardGetAuto(CustomAction):
         profession = strategy["profession"]
 
         scanned: list[tuple[int, tuple[int, int], str]] = []
-        best_preferred: Optional[tuple[int, int, tuple[int, int], str]] = None
+        best_preferred: Optional[tuple[tuple[int, int, int], int, int, tuple[int, int], str, bool]] = None
         last_clicked_idx: Optional[int] = None
         last_image = entry_image
 
@@ -1114,14 +1124,19 @@ class ProduceHIFCardGetAuto(CustomAction):
             scanned.append((idx, pos, name))
             if name and preferred:
                 rank = next((i for i, want in enumerate(preferred) if _card_names_match(name, want)), None)
-                if rank is not None and (best_preferred is None or rank < best_preferred[0]):
-                    best_preferred = (rank, idx, pos, name)
-                    if rank == 0:
+                if rank is not None:
+                    is_upgraded = card_fallback.is_upgraded_card_name(name)
+                    is_upgradable = deck._is_card_upgradable(name)
+                    cand_key = (rank, 0 if is_upgraded else 1, idx)
+                    if best_preferred is None or cand_key < best_preferred[0]:
+                        best_preferred = (cand_key, rank, idx, pos, name, is_upgraded)
+                    if rank == 0 and (is_upgraded or not is_upgradable):
                         break
 
         if best_preferred is not None:
-            rank, chosen_idx, chosen_pos, chosen_name = best_preferred
-            logger.info(f"{self.LOG_LABEL}: 命中优先获取第{rank + 1}位「{chosen_name}」@ 第{chosen_idx + 1}槽")
+            _, rank, chosen_idx, chosen_pos, chosen_name, chosen_upgraded = best_preferred
+            logger.debug(f"{self.LOG_LABEL}: 命中优先获取第{rank + 1}位「{chosen_name}」@ 第{chosen_idx + 1}槽 {chosen_pos}")
+            logger.info(f"{self.LOG_LABEL}: 选择优先获取卡「{chosen_name}」（第{rank + 1}顺位）")
         else:
             rec_idx = _detect_recommended_slot(context, slot_centers, image=last_image, log_label=self.LOG_LABEL)
             names = [item[2] for item in scanned]
@@ -1138,8 +1153,14 @@ class ProduceHIFCardGetAuto(CustomAction):
             else:
                 reason = choice.get("reason") or "first_slot"
             _, chosen_pos, chosen_name = scanned[chosen_idx]
+            chosen_upgraded = card_fallback.is_upgraded_card_name(chosen_name) if chosen_name else None
+            reason_zh = common.format_fallback_reason(reason)
+            logger.debug(
+                f"{self.LOG_LABEL}: 默认选择第{chosen_idx + 1}槽「{chosen_name or '未识别'}」"
+                f"@ {chosen_pos}（raw_reason={reason}）"
+            )
             logger.info(
-                f"{self.LOG_LABEL}: 兜底选择第{chosen_idx + 1}槽「{chosen_name or '未识别'}」@ {chosen_pos}（原因={reason}）"
+                f"{self.LOG_LABEL}: 默认选择第{chosen_idx + 1}张「{chosen_name or '未识别'}」（{reason_zh}）"
             )
 
         need_reverify = chosen_idx != last_clicked_idx or (
@@ -1154,11 +1175,16 @@ class ProduceHIFCardGetAuto(CustomAction):
                 chosen_pos,
                 slot_boxes,
                 expected_name=chosen_name,
+                expected_upgraded=chosen_upgraded,
                 already_clicked=(chosen_idx == last_clicked_idx),
                 last_image=last_image,
             )
-            if not verified and self._has_textured_card_area(last_image):
-                logger.warning(f"{self.LOG_LABEL}: 未确认第{chosen_idx + 1}槽选中橙框或标题反馈，放弃盲领")
+            if not verified and (
+                chosen_name or self._has_textured_card_area(last_image) or _is_flat_transition(last_image)
+            ):
+                logger.error(
+                    f"{self.LOG_LABEL}: 未能确认第{chosen_idx + 1}张卡已选中，未执行领取；将安全停止任务以防误拿，请手动处理"
+                )
                 return False
 
         if self._is_card_detail_open(context, last_image):
@@ -1426,6 +1452,7 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
         is_additional_pick: bool = False,
         prev_multi_count: Optional[int] = None,
     ) -> bool:
+        self._last_select_failure_reason = None
         location = candidate["location"]
         target_name = candidate["name"]
         # 若该卡槽已在扫描末尾被选中且按钮/计数确认已勾选，绝不重复点击导致单选/多选反选取消。
@@ -1438,12 +1465,13 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
                 cur_results = _run_ocr_results(context, image, self.CARD_NAME_ROI, log_label=self.LOG_LABEL)
                 cur_name = _extract_first_line_card_name(cur_results, y_min=88, y_max=175, strip_plus=False)
                 if not cur_name or _card_names_match(cur_name, target_name):
-                    logger.info(f"{self.LOG_LABEL}: 「{target_name}」已处选中激活态，直接强化不重复点卡")
+                    logger.debug(f"{self.LOG_LABEL}: 「{target_name}」已处选中激活态，直接强化不重复点卡")
                     return True
 
         pos = self._ensure_visible(context, location)
         if pos is None:
-            logger.warning(f"{self.LOG_LABEL}: 无法将「{target_name}」滚回可见区域")
+            self._last_select_failure_reason = "scroll_failed"
+            logger.debug(f"{self.LOG_LABEL}: 无法将「{target_name}」滚回可见区域 location={location}")
             return False
         common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
@@ -1457,9 +1485,12 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
         common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
         image = common._hif_nonbattle_screencap(context)
-        return self._selection_confirmed(
+        confirmed = self._selection_confirmed(
             context, image, is_additional_pick=is_additional_pick, prev_multi_count=prev_multi_count
         )
+        if not confirmed:
+            self._last_select_failure_reason = "not_confirmed"
+        return confirmed
 
     def _find_confirm_popup_button(self, context: Context, image) -> Optional[tuple[int, int]]:
         revert_boxes = _find_revert_boxes(context, image, log_label=self.LOG_LABEL)
@@ -1521,7 +1552,7 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
         return None
 
     def _confirm_and_wait_closed(self, context: Context, btn_pos: tuple[int, int]) -> bool:
-        logger.info(f"{self.LOG_LABEL}: 点击强化按钮 @ {btn_pos}")
+        logger.debug(f"{self.LOG_LABEL}: 点击强化按钮 @ {btn_pos}")
         common.click_running(context, btn_pos[0], btn_pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
 
@@ -1536,7 +1567,7 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
             popup_pos = self._find_confirm_popup_button(context, image)
             if popup_pos is not None:
                 if not popup_clicked:
-                    logger.info(f"{self.LOG_LABEL}: 识别到二次确认弹窗，点击确认 @ {popup_pos}")
+                    logger.debug(f"{self.LOG_LABEL}: 识别到二次确认弹窗，点击确认 @ {popup_pos}")
                     common.click_running(context, popup_pos[0], popup_pos[1], delay=self.CLICK_DELAY)
                     common.check_stop(context)
                     popup_clicked = True
@@ -1550,7 +1581,7 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
             ):
                 # 出现「強化しました」结果浮层：无「戻す」禁区时轻点中性区关闭，有「戻す」则立即交由安全确认节点。
                 if not _find_revert_boxes(context, image, log_label=self.LOG_LABEL):
-                    logger.info(f"{self.LOG_LABEL}: 检测到強化しました浮层，点击安全空白区关闭")
+                    logger.debug(f"{self.LOG_LABEL}: 检测到強化しました浮层，点击安全空白区关闭")
                     common.click_running(context, 120, 320, delay=0.4)
                 return True
 
@@ -1563,7 +1594,10 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
 
             if not common.wait_running(context, self.POLL_INTERVAL):
                 raise common.HifTaskStopped()
-        logger.warning(f"{self.LOG_LABEL}: 强化提交后超时未确认离开强化页")
+        logger.error(
+            f"{self.LOG_LABEL}: 已点击强化提交，但超时未确认离开强化页；"
+            "将安全停止任务并保留当前培育现场，请在游戏内确认强化结果"
+        )
         return False
 
     def _safe_cancel_without_revert(self, context: Context, image) -> bool:
@@ -1577,14 +1611,19 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
                 continue
             if _box_tuple(box) is not None:
                 pos = _box_center(box)
-                logger.info(f"{self.LOG_LABEL}: 无可强化未强化卡，安全点击キャンセル @ {pos}")
+                logger.debug(f"{self.LOG_LABEL}: 无可强化未强化卡，安全点击キャンセル @ {pos}")
+                logger.info(f"{self.LOG_LABEL}: 当前没有可强化的卡牌，点击取消")
                 common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
                 return True
         # 0~2 枚多选允许 0 枚完成：仅当主确认按钮已高亮激活且远离戻す时点击。
         active_btn = self._find_active_strengthen_button(context, image)
         if active_btn is not None:
+            logger.info(f"{self.LOG_LABEL}: 当前没有可强化的卡牌，直接确认跳过")
             return self._confirm_and_wait_closed(context, active_btn)
-        logger.warning(f"{self.LOG_LABEL}: 无可强化卡且未发现安全退出按钮（绝不误点戻す）")
+        logger.error(
+            f"{self.LOG_LABEL}: 当前无可强化卡且未发现安全退出按钮（为防误点「戻す」），"
+            "将安全停止任务并保留当前培育现场，请手动处理"
+        )
         return False
 
     def _detect_useless_boxes(self, context: Context, image) -> list[tuple[int, int, int, int]]:
@@ -1618,15 +1657,18 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
         scanned_rows = {0, 1, 2}
         viewport_useless = self._detect_useless_boxes(context, entry_image)
 
-        def scan_cell(pos: tuple[int, int]) -> None:
+        def scan_cell(pos: tuple[int, int]) -> bool:
             nonlocal multi_single_tap_toggle, multi_probe_done
             common.check_stop(context)
             if _is_pos_marked_useless(pos, viewport_useless):
-                return
+                return False
             frame = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
-            if common._hif_empty_card_cell(frame, pos) or _is_card_cell_dimmed(frame, pos):
-                return
+            if common._hif_empty_card_cell(frame, pos):
+                return True
+            x, y = int(pos[0]), int(pos[1])
+            if common.deck_card_disabled(frame, [x - 56, y - 56, 112, 112]):
+                return False
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             loc = (self._list_offset, pos)
@@ -1660,28 +1702,41 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
                     common.check_stop(context)
                     self._last_tapped_location = None
             if not is_valid_unupgraded:
-                return
+                return False
             candidates.append({
                 "index": len(candidates),
                 "name": name,
                 "location": loc,
                 "customized": False,
             })
+            return False
 
+        last_cell_empty = False
         for pos in self.CARD_GRID:
-            scan_cell(pos)
+            last_cell_empty = scan_cell(pos)
 
-        for _ in range(self.MAX_SCROLLS):
-            delta = self._scroll_list(context, 1)
-            if not delta:
-                break
-            viewport_useless = self._detect_useless_boxes(context, common._hif_nonbattle_screencap(context))
-            for row, y in self._visible_rows():
-                if row in scanned_rows:
-                    continue
-                scanned_rows.add(row)
-                for x in self.COLUMN_X:
-                    scan_cell((x, y))
+        page0_last_empty = last_cell_empty or (
+            bool(self.CARD_GRID) and common._hif_empty_card_cell(entry_image, self.CARD_GRID[-1])
+        )
+        if not page0_last_empty:
+            for _ in range(self.MAX_SCROLLS):
+                delta = self._scroll_list(context, 1)
+                if not delta:
+                    break
+                viewport_useless = self._detect_useless_boxes(context, common._hif_nonbattle_screencap(context))
+                reached_end = False
+                for row, y in self._visible_rows():
+                    if row in scanned_rows:
+                        continue
+                    scanned_rows.add(row)
+                    for x in self.COLUMN_X:
+                        if scan_cell((x, y)):
+                            reached_end = True
+                            break
+                    if reached_end:
+                        break
+                if reached_end:
+                    break
 
         primary = card_fallback.choose_strengthen_candidate(
             candidates,
@@ -1695,16 +1750,28 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
             cur_img = common._hif_nonbattle_screencap(context)
             return self._safe_cancel_without_revert(context, cur_img)
 
-        logger.info(
-            f"{self.LOG_LABEL}: 选中强化目标「{primary['name']}」（原因={primary['reason']}，分值={primary['score']}）"
+        primary_reason_zh = common.format_fallback_reason(primary["reason"])
+        logger.debug(
+            f"{self.LOG_LABEL}: 选中强化目标「{primary['name']}」"
+            f"（raw_reason={primary['reason']}，score={primary['score']}）"
         )
+        logger.info(f"{self.LOG_LABEL}: 选择强化「{primary['name']}」（{primary_reason_zh}）")
         pre_first_count = (
             self._read_multi_selected_count(context, common._hif_nonbattle_screencap(context))
             if max_picks >= 2
             else None
         )
         if not self._select_candidate_without_deselect(context, primary, prev_multi_count=pre_first_count):
-            logger.warning(f"{self.LOG_LABEL}: 选中「{primary['name']}」后强化按钮未激活")
+            if getattr(self, "_last_select_failure_reason", None) == "scroll_failed":
+                logger.error(
+                    f"{self.LOG_LABEL}: 无法将强化目标「{primary['name']}」滚回可见区域，"
+                    "将安全停止任务并保留当前培育现场，请手动处理"
+                )
+            else:
+                logger.error(
+                    f"{self.LOG_LABEL}: 选中「{primary['name']}」后强化按钮未激活，"
+                    "将安全停止任务并保留当前培育现场，请手动处理"
+                )
             return False
 
         if max_picks >= 2:
@@ -1720,17 +1787,29 @@ class ProduceHIFCardStrengthenAuto(CustomAction):
                 profession=strategy["profession"],
             )
             if secondary is not None and secondary["location"] != primary["location"]:
-                logger.info(
-                    f"{self.LOG_LABEL}: 多选追加第2张强化目标「{secondary['name']}」（原因={secondary['reason']}）"
+                secondary_reason_zh = common.format_fallback_reason(secondary["reason"])
+                logger.debug(
+                    f"{self.LOG_LABEL}: 多选尝试追加第2张强化目标「{secondary['name']}」"
+                    f"（raw_reason={secondary['reason']}，score={secondary.get('score')}）"
                 )
-                self._select_candidate_without_deselect(
+                if self._select_candidate_without_deselect(
                     context, secondary, is_additional_pick=True, prev_multi_count=prev_count
-                )
+                ):
+                    logger.info(f"{self.LOG_LABEL}: 追加强化「{secondary['name']}」（{secondary_reason_zh}）")
+                elif getattr(self, "_last_select_failure_reason", None) == "scroll_failed":
+                    logger.warning(
+                        f"{self.LOG_LABEL}: 无法将第2张强化目标「{secondary['name']}」滚回可见区域，仅强化第1张"
+                    )
+                else:
+                    logger.warning(f"{self.LOG_LABEL}: 未能选中第2张强化目标「{secondary['name']}」，仅强化第1张")
 
         confirm_img = common._hif_nonbattle_screencap(context)
         btn_pos = self._find_active_strengthen_button(context, confirm_img)
         if btn_pos is None:
-            logger.warning(f"{self.LOG_LABEL}: 底部强化按钮未激活，放弃提交（不误点戻す）")
+            logger.error(
+                f"{self.LOG_LABEL}: 底部强化按钮未激活（为防误点「戻す」），未执行提交；"
+                "将安全停止任务并保留当前培育现场，请手动处理"
+            )
             return False
         return self._confirm_and_wait_closed(context, btn_pos)
 
@@ -1766,8 +1845,9 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
     CLOSE_STABLE_COUNT = 2
     POLL_INTERVAL = 0.25
 
-    def _detect_option_rows(self, context: Context, image) -> list[dict]:
+    def _detect_option_rows(self, context: Context, image, *, log_label: Optional[str] = None) -> list[dict]:
         """在 [0,640,720,320] 内组合模板匹配、已选橙框条与 OCR 行分箱定位 2~3 行选项。"""
+        label = log_label or self.LOG_LABEL
         orange_bands = _detect_orange_option_bands(image)
         hits: list[tuple[str, float, tuple[int, int, int, int]]] = []
         for threshold in (self.TEMPLATE_THRESHOLD, self.TEMPLATE_FALLBACK_THRESHOLD):
@@ -1779,7 +1859,7 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                     self.OPTIONS_ROI,
                     threshold=threshold,
                     green_mask=True,
-                    log_label=self.LOG_LABEL,
+                    log_label=label,
                 )
                 for item in results:
                     b = _box_tuple(getattr(item, "box", None))
@@ -1816,13 +1896,10 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         # 模板不足 2 行，或橙框预览压暗其余行导致漏检时，用左侧正文 OCR 行分箱补齐缺失行。
         need_ocr_fill = len(merged) < 2 or (bool(orange_bands) and len(merged) < 3)
         if need_ocr_fill:
-            frame = _norm_frame(image)
             has_upper = True
             if orange_bands:
-                has_upper = any(cy < 750 for cy, _ in merged) or (
-                    frame is not None and float((frame[682:714, 62:80, :3].min(axis=2) >= 205).mean()) > 0.85
-                )
-            ocr_hits = _run_ocr_results(context, image, [40, 640, 440, 320], log_label=self.LOG_LABEL)
+                has_upper = any(cy < 750 for cy, _ in merged) or _has_upper_option_slot(image)
+            ocr_hits = _run_ocr_results(context, image, [40, 640, 440, 320], log_label=label)
             clusters: list[tuple[float, list[tuple[int, int, int, int]]]] = []
             for item in ocr_hits:
                 text = (getattr(item, "text", "") or "").strip()
@@ -1867,9 +1944,9 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             )
         )
 
-    def _read_outing_health(self, context: Context, image) -> Optional[tuple[int, int]]:
+    def _read_outing_health(self, context: Context, image, *, log_label: str = "HIF外出") -> Optional[tuple[int, int]]:
         for roi in self.OUTING_HEALTH_ROIS:
-            results = _run_ocr_results(context, image, roi, log_label=self.LOG_LABEL)
+            results = _run_ocr_results(context, image, roi, log_label=log_label)
             if not results:
                 continue
             ordered = sorted(
@@ -1884,9 +1961,9 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                     return cur_val, max_val
         return None
 
-    def _read_outing_points(self, context: Context, image) -> Optional[int]:
+    def _read_outing_points(self, context: Context, image, *, log_label: str = "HIF外出") -> Optional[int]:
         for roi in self.OUTING_POINTS_ROIS:
-            results = _run_ocr_results(context, image, roi, log_label=self.LOG_LABEL)
+            results = _run_ocr_results(context, image, roi, log_label=log_label)
             if not results:
                 continue
             ordered = sorted(
@@ -1911,20 +1988,21 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         first_top: int,
         *,
         row_negative: bool = False,
+        log_label: str = "HIF外出",
     ) -> Optional[OutingOffer]:
         """读取自适应 2/3 行外出效果面板与顶部 HUD 增减量，返回结构化 OutingOffer。"""
         bottom = int(first_top) - 26
         panel_height = max(60, int(first_top) + 10 - 385)
         words = sorted(
             (
-                item for item in _run_ocr_results(context, image, [36, 385, 656, panel_height], log_label=self.LOG_LABEL)
+                item for item in _run_ocr_results(context, image, [36, 385, 656, panel_height], log_label=log_label)
                 if _box_tuple(getattr(item, "box", None)) is not None
             ),
             key=lambda item: (item.box[1], item.box[0]),
         )
         changes = sorted(
             (
-                item for item in _run_ocr_results(context, image, self.OUTING_HUD_DELTA_ROI, log_label=self.LOG_LABEL)
+                item for item in _run_ocr_results(context, image, self.OUTING_HUD_DELTA_ROI, log_label=log_label)
                 if _box_tuple(getattr(item, "box", None)) is not None
             ),
             key=lambda item: (item.box[1], item.box[0]),
@@ -1949,16 +2027,19 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         context: Context,
         expected_boxes: list[tuple[int, int, int, int]],
         expected_labels: list[str],
+        *,
+        log_label: Optional[str] = None,
     ) -> Optional[tuple[object, list[tuple[int, int, int, int]], Optional[int]]]:
         """截新鲜帧并校验外出选项几何与标题稳定，返回 (image, fresh_boxes, selected_idx)；多橙行/离页返回 None。"""
+        label = log_label or self.LOG_LABEL
         common.check_stop(context)
         fresh_image = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
-        if self._handle_stamina_full_popup(context, fresh_image):
+        if self._handle_stamina_full_popup(context, fresh_image, log_label=label):
             return None
         if len(_detect_orange_option_bands(fresh_image)) > 1:
             return None
-        fresh_rows = self._detect_option_rows(context, fresh_image)
+        fresh_rows = self._detect_option_rows(context, fresh_image, log_label=label)
         if len(fresh_rows) != len(expected_boxes):
             return None
         fresh_boxes = [row["box"] for row in fresh_rows]
@@ -1967,7 +2048,7 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         selected_indices = [idx for idx, row in enumerate(fresh_rows) if row.get("orange")]
         if len(selected_indices) > 1:
             return None
-        name_hits = _run_ocr_results(context, fresh_image, [68, 640, 420, 320], log_label=self.LOG_LABEL)
+        name_hits = _run_ocr_results(context, fresh_image, [68, 640, 420, 320], log_label=label)
         for (_, y, _, h), old_label in zip(fresh_boxes, expected_labels):
             if not old_label:
                 continue
@@ -1990,14 +2071,15 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         already_selected_idx: Optional[int],
     ) -> bool:
         """外出（已确认 おでかけ 标题）单点橙框预览比价 + 已选橙框续接：择优并二次核验后第 2 击确认。"""
+        outing_label = "HIF外出"
         boxes = [row["box"] for row in rows]
-        health = self._read_outing_health(context, image)
-        points = self._read_outing_points(context, image)
+        health = self._read_outing_health(context, image, log_label=outing_label)
+        points = self._read_outing_points(context, image, log_label=outing_label)
         low_health = bool(health and (health[0] < 8 or health[0] < health[1] * 0.2))
 
         name_hits = sorted(
             (
-                item for item in _run_ocr_results(context, image, [68, 640, 420, 320], log_label=self.LOG_LABEL)
+                item for item in _run_ocr_results(context, image, [68, 640, 420, 320], log_label=outing_label)
                 if _box_tuple(getattr(item, "box", None)) is not None
             ),
             key=lambda item: (item.box[1], item.box[0]),
@@ -2012,7 +2094,7 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         ]
         hint_hits = sorted(
             (
-                item for item in _run_ocr_results(context, image, self.OUTING_BADGE_ROI, log_label=self.LOG_LABEL)
+                item for item in _run_ocr_results(context, image, self.OUTING_BADGE_ROI, log_label=outing_label)
                 if _box_tuple(getattr(item, "box", None)) is not None
             ),
             key=lambda item: (item.box[1], item.box[0]),
@@ -2044,12 +2126,12 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             if not common.click_running(context, cx, cy, delay=self.PREVIEW_CLICK_DELAY):
                 common.check_stop(context)
                 return False
-            obs = self._observe_orange_state(context, boxes, labels)
+            obs = self._observe_orange_state(context, boxes, labels, log_label=outing_label)
             if obs is None:
                 # 切行淡入偶发双橙行重叠帧，等待 0.15s 复观察一次避免误退。
                 if not common.wait_running(context, self.PREVIEW_SETTLE_DELAY):
                     raise common.HifTaskStopped()
-                obs = self._observe_orange_state(context, boxes, labels)
+                obs = self._observe_orange_state(context, boxes, labels, log_label=outing_label)
                 if obs is None:
                     return False
             cur_image, boxes, selected = obs
@@ -2057,7 +2139,7 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                 # 防止延迟高亮归属上一选项，只等待复观察而不盲目连点误提交。
                 if not common.wait_running(context, self.PREVIEW_SETTLE_DELAY):
                     raise common.HifTaskStopped()
-                obs = self._observe_orange_state(context, boxes, labels)
+                obs = self._observe_orange_state(context, boxes, labels, log_label=outing_label)
                 if obs is None:
                     return False
                 cur_image, boxes, selected = obs
@@ -2071,10 +2153,15 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             label_cost_match = re.search(r"(\d{1,4})[Pp]消費", labels[idx])
             badge_cost = _parse_outing_cost(badges[idx]) or (int(label_cost_match.group(1)) if label_cost_match else 0)
             if not affordable(badge_cost) or self.UNAVAILABLE_RE.search(badges[idx] + labels[idx]):
-                logger.info(f"{self.LOG_LABEL}: 外出第{idx + 1}项需{badge_cost}P或不可选，跳过")
+                if badge_cost > 0 and points is None:
+                    logger.info(f"HIF外出: 第{idx + 1}项需 {badge_cost}P，未能识别当前P点，保守跳过")
+                elif badge_cost > 0 and not affordable(badge_cost):
+                    logger.info(f"HIF外出: 第{idx + 1}项需 {badge_cost}P（当前 {points}P），P点不足，跳过")
+                else:
+                    logger.info(f"HIF外出: 第{idx + 1}项不可选，跳过")
                 continue
             if not reveal(idx):
-                if not self._is_options_page_visible(context, cur_image):
+                if not self._is_options_page_visible(context, cur_image, log_label=outing_label):
                     return True
                 return True
             if selected != idx:
@@ -2087,24 +2174,29 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                 health,
                 boxes[0][1],
                 row_negative=row_negatives[idx],
+                log_label=outing_label,
             )
             if offer is not None and affordable(offer.cost):
                 offers.append(offer)
-                logger.info(f"{self.LOG_LABEL}: 外出第{idx + 1}项 {offer.summary()}")
+                logger.info(f"HIF外出: 预览第{idx + 1}项（{offer.summary()}）")
+            elif offer is None:
+                logger.info(f"HIF外出: 预览第{idx + 1}项收益未识别，跳过")
+            elif points is None:
+                logger.info(f"HIF外出: 第{idx + 1}项需 {offer.cost}P，未能识别当前P点，保守跳过")
             else:
-                logger.info(f"{self.LOG_LABEL}: 外出第{idx + 1}项未确认收益或点数不足，跳过")
+                logger.info(f"HIF外出: 第{idx + 1}项需 {offer.cost}P（当前 {points}P），P点不足，跳过")
 
         if not offers:
-            logger.warning(f"{self.LOG_LABEL}: 外出未确认可用奖励，交回重识别不提交")
+            logger.warning("HIF外出: 未确认可用外出奖励，等待重新识别")
             return True
 
         best = max(offers, key=lambda item: item.rank(low_health))
-        obs = self._observe_orange_state(context, boxes, labels)
+        obs = self._observe_orange_state(context, boxes, labels, log_label=outing_label)
         if obs is None:
             return True
         cur_image, boxes, selected = obs
         if not reveal(best.index) or selected != best.index:
-            logger.warning(f"{self.LOG_LABEL}: 最优项第{best.index + 1}行橙框未确认，交回重识别")
+            logger.warning(f"HIF外出: 未确认第{best.index + 1}项已选中，等待重新识别")
             return True
 
         verified = self._read_outing_preview(
@@ -2115,23 +2207,26 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             health,
             boxes[0][1],
             row_negative=row_negatives[best.index],
+            log_label=outing_label,
         )
         if verified != best:
-            logger.warning(f"{self.LOG_LABEL}: 提交前二次核验外出预览文案变化，交回重识别不提交")
+            logger.warning("HIF外出: 确认前外出奖励预览发生变化，暂不提交并等待重新识别")
             return True
 
         cx, cy = _box_center(boxes[best.index])
-        logger.info(
-            f"{self.LOG_LABEL}: 外出比价择优第{best.index + 1}项 @ ({cx}, {cy})（{best.summary()}，低体力={low_health}）"
+        logger.debug(
+            f"HIF外出详情: 比价择优第{best.index + 1}项 @ ({cx}, {cy})（{best.summary()}，low_health={low_health}）"
         )
+        low_hp_note = "，低体力优先回体" if (low_health and best.heal > 0) else ""
+        logger.info(f"HIF外出: 选择第{best.index + 1}项（{best.summary()}{low_hp_note}）")
         if not common.click_running(context, cx, cy, delay=self.CLICK_DELAY):
             common.check_stop(context)
             return False
         after_commit = common._hif_nonbattle_screencap(context)
         common.check_stop(context)
-        self._handle_stamina_full_popup(context, after_commit)
+        self._handle_stamina_full_popup(context, after_commit, log_label=outing_label)
         anchor = labels[best.index][:12]
-        self._wait_options_closed(context, had_template_rows=True, ocr_anchor=anchor)
+        self._wait_options_closed(context, had_template_rows=True, ocr_anchor=anchor, log_label=outing_label)
         return True
 
     def _annotate_rows(self, context: Context, image, rows: list[dict]) -> tuple[list[dict], bool]:
@@ -2168,17 +2263,20 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                     luma_info = (mean_luma, bright_ratio)
             row_luma.append(luma_info)
 
+        has_orange_row = any(r.get("orange") for r in rows)
         valid_lumas = [info[0] for info in row_luma if info is not None]
-        visual_checked = bool(valid_lumas)
-        max_luma = max(valid_lumas) if valid_lumas else 0.0
-        for row, info in zip(rows, row_luma):
-            if info is None or row.get("orange"):
-                continue
-            mean_luma, bright_ratio = info
-            if (mean_luma < 150.0 and bright_ratio < 0.20) or (
-                max_luma >= 180.0 and (max_luma - mean_luma) >= 30.0 and mean_luma < 175.0
-            ):
-                row["dimmed"] = True
+        visual_checked = bool(valid_lumas) and not has_orange_row
+        # 预览态存在已选橙行时，未选半透明横条叠在暗背景上易掉亮度，跳过亮度置灰误判并仅依文案不可选判断。
+        if not has_orange_row:
+            max_luma = max(valid_lumas) if valid_lumas else 0.0
+            for row, info in zip(rows, row_luma):
+                if info is None:
+                    continue
+                mean_luma, bright_ratio = info
+                if (mean_luma < 150.0 and bright_ratio < 0.20) or (
+                    max_luma >= 180.0 and (max_luma - mean_luma) >= 30.0 and mean_luma < 175.0
+                ):
+                    row["dimmed"] = True
         return rows, visual_checked
 
     @staticmethod
@@ -2198,15 +2296,17 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             return selectable[-1]
         return selectable[0]
 
-    def _handle_stamina_full_popup(self, context: Context, image) -> bool:
+    def _handle_stamina_full_popup(self, context: Context, image, *, log_label: Optional[str] = None) -> bool:
         """检测并确认「体力最大」满体力弹窗（优先走节点识别，回退直接 OCR + choose.png）。"""
+        label = log_label or self.LOG_LABEL
         if image is None or common._hif_stopping(context):
             return False
         try:
             reco = context.run_recognition(_STAMINA_FULL_NODE, image)
             if reco and getattr(reco, "hit", False) and _box_tuple(getattr(reco, "box", None)) is not None:
                 pos = _box_center(reco.box)
-                logger.info(f"{self.LOG_LABEL}: 检测到满体力弹窗，点击确认 @ {pos}")
+                logger.debug(f"{label}: 满体力弹窗节点确认 @ {pos}")
+                logger.info(f"{label}: 检测到满体力提示，点击确认")
                 common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
                 common.check_stop(context)
                 return True
@@ -2214,17 +2314,17 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
             pass
 
         if not _run_ocr_results(
-            context, image, _STAMINA_FULL_TEXT_ROI, _STAMINA_FULL_TEXT_EXPECTED, log_label=self.LOG_LABEL
+            context, image, _STAMINA_FULL_TEXT_ROI, _STAMINA_FULL_TEXT_EXPECTED, log_label=label
         ):
             return False
-        revert_boxes = _find_revert_boxes(context, image, log_label=self.LOG_LABEL)
+        revert_boxes = _find_revert_boxes(context, image, log_label=label)
         tpl_hits = _run_template_results(
             context,
             image,
             _STAMINA_FULL_BTN_TEMPLATE,
             _STAMINA_FULL_BTN_ROI,
             threshold=0.8,
-            log_label=self.LOG_LABEL,
+            log_label=label,
         )
         valid_tpl = [
             item for item in tpl_hits
@@ -2233,25 +2333,30 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         if valid_tpl:
             best = max(valid_tpl, key=lambda item: getattr(item, "score", 0.0) or 0.0)
             pos = _box_center(best.box)
-            logger.info(f"{self.LOG_LABEL}: 满体力弹窗模板确认 @ {pos}")
+            logger.debug(f"{label}: 满体力弹窗模板确认 @ {pos}")
+            logger.info(f"{label}: 检测到满体力提示，点击确认")
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             return True
 
         ocr_hits = _run_ocr_results(
-            context, image, _STAMINA_FULL_BTN_ROI, _STAMINA_FULL_BTN_EXPECTED, log_label=self.LOG_LABEL
+            context, image, _STAMINA_FULL_BTN_ROI, _STAMINA_FULL_BTN_EXPECTED, log_label=label
         )
         for item in ocr_hits:
             box = getattr(item, "box", None)
             if _box_tuple(box) is not None and not _overlaps_any_revert(box, revert_boxes):
                 pos = _box_center(box)
-                logger.info(f"{self.LOG_LABEL}: 满体力弹窗 OCR 确认 @ {pos}")
+                logger.debug(f"{label}: 满体力弹窗OCR确认 @ {pos}")
+                logger.info(f"{label}: 检测到满体力提示，点击确认")
                 common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
                 common.check_stop(context)
                 return True
         return False
 
-    def _is_options_page_visible(self, context: Context, image, *, ocr_anchor: str = "") -> bool:
+    def _is_options_page_visible(
+        self, context: Context, image, *, ocr_anchor: str = "", log_label: Optional[str] = None
+    ) -> bool:
+        label = log_label or self.LOG_LABEL
         for _, tpl in self.OPTIONS_TEMPLATES:
             if _run_template_results(
                 context,
@@ -2260,13 +2365,13 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
                 self.OPTIONS_ROI,
                 threshold=self.TEMPLATE_FALLBACK_THRESHOLD,
                 green_mask=True,
-                log_label=self.LOG_LABEL,
+                log_label=label,
             ):
                 return True
         if len(_detect_orange_option_bands(image)) == 1:
             return True
         if ocr_anchor:
-            text = _run_ocr_text(context, image, [40, 640, 640, 320], log_label=self.LOG_LABEL)
+            text = _run_ocr_text(context, image, [40, 640, 640, 320], log_label=label)
             return ocr_anchor in text
         return False
 
@@ -2303,17 +2408,20 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         self._handle_stamina_full_popup(context, after_second)
         return True
 
-    def _wait_options_closed(self, context: Context, *, had_template_rows: bool, ocr_anchor: str = "") -> bool:
+    def _wait_options_closed(
+        self, context: Context, *, had_template_rows: bool, ocr_anchor: str = "", log_label: Optional[str] = None
+    ) -> bool:
+        label = log_label or self.LOG_LABEL
         deadline = time.monotonic() + self.PAGE_CLOSE_TIMEOUT
         closed_count = 0
         while time.monotonic() < deadline:
             common.check_stop(context)
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
-            if self._handle_stamina_full_popup(context, image):
+            if self._handle_stamina_full_popup(context, image, log_label=label):
                 closed_count = 0
                 continue
-            if not self._is_options_page_visible(context, image, ocr_anchor=ocr_anchor):
+            if not self._is_options_page_visible(context, image, ocr_anchor=ocr_anchor, log_label=label):
                 closed_count += 1
                 if closed_count >= self.CLOSE_STABLE_COUNT:
                     return True
@@ -2330,13 +2438,13 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
 
         rows = self._detect_option_rows(context, image)
         if not rows:
-            logger.warning(f"{self.LOG_LABEL}: 未检测到可见选项行，交回流程重判")
+            logger.warning(f"{self.LOG_LABEL}: 暂未检测到可选项，等待重新识别")
             return True
         had_template_rows = any(row["kind"] != "ocr" for row in rows)
         is_neutral_multi = len(rows) in (2, 3) and all(row["kind"] in ("null", "ocr") for row in rows)
         orange_indices = [idx for idx, row in enumerate(rows) if row.get("orange")]
         if len(orange_indices) > 1:
-            logger.warning(f"{self.LOG_LABEL}: 检测到多行橙框过渡态，交回流程重判")
+            logger.warning(f"{self.LOG_LABEL}: 选项页面仍在切换，等待重新识别")
             return True
         selected_idx = orange_indices[0] if orange_indices else None
 
@@ -2354,10 +2462,13 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         chosen = rows[chosen_idx]
         anchor = (chosen["text"] or "").strip()[:12]
         already_selected = selected_idx is not None and chosen_idx == selected_idx
-        logger.info(
+        logger.debug(
             f"{self.LOG_LABEL}: 共{len(rows)}行，选择第{chosen_idx + 1}行 @ {_box_center(chosen['box'])}"
             f"（dim={chosen['dimmed']} neg={chosen['negative']} orange={already_selected} text={chosen['text'][:24]!r}）"
         )
+        preview = (chosen["text"] or "").strip()[:20]
+        preview_part = f"「{preview}」" if preview else ""
+        logger.info(f"{self.LOG_LABEL}: 选择第{chosen_idx + 1}/{len(rows)}项{preview_part}")
         if not self._click_and_confirm_row(
             context,
             chosen["box"],
@@ -2375,7 +2486,10 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
         if fallback_idx is not None:
             fb_row = rows[fallback_idx]
             fb_anchor = (fb_row["text"] or "").strip()[:12]
-            logger.warning(f"{self.LOG_LABEL}: 原选项未离开页面，保守回退第{fallback_idx + 1}行 @ {_box_center(fb_row['box'])}")
+            logger.debug(
+                f"{self.LOG_LABEL}: 原选项未离开页面，改选第{fallback_idx + 1}行 @ {_box_center(fb_row['box'])}"
+            )
+            logger.warning(f"{self.LOG_LABEL}: 原选项未生效，改选第{fallback_idx + 1}项")
             if not self._click_and_confirm_row(context, fb_row["box"], had_template_rows=had_template_rows, ocr_anchor=fb_anchor):
                 return False
             self._wait_options_closed(context, had_template_rows=had_template_rows, ocr_anchor=fb_anchor)
@@ -2387,7 +2501,7 @@ class ProduceHIFGenericOptionsAuto(CustomAction):
 class ProduceHIFSupportOKAuto(CustomAction):
     """サポートイベント効果 弹窗确认：排除戻す禁区后优先识别真实 OK/確認/閉じる/次へ，安全回退居中坐标。"""
 
-    LOG_LABEL = "HIF支援事件OK"
+    LOG_LABEL = "HIF支援事件"
     REVERT_ROI = list(REVERT_ROI)
     BUTTON_ROI = [180, 1080, 360, 160]
     RIGHT_BUTTON_ROI = [340, 1080, 340, 160]
@@ -2437,17 +2551,21 @@ class ProduceHIFSupportOKAuto(CustomAction):
         revert_boxes = _find_revert_boxes(context, image, roi=self.REVERT_ROI, log_label=self.LOG_LABEL)
         pos = self._find_safe_button(context, image, revert_boxes)
         if pos is not None:
-            logger.info(f"{self.LOG_LABEL}: 点击确认按钮 @ {pos}")
+            logger.debug(f"{self.LOG_LABEL}: 点击确认按钮 @ {pos}")
             common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
             common.check_stop(context)
             return True
 
         # 画面存在「戻す」双钮布局时无居中按钮，未定位到右侧正向钮一律拒绝盲点回退。
         if revert_boxes:
-            logger.warning(f"{self.LOG_LABEL}: 画面含戻す禁区({revert_boxes})且未识到右侧正向钮，拒绝回退盲点")
+            logger.debug(f"{self.LOG_LABEL}: 画面含戻す禁区({revert_boxes})且未识到右侧正向钮，拒绝回退盲点")
+            logger.error(
+                f"{self.LOG_LABEL}: 页面包含「戻す」且未找到右侧确认按钮，"
+                "将安全停止任务并保留当前培育现场，请手动处理"
+            )
             return False
 
-        logger.info(f"{self.LOG_LABEL}: 未识别实体按钮，安全回退点击 @ {self.FALLBACK_POS}")
+        logger.debug(f"{self.LOG_LABEL}: 未识别实体按钮，使用默认位置 @ {self.FALLBACK_POS}")
         common.click_running(context, self.FALLBACK_POS[0], self.FALLBACK_POS[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
         return True
@@ -2458,7 +2576,7 @@ class ProduceHIFSupportOKAuto(CustomAction):
 class ProduceHIFRevertSafeConfirmAuto(CustomAction):
     """含「戻す」撤销按钮的随机强化/随机基本卡チェンジ结果确认页：严格避开戻す禁区，仅点正向确认并等待离页。"""
 
-    LOG_LABEL = "HIF防戻す确认"
+    LOG_LABEL = "HIF事件确认"
     REVERT_ROI = list(REVERT_ROI)
     CONFIRM_ROI = [280, 1040, 420, 180]
     CONFIRM_OCR_EXPECTED = r"OK|決定|閉じる|次[へヘ入]"
@@ -2512,10 +2630,15 @@ class ProduceHIFRevertSafeConfirmAuto(CustomAction):
         revert_boxes = _find_revert_boxes(context, image, roi=self.REVERT_ROI, log_label=self.LOG_LABEL)
         pos = self._find_positive_confirm(context, image, revert_boxes)
         if pos is None:
-            logger.warning(f"{self.LOG_LABEL}: 禁区外未定位到正向确认按钮（revert={revert_boxes}），拒绝盲点")
+            logger.debug(f"{self.LOG_LABEL}: 禁区外未定位到正向确认按钮（revert={revert_boxes}），拒绝盲点")
+            logger.error(
+                f"{self.LOG_LABEL}: 未能安全定位确认按钮（避开「戻す」），"
+                "将安全停止任务并保留当前培育现场，请手动处理"
+            )
             return False
 
-        logger.info(f"{self.LOG_LABEL}: 避开戻す禁区({revert_boxes})，点击正向确认 @ {pos}")
+        logger.debug(f"{self.LOG_LABEL}: 避开戻す禁区({revert_boxes})，点击正向确认 @ {pos}")
+        logger.info(f"{self.LOG_LABEL}: 确认当前结果（避开「戻す」）")
         common.click_running(context, pos[0], pos[1], delay=self.CLICK_DELAY)
         common.check_stop(context)
 
@@ -2538,11 +2661,15 @@ class ProduceHIFRevertSafeConfirmAuto(CustomAction):
                     retried = True
                     retry_pos = self._find_positive_confirm(context, frame, cur_reverts)
                     if retry_pos is not None:
-                        logger.info(f"{self.LOG_LABEL}: 仍停留含戻す页，补点一次正向确认 @ {retry_pos}")
+                        logger.debug(f"{self.LOG_LABEL}: 仍停留含戻す页，补点一次正向确认 @ {retry_pos}")
+                        logger.info(f"{self.LOG_LABEL}: 页面未关闭，再次点击确认")
                         common.click_running(context, retry_pos[0], retry_pos[1], delay=self.CLICK_DELAY)
             if not common.wait_running(context, self.POLL_INTERVAL):
                 raise common.HifTaskStopped()
-        logger.warning(f"{self.LOG_LABEL}: 确认后仍停留含戻す页面，超时返回 False")
+        logger.error(
+            f"{self.LOG_LABEL}: 已点击确认但页面超时未关闭，"
+            "将安全停止任务并保留当前培育现场，请在游戏内确认结果"
+        )
         return False
 
 
@@ -2551,7 +2678,7 @@ class ProduceHIFRevertSafeConfirmAuto(CustomAction):
 class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
     """卡片结果浮层统一离场：默认避卡点击 (120, 320)；开启对应开关且见右上角「戻す」时先撤回再离场。"""
 
-    LOG_LABEL = "HIF卡片结果浮层"
+    LOG_LABEL = "HIF卡片结果"
     CHANGE_RESULT_NODE = "ProduceHIF__ProduceChangeResult"
     MID_OVERLAY_NODE = "ProduceHIF__ProduceHIFMidOverlayTap"
     CARD_OVERLAY_REVERT_ROI = [480, 420, 190, 110]
@@ -2643,7 +2770,8 @@ class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
         return bool(re.search(self.REVERTED_TEXT_EXPECTED, self._read_bottom_overlay_text(context, image)))
 
     def _execute_revert(self, context: Context, revert_pos: tuple[int, int], *, source_label: str) -> bool:
-        logger.info(f"{self.LOG_LABEL}: {source_label}命中右上角戻す @ {revert_pos}，自动撤回")
+        logger.debug(f"{self.LOG_LABEL}: {source_label}命中右上角戻す @ {revert_pos}，自动撤回")
+        logger.info(f"{self.LOG_LABEL}: 按策略撤回{source_label}（点击「戻す」）")
         common.click_running(context, revert_pos[0], revert_pos[1], delay=self.REVERT_CLICK_DELAY)
         common.check_stop(context)
 
@@ -2658,7 +2786,7 @@ class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
             if frame is not None:
                 cur_revert = self._find_top_right_revert(context, frame)
                 if cur_revert is None or self._has_reverted_text(context, frame):
-                    logger.info(f"{self.LOG_LABEL}: 撤回完成，点击安全空白区 {self.SAFE_DISMISS_POS} 离场")
+                    logger.debug(f"{self.LOG_LABEL}: 撤回完成，点击安全空白区 {self.SAFE_DISMISS_POS} 离场")
                     return self._dismiss_safe(context, delay=self.POST_REVERT_DISMISS_DELAY)
             else:
                 cur_revert = None
@@ -2666,7 +2794,7 @@ class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
             elapsed = max(time.monotonic() - started, elapsed_logical)
             if not retried and cur_revert is not None and elapsed + 1e-9 >= self.REVERT_RETRY_AFTER:
                 retried = True
-                logger.info(f"{self.LOG_LABEL}: 戻す仍在场，补点一次 @ {cur_revert}")
+                logger.debug(f"{self.LOG_LABEL}: 戻す仍在场，补点一次 @ {cur_revert}")
                 common.click_running(context, cur_revert[0], cur_revert[1], delay=self.REVERT_CLICK_DELAY)
                 common.check_stop(context)
                 elapsed_logical += self.REVERT_CLICK_DELAY
@@ -2682,7 +2810,7 @@ class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
                 raise common.HifTaskStopped()
             elapsed_logical += step_wait
 
-        logger.warning(f"{self.LOG_LABEL}: 撤回等待超时({self.REVERT_WAIT_TIMEOUT:.1f}s)，安全交回上层")
+        logger.warning(f"HIF卡片结果: 自动撤回等待超时（{self.REVERT_WAIT_TIMEOUT:.1f}秒），等待重新识别")
         return True
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
@@ -2699,7 +2827,7 @@ class ProduceHIF__ProduceHIFCardOverlayDismissAuto(CustomAction):
             if task_id is None:
                 task_id = common._CURRENT_TASK_ID.get()
             if deck.ProduceHIF__ProduceHIFExchangeAuto.is_active_exchange_guard_active(task_id):
-                logger.info(f"{self.LOG_LABEL}: 授业主动换卡护栏生效(task_id={task_id})，跳过随机换卡撤回")
+                logger.debug(f"{self.LOG_LABEL}: 授业主动换卡护栏生效(task_id={task_id})，跳过随机换卡撤回")
                 return self._dismiss_safe(context)
             image = common._hif_nonbattle_screencap(context)
             common.check_stop(context)
