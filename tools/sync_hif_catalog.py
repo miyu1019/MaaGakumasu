@@ -16,8 +16,18 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 import sync_hif_customization_catalog as custom_sync  # noqa: E402
+from extensions.hif.card_semantics import (  # noqa: E402
+    CARD_SEMANTICS_FILENAME,
+    CARD_TRAIT_KEYS,
+    CUSTOMIZATION_TRAIT_KEYS,
+    SEMANTICS_SCHEMA_VERSION,
+    VALID_COMPRESSION_TIERS,
+    extract_card_traits,
+    extract_customization_traits,
+)
 from hif_app import https_context, read, write  # noqa: E402
 
 GAKUMAS_TOOLS_REPO = 'gakumas-tools/gakumas-tools'
@@ -25,14 +35,17 @@ GK_IMG_REPO = 'gakumas-tools/gk-img'
 GAKUMASU_DIFF_REPO = 'vertesan/gakumasu-diff'
 
 GAKUMAS_TOOLS_REVISION = custom_sync.REVISION
-GK_IMG_REVISION = '3774fc13c07fc54b71fb68ee342610cbce1117e6'
+GK_IMG_REVISION = 'd967a99d1a7bb70e6ae2e5b968bfb068eb5614f2'
 
 VALID_RARITIES = {'L', 'LR', 'SSR', 'SR', 'R', 'N'}
+VALID_SEMANTICS_RARITIES = VALID_RARITIES | {'T'}
 VALID_PLANS = {'sense', 'logic', 'anomaly', 'free'}
 VALID_TYPES = {'active', 'mental', 'trouble'}
 VALID_SOURCE_TYPES = {'pIdol', 'support', 'produce', 'default'}
+VALID_STANCE_VALUES = {None, 'strong', 'preservation', 'full_power', 'leisure'}
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+WINDOWS_DRIVE_RE = re.compile(r'[A-Za-z]:\\')
 
 
 def require_full_sha(revision, label='revision'):
@@ -266,6 +279,29 @@ def check_catalogs(root=ROOT, *, pending_icon_ids=()):
             except ValueError as err:
                 errors.append(str(err))
 
+    semantics_path = catalog_dir / CARD_SEMANTICS_FILENAME
+    semantics_doc = None
+    if not semantics_path.is_file():
+        errors.append(f'Missing semantics catalog file: {semantics_path}')
+    else:
+        raw_semantics_text = semantics_path.read_text(encoding='utf-8-sig')
+        try:
+            semantics_doc = json.loads(raw_semantics_text)
+        except json.JSONDecodeError as err:
+            errors.append(f'{CARD_SEMANTICS_FILENAME} is not valid JSON: {err}')
+        else:
+            errors.extend(
+                validate_card_semantics(
+                    semantics_doc,
+                    target,
+                    priority,
+                    images,
+                    custom_doc,
+                    expected_revision=custom_doc.get('customizationRevision', GAKUMAS_TOOLS_REVISION),
+                    raw_text=raw_semantics_text,
+                )
+            )
+
     if errors:
         raise ValueError('\n'.join(errors))
     return {
@@ -274,9 +310,384 @@ def check_catalogs(root=ROOT, *, pending_icon_ids=()):
         'card_icons': len(icons_map),
         'customization_cards': len(custom_cards),
         'drinks': len(drinks),
+        'semantics_cards': len(semantics_doc['cards']) if isinstance(semantics_doc, dict) else 0,
+        'semantics_customizations': len(semantics_doc['customizations']) if isinstance(semantics_doc, dict) else 0,
         'gakumas_tools_revision': custom_doc['customizationRevision'],
         'gk_img_revision': sources_doc['revision'],
     }
+
+
+def _parse_bool_field(raw):
+    if type(raw) is bool:
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().upper() == 'TRUE'
+    return bool(raw)
+
+
+def _parse_optional_int_field(raw):
+    if raw in ('', None):
+        return None
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if re.fullmatch(r'-?\d+', stripped):
+            return int(stripped)
+    raise ValueError(f'Expected integer or empty value, got {raw!r}')
+
+
+def _parse_int_list_field(raw):
+    if raw in ('', None):
+        return []
+    if type(raw) is int:
+        return [raw]
+    if isinstance(raw, list):
+        return [int(item) for item in raw]
+    if isinstance(raw, str):
+        return [int(part.strip()) for part in raw.split(',') if part.strip()]
+    raise ValueError(f'Expected integer list field, got {raw!r}')
+
+
+def _row_dsl(row, *, include_custom_fields=False):
+    dsl = {
+        'conditions': str(row.get('conditions') or ''),
+        'cost': str(row.get('cost') or ''),
+        'actions': str(row.get('actions') or ''),
+        'effects': str(row.get('effects') or ''),
+    }
+    if include_custom_fields:
+        dsl['limit'] = _parse_optional_int_field(row.get('limit'))
+        dsl['forceInitialHand'] = _parse_bool_field(row.get('forceInitialHand'))
+    return dsl
+
+
+def build_card_semantics(root, skill_rows, custom_rows, *, revision=GAKUMAS_TOOLS_REVISION):
+    """Compile deterministic `hif_card_semantics.json` from pinned gakumas-tools CSV records."""
+    require_full_sha(revision, 'sourceRevision')
+    catalog_dir = Path(root) / 'extensions/hif/catalog'
+    target = read(catalog_dir / 'hif_target_card_catalog.json')
+    images = read(catalog_dir / 'hif_priority_card_images.json')
+
+    skill_by_id = {}
+    for row in skill_rows:
+        cid = _parse_optional_int_field(row.get('id'))
+        if cid is not None:
+            skill_by_id[cid] = row
+
+    custom_by_id = {}
+    for row in custom_rows:
+        oid = _parse_optional_int_field(row.get('id'))
+        if oid is not None:
+            custom_by_id[oid] = row
+
+    canonical_ids = sorted({int(card['id']) for card in target} | {int(cid) for cid in images.values()})
+    cards_out = {}
+    for cid in canonical_ids:
+        row = skill_by_id.get(cid)
+        if row is None:
+            raise ValueError(f'Canonical card {cid} missing from pinned skill_cards.csv')
+        upgraded = _parse_bool_field(row.get('upgraded'))
+        if upgraded:
+            unupgraded_id = cid - 1
+            unupgraded_row = skill_by_id.get(unupgraded_id)
+            if unupgraded_row is None or _parse_bool_field(unupgraded_row.get('upgraded')):
+                raise ValueError(f'Upgraded card {cid} missing valid unupgraded twin {unupgraded_id}')
+            unupgraded_dsl = _row_dsl(unupgraded_row)
+        else:
+            unupgraded_id = None
+            unupgraded_dsl = None
+
+        limit = _parse_optional_int_field(row.get('limit'))
+        unique = _parse_bool_field(row.get('unique'))
+        force_initial_hand = _parse_bool_field(row.get('forceInitialHand'))
+        available_customs = _parse_int_list_field(row.get('availableCustomizations'))
+        dsl = _row_dsl(row)
+        rarity = str(row.get('rarity') or '')
+        card_type = str(row.get('type') or '')
+        traits = extract_card_traits(
+            dsl,
+            rarity=rarity,
+            limit=limit,
+            unique=unique,
+            force_initial_hand=force_initial_hand,
+            card_type=card_type,
+        )
+        cards_out[str(cid)] = {
+            'id': cid,
+            'unupgraded_id': unupgraded_id,
+            'name': str(row.get('name') or ''),
+            'rarity': rarity,
+            'plan': str(row.get('plan') or ''),
+            'type': card_type,
+            'sourceType': str(row.get('sourceType') or ''),
+            'limit': limit,
+            'unique': unique,
+            'forceInitialHand': force_initial_hand,
+            'availableCustomizations': available_customs,
+            'dsl': dsl,
+            'unupgraded_dsl': unupgraded_dsl,
+            'traits': traits,
+        }
+
+    customizations_out = {}
+    for oid in sorted(custom_by_id):
+        row = custom_by_id[oid]
+        name = str(row.get('name') or '')
+        ctype = str(row.get('type') or '')
+        maximum = _parse_optional_int_field(row.get('max'))
+        prices = _parse_int_list_field(row.get('price'))
+        dsl = _row_dsl(row, include_custom_fields=True)
+        traits = extract_customization_traits(dsl, name=name, ctype=ctype)
+        customizations_out[str(oid)] = {
+            'id': oid,
+            'name': name,
+            'type': ctype,
+            'max': maximum,
+            'prices': prices,
+            'dsl': dsl,
+            'traits': traits,
+        }
+
+    return {
+        'schema_version': SEMANTICS_SCHEMA_VERSION,
+        'sourceRevision': revision,
+        'cards': cards_out,
+        'customizations': customizations_out,
+    }
+
+
+def format_card_semantics_json(semantics_doc):
+    """Render deterministic, compact, line-diffable JSON (one line per card/customization)."""
+    def _dump_section(mapping):
+        items = list(mapping.items())
+        if not items:
+            return '{}'
+        lines = ['{']
+        for idx, (key, value) in enumerate(items):
+            comma = ',' if idx + 1 < len(items) else ''
+            encoded_key = json.dumps(key, ensure_ascii=False)
+            encoded_val = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+            lines.append(f'    {encoded_key}: {encoded_val}{comma}')
+        lines.append('  }')
+        return '\n'.join(lines)
+
+    schema_ver = json.dumps(semantics_doc['schema_version'], ensure_ascii=False)
+    revision = json.dumps(semantics_doc['sourceRevision'], ensure_ascii=False)
+    cards_block = _dump_section(semantics_doc['cards'])
+    customs_block = _dump_section(semantics_doc['customizations'])
+    return (
+        '{\n'
+        f'  "schema_version": {schema_ver},\n'
+        f'  "sourceRevision": {revision},\n'
+        f'  "cards": {cards_block},\n'
+        f'  "customizations": {customs_block}\n'
+        '}\n'
+    )
+
+
+def validate_card_semantics(
+    semantics_doc,
+    target,
+    priority,
+    images,
+    custom_doc,
+    *,
+    expected_revision=GAKUMAS_TOOLS_REVISION,
+    raw_text=None,
+):
+    """Validate `hif_card_semantics.json` schema, revision SHA, and catalog menu-order parity."""
+    errors = []
+    if raw_text is not None and WINDOWS_DRIVE_RE.search(raw_text):
+        errors.append(f'{CARD_SEMANTICS_FILENAME} contains hardcoded Windows drive path')
+    if not isinstance(semantics_doc, dict):
+        return errors + [f'{CARD_SEMANTICS_FILENAME} must be a JSON object']
+
+    if type(semantics_doc.get('schema_version')) is not int or semantics_doc.get('schema_version') != SEMANTICS_SCHEMA_VERSION:
+        errors.append(f'{CARD_SEMANTICS_FILENAME} schema_version must be {SEMANTICS_SCHEMA_VERSION}')
+
+    try:
+        sem_rev = require_full_sha(semantics_doc.get('sourceRevision'), f'{CARD_SEMANTICS_FILENAME}.sourceRevision')
+        if expected_revision and sem_rev != expected_revision:
+            errors.append(f'{CARD_SEMANTICS_FILENAME} sourceRevision {sem_rev} != {expected_revision}')
+    except ValueError as err:
+        errors.append(str(err))
+
+    cards = semantics_doc.get('cards')
+    customizations = semantics_doc.get('customizations')
+    if not isinstance(cards, dict) or not cards:
+        errors.append(f'{CARD_SEMANTICS_FILENAME} cards must be a non-empty object')
+        cards = {}
+    if not isinstance(customizations, dict) or not customizations:
+        errors.append(f'{CARD_SEMANTICS_FILENAME} customizations must be a non-empty object')
+        customizations = {}
+
+    card_keys = list(cards)
+    if not all(isinstance(k, str) and k.isascii() and k.isdigit() and str(int(k)) == k for k in card_keys):
+        errors.append(f'{CARD_SEMANTICS_FILENAME} cards keys must be canonical positive integer strings')
+    else:
+        card_int_keys = [int(k) for k in card_keys]
+        if card_int_keys != sorted(card_int_keys):
+            errors.append(f'{CARD_SEMANTICS_FILENAME} cards keys must be sorted by ascending integer id')
+
+    custom_keys = list(customizations)
+    if not all(isinstance(k, str) and k.isascii() and k.isdigit() and str(int(k)) == k for k in custom_keys):
+        errors.append(f'{CARD_SEMANTICS_FILENAME} customizations keys must be canonical positive integer strings')
+    else:
+        custom_int_keys = [int(k) for k in custom_keys]
+        if custom_int_keys != sorted(custom_int_keys):
+            errors.append(f'{CARD_SEMANTICS_FILENAME} customizations keys must be sorted by ascending integer id')
+
+    valid_option_ids = {int(k) for k in custom_keys if k.isascii() and k.isdigit()}
+    target_by_id = {card['id']: card for card in target if isinstance(card, dict) and type(card.get('id')) is int}
+    expected_ids = set(target_by_id) | {cid for cid in images.values() if type(cid) is int}
+    actual_ids = {int(k) for k in card_keys if k.isascii() and k.isdigit()}
+    if actual_ids != expected_ids:
+        missing = sorted(expected_ids - actual_ids)
+        extra = sorted(actual_ids - expected_ids)
+        errors.append(f'{CARD_SEMANTICS_FILENAME} card IDs mismatch: missing={missing[:5]}, extra={extra[:5]}')
+
+    def _check_dsl_obj(dsl_obj, label, *, is_custom=False):
+        if not isinstance(dsl_obj, dict):
+            errors.append(f'{label}: must be an object')
+            return
+        for field in ('conditions', 'cost', 'actions', 'effects'):
+            if not isinstance(dsl_obj.get(field), str):
+                errors.append(f'{label}.{field}: must be string')
+        if is_custom:
+            lim = dsl_obj.get('limit')
+            if lim is not None and (type(lim) is not int or lim < 0):
+                errors.append(f'{label}.limit: must be non-negative int or null')
+            if type(dsl_obj.get('forceInitialHand')) is not bool:
+                errors.append(f'{label}.forceInitialHand: must be bool')
+
+    for k, entry in cards.items():
+        if not isinstance(entry, dict):
+            errors.append(f'Semantics card {k}: must be an object')
+            continue
+        cid = int(k) if k.isascii() and k.isdigit() else None
+        if entry.get('id') != cid:
+            errors.append(f'Semantics card {k}: id field mismatch ({entry.get("id")!r})')
+        ref = target_by_id.get(cid)
+        if ref is not None:
+            for field in ('name', 'rarity', 'plan', 'type', 'sourceType'):
+                if entry.get(field) != ref.get(field):
+                    errors.append(f'Semantics card {k}: {field} mismatch {entry.get(field)!r} != {ref.get(field)!r}')
+            if ref.get('upgraded'):
+                if entry.get('unupgraded_id') != cid - 1:
+                    errors.append(f'Semantics card {k}: upgraded card must have unupgraded_id == {cid - 1}')
+                _check_dsl_obj(entry.get('unupgraded_dsl'), f'Semantics card {k}.unupgraded_dsl')
+            else:
+                if entry.get('unupgraded_id') is not None or entry.get('unupgraded_dsl') is not None:
+                    errors.append(f'Semantics card {k}: non-upgraded card must have null unupgraded_id/unupgraded_dsl')
+        else:
+            if entry.get('name') not in priority:
+                errors.append(f'Semantics card {k}: non-target card name {entry.get("name")!r} missing from priority catalog')
+            if entry.get('rarity') not in VALID_SEMANTICS_RARITIES:
+                errors.append(f'Semantics card {k}: invalid rarity {entry.get("rarity")!r}')
+            if entry.get('unupgraded_id') is not None or entry.get('unupgraded_dsl') is not None:
+                errors.append(f'Semantics card {k}: non-target card must have null unupgraded_id/unupgraded_dsl')
+
+        lim = entry.get('limit')
+        if lim is not None and (type(lim) is not int or lim < 1):
+            errors.append(f'Semantics card {k}: invalid limit {lim!r}')
+        for bfield in ('unique', 'forceInitialHand'):
+            if type(entry.get(bfield)) is not bool:
+                errors.append(f'Semantics card {k}: {bfield} must be bool')
+        avail = entry.get('availableCustomizations')
+        if not isinstance(avail, list) or any(type(oid) is not int or oid not in valid_option_ids for oid in avail):
+            errors.append(f'Semantics card {k}: invalid availableCustomizations {avail!r}')
+        elif len(set(avail)) != len(avail):
+            errors.append(f'Semantics card {k}: duplicate availableCustomizations {avail!r}')
+        _check_dsl_obj(entry.get('dsl'), f'Semantics card {k}.dsl')
+
+        traits = entry.get('traits')
+        if not isinstance(traits, dict):
+            errors.append(f'Semantics card {k}: traits must be an object')
+        else:
+            for tkey in CARD_TRAIT_KEYS:
+                if tkey not in traits:
+                    errors.append(f'Semantics card {k}.traits: missing {tkey}')
+                elif tkey == 'stance_change':
+                    if traits[tkey] not in VALID_STANCE_VALUES:
+                        errors.append(f'Semantics card {k}.traits.stance_change: invalid {traits[tkey]!r}')
+                elif tkey == 'compression_tier':
+                    if traits[tkey] not in VALID_COMPRESSION_TIERS:
+                        errors.append(f'Semantics card {k}.traits.compression_tier: invalid {traits[tkey]!r}')
+                elif tkey in ('direct_stamina_cost_value', 'base_cost_value'):
+                    if type(traits[tkey]) is not int or traits[tkey] < 0:
+                        errors.append(f'Semantics card {k}.traits.{tkey}: must be non-negative int')
+                elif type(traits[tkey]) is not bool:
+                    errors.append(f'Semantics card {k}.traits.{tkey}: must be bool')
+
+    custom_cards_by_id = {
+        card['id']: [opt['id'] for opt in card.get('options', [])]
+        for card in custom_doc.get('cards', [])
+        if isinstance(card, dict) and type(card.get('id')) is int
+    }
+    semantics_customizable_ids = {
+        int(k)
+        for k, entry in cards.items()
+        if k.isascii() and k.isdigit() and isinstance(entry, dict) and entry.get('availableCustomizations')
+    }
+    if semantics_customizable_ids != set(custom_cards_by_id):
+        missing_cust = sorted(set(custom_cards_by_id) - semantics_customizable_ids)
+        extra_cust = sorted(semantics_customizable_ids - set(custom_cards_by_id))
+        errors.append(
+            f'{CARD_SEMANTICS_FILENAME} customizable card set mismatch: missing={missing_cust[:5]}, extra={extra_cust[:5]}'
+        )
+    for cid, expected_menu in custom_cards_by_id.items():
+        entry = cards.get(str(cid))
+        if isinstance(entry, dict) and entry.get('availableCustomizations') != expected_menu:
+            errors.append(
+                f'Semantics card {cid} availableCustomizations order mismatch: '
+                f'{entry.get("availableCustomizations")} != {expected_menu}'
+            )
+
+    for k, entry in customizations.items():
+        if not isinstance(entry, dict):
+            errors.append(f'Semantics customization {k}: must be an object')
+            continue
+        oid = int(k) if k.isascii() and k.isdigit() else None
+        if entry.get('id') != oid:
+            errors.append(f'Semantics customization {k}: id field mismatch ({entry.get("id")!r})')
+        if not isinstance(entry.get('name'), str) or not entry['name']:
+            errors.append(f'Semantics customization {k}: missing name')
+        if not isinstance(entry.get('type'), str) or not entry['type']:
+            errors.append(f'Semantics customization {k}: missing type')
+        if type(entry.get('max')) is not int or entry['max'] < 1:
+            errors.append(f'Semantics customization {k}: invalid max {entry.get("max")!r}')
+        prices = entry.get('prices')
+        if not isinstance(prices, list) or not prices or any(type(p) is not int or p < 0 for p in prices):
+            errors.append(f'Semantics customization {k}: invalid prices {prices!r}')
+        _check_dsl_obj(entry.get('dsl'), f'Semantics customization {k}.dsl', is_custom=True)
+        traits = entry.get('traits')
+        if not isinstance(traits, dict):
+            errors.append(f'Semantics customization {k}: traits must be an object')
+        else:
+            for tkey in CUSTOMIZATION_TRAIT_KEYS:
+                if tkey not in traits:
+                    errors.append(f'Semantics customization {k}.traits: missing {tkey}')
+                elif tkey == 'stance_mod':
+                    if traits[tkey] not in VALID_STANCE_VALUES:
+                        errors.append(f'Semantics customization {k}.traits.stance_mod: invalid {traits[tkey]!r}')
+                elif tkey == 'cost_delta':
+                    if type(traits[tkey]) is not int:
+                        errors.append(f'Semantics customization {k}.traits.cost_delta: must be int')
+                elif type(traits[tkey]) is not bool:
+                    errors.append(f'Semantics customization {k}.traits.{tkey}: must be bool')
+
+    for card in custom_doc.get('cards', []):
+        for opt in card.get('options', []):
+            oid = opt.get('id')
+            sem_opt = customizations.get(str(oid))
+            if not isinstance(sem_opt, dict):
+                errors.append(f'Customization catalog option {oid} missing from {CARD_SEMANTICS_FILENAME}')
+            elif sem_opt.get('max') != opt.get('max'):
+                errors.append(
+                    f'Semantics customization {oid} max mismatch: {sem_opt.get("max")} != {opt.get("max")}'
+                )
+    return errors
 
 
 def find_ocr_prefix_conflicts(priority_catalog):
@@ -365,6 +776,10 @@ def main():
         '--sync-maxima', action='store_true',
         help='Update hif_customization_catalog.json option maxima from customizations.csv',
     )
+    parser.add_argument(
+        '--build-semantics', action='store_true',
+        help='Compile extensions/hif/catalog/hif_card_semantics.json from pinned skill_cards.csv and customizations.csv',
+    )
     parser.add_argument('--report-ocr-conflicts', action='store_true', help='Include OCR prefix conflict count in output')
     args = parser.parse_args()
 
@@ -375,7 +790,11 @@ def main():
         require_full_sha(args.gakumasu_diff_rev, '--gakumasu-diff-rev')
 
     summary = {}
-    if args.check or not (args.skill_cards or args.customizations or args.customize_item_yaml or args.fetch or args.sync_maxima):
+    has_action = bool(
+        args.skill_cards or args.customizations or args.customize_item_yaml
+        or args.fetch or args.sync_maxima or args.build_semantics
+    )
+    if (args.check and not args.build_semantics) or not has_action:
         summary['check'] = check_catalogs(root)
 
     catalog_dir = root / 'extensions/hif/catalog'
@@ -419,6 +838,37 @@ def main():
         else:
             write(custom_path, updated_doc)
         summary['maxima_synced'] = True
+
+    if args.build_semantics:
+        if skill_rows is None or custom_rows is None:
+            raise SystemExit('--build-semantics requires --skill-cards and --customizations (or --fetch)')
+        semantics_doc = build_card_semantics(root, skill_rows, custom_rows, revision=args.gakumas_tools_rev)
+        rendered = format_card_semantics_json(semantics_doc)
+        validation_errors = validate_card_semantics(
+            semantics_doc,
+            read(catalog_dir / 'hif_target_card_catalog.json'),
+            read(catalog_dir / 'hif_priority_card_catalog.json'),
+            read(catalog_dir / 'hif_priority_card_images.json'),
+            read(catalog_dir / 'hif_customization_catalog.json'),
+            expected_revision=args.gakumas_tools_rev,
+            raw_text=rendered,
+        )
+        if validation_errors:
+            raise SystemExit('Compiled HIF card semantics failed validation:\n' + '\n'.join(validation_errors))
+        semantics_path = catalog_dir / CARD_SEMANTICS_FILENAME
+        if args.check:
+            if not semantics_path.is_file() or semantics_path.read_text(encoding='utf-8') != rendered:
+                raise SystemExit('HIF card semantics differ from pinned upstream data')
+            summary['check'] = check_catalogs(root)
+        else:
+            tmp_path = semantics_path.with_suffix(semantics_path.suffix + '.tmp')
+            tmp_path.write_text(rendered, encoding='utf-8', newline='\n')
+            tmp_path.replace(semantics_path)
+        summary['semantics_built'] = {
+            'cards': len(semantics_doc['cards']),
+            'customizations': len(semantics_doc['customizations']),
+            'bytes': len(rendered.encode('utf-8')),
+        }
 
     yaml_text = None
     if args.customize_item_yaml:

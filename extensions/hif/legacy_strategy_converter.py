@@ -20,6 +20,7 @@ from extensions.hif.strategy_v2 import (
     VALID_RECALL_SWAP_MODES,
     VALID_SECOND_SWAP_MODES,
     VALID_EXAM2_FAIL_POLICIES,
+    SCHEDULE_OPTIONAL_BOOL_FLAGS,
     StrategyCatalog,
     load_catalog,
     blank_strategy_v2,
@@ -29,6 +30,7 @@ from extensions.hif.strategy_v2 import (
     validate_share_package,
     canonical_card_base_name,
     blank_profession_strategy,
+    normalize_schedule_optional_flags,
 )
 
 LEGACY_STRATEGY_MAIN_FILES: tuple[str, ...] = (
@@ -80,7 +82,7 @@ _CARDS_PRIORITY_MIGRATED_KEYS: frozenset[str] = frozenset({
 _CARDS_PRIORITY_DEPRECATED_MESSAGES: dict[str, tuple[str, str]] = {
     "fallback": ("info", "v2 已移除兜底模式 `fallback`，已忽略"),
     "match_threshold": ("info", "v2 已移除旧模板匹配阈值 `match_threshold`，已忽略"),
-    "recognition_profiles": ("info", "v2 已改为全目录 489 卡直识，旧识别白名单 `recognition_profiles` 已忽略"),
+    "recognition_profiles": ("info", "v2 已改为全目录卡牌直识，旧识别白名单 `recognition_profiles` 已忽略"),
     "default_no_drink": ("warning", "远古拒饮开关 `default_no_drink` 已废弃，请在饮料策略中配置默认时机或禁用列表"),
     "priority": ("warning", "旧版全局 `priority` 字段已废弃（非按职业表），已忽略"),
     "combo": ("warning", "远古 `combo` 字段已废弃，请使用出牌编排 `play_sequences` 配置"),
@@ -1055,7 +1057,7 @@ def _convert_play_sequences(
                     "info",
                     "legacy_followup_fallback",
                     f"{sp}.use_black_vinegar",
-                    f"早期 followup_profiles「{src_label}」的 use_black_vinegar=true 已转为等待用饮「{catalog.drink_name(_BLACK_VINEGAR_DRINK_ID)}」",
+                    f"早期 followup_profiles「{src_label}」的 use_black_vinegar=true 已转为缺后续卡用饮「{catalog.drink_name(_BLACK_VINEGAR_DRINK_ID)}」",
                 )
         else:
             raw_drinks = rule.get("drinks", {})
@@ -1106,7 +1108,7 @@ def _convert_play_sequences(
                 "warning",
                 "sequence_invalid_waiting",
                 f"{sp}.drinks.waiting",
-                f"出牌编排「{src_label}」无有效后续目标卡，已清空等待用饮",
+                f"出牌编排「{src_label}」无有效后续目标卡，已清空缺后续卡用饮",
             )
             waiting_dids = []
 
@@ -1603,7 +1605,12 @@ _CUSTOM_SHOP_BOOL_KEYS: frozenset[str] = frozenset({
     "drink_fallback_buy",
 })
 _CUSTOM_SHOP_INT_KEYS: frozenset[str] = frozenset({"heal_reserve", "drink_reserve"})
-_SCHEDULE_BOOL_KEYS: frozenset[str] = frozenset({"teacher_event", "lesson_redraw", "supply_redraw"})
+_SCHEDULE_BOOL_KEYS: frozenset[str] = frozenset({
+    "teacher_event",
+    "lesson_redraw",
+    "supply_redraw",
+    *SCHEDULE_OPTIONAL_BOOL_FLAGS,
+})
 
 
 def _apply_schedule_patch(
@@ -1665,7 +1672,10 @@ def _apply_schedule_patch(
                 _add_issue(issues, "warning", "invalid_value", fp, f"日程 day6_action 无效 {val!r}，已保留原值")
         elif key in _SCHEDULE_BOOL_KEYS:
             if type(val) is bool:
-                schedule[key] = val
+                if key in SCHEDULE_OPTIONAL_BOOL_FLAGS and val is False:
+                    schedule.pop(key, None)
+                else:
+                    schedule[key] = val
                 applied_any = True
             else:
                 _add_issue(issues, "warning", "invalid_value", fp, f"日程开关 {key} 不是布尔值 {val!r}，已保留原值")
@@ -1748,6 +1758,7 @@ def _apply_schedule_patch(
                 rest_days.discard(6)
         schedule["rest_days"] = sorted(rest_days)
 
+    normalize_schedule_optional_flags(schedule)
     return applied_any
 
 
@@ -2215,7 +2226,11 @@ def convert_legacy_strategy_data(
                             f"卡牌「{card_label}」在旧换出选项中显式 allow_customized=true，已同步将既有定制项 protect_from_swap_out 设为 false",
                         )
 
-        prof_cfg["acquisition"]["auto_clear_trouble"] = True
+        acq_cfg = prof_cfg.setdefault("acquisition", blank_profession_strategy(prof)["acquisition"])
+        if write_cards or merge_mode == "overwrite":
+            acq_cfg["auto_clear_trouble"] = True
+        else:
+            acq_cfg.setdefault("auto_clear_trouble", True)
 
         if write_drinks:
             prof_cfg["drinks"] = _convert_drinks_section(

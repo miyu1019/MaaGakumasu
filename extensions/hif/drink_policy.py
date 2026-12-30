@@ -28,7 +28,7 @@ RARITY_RANK: dict[str, int] = {"SSR": 3, "SR": 2, "R": 1}
 # 饮料核心效果 DSL 评分表（匹配本地 hif_drink_catalog.json 的 actions）
 HIF_DRINK_EFFECT_SCORES: dict[str, dict[str, tuple[int, str]]] = {
     "common": {
-        "addRandomUpgradedSSRCardToHand": (95, "生成强化 SSR，补充打分手牌"),
+        "addRandomUpgradedSSRCardToHand": (-10, "随机塞卡易污染构筑，默认垫底"),
         "cardUsesRemaining+=1": (81, "追加一次出牌机会"),
         "setScoreBuff(0.3,3); halfCostTurns+=3; fixedStamina-=2": (76, "增分并减费"),
         "setScoreBuff(0.1,5); drawCard(2); fixedStamina-=2; at:afterStartOfTurn { drawCard; limit:5 }": (
