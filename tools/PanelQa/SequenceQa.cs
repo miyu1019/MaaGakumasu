@@ -9,6 +9,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json.Linq;
 
 /// <summary>Schema v2 出牌编排（全整数 card_id / drink_id）：选卡、循环拦截、用饮槽、HUD 触发条件、饮料页联动与六职业内联规则。</summary>
@@ -16,8 +17,8 @@ static class SequenceQa
 {
     static object Field(object instance, string name) =>
         instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(instance)!;
-    static void Invoke(object instance, string name) =>
-        instance.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(instance, null);
+    static object Invoke(object instance, string name, params object[] args) =>
+        instance.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(instance, args)!;
     static void Check(bool test, string message) { if (!test) throw new Exception(message); }
     static void Loaded(object window) => Check((bool)Field(window, "_loaded"), ((TextBlock)Field(window, "_status")).Text ?? "Panel not loaded");
     static void Run() { for (var i = 0; i < 3; i++) Dispatcher.UIThread.RunJobs(); }
@@ -68,7 +69,7 @@ static class SequenceQa
             panel.SetMode(false, true);
             QaHost.Show(panel); Run();
             var rows = (StackPanel)Field(panel, "_rows");
-            Check(rows.Children.OfType<Button>().Any(b => b.Content as string == "＋ 新建组合"), "Sequence tab missing 新建组合");
+            Check(rows.Children.OfType<Button>().Any(b => b.Content as string == "＋ 新建编排"), "Sequence tab missing 新建编排");
 
             var startCard = Card(panel, "アピールの基本+");
             var follow1 = Card(panel, "脚光+");
@@ -203,6 +204,146 @@ static class SequenceQa
             QaHost.Close(drinks);
             QaHost.Close(reopened);
 
+            // 出牌编排 pull_source（先拿到后续卡时 · 缺起始卡用饮）：选饮料/配条件/勾选腾格/清空移除/删尽后续卡自动清理。
+            File.WriteAllText(strategyPath, seeded.ToString());
+            var pullPanel = new HifPriorityPanel("集中");
+            Loaded(pullPanel);
+            pullPanel.SetMode(false, true);
+            QaHost.Show(pullPanel); Run();
+            try
+            {
+                Check(pullPanel.HelpText.Contains("先拿到后续卡时 · 缺起始卡用饮"), "SequenceHelp missing pull_source section");
+                pullPanel.OpenSequencePick("new"); Run();
+                Check(pullPanel.PickCard(emptyCard), "Pull-source test start card (国民的アイドル+) was not accepted"); Run();
+
+                var pullDetail = (StackPanel)Field(pullPanel, "_detail");
+                var pullRows = (StackPanel)Field(pullPanel, "_rows");
+                Check(!pullDetail.GetLogicalDescendants().OfType<Border>().Any(b => b.Name == "PullSourceSection"),
+                    "PullSourceSection must stay hidden when target_card_ids is empty");
+                Check(!pullPanel.ToggleSequenceDrink(emptyCard.Id, "pull_source", null, dVinegar),
+                    "pull_source drink must be rejected when target_card_ids is empty");
+
+                Check(pullPanel.PickCard(follow1), "Follow-up 脚光+ was not added for pull_source test"); Run();
+                pullPanel.OpenSequencePick(""); Run();
+                var pullRule = HifPlaySequenceConfig.FindBySource(Sequences(pullPanel, "集中"), emptyCard.Id)!;
+                Check(!pullRule.ContainsKey("pull_source"), "pull_source key must stay omitted before picking drinks");
+                Check(pullDetail.GetLogicalDescendants().OfType<Border>().Any(b => b.Name == "PullSourceSection"),
+                    "PullSourceSection not rendered when targets.Count > 0");
+                Check(!pullDetail.GetLogicalDescendants().OfType<HifHudConditionEditor>().Any(e => e.Name == "PullSourceConditionsEditor")
+                    && !pullDetail.GetLogicalDescendants().OfType<CheckBox>().Any(c => c.Name == "PullSourceMakeHandRoomCheckBox"),
+                    "pull_source conditions/make_hand_room must stay hidden before picking drinks");
+
+                // Click ＋ button on pull_source slot to open drink picker; must not write bogus drinks["pull_source"].
+                var pullAddBtn = pullDetail.GetLogicalDescendants().OfType<Button>().Single(b => (string?)b.Tag == "pull_source:");
+                pullAddBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Run();
+                Check(!((JObject)pullRule["drinks"]!).ContainsKey("pull_source"),
+                    "Opening pull_source drink picker must not mutate rule.drinks");
+
+                Check(pullPanel.ToggleSequenceDrink(emptyCard.Id, "pull_source", null, dVinegar),
+                    "Adding 初星黒酢 to pull_source failed"); Run();
+                var pullObj = pullRule["pull_source"] as JObject;
+                Check(pullObj != null
+                    && ((JArray)pullObj["drink_ids"]!).Select(t => (int)t!).SequenceEqual([dVinegar])
+                    && pullObj["conditions"] is JArray { Count: 0 }
+                    && !pullObj.ContainsKey("make_hand_room")
+                    && !((JObject)pullRule["drinks"]!).ContainsKey("pull_source"),
+                    "pull_source JSON after adding first drink mismatch: " + pullRule);
+                var pullSummary = (string)Invoke(pullPanel, "SequenceSummary", "集中", emptyCard.Id);
+                Check(pullSummary.Contains("缺起始卡候选饮 1 种") && !pullSummary.Contains("编排用饮"),
+                    "SequenceSummary mismatch after adding pull_source drink only: " + pullSummary);
+                Check(!pullRows.GetLogicalDescendants().OfType<TextBlock>().Any(t => (t.Text ?? "").Contains("缺起始卡")),
+                    "Sequence list row should omit redundant blue summary text");
+
+                // Add a battle condition and toggle make_hand_room (checked writes true, unchecked omits key).
+                var pullCondEditor = pullDetail.GetLogicalDescendants().OfType<HifHudConditionEditor>()
+                    .Single(e => e.Name == "PullSourceConditionsEditor");
+                var addPullCondBtn = pullCondEditor.GetLogicalDescendants().OfType<Button>()
+                    .Single(b => b.Content as string == "＋ 添加战斗条件");
+                addPullCondBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Run();
+                Check(((JArray)pullObj!["conditions"]!).Count == 1, "Adding pull_source HUD condition failed");
+
+                var makeRoomCheck = pullDetail.GetLogicalDescendants().OfType<CheckBox>()
+                    .Single(c => c.Name == "PullSourceMakeHandRoomCheckBox");
+                var makeRoomTip = pullDetail.GetLogicalDescendants().OfType<TooltipBlock>()
+                    .Single(t => t.Name == "PullSourceMakeHandRoomTooltip");
+                Check(makeRoomCheck.IsChecked == false && makeRoomTip.TooltipText.Contains("技能卡使用次数")
+                    && !makeRoomTip.TooltipText.Contains("好调"),
+                    "PullSourceMakeHandRoom initial state or tooltip mismatch");
+                makeRoomCheck.IsChecked = true; Run();
+                Check((bool?)pullObj["make_hand_room"] == true, "Checking make_hand_room did not write true");
+                makeRoomCheck.IsChecked = false; Run();
+                Check(!pullObj.ContainsKey("make_hand_room"), "Unchecking make_hand_room did not omit key");
+                makeRoomCheck.IsChecked = true; Run();
+
+                Invoke(pullPanel, "SaveCore"); Run();
+                var savedPullDoc = JObject.Parse(File.ReadAllText(strategyPath));
+                var savedPullRule = HifPlaySequenceConfig.FindBySource(
+                    (JArray)savedPullDoc["professions"]!["集中"]!["battle"]!["play_sequences"]!, emptyCard.Id)!;
+                Check(savedPullRule["pull_source"] is JObject savedPs
+                    && ((JArray)savedPs["drink_ids"]!).Select(t => (int)t!).SequenceEqual([dVinegar])
+                    && ((JArray)savedPs["conditions"]!).Count == 1
+                    && (bool?)savedPs["make_hand_room"] == true,
+                    "Saved pull_source JSON mismatch: " + savedPullRule);
+
+                // Reopen and verify restore, remove last drink removes entire pull_source, and removing last target auto-cleans pull_source.
+                var pullReopen = new HifPriorityPanel("集中");
+                Loaded(pullReopen);
+                pullReopen.SetMode(false, true);
+                pullReopen.SelectSequence(emptyCard.Id);
+                QaHost.Show(pullReopen); Run();
+                try
+                {
+                    var roDetail = (StackPanel)Field(pullReopen, "_detail");
+                    var roRows = (StackPanel)Field(pullReopen, "_rows");
+                    var roRule = HifPlaySequenceConfig.FindBySource(Sequences(pullReopen, "集中"), emptyCard.Id)!;
+                    Check(roDetail.GetLogicalDescendants().OfType<CheckBox>()
+                        .Single(c => c.Name == "PullSourceMakeHandRoomCheckBox").IsChecked == true,
+                        "Reopened pull_source did not restore make_hand_room=true");
+                    var roSummary = (string)Invoke(pullReopen, "SequenceSummary", "集中", emptyCard.Id);
+                    Check(roSummary.Contains("缺起始卡候选饮 1 种") && !roSummary.Contains("编排用饮"),
+                        "Reopened SequenceSummary mismatch: " + roSummary);
+                    Check(!roRows.GetLogicalDescendants().OfType<TextBlock>().Any(t => (t.Text ?? "").Contains("缺起始卡")),
+                        "Reopened sequence list row should omit redundant blue summary text");
+
+                    // Click drink chip in PullSourceSection to remove the last drink -> removes entire pull_source key.
+                    var roPullSection = roDetail.GetLogicalDescendants().OfType<Border>().Single(b => b.Name == "PullSourceSection");
+                    var drinkChip = roPullSection.GetLogicalDescendants().OfType<Button>().Single(b => b.Tag is int id && id == dVinegar);
+                    drinkChip.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Run();
+                    Check(!roRule.ContainsKey("pull_source"), "Removing last pull_source drink did not remove pull_source key");
+                    Check(!roDetail.GetLogicalDescendants().OfType<HifHudConditionEditor>().Any(e => e.Name == "PullSourceConditionsEditor")
+                        && !roDetail.GetLogicalDescendants().OfType<CheckBox>().Any(c => c.Name == "PullSourceMakeHandRoomCheckBox"),
+                        "Removing last pull_source drink did not hide conditions/make_hand_room controls");
+                    var clearedSummary = (string)Invoke(pullReopen, "SequenceSummary", "集中", emptyCard.Id);
+                    Check(!clearedSummary.Contains("缺起始卡"),
+                        "SequenceSummary still mentions 缺起始卡 after clearing pull_source: " + clearedSummary);
+
+                    // Re-add pull_source drink, then remove all follow-up cards -> must automatically remove pull_source.
+                    Check(pullReopen.ToggleSequenceDrink(emptyCard.Id, "pull_source", null, dVinegar),
+                        "Re-adding pull_source drink failed"); Run();
+                    Check(roRule.ContainsKey("pull_source"), "pull_source missing after re-add");
+                    var removeTargetBtn = roDetail.GetLogicalDescendants().OfType<Button>()
+                        .Single(b => b.Content as string == "×" && (ToolTip.GetTip(b) as string ?? "").Contains("移出这张后续卡"));
+                    removeTargetBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Run();
+                    Check(HifPlaySequenceConfig.Targets(roRule).Count == 0 && !roRule.ContainsKey("pull_source"),
+                        "Removing all follow-up cards did not auto-remove pull_source: " + roRule);
+                    Check(!roDetail.GetLogicalDescendants().OfType<Border>().Any(b => b.Name == "PullSourceSection"),
+                        "PullSourceSection remained visible after removing all follow-up cards");
+                    // 空编排仅配置外层条件时，SequenceSummary 应仍返回「未设置，保存时去掉」。
+                    ((JArray)roRule["conditions"]!).Add(new JObject { ["metric"] = "remaining_turns", ["op"] = ">=", ["value"] = 2 });
+                    var emptyCondSummary = (string)Invoke(pullReopen, "SequenceSummary", "集中", emptyCard.Id);
+                    Check(emptyCondSummary == "未设置，保存时去掉",
+                        "Empty sequence with only conditions should summarize as 未设置，保存时去掉: " + emptyCondSummary);
+                }
+                finally
+                {
+                    QaHost.Close(pullReopen);
+                }
+            }
+            finally
+            {
+                QaHost.Close(pullPanel);
+            }
+
             // 瘦身后不应暴露已移除的旧任务选项。
             foreach (var removed in new[] { "HIF.国民脚光等待回合", "HIF.老师活动", "HIF.HIF技能卡定制", "HIF.HIF饮料配置", "HIF.HIF Debug" })
                 Check(!MFAAvalonia.Extensions.MaaFW.MaaProcessor.Interface!.Option!.ContainsKey(removed), "Removed task option remains exposed: " + removed);
@@ -217,8 +358,12 @@ static class SequenceQa
                 var prioIds = (JArray)wStore.Battle(profession)["priority_card_ids"]!;
                 var cardId = 163; // 国民的アイドル+
                 if (!prioIds.Any(t => (int)t! == cardId)) prioIds.Add(cardId);
-                ((JArray)wStore.Battle(profession)["no_extra_turn_card_ids"]!).Add(cardId);
-                ((JArray)wStore.Battle(profession)["card_rules"]!).Add(new JObject
+                var noExtraIds = (JArray)wStore.Battle(profession)["no_extra_turn_card_ids"]!;
+                if (!noExtraIds.Any(t => (int)t! == cardId)) noExtraIds.Add(cardId);
+                var cardRules = (JArray)wStore.Battle(profession)["card_rules"]!;
+                var expectedCount = cardRules.OfType<JObject>()
+                    .Count(r => HifStrategyV2Store.IsInt(r["card_id"], out var cid) && cid == cardId) + 1;
+                cardRules.Add(new JObject
                 {
                     ["card_id"] = cardId,
                     ["priority_override"] = 1,
@@ -235,7 +380,7 @@ static class SequenceQa
                 var cardRow = ((StackPanel)Field(window, "_rows")).Children.OfType<Border>()
                     .Single(b => b.Tag is int tid && tid == cardId);
                 var tags = cardRow.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToArray();
-                Check(tags.Any(t => t.Contains("条件规则 1") && t.Contains("禁额外回合")), profession + " card row missing v2 rule tags");
+                Check(tags.Any(t => t.Contains($"条件规则 {expectedCount}") && t.Contains("禁追加回合")), profession + " card row missing v2 rule tags");
 
                 var cardDetail = (StackPanel)Field(window, "_detail");
                 var hasHoldCheck = cardDetail.GetLogicalDescendants().OfType<CheckBox>().Any(c => (string?)c.Content == "保留页优先保留");
@@ -253,7 +398,8 @@ static class SequenceQa
                 Loaded(again);
                 var restoredRules = ((JArray)Store(again).Battle(profession)["card_rules"]!).OfType<JObject>()
                     .Where(r => (int)r["card_id"]! == cardId).ToList();
-                Check(restoredRules.Count == 1 && ((JArray)restoredRules[0]["conditions"]!).Count == 2,
+                Check(restoredRules.Count == expectedCount
+                    && restoredRules.Any(r => (int?)r["priority_override"] == 1 && ((JArray)r["conditions"]!).Count == 2),
                     profession + " card_rules lost on save/reopen");
                 Check(((JArray)Store(again).Battle(profession)["no_extra_turn_card_ids"]!).Any(t => (int)t! == cardId),
                     profession + " no_extra_turn_card_ids lost on save/reopen");
@@ -261,7 +407,7 @@ static class SequenceQa
                 QaHost.Close(window);
             }
 
-            Console.WriteLine("Play sequences (Schema v2) passed: integer IDs, cycle guard, drink slots, HUD conditions, empty pruning, drink links, slimmed task options, and 6-profession inline card rules.");
+            Console.WriteLine("Play sequences (Schema v2) passed: integer IDs, cycle guard, drink slots, pull_source UI/cleanup, HUD conditions, empty pruning, drink links, slimmed task options, and 6-profession inline card rules.");
         }
         finally
         {

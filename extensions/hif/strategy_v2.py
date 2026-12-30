@@ -57,6 +57,19 @@ FIXED_NUMERIC_METRICS: frozenset[str] = frozenset({
     "multiplier_pct",
 })
 
+# 扩展标准 HUD 指标（与基础数值集合分列）
+EXTENDED_NUMERIC_METRICS: frozenset[str] = frozenset({
+    "additional_card_uses",
+    "double_card_effect",
+    "turns_until_last_main_attr",
+    "remaining_card_uses",
+    "hand_card_count",
+})
+
+EXTENDED_BOOL_METRICS: frozenset[str] = frozenset({
+    "is_final_attr_turn",
+})
+
 FIXED_ENUM_METRICS: dict[str, frozenset[str]] = {
     "pointer_state": frozenset({"full_power", "strong", "preserve"}),
     "attribute": frozenset({"vocal", "dance", "visual"}),
@@ -73,6 +86,7 @@ KNOWN_BUFF_METRICS: frozenset[str] = frozenset({
 
 NUMERIC_OPS: frozenset[str] = frozenset({"<", "<=", "==", "!=", ">=", ">"})
 ENUM_OPS: frozenset[str] = frozenset({"==", "!=", "in", "not_in"})
+BOOL_OPS: frozenset[str] = frozenset({"==", "!="})
 
 VALID_ATTRS: frozenset[str] = frozenset({"Vo", "Da", "Vi"})
 VALID_CATEGORIES: frozenset[str] = frozenset({"好调", "集中", "不限"})
@@ -85,6 +99,32 @@ VALID_UNCONFIGURED_POLICIES: frozenset[str] = frozenset({"default", "smart", "me
 VALID_DRINK_TRIGGERS: frozenset[str] = frozenset({"first_turn", "remaining_turn", "combo_only", "never", "hud_condition"})
 VALID_TARGET_POLICIES: frozenset[str] = frozenset({"normal", "reserve_first", "combo_only"})
 VALID_DRINK_LIMIT_FIELDS: frozenset[str] = frozenset({"max", "pre_battle2_max"})
+VALID_COMPRESSION_SCOPES: tuple[str, ...] = ("unconfigured_only", "include_configured")
+DEFAULT_COMPRESSION_MIN_REMAINING_TURNS = 4
+DEFAULT_COMPRESSION_SCOPE = "unconfigured_only"
+DEFAULT_COMPRESSION_PRIORITIZE_SAFE_EXTRA_PLAY = True
+VALID_EARLY_COMPRESSION_KEYS: frozenset[str] = frozenset({
+    "enabled",
+    "min_remaining_turns",
+    "scope",
+    "priority",
+    "prioritize_safe_extra_play",
+    "exclude_card_ids",
+})
+VALID_SWAP_OUT_UPGRADE_POLICIES: tuple[str, ...] = (
+    "prefer_unupgraded",
+    "inherit_for_preferred",
+    "prefer_upgraded",
+)
+DEFAULT_SWAP_OUT_UPGRADE_POLICY = "prefer_unupgraded"
+VALID_SWAP_OUT_CARD_UPGRADE_PREFS: tuple[str, ...] = (
+    "inherit",
+    "prefer_unupgraded",
+    "prefer_upgraded",
+)
+DEFAULT_SWAP_OUT_CARD_UPGRADE_PREF = "inherit"
+VALID_CUSTOM_FILTERS: frozenset[str] = frozenset({"any", "customized", "uncustomized"})
+VALID_PULL_SOURCE_KEYS: frozenset[str] = frozenset({"drink_ids", "conditions", "make_hand_room"})
 SCHEDULE_OPTIONAL_BOOL_FLAGS: tuple[str, ...] = ("revert_random_upgrade", "revert_random_change")
 
 _EXT_DIR = Path(__file__).resolve().parent
@@ -450,55 +490,62 @@ def validate_hud_condition(cond: Any, *, path: str = "condition") -> list[str]:
     if not isinstance(op, str) or not op:
         return errors + [f"{path}.op: 必须是非空字符串"]
 
-    if metric in FIXED_NUMERIC_METRICS:
+    if metric in FIXED_NUMERIC_METRICS or metric in EXTENDED_NUMERIC_METRICS:
         if op not in NUMERIC_OPS:
-            errors.append(f"{path}.op: 固定数值仪表 {metric} 不支持运算符 {op!r}")
+            errors.append(f"{path}.op: 战斗条件 {metric} 不支持运算符 {op!r}")
         if metric == "stamina_pct":
             if not _is_number(value):
-                errors.append(f"{path}.value: 固定数值仪表 {metric} 的值必须是数字")
+                errors.append(f"{path}.value: 战斗条件 {metric} 的值必须是数字")
             elif not 0.0 <= float(value) <= 100.0:
                 errors.append(f"{path}.value: stamina_pct 必须在 0–100 范围内")
         else:
             if not _is_int(value) or value < 0:
-                errors.append(f"{path}.value: 固定数值仪表 {metric} 的值必须是非负整数")
+                errors.append(f"{path}.value: 战斗条件 {metric} 的值必须是非负整数")
+        return errors
+
+    if metric in EXTENDED_BOOL_METRICS:
+        if op not in BOOL_OPS:
+            errors.append(f"{path}.op: 战斗条件 {metric} 不支持运算符 {op!r}")
+        if type(value) is not bool:
+            errors.append(f"{path}.value: 战斗条件 {metric} 的值必须是布尔值")
         return errors
 
     if metric in FIXED_ENUM_METRICS:
         allowed = FIXED_ENUM_METRICS[metric]
         if op not in ENUM_OPS:
-            errors.append(f"{path}.op: 枚举仪表 {metric} 不支持运算符 {op!r}")
+            errors.append(f"{path}.op: 战斗条件 {metric} 不支持运算符 {op!r}")
         if op in ("in", "not_in"):
             if not isinstance(value, list) or not value or any(not isinstance(v, str) or v not in allowed for v in value):
-                errors.append(f"{path}.value: {metric} 的 {op} 值必须是非空合法枚举数组 {sorted(allowed)}")
+                errors.append(f"{path}.value: {metric} 的 {op} 值必须是非空合法选项数组 {sorted(allowed)}")
         else:
             if not isinstance(value, str) or value not in allowed:
-                errors.append(f"{path}.value: {metric} 的值必须是合法枚举 {sorted(allowed)}")
+                errors.append(f"{path}.value: {metric} 的值必须是合法选项 {sorted(allowed)}")
         return errors
 
     if metric.startswith("buff:"):
         if metric not in KNOWN_BUFF_METRICS:
-            errors.append(f"{path}.metric: 未知左侧 Buff 指标 {metric!r}")
+            errors.append(f"{path}.metric: 未知左侧状态 {metric!r}")
             return errors
         if op not in NUMERIC_OPS:
-            errors.append(f"{path}.op: 左侧 Buff 指标 {metric} 不支持运算符 {op!r}")
+            errors.append(f"{path}.op: 左侧状态 {metric} 不支持运算符 {op!r}")
             return errors
         if not _is_int(value):
-            errors.append(f"{path}.value: 左侧 Buff 指标 {metric} 的值必须是整数")
+            errors.append(f"{path}.value: 左侧状态 {metric} 的值必须是整数")
             return errors
         if value < 0:
-            errors.append(f"{path}.value: 左侧 Buff 指标 {metric} 不能为负数")
-        # Fail-Safe 铁律：严禁对左侧可滚出 Buff 使用 == 0 / != 0 / <= 0 / < 1 / >= 0（未检出绝不等价于 0！）
+            errors.append(f"{path}.value: 左侧状态 {metric} 不能为负数")
+        # 安全保护（Fail-Safe）：严禁对左侧可滚出状态使用 == 0 / != 0 / <= 0 / < 1 / >= 0（未检出绝不等价于 0！）
         elif op in ("==", "!=") and value == 0:
-            errors.append(f"{path}: 左侧可滚出 Buff 指标 {metric} 严禁使用 '{op} 0' 语义（Fail-Safe 铁律）")
+            errors.append(f"{path}: 左侧状态 {metric} 不允许使用 '{op} 0'（安全保护 / Fail-Safe）")
         elif op == "<=" and value <= 0:
-            errors.append(f"{path}: 左侧可滚出 Buff 指标 {metric} 严禁使用 '<= 0' 语义（Fail-Safe 铁律）")
+            errors.append(f"{path}: 左侧状态 {metric} 不允许使用 '<= 0'（安全保护 / Fail-Safe）")
         elif op == "<" and value <= 1:
-            errors.append(f"{path}: 左侧可滚出 Buff 指标 {metric} 严禁使用 '< {value}' 语义（等价于 == 0，违反 Fail-Safe 铁律）")
+            errors.append(f"{path}: 左侧状态 {metric} 不允许使用 '< {value}'（等价于 == 0，违反安全保护 / Fail-Safe）")
         elif op == ">=" and value <= 0:
-            errors.append(f"{path}: 左侧可滚出 Buff 指标 {metric} 严禁使用 '>= 0' 语义（无正向检出保护）")
+            errors.append(f"{path}: 左侧状态 {metric} 不允许使用 '>= 0'（安全保护：无正向检出保护）")
         return errors
 
-    errors.append(f"{path}.metric: 不支持的 HUD 指标 {metric!r}")
+    errors.append(f"{path}.metric: 不支持的战斗条件 {metric!r}")
     return errors
 
 
@@ -685,6 +732,11 @@ def _validate_play_sequences(sequences: Any, catalog: StrategyCatalog, *, path: 
             errors.append(f"{sp}.wait_after_success: 必须是布尔值")
         if "target_policy" in seq and seq["target_policy"] not in VALID_TARGET_POLICIES:
             errors.append(f"{sp}.target_policy: 无效后续卡策略 {seq['target_policy']!r}")
+        for cf_key in ("source_custom_filter", "target_custom_filter"):
+            if cf_key in seq:
+                cf_val = seq[cf_key]
+                if not isinstance(cf_val, str) or cf_val not in VALID_CUSTOM_FILTERS:
+                    errors.append(f"{sp}.{cf_key}: 无效定制过滤 {cf_val!r}")
 
         has_before_or_after = step_has_drinks and not target_cids
         has_waiting_drinks = False
@@ -722,6 +774,38 @@ def _validate_play_sequences(sequences: Any, catalog: StrategyCatalog, *, path: 
                                         path=f"{sp}.drinks.targets.{tkey}.{slot}", label="drink_id",
                                     ))
 
+        if "pull_source" in seq and seq["pull_source"] is not None:
+            ps = seq["pull_source"]
+            psp = f"{sp}.pull_source"
+            if not isinstance(ps, dict):
+                errors.append(f"{psp}: 必须是对象或 null")
+            else:
+                unknown_ps = set(ps) - VALID_PULL_SOURCE_KEYS
+                if unknown_ps:
+                    errors.append(f"{psp}: 含不支持的字段 {sorted(unknown_ps)}")
+                raw_ps_drinks = ps.get("drink_ids", []) if "drink_ids" in ps else []
+                if "drink_ids" in ps:
+                    errors.extend(_validate_id_list(
+                        ps["drink_ids"], catalog.drink_ids, path=f"{psp}.drink_ids", label="drink_id",
+                    ))
+                raw_ps_conds = ps.get("conditions", []) if "conditions" in ps else []
+                if "conditions" in ps:
+                    if not isinstance(ps["conditions"], list):
+                        errors.append(f"{psp}.conditions: conditions 必须是数组")
+                    else:
+                        errors.extend(_validate_conditions_list(ps["conditions"], path=f"{psp}.conditions"))
+                raw_ps_room = ps.get("make_hand_room", False) if "make_hand_room" in ps else False
+                if "make_hand_room" in ps and type(ps["make_hand_room"]) is not bool:
+                    errors.append(f"{psp}.make_hand_room: 必须是布尔值")
+
+                has_ps_drinks = isinstance(raw_ps_drinks, list) and len(raw_ps_drinks) > 0
+                has_ps_conds = isinstance(raw_ps_conds, list) and len(raw_ps_conds) > 0
+                has_ps_room = raw_ps_room is True
+                if (has_ps_conds or has_ps_room) and not has_ps_drinks:
+                    errors.append(f"{psp}.drink_ids: 配置缺起始卡用饮条件或满5张先腾空位时至少需要 1 瓶饮料")
+                if (has_ps_drinks or has_ps_conds or has_ps_room) and not target_cids:
+                    errors.append(f"{psp}: 没有后续卡的编排不能配置缺起始卡用饮")
+
         if source_cid is not None:
             if source_cid in seen_sources:
                 errors.append(f"{sp}: 重复起始卡 card_id={source_cid}（同一起始卡仅允许一条编排）")
@@ -752,7 +836,7 @@ def _validate_play_sequences(sequences: Any, catalog: StrategyCatalog, *, path: 
 
     for node in graph:
         if _visit(node):
-            errors.append(f"{path}: 出牌编排之间不能形成循环引用")
+            errors.append(f"{path}: 出牌编排之间不能形成循环编排")
             break
     return errors
 
@@ -806,6 +890,37 @@ def _validate_battle(battle: Any, catalog: StrategyCatalog, *, path: str) -> lis
             errors.extend(_validate_id_list(battle[list_field], catalog.card_ids, path=f"{path}.{list_field}", label="card_id"))
     if "hold_priority_ordered" in battle and type(battle["hold_priority_ordered"]) is not bool:
         errors.append(f"{path}.hold_priority_ordered: 必须是布尔值")
+    if "prefer_customized" in battle and type(battle["prefer_customized"]) is not bool:
+        errors.append(f"{path}.prefer_customized: 必须是布尔值")
+    if "early_deck_compression" in battle:
+        edc = battle["early_deck_compression"]
+        if not isinstance(edc, dict):
+            errors.append(f"{path}.early_deck_compression: 必须是对象")
+        else:
+            unknown_edc = set(edc) - VALID_EARLY_COMPRESSION_KEYS
+            if unknown_edc:
+                errors.append(f"{path}.early_deck_compression: 含不支持字段 {sorted(unknown_edc)}")
+            if "enabled" in edc and type(edc["enabled"]) is not bool:
+                errors.append(f"{path}.early_deck_compression.enabled: 必须是布尔值")
+            if "min_remaining_turns" in edc:
+                mrt = edc["min_remaining_turns"]
+                if not _is_int(mrt) or not 2 <= mrt <= 12:
+                    errors.append(f"{path}.early_deck_compression.min_remaining_turns: 必须是 2–12 的整数")
+            if "scope" in edc:
+                scope = edc["scope"]
+                if not isinstance(scope, str) or scope not in VALID_COMPRESSION_SCOPES:
+                    errors.append(f"{path}.early_deck_compression.scope: 无效作用范围 {scope!r}")
+            if "priority" in edc and edc["priority"] is not None:
+                edc_prio = edc["priority"]
+                if not _is_number(edc_prio) or float(edc_prio) < 0:
+                    errors.append(f"{path}.early_deck_compression.priority: 必须是非负数字或 null")
+            if "prioritize_safe_extra_play" in edc and type(edc["prioritize_safe_extra_play"]) is not bool:
+                errors.append(f"{path}.early_deck_compression.prioritize_safe_extra_play: 必须是布尔值")
+            if "exclude_card_ids" in edc:
+                errors.extend(_validate_id_list(
+                    edc["exclude_card_ids"], catalog.card_ids,
+                    path=f"{path}.early_deck_compression.exclude_card_ids", label="card_id",
+                ))
 
     card_rules = battle.get("card_rules", [])
     if not isinstance(card_rules, list):
@@ -817,7 +932,8 @@ def _validate_battle(battle: Any, catalog: StrategyCatalog, *, path: str) -> lis
                 errors.append(f"{rp}: 必须是对象")
                 continue
             cid = rule.get("card_id")
-            if not _is_int(cid) or cid not in catalog.card_ids:
+            cid_valid = _is_int(cid) and cid in catalog.card_ids
+            if not cid_valid:
                 errors.append(f"{rp}.card_id: 无效 card_id {cid!r}")
             if "priority_boost" in rule and rule["priority_boost"] is not None and not _is_number(rule["priority_boost"]):
                 errors.append(f"{rp}.priority_boost: 必须是数字")
@@ -829,6 +945,37 @@ def _validate_battle(battle: Any, catalog: StrategyCatalog, *, path: str) -> lis
                     errors.append(f"{rp}.max_uses_per_battle: 必须是正整数或 null")
             if "gate" in rule and rule["gate"] is not None and type(rule["gate"]) is not bool:
                 errors.append(f"{rp}.gate: 必须是布尔值或 null")
+            if "custom_filter" in rule:
+                cf = rule["custom_filter"]
+                if not isinstance(cf, str) or cf not in VALID_CUSTOM_FILTERS:
+                    errors.append(f"{rp}.custom_filter: 无效定制过滤 {cf!r}")
+            if "min_custom_count" in rule and rule["min_custom_count"] is not None:
+                mcc = rule["min_custom_count"]
+                if not _is_int(mcc) or not 1 <= mcc <= 3:
+                    errors.append(f"{rp}.min_custom_count: 必须是 1–3 的整数或 null")
+            if "custom_option_ids" in rule:
+                raw_opt_ids = rule["custom_option_ids"]
+                if not isinstance(raw_opt_ids, list):
+                    errors.append(f"{rp}.custom_option_ids: 必须是整数 option_id 数组")
+                elif raw_opt_ids:
+                    valid_opt_map = catalog.custom_option_max_by_card_id.get(cid) if cid_valid else None
+                    if cid_valid and valid_opt_map is None:
+                        errors.append(f"{rp}.custom_option_ids: card_id={cid} 不在可定制卡牌目录中")
+                    else:
+                        seen_opts: set[int] = set()
+                        for oidx, oid in enumerate(raw_opt_ids):
+                            if not _is_int(oid) or (valid_opt_map is not None and oid not in valid_opt_map):
+                                errors.append(f"{rp}.custom_option_ids[{oidx}]: 无效定制项 ID {oid!r}")
+                                continue
+                            if oid in seen_opts:
+                                errors.append(f"{rp}.custom_option_ids[{oidx}]: 重复定制项 ID {oid}")
+                            seen_opts.add(oid)
+            for hand_field in ("hand_contains_card_ids", "hand_excludes_card_ids"):
+                if hand_field in rule:
+                    errors.extend(_validate_id_list(
+                        rule[hand_field], catalog.card_ids,
+                        path=f"{rp}.{hand_field}", label="card_id",
+                    ))
             errors.extend(_validate_conditions_list(rule.get("conditions", []), path=f"{rp}.conditions"))
 
     if "play_sequences" in battle:
@@ -850,6 +997,10 @@ def _validate_acquisition(acquisition: Any, catalog: StrategyCatalog, *, path: s
         ))
     if "auto_clear_trouble" in acquisition and type(acquisition["auto_clear_trouble"]) is not bool:
         errors.append(f"{path}.auto_clear_trouble: 必须是布尔值")
+    if "swap_out_upgrade_policy" in acquisition:
+        swap_policy = acquisition["swap_out_upgrade_policy"]
+        if not isinstance(swap_policy, str) or swap_policy not in VALID_SWAP_OUT_UPGRADE_POLICIES:
+            errors.append(f"{path}.swap_out_upgrade_policy: 无效换出强化卡策略 {swap_policy!r}")
     if "swap_out_options" in acquisition:
         opts = acquisition["swap_out_options"]
         if not isinstance(opts, dict):
@@ -870,6 +1021,10 @@ def _validate_acquisition(acquisition: Any, catalog: StrategyCatalog, *, path: s
                 for bkey in ("prefer_uncustomized", "allow_customized"):
                     if bkey in rule and type(rule[bkey]) is not bool:
                         errors.append(f"{path}.swap_out_options.{key}.{bkey}: 必须是布尔值")
+                if "upgrade_preference" in rule:
+                    upref = rule["upgrade_preference"]
+                    if not isinstance(upref, str) or upref not in VALID_SWAP_OUT_CARD_UPGRADE_PREFS:
+                        errors.append(f"{path}.swap_out_options.{key}.upgrade_preference: 无效强化偏好 {upref!r}")
     customizations = acquisition.get("customizations", [])
     if not isinstance(customizations, list):
         errors.append(f"{path}.customizations: 必须是数组")
@@ -991,7 +1146,7 @@ def _validate_drinks(drinks: Any, catalog: StrategyCatalog, *, path: str) -> lis
             elif trigger == "hud_condition":
                 conds = rule.get("conditions")
                 if conds is None or (isinstance(conds, list) and not conds):
-                    errors.append(f"{rp}.conditions: hud_condition 触发至少需要 1 条 HUD 条件")
+                    errors.append(f"{rp}.conditions: hud_condition 触发至少需要 1 条战斗条件")
             for bkey in ("first_battle_enabled", "second_battle_enabled", "follow_default"):
                 if bkey in rule and type(rule[bkey]) is not bool:
                     errors.append(f"{rp}.{bkey}: 必须是布尔值")
@@ -1002,6 +1157,26 @@ def _validate_drinks(drinks: Any, catalog: StrategyCatalog, *, path: str) -> lis
                 errors.extend(_validate_id_list(
                     rule["retrieve_card_ids"], catalog.card_ids, path=f"{rp}.retrieve_card_ids", label="card_id",
                 ))
+            if "hand_contains_card_ids" in rule:
+                errors.extend(_validate_id_list(
+                    rule["hand_contains_card_ids"], catalog.card_ids,
+                    path=f"{rp}.hand_contains_card_ids", label="card_id",
+                ))
+            if "hand_excludes_card_ids" in rule:
+                errors.extend(_validate_id_list(
+                    rule["hand_excludes_card_ids"], catalog.card_ids,
+                    path=f"{rp}.hand_excludes_card_ids", label="card_id",
+                ))
+            if "min_playable_cards" in rule and rule["min_playable_cards"] is not None:
+                mpc = rule["min_playable_cards"]
+                if not _is_int(mpc) or mpc < 1:
+                    errors.append(f"{rp}.min_playable_cards: 必须是正整数或 null")
+            if "max_uses_per_turn" in rule and rule["max_uses_per_turn"] is not None:
+                mut = rule["max_uses_per_turn"]
+                if not _is_int(mut) or mut < 1:
+                    errors.append(f"{rp}.max_uses_per_turn: 必须是正整数或 null")
+            if "make_hand_room" in rule and type(rule["make_hand_room"]) is not bool:
+                errors.append(f"{rp}.make_hand_room: 必须是布尔值")
     return errors
 
 
@@ -1077,6 +1252,9 @@ def extract_required_hud_metrics(profession_cfg: Any) -> set[str]:
                     metric = rule.get("metric")
                     if isinstance(metric, str) and metric:
                         metrics.add(metric)
+                pull_source = rule.get("pull_source")
+                if isinstance(pull_source, dict):
+                    _collect_conditions(pull_source.get("conditions"))
 
     def _collect_profession(cfg: Any) -> None:
         if not isinstance(cfg, dict):
@@ -1165,7 +1343,7 @@ def ensure_strategy_v2(
     if not legacy_found:
         assert default_bytes is not None
         _atomic_write_bytes(strategy_path, default_bytes)
-        logger.info(f"HIF Schema v2: 已初始化默认配置 {strategy_path}")
+        logger.info(f"HIF 策略配置: 已初始化默认配置 {strategy_path}")
         return {"status": "initialized", "strategy_path": str(strategy_path), "archived": False, "metadata": None}
 
     timestamp_dt = now or datetime.now()
@@ -1205,16 +1383,16 @@ def ensure_strategy_v2(
         try:
             (config_dir / name).unlink()
         except OSError as exc:
-            logger.warning(f"HIF Schema v2: 移除已归档旧文件失败 {name}: {exc!r}")
+            logger.warning(f"HIF 策略配置: 移除已归档旧文件失败 {name}: {exc!r}")
 
     if strategy_exists:
         logger.warning(
-            f"HIF Schema v2: 检测到旧版 v1 策略 {archived_files}，已原样归档至 {rel_dir}（保留已有 strategy_v2.json）"
+            f"HIF 策略配置: 检测到旧版策略 {archived_files}，已原样归档至 {rel_dir}（保留已有 strategy_v2.json）"
         )
         status = "archived_existing"
     else:
         logger.warning(
-            f"HIF Schema v2: 检测到旧版 v1 策略 {archived_files}，已原样归档至 {rel_dir} 并生成默认 strategy_v2.json"
+            f"HIF 策略配置: 检测到旧版策略 {archived_files}，已原样归档至 {rel_dir} 并生成默认 strategy_v2.json"
         )
         status = "archived_and_initialized"
     return {
@@ -1345,6 +1523,176 @@ def normalize_schedule_optional_flags(schedule: Any) -> dict[str, Any]:
     return schedule
 
 
+def default_early_deck_compression() -> dict[str, Any]:
+    """返回早中期优先压缩牌库的默认规范对象。"""
+    return {
+        "enabled": False,
+        "min_remaining_turns": DEFAULT_COMPRESSION_MIN_REMAINING_TURNS,
+        "scope": DEFAULT_COMPRESSION_SCOPE,
+    }
+
+
+def _normalize_positive_int_id_list_field(obj: dict[str, Any], key: str) -> None:
+    if key not in obj:
+        return
+    raw = obj[key]
+    if isinstance(raw, list):
+        if not raw:
+            obj.pop(key, None)
+        elif all(_is_int(item) and item > 0 for item in raw):
+            obj[key] = list(dict.fromkeys(raw))
+
+
+def _extract_sequence_target_ids(seq: dict[str, Any]) -> list[int]:
+    source_cid = seq.get("source_card_id") if _is_int(seq.get("source_card_id")) else None
+    if "target_card_ids" in seq:
+        raw_targets = seq.get("target_card_ids")
+        if isinstance(raw_targets, list):
+            return list(dict.fromkeys(c for c in raw_targets if _is_int(c) and c > 0 and c != source_cid))
+        return []
+    raw_steps = seq.get("steps")
+    if isinstance(raw_steps, list):
+        cards = [
+            step["card_id"]
+            for step in raw_steps
+            if isinstance(step, dict) and step.get("kind") == "card" and _is_int(step.get("card_id")) and step["card_id"] > 0
+        ]
+        if cards:
+            src = source_cid if source_cid is not None else cards[0]
+            return list(dict.fromkeys(c for c in cards[1:] if c != src))
+    return []
+
+
+def normalize_battle_optional_fields(battle: Any) -> dict[str, Any]:
+    """归一化 battle 中 Schema v2 可选扩展字段（等于默认时省略，静默剥离遗留 decision_mode，绝不吞掉非法类型）。"""
+    if not isinstance(battle, dict):
+        return {}
+    battle.pop("decision_mode", None)
+    if battle.get("prefer_customized") is True:
+        battle.pop("prefer_customized", None)
+    if "early_deck_compression" in battle:
+        raw_edc = battle["early_deck_compression"]
+        if isinstance(raw_edc, dict) and not (set(raw_edc) - VALID_EARLY_COMPRESSION_KEYS):
+            raw_enabled = raw_edc.get("enabled", False)
+            raw_turns = raw_edc.get("min_remaining_turns", DEFAULT_COMPRESSION_MIN_REMAINING_TURNS)
+            raw_scope = raw_edc.get("scope", DEFAULT_COMPRESSION_SCOPE)
+            raw_priority = raw_edc.get("priority", None)
+            raw_safe_ep = raw_edc.get("prioritize_safe_extra_play", DEFAULT_COMPRESSION_PRIORITIZE_SAFE_EXTRA_PLAY)
+            raw_exclude = raw_edc.get("exclude_card_ids", [])
+            priority_valid = raw_priority is None or (_is_number(raw_priority) and float(raw_priority) >= 0)
+            safe_ep_valid = type(raw_safe_ep) is bool
+            exclude_valid = isinstance(raw_exclude, list) and all(_is_int(c) and c > 0 for c in raw_exclude)
+            if (
+                type(raw_enabled) is bool
+                and _is_int(raw_turns)
+                and 2 <= raw_turns <= 12
+                and isinstance(raw_scope, str)
+                and raw_scope in VALID_COMPRESSION_SCOPES
+                and priority_valid
+                and safe_ep_valid
+                and exclude_valid
+            ):
+                if not raw_enabled:
+                    battle.pop("early_deck_compression", None)
+                else:
+                    norm_edc: dict[str, Any] = {
+                        "enabled": True,
+                        "min_remaining_turns": raw_turns,
+                        "scope": raw_scope,
+                    }
+                    if raw_priority is not None:
+                        norm_edc["priority"] = _normalize_priority_number(raw_priority)
+                    if raw_safe_ep is False:
+                        norm_edc["prioritize_safe_extra_play"] = False
+                    if raw_exclude:
+                        norm_edc["exclude_card_ids"] = list(dict.fromkeys(raw_exclude))
+                    battle["early_deck_compression"] = norm_edc
+    card_rules = battle.get("card_rules")
+    if isinstance(card_rules, list):
+        for rule in card_rules:
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("custom_filter") == "any":
+                rule.pop("custom_filter", None)
+            if "min_custom_count" in rule and rule["min_custom_count"] is None:
+                rule.pop("min_custom_count", None)
+            if "custom_option_ids" in rule and isinstance(rule["custom_option_ids"], list) and not rule["custom_option_ids"]:
+                rule.pop("custom_option_ids", None)
+            _normalize_positive_int_id_list_field(rule, "hand_contains_card_ids")
+            _normalize_positive_int_id_list_field(rule, "hand_excludes_card_ids")
+    sequences = battle.get("play_sequences")
+    if isinstance(sequences, list):
+        for seq in sequences:
+            if not isinstance(seq, dict):
+                continue
+            for cf_key in ("source_custom_filter", "target_custom_filter"):
+                if seq.get(cf_key) == "any":
+                    seq.pop(cf_key, None)
+            if "pull_source" in seq:
+                raw_ps = seq["pull_source"]
+                if raw_ps is None:
+                    seq.pop("pull_source", None)
+                elif isinstance(raw_ps, dict) and not (set(raw_ps) - VALID_PULL_SOURCE_KEYS):
+                    raw_dids = raw_ps.get("drink_ids", []) if "drink_ids" in raw_ps else []
+                    raw_conds = raw_ps.get("conditions", []) if "conditions" in raw_ps else []
+                    raw_room = raw_ps.get("make_hand_room", False) if "make_hand_room" in raw_ps else False
+                    dids_valid = isinstance(raw_dids, list) and all(_is_int(d) and d > 0 for d in raw_dids)
+                    conds_valid = isinstance(raw_conds, list)
+                    room_valid = type(raw_room) is bool
+                    if dids_valid and conds_valid and room_valid:
+                        dedup_dids = list(dict.fromkeys(raw_dids))
+                        if not dedup_dids and not raw_conds and not raw_room:
+                            seq.pop("pull_source", None)
+                        elif dedup_dids and _extract_sequence_target_ids(seq):
+                            norm_ps: dict[str, Any] = {
+                                "drink_ids": dedup_dids,
+                                "conditions": copy.deepcopy(raw_conds),
+                            }
+                            if raw_room:
+                                norm_ps["make_hand_room"] = True
+                            seq["pull_source"] = norm_ps
+    return battle
+
+
+def normalize_acquisition_optional_fields(acquisition: Any) -> dict[str, Any]:
+    """清理 acquisition 中值为默认的可选换出强化策略与逐卡强化偏好（保留既有自定义布尔项，绝不吞掉非法值）。"""
+    if not isinstance(acquisition, dict):
+        return {}
+    if acquisition.get("swap_out_upgrade_policy") == DEFAULT_SWAP_OUT_UPGRADE_POLICY:
+        acquisition.pop("swap_out_upgrade_policy", None)
+    raw_opts = acquisition.get("swap_out_options")
+    if isinstance(raw_opts, dict):
+        for key in list(raw_opts):
+            rule = raw_opts[key]
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("upgrade_preference") == DEFAULT_SWAP_OUT_CARD_UPGRADE_PREF:
+                rule.pop("upgrade_preference", None)
+            if not rule and _parse_canonical_positive_int_key(key) is not None:
+                raw_opts.pop(key, None)
+    return acquisition
+
+
+def normalize_drink_rule_optional_fields(drinks: Any) -> dict[str, Any]:
+    """清理 drinks.battle_rules 中值为默认空列表/null/False 的可选手牌前提、满手腾空位与单回合限次字段。"""
+    if not isinstance(drinks, dict):
+        return {}
+    rules = drinks.get("battle_rules")
+    if isinstance(rules, list):
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            _normalize_positive_int_id_list_field(rule, "hand_contains_card_ids")
+            _normalize_positive_int_id_list_field(rule, "hand_excludes_card_ids")
+            if "min_playable_cards" in rule and rule["min_playable_cards"] is None:
+                rule.pop("min_playable_cards", None)
+            if "max_uses_per_turn" in rule and rule["max_uses_per_turn"] is None:
+                rule.pop("max_uses_per_turn", None)
+            if rule.get("make_hand_room") is False:
+                rule.pop("make_hand_room", None)
+    return drinks
+
+
 def export_share_package(
     strategy_data: dict[str, Any],
     profession: str,
@@ -1366,6 +1714,7 @@ def export_share_package(
     if battle_copy.get("unconfigured_card_policy") == "smart":
         battle_copy["unconfigured_card_policy"] = "default"
     normalize_priority_values(battle_copy)
+    normalize_battle_optional_fields(battle_copy)
     sequences_copy = battle_copy.pop("play_sequences", [])
     data_payload["battle"] = battle_copy
     data_payload["sequences"] = sequences_copy
@@ -1374,8 +1723,11 @@ def export_share_package(
             mod_copy = copy.deepcopy(prof_cfg[opt_mod])
             if opt_mod == "drinks":
                 normalize_drink_limits(mod_copy)
+                normalize_drink_rule_optional_fields(mod_copy)
             elif opt_mod == "schedule":
                 normalize_schedule_optional_flags(mod_copy)
+            elif opt_mod == "acquisition":
+                normalize_acquisition_optional_fields(mod_copy)
             data_payload[opt_mod] = mod_copy
     return {
         "format": SHARE_FORMAT,
@@ -1477,16 +1829,45 @@ def import_share_package(
         battle_merged["unconfigured_card_policy"] = "default"
     normalize_priority_values(battle_merged)
     battle_merged["play_sequences"] = copy.deepcopy(payload["sequences"])
+    normalize_battle_optional_fields(battle_merged)
     target["battle"] = battle_merged
     for opt_mod in OPTIONAL_SHARE_MODULES:
         if opt_mod in apply_modules:
             mod_copy = copy.deepcopy(payload[opt_mod])
             if opt_mod == "drinks":
                 normalize_drink_limits(mod_copy)
+                normalize_drink_rule_optional_fields(mod_copy)
             elif opt_mod == "schedule":
                 normalize_schedule_optional_flags(mod_copy)
+            elif opt_mod == "acquisition":
+                normalize_acquisition_optional_fields(mod_copy)
             target[opt_mod] = mod_copy
     return result
+
+
+def _project_pull_source(
+    raw_ps: Any,
+    *,
+    has_targets: bool,
+    catalog: StrategyCatalog,
+) -> Optional[dict[str, Any]]:
+    if not has_targets or not isinstance(raw_ps, dict):
+        return None
+    raw_dids = raw_ps.get("drink_ids")
+    if not isinstance(raw_dids, list):
+        return None
+    drink_ids = list(dict.fromkeys(d for d in raw_dids if _is_int(d) and d in catalog.drink_ids))
+    if not drink_ids:
+        return None
+    drink_names = [dn for d in drink_ids if (dn := catalog.drink_name(d))]
+    raw_conds = raw_ps.get("conditions")
+    conditions = copy.deepcopy(raw_conds) if isinstance(raw_conds, list) else []
+    return {
+        "drink_ids": drink_ids,
+        "drink_names": drink_names,
+        "conditions": conditions,
+        "make_hand_room": raw_ps.get("make_hand_room") is True,
+    }
 
 
 def _project_sequences_to_followups(play_sequences: list[dict[str, Any]], catalog: StrategyCatalog) -> dict[str, dict[str, Any]]:
@@ -1573,7 +1954,14 @@ def _project_sequences_to_followups(play_sequences: list[dict[str, Any]], catalo
             "wait_turns": int(seq.get("wait_turns", 3 if target_names else 0)),
             "wait_after_success": bool(seq.get("wait_after_success", False)),
             "target_policy": str(seq.get("target_policy", "normal")),
+            "source_custom_filter": (
+                seq["source_custom_filter"] if seq.get("source_custom_filter") in VALID_CUSTOM_FILTERS else "any"
+            ),
+            "target_custom_filter": (
+                seq["target_custom_filter"] if seq.get("target_custom_filter") in VALID_CUSTOM_FILTERS else "any"
+            ),
             "conditions": copy.deepcopy(seq.get("conditions", [])),
+            "pull_source": _project_pull_source(seq.get("pull_source"), has_targets=bool(target_names), catalog=catalog),
             "drinks": {
                 "before": before_names,
                 "after": after_names,
@@ -1642,11 +2030,94 @@ def project_profession_view(
 
     no_extra_ids = [cid for cid in raw_battle.get("no_extra_turn_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
     hold_ids = [cid for cid in raw_battle.get("hold_priority_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
+    raw_prefer_custom = raw_battle.get("prefer_customized")
+    prefer_customized = raw_prefer_custom if type(raw_prefer_custom) is bool else True
+    raw_edc = raw_battle.get("early_deck_compression")
+    if isinstance(raw_edc, dict) and raw_edc.get("enabled") is True:
+        raw_edc_turns = raw_edc.get("min_remaining_turns")
+        edc_turns = (
+            raw_edc_turns
+            if _is_int(raw_edc_turns) and 2 <= raw_edc_turns <= 12
+            else DEFAULT_COMPRESSION_MIN_REMAINING_TURNS
+        )
+        raw_edc_scope = raw_edc.get("scope")
+        edc_scope = (
+            raw_edc_scope
+            if isinstance(raw_edc_scope, str) and raw_edc_scope in VALID_COMPRESSION_SCOPES
+            else DEFAULT_COMPRESSION_SCOPE
+        )
+        early_deck_compression: dict[str, Any] = {
+            "enabled": True,
+            "min_remaining_turns": edc_turns,
+            "scope": edc_scope,
+        }
+        raw_edc_priority = raw_edc.get("priority")
+        if _is_number(raw_edc_priority) and float(raw_edc_priority) >= 0:
+            early_deck_compression["priority"] = _normalize_priority_number(raw_edc_priority)
+        if raw_edc.get("prioritize_safe_extra_play") is False:
+            early_deck_compression["prioritize_safe_extra_play"] = False
+        raw_edc_exclude = raw_edc.get("exclude_card_ids")
+        if isinstance(raw_edc_exclude, list):
+            edc_exclude_ids = list(dict.fromkeys(c for c in raw_edc_exclude if _is_int(c) and c in cat.card_ids))
+            if edc_exclude_ids:
+                early_deck_compression["exclude_card_ids"] = edc_exclude_ids
+    else:
+        early_deck_compression = default_early_deck_compression()
+    edc_exclude_names = [
+        cat.card_name(cid) for cid in early_deck_compression.get("exclude_card_ids", ()) if cat.card_name(cid)
+    ]
     card_rules = []
     for rule in raw_battle.get("card_rules", []):
         if isinstance(rule, dict) and _is_int(rule.get("card_id")) and rule["card_id"] in cat.card_ids:
-            card_rules.append({**copy.deepcopy(rule), "card_name": cat.card_name(rule["card_id"])})
-    play_sequences = copy.deepcopy(raw_battle.get("play_sequences", []))
+            cid = rule["card_id"]
+            projected_rule = {**copy.deepcopy(rule), "card_name": cat.card_name(cid)}
+            raw_cf = rule.get("custom_filter")
+            projected_rule["custom_filter"] = (
+                raw_cf if isinstance(raw_cf, str) and raw_cf in VALID_CUSTOM_FILTERS else "any"
+            )
+            raw_mcc = rule.get("min_custom_count")
+            projected_rule["min_custom_count"] = raw_mcc if (_is_int(raw_mcc) and 1 <= raw_mcc <= 3) else None
+            valid_opts = cat.custom_option_max_by_card_id.get(cid, {})
+            raw_oids = rule.get("custom_option_ids")
+            projected_rule["custom_option_ids"] = (
+                list(dict.fromkeys(oid for oid in raw_oids if _is_int(oid) and oid in valid_opts))
+                if isinstance(raw_oids, list)
+                else []
+            )
+            raw_hc = rule.get("hand_contains_card_ids")
+            hand_contains_ids = (
+                list(dict.fromkeys(c for c in raw_hc if _is_int(c) and c in cat.card_ids))
+                if isinstance(raw_hc, list)
+                else []
+            )
+            raw_he = rule.get("hand_excludes_card_ids")
+            hand_excludes_ids = (
+                list(dict.fromkeys(c for c in raw_he if _is_int(c) and c in cat.card_ids))
+                if isinstance(raw_he, list)
+                else []
+            )
+            projected_rule["hand_contains_card_ids"] = hand_contains_ids
+            projected_rule["hand_contains_card_names"] = [
+                cat.card_name(c) for c in hand_contains_ids if cat.card_name(c)
+            ]
+            projected_rule["hand_excludes_card_ids"] = hand_excludes_ids
+            projected_rule["hand_excludes_card_names"] = [
+                cat.card_name(c) for c in hand_excludes_ids if cat.card_name(c)
+            ]
+            card_rules.append(projected_rule)
+    raw_play_sequences = raw_battle.get("play_sequences", [])
+    play_sequences = []
+    if isinstance(raw_play_sequences, list):
+        for seq in raw_play_sequences:
+            if not isinstance(seq, dict):
+                continue
+            projected_seq = copy.deepcopy(seq)
+            projected_seq["pull_source"] = _project_pull_source(
+                seq.get("pull_source"),
+                has_targets=bool(_extract_sequence_target_ids(seq)),
+                catalog=cat,
+            )
+            play_sequences.append(projected_seq)
     followup_rules = _project_sequences_to_followups(play_sequences, cat)
 
     raw_acq = profession_cfg.get("acquisition") if isinstance(profession_cfg, dict) else {}
@@ -1656,7 +2127,16 @@ def project_profession_view(
     swap_out_card_ids = [cid for cid in raw_acq.get("swap_out_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
     swap_out_card_names = [cat.card_name(cid) for cid in swap_out_card_ids if cat.card_name(cid)]
 
+    raw_swap_upgrade_policy = raw_acq.get("swap_out_upgrade_policy")
+    swap_out_upgrade_policy = (
+        raw_swap_upgrade_policy
+        if isinstance(raw_swap_upgrade_policy, str) and raw_swap_upgrade_policy in VALID_SWAP_OUT_UPGRADE_POLICIES
+        else DEFAULT_SWAP_OUT_UPGRADE_POLICY
+    )
+
     swap_out_options: dict[str, tuple[bool, bool]] = {}
+    swap_out_upgrade_preferences: dict[str, str] = {}
+    swap_out_upgrade_preferences_by_id: dict[int, str] = {}
     for key, rule in (raw_acq.get("swap_out_options") or {}).items():
         try:
             cid = int(key)
@@ -1669,6 +2149,14 @@ def project_profession_view(
                 rule.get("prefer_uncustomized", True) is not False,
                 rule.get("allow_customized", True) is True,
             )
+            raw_upref = rule.get("upgrade_preference")
+            if (
+                isinstance(raw_upref, str)
+                and raw_upref in VALID_SWAP_OUT_CARD_UPGRADE_PREFS
+                and raw_upref != DEFAULT_SWAP_OUT_CARD_UPGRADE_PREF
+            ):
+                swap_out_upgrade_preferences[base] = raw_upref
+                swap_out_upgrade_preferences_by_id[cid] = raw_upref
 
     customizations = []
     custom_card_names = []
@@ -1717,10 +2205,33 @@ def project_profession_view(
         if not isinstance(rule, dict) or not _is_int(rule.get("drink_id")) or rule["drink_id"] not in cat.drink_ids:
             continue
         retrieve_ids = [cid for cid in rule.get("retrieve_card_ids", []) if _is_int(cid) and cid in cat.card_ids]
+        raw_hand_ids = rule.get("hand_contains_card_ids")
+        hand_contains_ids = (
+            list(dict.fromkeys(cid for cid in raw_hand_ids if _is_int(cid) and cid in cat.card_ids))
+            if isinstance(raw_hand_ids, list)
+            else []
+        )
+        raw_exclude_ids = rule.get("hand_excludes_card_ids")
+        hand_excludes_ids = (
+            list(dict.fromkeys(cid for cid in raw_exclude_ids if _is_int(cid) and cid in cat.card_ids))
+            if isinstance(raw_exclude_ids, list)
+            else []
+        )
+        raw_mpc = rule.get("min_playable_cards")
+        min_playable = raw_mpc if (_is_int(raw_mpc) and raw_mpc >= 1) else None
+        raw_mut = rule.get("max_uses_per_turn")
+        max_uses_per_turn = raw_mut if (_is_int(raw_mut) and raw_mut >= 1) else None
         projected_rule = {
             **copy.deepcopy(rule),
             "drink_name": cat.drink_name(rule["drink_id"]),
             "retrieve_card_names": [cat.card_name(cid) for cid in retrieve_ids if cat.card_name(cid)],
+            "hand_contains_card_ids": hand_contains_ids,
+            "hand_contains_card_names": [cat.card_name(cid) for cid in hand_contains_ids if cat.card_name(cid)],
+            "hand_excludes_card_ids": hand_excludes_ids,
+            "hand_excludes_card_names": [cat.card_name(cid) for cid in hand_excludes_ids if cat.card_name(cid)],
+            "min_playable_cards": min_playable,
+            "max_uses_per_turn": max_uses_per_turn,
+            "make_hand_room": rule.get("make_hand_room") is True,
         }
         if projected_rule.get("follow_default") is True:
             dt_mode = default_timing.get("mode", "remaining_turn")
@@ -1787,6 +2298,9 @@ def project_profession_view(
         "profession": profession,
         "schedule": schedule,
         "battle": {
+            "prefer_customized": prefer_customized,
+            "early_deck_compression": early_deck_compression,
+            "early_deck_compression_exclude_names": edc_exclude_names,
             "priority_card_ids": priority_card_ids,
             "priority_card_names": priority_card_names,
             "priority_entries": priority_entries,
@@ -1811,7 +2325,10 @@ def project_profession_view(
             "preferred_card_names": preferred_card_names,
             "swap_out_card_ids": swap_out_card_ids,
             "swap_out_card_names": swap_out_card_names,
+            "swap_out_upgrade_policy": swap_out_upgrade_policy,
             "swap_out_options": swap_out_options,
+            "swap_out_upgrade_preferences": swap_out_upgrade_preferences,
+            "swap_out_upgrade_preferences_by_id": swap_out_upgrade_preferences_by_id,
             "auto_clear_trouble": bool(raw_acq.get("auto_clear_trouble", True)),
             "customizations": customizations,
             "custom_card_names": custom_card_names,
@@ -1904,8 +2421,12 @@ def normalize_strategy_v2(data: dict[str, Any]) -> dict[str, Any]:
                 continue
             if isinstance(prof_cfg.get("battle"), dict):
                 sort_priority_cards_by_values(prof_cfg["battle"])
+                normalize_battle_optional_fields(prof_cfg["battle"])
+            if isinstance(prof_cfg.get("acquisition"), dict):
+                normalize_acquisition_optional_fields(prof_cfg["acquisition"])
             if isinstance(prof_cfg.get("drinks"), dict):
                 normalize_drink_limits(prof_cfg["drinks"])
+                normalize_drink_rule_optional_fields(prof_cfg["drinks"])
             if isinstance(prof_cfg.get("schedule"), dict):
                 sync_schedule_rest_days(prof_cfg["schedule"])
                 normalize_schedule_optional_flags(prof_cfg["schedule"])
@@ -1949,6 +2470,9 @@ def load_strategy_v2(
     errors = validate_strategy_v2(data, catalog=catalog)
     if errors:
         raise ValueError(f"strategy_v2.json 校验失败: {'; '.join(errors)}")
+    for prof_cfg in data["professions"].values():
+        if isinstance(prof_cfg, dict) and isinstance(prof_cfg.get("battle"), dict):
+            prof_cfg["battle"].pop("decision_mode", None)
     if profession is None:
         return data
     if profession not in PROFESSIONS:

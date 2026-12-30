@@ -199,7 +199,7 @@ def stage(output, frontend, identity=None):
          '--target', python / 'Lib/site-packages', '-r', ROOT / 'requirements-hif.txt'])
 
     def ignore_extensions(directory, names):
-        ignored = {'__pycache__'} | {name for name in names if name.endswith('.pyc')}
+        ignored = {'__pycache__', 'debug'} | {name for name in names if name.endswith(('.pyc', '.log'))}
         rel = Path(directory).resolve().relative_to((ROOT / 'extensions').resolve()).as_posix()
         if rel == 'hif':
             ignored |= {'first-run', 'namespace.json'}

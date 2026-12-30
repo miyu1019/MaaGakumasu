@@ -102,7 +102,10 @@ def _draw_detail_panel(
 def _draw_select_badge(img: np.ndarray, box: list[int], *, orange: bool = True) -> None:
     cx = int(box[0] + box[2] / 2)
     color = (40, 150, 245) if orange else (175, 175, 175)
-    img[1116:1148, max(0, cx - 36) : min(img.shape[1], cx + 36)] = color
+    x0, x1 = max(0, cx - 36), min(img.shape[1], cx + 36)
+    img[1116:1148, x0:x1] = color
+    if orange and x1 - x0 >= 30:
+        img[1126:1138, x0 + 12 : x1 - 12 : 3] = (248, 248, 248)
 
 
 def _draw_strip_glyphs(
@@ -535,13 +538,13 @@ class ZeroOcrSelectAndPanelNoneGuardTest(unittest.TestCase):
     def test_panel_none_stage_orange_vetoed_by_ocr_keeps_selected_minus1_visible_false_and_clear_unblocked(self):
         clock = _FakeClock()
         action = _make_action(clock)
-        box0 = [40, 885, 188, 248]
+        box0 = [40, 875, 188, 248]
         box1 = [260, 885, 188, 248]
         box2 = [480, 885, 188, 248]
         boxes = [(box0, 0.95), (box1, 0.95), (box2, 0.95)]
         action._hif_bind_hand(boxes)
 
-        # 无详情白板，但卡 0 下方有舞台橙光误触发 detect_select_badge_orange。
+        # 无详情白板，但卡 0 下方有橙白伪影命中 detect_select_badge_orange 时仍须由 SELECT OCR 否决。
         stage_orange = _blank_frame()
         _draw_select_badge(stage_orange, box0, orange=True)
         self.assertIsNone(bv.panel_title_roi(stage_orange))
@@ -604,10 +607,10 @@ class ZeroOcrSelectAndPanelNoneGuardTest(unittest.TestCase):
         self.assertTrue(action._hif_selection_visible(hit_ctx, stage_orange, boxes))
 
     def test_panel_present_single_orange_and_multi_orange_raised_disambiguation_vs_tie_ocr_fallback(self):
-        box0 = [40, 885, 188, 248]
-        box1 = [260, 885, 188, 248]
-        box1_small_raised = [260, 877, 188, 240]  # 建议卡 >=8px 小抬起
-        box2 = [480, 885, 188, 248]
+        box0 = [40, 882, 188, 242]
+        box1 = [260, 882, 188, 242]
+        box1_small_raised = [260, 874, 188, 240]  # 建议卡 >=8px 小抬起
+        box2 = [480, 882, 188, 242]
 
         # 1) panel 非空 + 单橙命中 -> 0 次 OCR 命中索引 1。
         action = _make_action()
@@ -726,9 +729,9 @@ class ZeroOcrSelectAndPanelNoneGuardTest(unittest.TestCase):
         self.assertFalse(cls._is_raised_box(glow_box, image=orange_only, baseline_y=888))
         self.assertFalse(cls._is_raised_box([260, 865, 188, 270], image=blank, baseline_y=888))
 
-        # 建议卡 >=8px 小抬起：需同时见橙标与详情白板（底边离地或带光晕底边均放行），7px 仍拒绝。
+        # 建议卡 >=8px 小抬起：需同时见橙标与详情白板（底边未压住 SELECT 徽标 y+h<=1125），7px 仍拒绝。
         self.assertTrue(cls._is_raised_box([260, 877, 188, 240], image=panel_and_orange, baseline_y=885))
-        self.assertTrue(cls._is_raised_box([260, 877, 188, 256], image=panel_and_orange, baseline_y=885))
+        self.assertTrue(cls._is_raised_box([260, 875, 188, 248], image=panel_and_orange, baseline_y=885))
         self.assertFalse(cls._is_raised_box([260, 878, 188, 240], image=panel_and_orange, baseline_y=885))
         self.assertFalse(cls._is_raised_box([260, 875, 188, 240], image=panel_only, baseline_y=885))
         self.assertFalse(cls._is_raised_box([260, 875, 188, 240], image=orange_only, baseline_y=885))
@@ -936,13 +939,13 @@ class DetailWindowStripNccAndPlayRetryGuardTest(unittest.TestCase):
         roi = bv.title_strip_roi(box)
         self.assertEqual(roi[3], 32)
 
-        # 1) 浅底白字换牌（全部像素 >= 230 >= 180，无暗字墨水且均值差 < 1.5）：
-        # 先证实 same_title_panel 单独调用会被绕过返回 True，而 _hif_strip_unchanged 严返 False！
+        # 1) 浅底白字换牌（全部像素 >= 230 >= 180，无暗字墨水）：
+        # same_title_panel 现已拒判无暗墨白板，与 _hif_strip_unchanged 均严返 False！
         light_a = _blank_frame(110)
         light_b = _blank_frame(110)
         _draw_strip_glyphs(light_a, roi, "sparse_left", bg=230, fg=255)
         _draw_strip_glyphs(light_b, roi, "sparse_right", bg=230, fg=255)
-        self.assertTrue(bv.same_title_panel(light_a, light_b, roi=roi))
+        self.assertFalse(bv.same_title_panel(light_a, light_b, roi=roi))
         self.assertFalse(cls._hif_strip_unchanged(light_a, light_b, roi))
 
         # 2) ±2px 平移同卡（暗字与浅底白字均覆盖）：未对齐 title_glyph_unchanged 为 False，_hif_strip_unchanged 返 True。

@@ -131,8 +131,11 @@ class PipelineContractsTest(unittest.TestCase):
         # B2
         self.assertEqual(self.hif["ProduceHIF__ProduceNext"]["recognition"]["param"]["roi"], [0, 960, 720, 320])
 
-        # B5: 收紧 ProduceHIFButton ROI 并保留 10 模板及 skip_confirm.png: 0.9 契约
-        btn_param = self.hif["ProduceHIF__ProduceHIFButton"]["recognition"]["param"]
+        # B5: 收紧 ProduceHIFButton ROI 并保留 10 模板及 skip_confirm.png: 0.9 契约（经自定义轻预筛包装）
+        btn_rec = self.hif["ProduceHIF__ProduceHIFButton"]["recognition"]
+        self.assertEqual(btn_rec["type"], "Custom")
+        self.assertEqual(btn_rec["param"]["custom_recognition"], "ProduceHIF__ProduceHIFButtonAuto")
+        btn_param = btn_rec["param"]["custom_recognition_param"]
         self.assertEqual(btn_param["roi"], [0, 960, 720, 320])
         self.assertEqual(len(btn_param["template"]), 10)
         self.assertEqual(len(btn_param["threshold"]), 10)
@@ -279,7 +282,7 @@ class MidOverlayBatchOcrTest(unittest.TestCase):
             seen_rois.append(list(param["roi"]))
             return NS(hit=False, filtered_results=[])
 
-        res = reco.analyze(NS(run_recognition=run_rec), NS(image=np.zeros((1280, 720, 3), dtype=np.uint8)))
+        res = reco.analyze(NS(run_recognition=run_rec), NS(image=np.full((1280, 720, 3), 128, dtype=np.uint8)))
         self.assertIsNone(res.box)
         self.assertEqual(
             seen_rois,
@@ -291,7 +294,7 @@ class MidOverlayBatchOcrTest(unittest.TestCase):
 
     def test_bottom_batch_enforces_exact_sub_roi_filtering(self):
         reco = RECO.ProduceHIF__ProduceHIFMidOverlayTapAuto()
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 128, dtype=np.uint8)
 
         def run_entries(entries):
             ctx = NS(
@@ -375,9 +378,9 @@ class GenericOptionsPrefilterTest(unittest.TestCase):
         # 4) 均匀单色测试帧（min == max）放行
         check_calls_template(np.full((1280, 720, 3), 128, dtype=np.uint8))
 
-        # 5) 桩 numpy / 非 720×1280 放行
+        # 5) 桩 numpy / 非 720×1280 竖屏放行
         check_calls_template(NS(shape=(1280, 720, 3)), use_stub=True)
-        check_calls_template(np.zeros((720, 1280, 3), dtype=np.uint8))
+        check_calls_template(np.zeros((320, 180, 3), dtype=np.uint8))
 
 
 class SameFrameCachesTest(unittest.TestCase):

@@ -87,15 +87,23 @@ class Followups:
         self.waiting_attempted = False
         self.full_wait = False
 
-    def ordinary_allowed(self, key, *, source_allowed=None):
+    def ordinary_allowed(self, key, *, source_allowed=None, confirmed_final_turn: bool = False):
         check = source_allowed if source_allowed is not None else self.source_allowed
         # Unknown cards cannot bypass an exclusive/reserved target restriction.
         if key is None:
-            return not any(self._reserved(source, rule, source_allowed=check) for source, rule in self.rules.items())
-        return not any(key in rule['targets'] and self._reserved(source, rule, source_allowed=check)
-                       for source, rule in self.rules.items())
+            return not any(
+                self._reserved(source, rule, source_allowed=check, confirmed_final_turn=confirmed_final_turn)
+                for source, rule in self.rules.items()
+            )
+        return not any(
+            key in rule['targets']
+            and self._reserved(source, rule, source_allowed=check, confirmed_final_turn=confirmed_final_turn)
+            for source, rule in self.rules.items()
+        )
 
-    def _reserved(self, source, rule, *, source_allowed=None):
+    def _reserved(self, source, rule, *, source_allowed=None, confirmed_final_turn: bool = False):
+        if confirmed_final_turn:
+            return False
         check = source_allowed if source_allowed is not None else self.source_allowed
         if callable(check) and not check(source):
             return False

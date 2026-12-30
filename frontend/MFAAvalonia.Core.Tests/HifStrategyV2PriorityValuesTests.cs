@@ -368,6 +368,170 @@ public sealed class HifStrategyV2PriorityValuesTests : IDisposable
         Assert.Throws<InvalidOperationException>(() =>
             HifPriorityShare.Import(HifStrategyV2Store.BlankStrategyV2(), badPkg, "集中", HifPriorityShare.RequiredModules, _catalog));
     }
+
+    [Fact]
+    public void UnifiedTerminology_HudLabelsPolicyLabelsSemanticBadgesAndShareSummaryAlign()
+    {
+        Assert.Equal(22, HifStrategyV2Store.HudMetricLabels.Count);
+        Assert.Equal("元气", HifStrategyV2Store.HudMetricLabels["genki"]);
+        Assert.Equal("当前回合属性 (Vo/Da/Vi)", HifStrategyV2Store.HudMetricLabels["attribute"]);
+        Assert.Equal("剩余追加回合 (+N)", HifStrategyV2Store.HudMetricLabels["extra_turn"]);
+        Assert.Equal("左侧状态 · 好调", HifStrategyV2Store.HudMetricLabels["buff:good_condition"]);
+        Assert.Equal("左侧状态 · 绝好调", HifStrategyV2Store.HudMetricLabels["buff:great_condition"]);
+        Assert.Equal("左侧状态 · 集中", HifStrategyV2Store.HudMetricLabels["buff:concentration"]);
+        Assert.Equal("左侧状态 · 好印象", HifStrategyV2Store.HudMetricLabels["buff:good_impression"]);
+        Assert.Equal("左侧状态 · 干劲（やる気）", HifStrategyV2Store.HudMetricLabels["buff:enthusiasm"]);
+        Assert.Equal("左侧状态 · 热意", HifStrategyV2Store.HudMetricLabels["buff:enthusiastic"]);
+
+        Assert.Equal(["可单独出", "首次组合前先不出", "只用于衔接"], HifPlaySequenceConfig.PolicyLabels);
+
+        var semPath = Path.Combine(_sandbox.FullName, "test_semantics.json");
+        File.WriteAllText(semPath, new JObject
+        {
+            ["cards"] = new JObject
+            {
+                ["100"] = new JObject { ["rarity"] = "SSR", ["traits"] = new JObject { ["stance_change"] = "strong" } },
+                ["101"] = new JObject { ["rarity"] = "SR", ["traits"] = new JObject { ["stance_change"] = "leisure" } }
+            }
+        }.ToString(), Encoding.UTF8);
+        var sem = HifCardSemanticsCatalog.LoadOptional(semPath);
+        Assert.Contains("悠闲", sem.GetSemanticBadges(101));
+        Assert.DoesNotContain("のんびり", sem.GetSemanticBadges(101));
+
+        var doc = HifStrategyV2Store.BlankStrategyV2();
+        var shuchu = (JObject)doc["professions"]!["集中"]!;
+        shuchu["schedule"]!["second_swap_mode"] = "prefer_first_out";
+        shuchu["battle"]!["play_sequences"] = new JArray(new JObject
+        {
+            ["id"] = "seq_pull",
+            ["source_card_id"] = 163,
+            ["target_card_ids"] = new JArray(762),
+            ["wait_turns"] = 3,
+            ["wait_after_success"] = false,
+            ["target_policy"] = "reserve_first",
+            ["drinks"] = new JObject { ["before"] = new JArray(), ["after"] = new JArray(), ["waiting"] = new JArray(), ["targets"] = new JObject() },
+            ["pull_source"] = new JObject { ["drink_ids"] = new JArray(22), ["conditions"] = new JArray(), ["make_hand_room"] = true }
+        });
+        shuchu["drinks"]!["battle_rules"] = new JArray(new JObject
+        {
+            ["id"] = "dr_22",
+            ["drink_id"] = 22,
+            ["trigger"] = "first_turn",
+            ["conditions"] = new JArray(),
+            ["retrieve_card_ids"] = new JArray(),
+            ["make_hand_room"] = true
+        });
+        var pkg = HifPriorityShare.Export(doc, "集中", HifPriorityShare.AllModules, _catalog);
+        var seqSummary = HifPriorityShare.SummarizeModule(pkg, "sequences", _catalog);
+        var schedSummary = HifPriorityShare.SummarizeModule(pkg, "schedule", _catalog);
+        var drinkSummary = HifPriorityShare.SummarizeModule(pkg, "drinks", _catalog);
+        Assert.Contains("含缺起始卡用饮 1 条（满 5 张先腾空位 1 条）", seqSummary);
+        Assert.Contains("优先换出首次换入卡", schedSummary);
+        Assert.Contains("含满 5 张先腾空位 1 条", drinkSummary);
+
+        var badFormat = (JObject)pkg.DeepClone();
+        badFormat["format"] = "legacy-v1";
+        var formatErrors = HifPriorityShare.ValidateErrors(badFormat, "集中", _catalog);
+        Assert.Contains(formatErrors, e => e.Contains("新版策略格式") && !e.Contains("Schema v2"));
+
+        // 以下 3 项依赖 fix-ux-store-ops 同步更新 HifStrategyV2Store.cs
+        Assert.Equal("是否与末回合同属性", HifStrategyV2Store.HudMetricLabels["is_final_attr_turn"]);
+        Assert.Equal("当前得分倍率", HifStrategyV2Store.HudMetricLabels["multiplier_pct"]);
+        Assert.Contains("強気", sem.GetSemanticBadges(100));
+        Assert.DoesNotContain("强气", sem.GetSemanticBadges(100));
+    }
+
+    [Fact]
+    public void PriorityShare_FixesDanglingColons_ModuleLabelMapping_AndCompleteSummaries()
+    {
+        // 1. 缺字段 JSON 不再输出悬空冒号
+        var missingFieldsErrors = HifPriorityShare.ValidateErrors(new JObject(), "集中", _catalog);
+        Assert.Contains(missingFieldsErrors, e => e.Contains("分享包格式不受支持：缺失（"));
+        Assert.Contains(missingFieldsErrors, e => e.Contains("分享包职业无效：缺失"));
+
+        // 2. missingInPkg 走 ModuleLabel 映射（不泄漏英文模块 key）
+        var blankDoc = HifStrategyV2Store.BlankStrategyV2();
+        var minPkg = HifPriorityShare.Export(blankDoc, "集中", HifPriorityShare.RequiredModules, _catalog);
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            HifPriorityShare.Import(blankDoc, minPkg, "集中", ["battle", "sequences", "drinks", "schedule"], _catalog));
+        Assert.Contains("本战流程", ex.Message);
+        Assert.Contains("饮料策略", ex.Message);
+        Assert.DoesNotContain("drinks", ex.Message);
+        Assert.DoesNotContain("schedule", ex.Message);
+
+        // 3. 摘要覆盖关键覆写项、无重复数字、补「含」字、统一量词「种」
+        var rich = HifStrategyV2Store.BlankStrategyV2();
+        var p = (JObject)rich["professions"]!["集中"]!;
+        p["battle"]!["priority_card_ids"] = new JArray(816, 762, 163, 111, 752);
+        p["battle"]!["no_extra_turn_card_ids"] = new JArray(816);
+        p["battle"]!["hold_priority_card_ids"] = new JArray(762, 163);
+        p["battle"]!["unconfigured_card_policy"] = "mental";
+        p["battle"]!["unconfigured_card_preference"]!["mode"] = "mental";
+        p["battle"]!["card_rules"] = new JArray(new JObject
+        {
+            ["card_id"] = 816,
+            ["custom_filter"] = "customized",
+            ["hand_contains_card_ids"] = new JArray(762),
+            ["conditions"] = new JArray()
+        });
+        p["schedule"]!["teacher_event"] = true;
+        p["schedule"]!["lesson_redraw"] = true;
+        p["schedule"]!["custom_shop"]!["enabled"] = false;
+        p["schedule"]!["custom_shop"]!["interval_heal"] = true;
+        p["schedule"]!["custom_shop"]!["heal_reserve"] = 120;
+        p["acquisition"]!["auto_clear_trouble"] = false;
+        p["drinks"]!["preferred_drink_ids"] = new JArray(22);
+        p["drinks"]!["keep_drink_ids"] = new JArray(22, 12);
+        p["drinks"]!["disabled_drink_ids"] = new JArray(14);
+        p["drinks"]!["first_battle_policy"] = new JObject { ["enabled"] = false, ["max_uses"] = 1, ["unconfigured_max_uses"] = 0 };
+        p["drinks"]!["default_timing"] = new JObject { ["mode"] = "first_turn" };
+        p["drinks"]!["battle_rules"] = new JArray(new JObject
+        {
+            ["id"] = "dr_22",
+            ["drink_id"] = 22,
+            ["trigger"] = "first_turn",
+            ["conditions"] = new JArray(),
+            ["retrieve_card_ids"] = new JArray(762)
+        });
+
+        var pkg = HifPriorityShare.Export(rich, "集中", HifPriorityShare.AllModules, _catalog);
+        var bSum = HifPriorityShare.SummarizeModule(pkg, "battle", _catalog);
+        Assert.DoesNotContain("等 5 张", bSum);
+        Assert.Contains("…），条件规则 1 条", bSum);
+        Assert.Contains("含定制过滤 1 条", bSum);
+        Assert.Contains("含手牌前提 1 条", bSum);
+        Assert.Contains("追加回合禁用 1 张", bSum);
+        Assert.Contains("优先保留 2 张", bSum);
+        Assert.Contains("未配置卡=优先精神卡 (M)", bSum);
+
+        var sSum = HifPriorityShare.SummarizeModule(pkg, "schedule", _catalog);
+        Assert.Contains("好调/好印象/強気", sSum);
+        Assert.Contains("二次换卡=不做额外处理", sSum);
+        Assert.Contains("老师活动（4 选 1 候选卡）=开", sSum);
+        Assert.Contains("再抽选=授业", sSum);
+        Assert.Contains("中场定制与买饮（中场技能卡定制=关、未满体力自动回体、回体留 P=120）", sSum);
+
+        // 同时含非默认 custom_shop 与随机撤回时，中场定制与买饮位于随机撤回之前，保持随机撤回后缀契约
+        var richWithRevert = (JObject)rich.DeepClone();
+        richWithRevert["professions"]!["集中"]!["schedule"]!["revert_random_upgrade"] = true;
+        richWithRevert["professions"]!["集中"]!["schedule"]!["revert_random_change"] = true;
+        var pkgWithRevert = HifPriorityShare.Export(richWithRevert, "集中", HifPriorityShare.AllModules, _catalog);
+        var sSumWithRevert = HifPriorityShare.SummarizeModule(pkgWithRevert, "schedule", _catalog);
+        Assert.Contains("中场定制与买饮（中场技能卡定制=关、未满体力自动回体、回体留 P=120）", sSumWithRevert);
+        Assert.EndsWith("，随机撤回=强化/换卡", sSumWithRevert, StringComparison.Ordinal);
+
+        var aSum = HifPriorityShare.SummarizeModule(pkg, "acquisition", _catalog);
+        Assert.Contains("自动清理烦恼卡=关", aSum);
+
+        var dSum = HifPriorityShare.SummarizeModule(pkg, "drinks", _catalog);
+        Assert.Contains("单独设置 1 种", dSum);
+        Assert.Contains("商店购买 0 种", dSum);
+        Assert.Contains("保留 2 种", dSum);
+        Assert.Contains("禁用 1 种", dSum);
+        Assert.Contains("含选卡顺位 1 条", dSum);
+        Assert.Contains("一战总上限=最多 1 瓶，未配置饮料一战使用=关（单种上限=最多 0 瓶）", dSum);
+        Assert.Contains("默认时机=每场第 1 回合", dSum);
+    }
 }
 }
 

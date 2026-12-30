@@ -62,7 +62,10 @@ def _draw_detail_panel(img: np.ndarray, *, top_y: int = 380, bottom_y: int = 820
 
 def _draw_select_badge(img: np.ndarray, box: list[int]) -> None:
     cx = int(box[0] + box[2] / 2)
-    img[1116:1148, max(0, cx - 36) : min(img.shape[1], cx + 36)] = (40, 150, 245)
+    x0, x1 = max(0, cx - 36), min(img.shape[1], cx + 36)
+    img[1116:1148, x0:x1] = (40, 150, 245)
+    if x1 - x0 >= 30:
+        img[1126:1138, x0 + 12 : x1 - 12 : 3] = (248, 248, 248)
 
 
 def _draw_strip_glyphs(img: np.ndarray, roi: list[int], pattern: str) -> None:
@@ -466,9 +469,17 @@ class WaitUntilPlayableEarlyExitTest(unittest.TestCase):
 
         ctx = _make_ctx(screencap, reco_fn, clicks)
         action._handle_move_cards = move_fn if move_fn is not None else (lambda *_a: False)
-        retry_impl = retry_fn if retry_fn is not None else (lambda *_a: False)
+        raw_retry = retry_fn if retry_fn is not None else (lambda *_a: False)
+        wall = _FakeClock(500.0)
+
+        def retry_impl(c, img):
+            if raw_retry(c, img):
+                wall.advance(1.0)
+                return True
+            return False
 
         with patch.object(PRODUCE._hif_recovery, "now", clock.now), \
+                patch.object(COMMON.time, "monotonic", wall.now), \
                 patch.object(COMMON, "_hif_retry_network", side_effect=retry_impl), \
                 patch.object(COMMON, "wait_running", lambda _c, s, **_k: (clock.advance(s) or True), create=True):
             result = action._wait_until_playable(ctx, confirmation_count=confirmation_count)
@@ -482,7 +493,7 @@ class WaitUntilPlayableEarlyExitTest(unittest.TestCase):
         action._extra_rollover_reserve = None
 
         hud_calls: list[tuple[str, list[int]]] = []
-        # 帧 1-2 缺失，帧 3 HUD 短暂重现清零，帧 4-6 连续 3 帧缺失 → 第 6 帧立即早退（elapsed=5s << 15s）。
+        # 帧 1-2 缺失，帧 3 HUD 短暂重现清零，帧 4-6 连续 3 帧缺失 → 第 6 帧立即早退（elapsed=5*SKIP_FAIL_SLEEP << 15s）。
         frames = ["miss", "miss", "hud", "miss", "miss", "miss", "miss"]
 
         def reco(node, img, pipeline_override=None):
@@ -496,7 +507,7 @@ class WaitUntilPlayableEarlyExitTest(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual(count, 6)
         self.assertLess(elapsed, action.TIME_OUT)
-        self.assertEqual(elapsed, 5.0)
+        self.assertAlmostEqual(elapsed, 5 * action.SKIP_FAIL_SLEEP, places=6)
         self.assertEqual(clicks, [])
         self.assertEqual(hud_calls, [("残りターン", [0, 0, 150, 45])] * 6)
 

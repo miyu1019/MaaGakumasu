@@ -348,6 +348,28 @@ def load_card_metadata(catalog_root=None) -> dict[str, dict]:
     return dict(_load_metadata_cached(str(root)))
 
 
+def _is_acquisition_negative_card(meta: Optional[dict], base: str) -> bool:
+    """判定未列入优先名单的兜底拿卡候选是否携带塞牌库/双倍消耗/重负面/全资源清零副作用。"""
+    card_ref = meta.get("id") if isinstance(meta, dict) and type(meta.get("id")) is int else base
+    if not card_ref:
+        return False
+    try:
+        from extensions.hif import card_semantics
+
+        traits = card_semantics.resolve_effective_traits(card_ref, upgraded=True)
+    except (ImportError, OSError, ValueError):
+        return False
+    if not traits:
+        return False
+    return bool(
+        traits.get("adds_deck_cards")
+        or traits.get("adds_trouble_cards")
+        or traits.get("has_heavy_debuff")
+        or traits.get("consumes_all_resource")
+        or traits.get("consumes_all_genki")
+    )
+
+
 def rank_removal_candidate(
     name: str,
     *,
@@ -355,10 +377,12 @@ def rank_removal_candidate(
     custom_card_names: Iterable[str] = (),
     priority_card_names: Iterable[str] = (),
     metadata: Optional[dict[str, dict]] = None,
+    upgrade_preference: str = "prefer_unupgraded",
 ) -> tuple[int, str]:
     """返回 (移除优先分, 原因)；分数越高越优先删除/换出，负分表示受保护卡。"""
     base = canonical_card_name(name)
     upgraded = is_upgraded_card_name(name)
+    prefer_upg = upgrade_preference == "prefer_upgraded"
     if not base:
         return (-250, "unknown_card_protected")
     meta_map = load_card_metadata() if metadata is None else metadata
@@ -366,7 +390,7 @@ def rank_removal_candidate(
     if meta is None:
         # 含「基本」字样的卡按基础牌处理，其余目录未收录的新卡/OCR 异常卡强制保守保护（高于普通优先级卡）。
         if "基本" in base:
-            return (205 if not upgraded else 200, "basic_card")
+            return (205 if (upgraded if prefer_upg else not upgraded) else 200, "basic_card")
         return (-250, "unknown_card_protected")
 
     if meta.get("type") == "trouble" or base == "眠気":
@@ -381,7 +405,7 @@ def rank_removal_candidate(
         return (-200, "custom_target_protected")
 
     if meta.get("sourceType") == "default" or "基本" in base:
-        return (205 if not upgraded else 200, "basic_card")
+        return (205 if (upgraded if prefer_upg else not upgraded) else 200, "basic_card")
 
     if base in priority_set:
         return (-150, "priority_card_protected")
@@ -389,7 +413,7 @@ def rank_removal_candidate(
     rarity_score = REMOVE_RARITY_RANK.get(meta.get("rarity", ""), 15)
     prof_plan = PROFESSION_PLAN.get(profession, "")
     plan_bonus = 3 if prof_plan and meta.get("plan") not in ("", "free", prof_plan) else 0
-    upgrade_bonus = 2 if not upgraded else 0
+    upgrade_bonus = 2 if (upgraded if prefer_upg else not upgraded) else 0
     return (100 + rarity_score + plan_bonus + upgrade_bonus, f"normal_{meta.get('rarity') or 'unknown'}")
 
 
@@ -400,6 +424,7 @@ def choose_removal_candidate(
     custom_card_names: Iterable[str] = (),
     priority_card_names: Iterable[str] = (),
     metadata: Optional[dict[str, dict]] = None,
+    upgrade_preference: str = "prefer_unupgraded",
 ) -> dict:
     """从无名单命中的候选中选择最安全可删除/换出的一张卡。"""
     meta_map = load_card_metadata() if metadata is None else metadata
@@ -413,6 +438,7 @@ def choose_removal_candidate(
             custom_card_names=custom_card_names,
             priority_card_names=priority_card_names,
             metadata=meta_map,
+            upgrade_preference=upgrade_preference,
         )
         rank = (score, -index)
         if best_score is None or rank > best_score:
@@ -438,7 +464,7 @@ def choose_acquisition_candidate(
     recommended_index: Optional[int] = None,
     metadata: Optional[dict[str, dict]] = None,
 ) -> dict:
-    """换入三选一/支给领卡未命中优先获取名单时的兜底选择：推荐位 > 出牌高优卡 > 本地目录元数据 > 首张。"""
+    """换入三选一/支给领卡未命中优先获取名单时的兜底选择：推荐位 > 出牌高优卡 > 避负面目录元数据 > 首张。"""
     names = list(candidates)
     if not names:
         return {"index": None, "reason": "empty"}
@@ -462,6 +488,7 @@ def choose_acquisition_candidate(
         is_trouble = bool(meta and meta.get("type") == "trouble") or base == "眠気"
         is_basic = bool(meta and meta.get("sourceType") == "default") or ("基本" in base)
         in_prio = base in prio_rank
+        is_negative = (not is_trouble and not in_prio and _is_acquisition_negative_card(meta, base))
         prio_score = (len(prio_rank) - prio_rank[base]) if in_prio else 0
         rarity_score = ACQUIRE_RARITY_RANK.get(meta.get("rarity", ""), 0) if meta else 0
         plan_score = 0
@@ -473,6 +500,7 @@ def choose_acquisition_candidate(
             int(not is_trouble),
             int(in_prio),
             prio_score,
+            int(not is_negative),
             int(not is_basic),
             known_score,
             plan_score,
@@ -571,6 +599,7 @@ def choose_removal_candidate_v2(
     priority_card_ids: Iterable[int] = (),
     catalog=None,
     metadata: Optional[dict[str, dict]] = None,
+    upgrade_preference: str = "prefer_unupgraded",
 ) -> dict:
     """Schema v2 删卡/换出兜底：直接接受整数 custom_card_ids 与 priority_card_ids。"""
     return choose_removal_candidate(
@@ -579,6 +608,7 @@ def choose_removal_candidate_v2(
         custom_card_names=resolve_card_names_from_ids(custom_card_ids, catalog=catalog),
         priority_card_names=resolve_card_names_from_ids(priority_card_ids, catalog=catalog),
         metadata=metadata,
+        upgrade_preference=upgrade_preference,
     )
 
 

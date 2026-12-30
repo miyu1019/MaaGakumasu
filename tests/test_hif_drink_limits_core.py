@@ -325,14 +325,28 @@ class TestCountHeldBarDrinks(unittest.TestCase):
         self.assertEqual(unknown_wrong_y, 2)
 
     def test_conservative_unknown_on_low_score_low_margin_and_collision_pairs(self):
-        # 1) 非空低分彩图（非任何已知饮料）仅记 unknown_count，绝不误计入任何饮料
+        # 1) 非空低分彩图（非任何已知饮料，具备实瓶级明暗轮廓）仅记 unknown_count，绝不误计入任何饮料
         weird_colored = np.zeros((64, 64, 3), dtype=np.uint8)
         weird_colored[:, :32] = (15, 220, 20)
         weird_colored[:, 32:] = (220, 15, 220)
+        weird_colored[::4, :] = (25, 45, 25)
         frame_weird = self._make_bar_frame([weird_colored, "初星黒酢", None, None])
         counts, unknown = drink_vision.count_held_bar_drinks(frame_weird, templates=self.templates)
         self.assertEqual(counts, Counter({"初星黒酢": 1}))
         self.assertEqual(unknown, 1)
+
+        # 1b) 亮色虚化背景透出空杯（高饱和低梯度）必须识别为空槽，不计入 unknown_count
+        blurred_bright_empty = np.zeros((64, 64, 3), dtype=np.uint8)
+        yy, xx = np.mgrid[:64, :64]
+        ramp = ((xx + yy) / 126.0 * 18.0).astype(np.uint8)
+        blurred_bright_empty[:, :, 0] = 95 + ramp
+        blurred_bright_empty[:, :, 1] = 195 + ramp
+        blurred_bright_empty[:, :, 2] = 185 + ramp
+        frame_bright_empty = self._make_bar_frame(["初星黒酢", "初星黒酢", "初星黒酢", blurred_bright_empty])
+        self.assertEqual(
+            drink_vision.count_held_bar_drinks(frame_bright_empty, templates=self.templates),
+            (Counter({"初星黒酢": 3}), 0),
+        )
 
         # 2) 高碰撞茶对（ほうじ茶 / ほっと緑茶）因次高分 >= 0.75，保守计入 unknown_count
         frame_tea = self._make_bar_frame(["ほうじ茶", "ほっと緑茶", None, None])
@@ -400,9 +414,11 @@ class TestCountHeldBarDrinks(unittest.TestCase):
             self.assertEqual(drink_vision.count_held_bar_drinks(frame_one, templates=self.templates), (Counter(), 1))
 
     def test_aojiru_candidate_uses_ocr_fn_and_degrades_conservatively(self):
-        # 模拟实机深色青汁罐（模板低分 < 0.80，但 is_aojiru_candidate=True 且具备绿色饱和度）
+        # 模拟实机深色青汁罐（模板低分 < 0.80，但 is_aojiru_candidate=True 且具备绿色饱和度与罐身明暗轮廓）
         dark_green_can = np.full((64, 64, 3), (22, 95, 22), dtype=np.uint8)
         dark_green_can[14:50, 18:46] = (18, 125, 28)
+        dark_green_can[14:50:4, 18:46] = (10, 45, 12)
+        dark_green_can[14:50, 18:46:4] = (32, 160, 40)
         frame = self._make_bar_frame([dark_green_can, "初星黒酢", None, None])
 
         seen_ocr = []
@@ -440,6 +456,17 @@ class TestCountHeldBarDrinks(unittest.TestCase):
         self.assertEqual(drink_vision.count_held_bar_drinks(None, templates=self.templates), (Counter(), 0))
         small = np.zeros((100, 100, 3), dtype=np.uint8)
         self.assertEqual(drink_vision.count_held_bar_drinks(small, templates=self.templates), (Counter(), 0))
+        landscape = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertEqual(drink_vision.count_held_bar_drinks(landscape, templates=self.templates), (Counter(), 0))
+
+    def test_dimmed_055x_bar_still_counts_held_drinks_without_false_negatives(self):
+        frame = self._make_bar_frame(["初星黒酢", "ホットコーヒー", "アイスコーヒー", None], slot_y=1178)
+        dim55 = np.clip(frame.astype(np.float32) * 0.55, 0, 255).astype(np.uint8)
+        counts, unknown = drink_vision.count_held_bar_drinks(dim55, templates=self.templates)
+        self.assertEqual(counts["初星黒酢"], 1)
+        self.assertEqual(counts["アイスコーヒー"], 1)
+        # ホットコーヒー 与 厳選初星ティー 属于高碰撞对，可能计入 unknown，但绝不可漏判为空槽
+        self.assertEqual(sum(counts.values()) + unknown, 3)
 
 
 class TestRankKeepDrinksAndKeepIndicesMaxCounts(unittest.TestCase):
@@ -605,6 +632,7 @@ class TestPurePythonHygieneConstraints(unittest.TestCase):
     def test_owned_files_have_no_maa_import_no_drive_letter_and_line_width_144(self):
         drive_re = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")
         owned = (
+            ROOT / "extensions" / "hif" / "ui_vision.py",
             ROOT / "extensions" / "hif" / "strategy_v2.py",
             ROOT / "extensions" / "hif" / "drink_vision.py",
             ROOT / "extensions" / "hif" / "drink_policy.py",

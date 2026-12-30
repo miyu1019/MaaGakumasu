@@ -384,6 +384,53 @@ public sealed class HifRunHistoryDeleteTests : IDisposable
         Assert.False(File.Exists(historyPath));
     }
 
+    [Fact]
+    public void OutcomeAndEventLabels_MapAllBattleEventsAndFormatAttemptCleanly()
+    {
+        Assert.Equal("优胜", HifRunHistoryStore.OutcomeLabel("win"));
+        Assert.Equal("本战 1 败退", HifRunHistoryStore.OutcomeLabel("exam1_fail"));
+        Assert.Equal("本战 2 败退", HifRunHistoryStore.OutcomeLabel("exam2_fail"));
+
+        Assert.Equal("本战 1 得分", HifRunHistoryStore.EventKindLabel("exam1_result"));
+        Assert.Equal("本战 1 败退", HifRunHistoryStore.EventKindLabel("exam1_fail"));
+        Assert.Equal("本战 1 再挑战", HifRunHistoryStore.EventKindLabel("exam1_retry"));
+        Assert.Equal("本战 2 优胜", HifRunHistoryStore.EventKindLabel("exam2_victory"));
+        Assert.Equal("本战 2 败退", HifRunHistoryStore.EventKindLabel("exam2_defeat"));
+        Assert.Equal("本战 2 再挑战", HifRunHistoryStore.EventKindLabel("exam2_retry"));
+        Assert.Equal("本战 2 再挑战耗尽", HifRunHistoryStore.EventKindLabel("exam2_retry_exhausted"));
+        Assert.Equal("跳过本战 2 再挑战", HifRunHistoryStore.EventKindLabel("exam2_retry_skipped_by_battle2_skip"));
+
+        var retryEvent = new HifRunEvent(
+            "exam2_retry",
+            "自动再挑战",
+            new Dictionary<string, string> { ["attempt"] = "1", ["score"] = "980000" },
+            new JObject());
+        var summary = HifRunHistoryStore.FormatEventSummary(retryEvent);
+        Assert.Equal("自动再挑战 · 第 1 次 · 得分=980000", summary);
+        Assert.DoesNotContain("第N次", summary);
+
+        var pauseFirst = new HifRunEvent(
+            "recall_swap_pause",
+            "",
+            new Dictionary<string, string> { ["mode"] = "first", ["count"] = "1" },
+            new JObject());
+        Assert.Equal("模式=首局暂停手动更换 · 次数=1", HifRunHistoryStore.FormatEventSummary(pauseFirst));
+
+        var pauseAlways = new HifRunEvent(
+            "recall_swap_pause",
+            "",
+            new Dictionary<string, string> { ["mode"] = "always", ["count"] = "2" },
+            new JObject());
+        Assert.Equal("模式=每次暂停手动更换 · 次数=2", HifRunHistoryStore.FormatEventSummary(pauseAlways));
+
+        var pauseManualFirst = new HifRunEvent(
+            "recall_swap_pause",
+            "",
+            new Dictionary<string, string> { ["mode"] = "manual_first" },
+            new JObject());
+        Assert.Equal("模式=首局暂停手动更换", HifRunHistoryStore.FormatEventSummary(pauseManualFirst));
+    }
+
     private string CreateDataRoot(string name)
     {
         var root = Path.Combine(_sandbox.FullName, name);

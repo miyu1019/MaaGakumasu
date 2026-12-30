@@ -21,7 +21,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
     private string _profession;
     private readonly StackPanel _rows = new() { Spacing = 7 };
     private readonly TextBlock _status = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _save = new() { Content = "保存配置", IsEnabled = false };
+    private readonly Button _save = new() { Content = "保存获取与定制", IsEnabled = false };
     private bool _loaded;
 
     public HifCustomCardPanel(string? initialProfession = null, HifStrategyV2Store? sharedStore = null)
@@ -39,7 +39,10 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException)
         {
-            _status.Text = $"无法加载获取与定制配置：{error.Message}";
+            var displayError = error is InvalidOperationException
+                ? HifStrategyV2Store.FormatValidationErrorForUser(error.Message, _store?.Catalog)
+                : error.Message;
+            _status.Text = $"无法加载获取与定制配置：{displayError}";
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifCustomCardEditor");
             LoggerHelper.Error("加载 HIF 获取与定制面板失败", error);
         }
@@ -124,8 +127,8 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
     public override string HelpText =>
         "添加与移出\n在「卡库」选择「获取与定制」后点卡加入；点卡片右上角 × 同时移出当前职业的获取与定制名单。\n\n" +
         "优先获取\n开启后，授业换入与支给领卡优先选这张卡；只想定制时保持关闭。\n\n" +
-        "换出时保护定制版\n默认开启，授业换出时自动跳过已定制版本，避免误换。\n\n" +
-        "累计目标次数\n包含卡牌已有定制次数；0 表示不定制，达到目标后停止。";
+        "换出时保护定制版\n从「卡库」加入的可定制卡默认开启（若仅在优先获取名单中且未设定制项则默认关闭，可按需手动开启）；开启后授业换出时自动跳过该卡的已定制版，且优先于「授业换出卡」页的「允许换出定制版」。\n\n" +
+        "累计目标次数\n包含卡牌已有定制次数；0 表示不定制，达到目标后停止。单次培育中场定制最多按加入先后处理前 6 张已设次数的卡（非本页图鉴排列顺序）。";
 
     protected override Button SaveButton => _save;
 
@@ -158,17 +161,22 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
     private string StatusSummary(bool saved = false)
     {
         if (_store == null) return "";
-        var prefCount = PreferredIds().Count;
-        var custCount = Customizations().Count;
+        var prefIds = PreferredIds().Where(t => HifStrategyV2Store.IsInt(t, out _)).Select(t => (int)t!).ToHashSet();
+        var custIds = Customizations().OfType<JObject>()
+            .Where(e => HifStrategyV2Store.IsInt(e["card_id"], out _))
+            .Select(e => (int)e["card_id"]!)
+            .ToHashSet();
+        var uniqueCount = prefIds.Union(custIds).Count();
+        var prefCount = prefIds.Count;
         var active = Customizations().OfType<JObject>().Count(e =>
         {
             if (!HifStrategyV2Store.IsInt(e["card_id"], out var cid)) return false;
             var (targets, _) = Catalog.ResolveCustomOptions(cid, e["options"]);
             return targets.Values.Any(v => v > 0);
         });
-        var queueNote = active > 6 ? "；当前执行队列最多处理前 6 张" : "";
+        var queueNote = active > 6 ? "；单次培育最多按加入先后处理前 6 张已设次数的卡（非本页图鉴排列顺序）" : "";
         var prefix = saved ? "已保存；" : "";
-        return $"{prefix}{_profession}：优先获取 {prefCount} 张，定制名单 {custCount} 张（已配置目标 {active} 张{queueNote}）";
+        return $"{prefix}{_profession}：共 {uniqueCount} 张卡（优先获取 {prefCount} 张 · 已设定定制次数 {active} 张{queueNote}）";
     }
 
     private void Render()
@@ -211,7 +219,7 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         {
             meta.Rarity,
             string.IsNullOrEmpty(meta.Plan) ? "" : HifCardPicker.PlanName(meta.Plan),
-            meta.Type switch { "active" => "A 卡", "mental" => "M 卡", "trouble" => "T 卡", _ => "" }
+            string.IsNullOrEmpty(meta.Type) ? "" : HifCardPicker.ShortTypeName(meta.Type)
         }.Where(p => p is not ("" or "—")));
 
         var body = new StackPanel { Spacing = 6 };
@@ -250,10 +258,11 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         header.Children.Add(title);
         body.Children.Add(header);
 
-        var acqToggle = new ToggleSwitch { IsChecked = acquired, Tag = "优先获取", IsEnabled = hasOptions, VerticalAlignment = VerticalAlignment.Center };
-        ToolTip.SetTip(acqToggle, hasOptions
+        var acqTip = hasOptions
             ? "授业换入与支给领卡时优先选择"
-            : "无定制项，仅用于优先获取");
+            : "此卡无定制项，仅用于优先获取（移出请点右上角 ×）";
+        var acqToggle = new ToggleSwitch { IsChecked = acquired, Tag = "优先获取", IsEnabled = hasOptions, VerticalAlignment = VerticalAlignment.Center };
+        if (hasOptions) ToolTip.SetTip(acqToggle, acqTip);
         acqToggle.IsCheckedChanged += (_, _) =>
         {
             var include = acqToggle.IsChecked == true;
@@ -262,7 +271,8 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             MarkChanged();
             Dispatcher.UIThread.Post(Render);
         };
-        var acqRow = new DockPanel();
+        var acqRow = new DockPanel { Background = Avalonia.Media.Brushes.Transparent };
+        ToolTip.SetTip(acqRow, acqTip);
         DockPanel.SetDock(acqToggle, Dock.Right);
         acqRow.Children.Add(acqToggle);
         acqRow.Children.Add(new TextBlock { Text = "优先获取", VerticalAlignment = VerticalAlignment.Center });
@@ -277,14 +287,16 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
             var existingEntry = FindCustomEntry(id);
             var protectChecked = existingEntry != null && (bool?)existingEntry["protect_from_swap_out"] != false;
             var protectToggle = new ToggleSwitch { IsChecked = protectChecked, Tag = "保护定制版", VerticalAlignment = VerticalAlignment.Center };
-            ToolTip.SetTip(protectToggle, "授业换出时跳过已定制版本（仅定制名单生效）。");
+            const string protectTip = "开启后，授业换出时自动跳过该卡的已定制版（优先于「授业换出卡」页的「允许换出定制版」）。";
+            ToolTip.SetTip(protectToggle, protectTip);
             protectToggle.IsCheckedChanged += (_, _) =>
             {
                 var entry = EnsureCustomEntry(id);
                 entry["protect_from_swap_out"] = protectToggle.IsChecked == true;
                 MarkChanged();
             };
-            var protectRow = new DockPanel();
+            var protectRow = new DockPanel { Background = Avalonia.Media.Brushes.Transparent };
+            ToolTip.SetTip(protectRow, protectTip);
             DockPanel.SetDock(protectToggle, Dock.Right);
             protectRow.Children.Add(protectToggle);
             protectRow.Children.Add(new TextBlock { Text = "换出时保护定制版", VerticalAlignment = VerticalAlignment.Center });
@@ -373,7 +385,10 @@ public sealed class HifCustomCardPanel : HifStrategyPanel
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
-            _status.Text = $"保存失败：{error.Message}";
+            var displayError = error is InvalidOperationException
+                ? HifStrategyV2Store.FormatValidationErrorForUser(error.Message, _store.Catalog)
+                : error.Message;
+            _status.Text = $"保存失败：{displayError}";
             using var _ = LoggerHelper.PushContext(source: "UI", operation: "HifCustomCardEditor");
             LoggerHelper.Error("保存 HIF 获取与定制配置失败", error);
         }

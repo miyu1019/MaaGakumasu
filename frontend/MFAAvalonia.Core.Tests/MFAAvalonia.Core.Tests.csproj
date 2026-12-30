@@ -39,6 +39,7 @@
     <Compile Include="../MFAAvalonia/Helper/HifStrategyV2Store.cs" Link="HifStrategyV2Store.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifPriorityShare.cs" Link="HifPriorityShare.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifDebugVisionGuard.cs" Link="HifDebugVisionGuard.cs" />
+    <Compile Include="../MFAAvalonia/Helper/HifLocalControlServer.cs" Link="HifLocalControlServer.cs" />
     <Compile Include="../MFAAvalonia/Helper/HifRunHistoryStore.cs" Link="HifRunHistoryStore.cs" />
     <Compile Include="../MFAAvalonia/Extensions/MaaFW/MaaToken.cs" Link="MaaToken.cs" />
   </ItemGroup>

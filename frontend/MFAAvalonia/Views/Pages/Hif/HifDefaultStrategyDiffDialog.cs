@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using MFAAvalonia.Helper;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SukiUI.Controls;
@@ -60,7 +61,7 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
     private readonly Button _applyButton = new()
     {
         Name = "ApplySelectedButton",
-        Content = "合入所选",
+        Content = "应用所选",
         Classes = { "Flat" },
         MinWidth = 104
     };
@@ -109,18 +110,44 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
             RowSpacing = 10
         };
 
-        var header = new StackPanel { Spacing = 4 };
-        header.Children.Add(new TextBlock
+        var conflictAddedCount = Report.Entries.Count(e => e.Kind == HifDefaultDiffKind.Added && !e.DefaultSelected);
+        var cleanAddedCount = Report.AddedCount - conflictAddedCount;
+        var summaryCount = conflictAddedCount > 0
+            ? $"发现 {Report.Entries.Count} 项与内置默认策略不同（新增 {cleanAddedCount} 项、冲突新增 {conflictAddedCount} 项、差异 {Report.ModifiedCount} 项）"
+            : $"发现 {Report.Entries.Count} 项与内置默认策略不同（新增 {Report.AddedCount} 项、差异 {Report.ModifiedCount} 项）";
+        var summaryRuleTip = conflictAddedCount > 0
+            ? "无冲突的新增项默认勾选，冲突项与差异项需手动确认；应用后请点顶部「保存」生效。"
+            : "无冲突的新增项默认勾选，差异项需手动确认覆盖；应用后请点顶部「保存」生效。";
+
+        var summaryRow = new Grid
         {
-            Text = $"发现 {Report.Entries.Count} 项与内置默认策略不同（新增 {Report.AddedCount} 项、差异 {Report.ModifiedCount} 项）。新增项默认勾选，差异项需手动确认覆盖；合入后请点顶部「保存」生效。",
-            TextWrapping = TextWrapping.Wrap
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+        summaryRow.Children.Add(new TextBlock
+        {
+            Text = summaryCount,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
         });
+        var summaryTipBlock = new TooltipBlock
+        {
+            Name = "DiffSummaryRuleTooltip",
+            TooltipText = summaryRuleTip,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(summaryTipBlock, 1);
+        summaryRow.Children.Add(summaryTipBlock);
+
+        var header = new StackPanel { Spacing = 4 };
+        header.Children.Add(summaryRow);
         if (hasUnsavedEdits)
         {
             header.Children.Add(new TextBlock
             {
                 Name = "UnsavedDraftHintText",
-                Text = "提示：当前包含未保存修改，本次对比基于编辑中状态；合入仅更新草稿，点「放弃修改」可撤销。",
+                Text = "提示：当前包含未保存修改，本次对比基于当前编辑状态；应用不会直接写盘，但点「放弃修改」会一并撤销此前所有未保存修改（如需保留请先保存后再对比）。",
                 FontSize = 12,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -133,8 +160,8 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
         toolbar.Children.Add(_selectionSummary);
 
         var quickButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var selectAddedOnly = new Button { Name = "SelectAddedOnlyButton", Content = "仅选新增", Classes = { "Basic" } };
-        ToolTip.SetTip(selectAddedOnly, "仅勾选默认推荐的新增项，取消差异覆盖与冲突项。");
+        var selectAddedOnly = new Button { Name = "SelectAddedOnlyButton", Content = "仅选推荐新增", Classes = { "Basic" } };
+        ToolTip.SetTip(selectAddedOnly, "仅勾选无冲突的新增项，取消差异覆盖与冲突项。");
         selectAddedOnly.Click += (_, _) => SetSelection(entry => entry.DefaultSelected);
 
         var selectAll = new Button { Name = "SelectAllButton", Content = "全选", Classes = { "Basic" } };
@@ -263,7 +290,8 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
             ColumnDefinitions = new ColumnDefinitions("Auto,*"),
             ColumnSpacing = 6
         };
-        var badge = BuildKindBadge(entry.Kind);
+        var isConflictAdded = entry.Kind == HifDefaultDiffKind.Added && !entry.DefaultSelected;
+        var badge = BuildKindBadge(entry.Kind, isConflictAdded);
         badge.VerticalAlignment = VerticalAlignment.Top;
         titleRow.Children.Add(badge);
         var nameText = new TextBlock
@@ -276,10 +304,8 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
         Grid.SetColumn(nameText, 1);
         titleRow.Children.Add(nameText);
 
-        var summaryText = entry.Kind == HifDefaultDiffKind.Added
-            ? (entry.DefaultSelected
-                ? $"推荐：{entry.DefaultSummary}"
-                : $"{entry.UserSummary} → {entry.DefaultSummary}")
+        var summaryText = entry.Kind == HifDefaultDiffKind.Added && entry.DefaultSelected
+            ? $"推荐：{entry.DefaultSummary}"
             : $"当前：{entry.UserSummary} → 默认：{entry.DefaultSummary}";
 
         var details = new StackPanel
@@ -314,11 +340,11 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
         return row;
     }
 
-    private static Border BuildKindBadge(HifDefaultDiffKind kind)
+    private static Border BuildKindBadge(HifDefaultDiffKind kind, bool isConflictAdded)
     {
         var label = new TextBlock
         {
-            Text = kind == HifDefaultDiffKind.Added ? "新增" : "差异",
+            Text = isConflictAdded ? "新增·冲突" : kind == HifDefaultDiffKind.Added ? "新增" : "差异",
             FontSize = 11,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
@@ -331,7 +357,13 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
             VerticalAlignment = VerticalAlignment.Center,
             Child = label
         };
-        if (kind == HifDefaultDiffKind.Added)
+        if (isConflictAdded)
+        {
+            badge.Background = new SolidColorBrush(Color.FromArgb(40, 220, 53, 69));
+            badge.BorderBrush = new SolidColorBrush(Color.FromArgb(160, 220, 53, 69));
+            label.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+        }
+        else if (kind == HifDefaultDiffKind.Added)
         {
             badge[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiPrimaryColor15");
             badge[!Border.BorderBrushProperty] = new DynamicResourceExtension("SukiPrimaryColor");
@@ -364,16 +396,24 @@ public sealed class HifDefaultStrategyDiffDialog : SukiWindow
     private void UpdateSelectionState()
     {
         var selectedAdded = 0;
+        var selectedConflictAdded = 0;
         var selectedModified = 0;
+        var hasConflictAdded = false;
         foreach (var (entry, checkBox) in _items.Values)
         {
+            var isConflict = entry.Kind == HifDefaultDiffKind.Added && !entry.DefaultSelected;
+            if (isConflict) hasConflictAdded = true;
             if (checkBox.IsChecked != true) continue;
-            if (entry.Kind == HifDefaultDiffKind.Added) selectedAdded++;
+            if (isConflict) selectedConflictAdded++;
+            else if (entry.Kind == HifDefaultDiffKind.Added) selectedAdded++;
             else selectedModified++;
         }
 
-        var selectedTotal = selectedAdded + selectedModified;
-        _selectionSummary.Text = $"已选 {selectedTotal} / {_items.Count} 项（新增 {selectedAdded}，差异 {selectedModified}）";
+        var selectedTotal = selectedAdded + selectedConflictAdded + selectedModified;
+        var breakdown = hasConflictAdded
+            ? $"新增 {selectedAdded}、冲突新增 {selectedConflictAdded}、差异 {selectedModified}"
+            : $"新增 {selectedAdded}、差异 {selectedModified}";
+        _selectionSummary.Text = $"已选 {selectedTotal} / {_items.Count} 项（{breakdown}）";
         _applyButton.IsEnabled = selectedTotal > 0;
     }
 

@@ -1433,6 +1433,31 @@ class TestWindowsBatWrapper(unittest.TestCase):
             self.assertIn("转换失败", err)
             self.assertIn("不存在", err)
 
+    def test_bat_unquoted_parenthesis_path_without_spaces_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 模拟 Windows 资源管理器拖放含括号且无空格路径（不自动加引号）
+            src_zip = base / "legacy(1)" / "maa-settings(2).zip"
+            target = base / "runtime(3)"
+            self.assertNotIn(" ", str(src_zip))
+            _build_minimal_interface(target)
+            _build_legacy_zip(src_zip)
+            before_snap = _snapshot_tree(target)
+
+            code, out, err = self._run_bat_without_closing_stdin([
+                str(src_zip),
+                "--target",
+                str(target),
+                "--dry-run",
+                "--no-pause",
+                "--skip-process-check",
+            ])
+
+            self.assertEqual(code, 0, msg=f"stdout={out}\nstderr={err}")
+            self.assertIn("HIF 旧版配置迁移报告", out)
+            self.assertIn("预演模式", out)
+            self.assertEqual(_snapshot_tree(target), before_snap)
+
 
 if __name__ == "__main__":
     unittest.main()

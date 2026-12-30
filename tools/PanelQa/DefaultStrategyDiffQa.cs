@@ -318,7 +318,13 @@ internal static class DefaultStrategyDiffQa
             ClickMenuItem(compareItem2);
             var cycleDialog = WaitForDialog(host);
             var unsavedHint = cycleDialog.GetLogicalDescendants().OfType<TextBlock>().SingleOrDefault(t => t.Name == "UnsavedDraftHintText");
-            Check(unsavedHint != null, "Dialog did not display unsaved draft notice when editor has unsaved edits");
+            Check(unsavedHint != null && (unsavedHint.Text ?? "").Contains("一并撤销此前所有未保存修改", StringComparison.Ordinal),
+                "Dialog unsaved draft notice missing discard-all warning: " + (unsavedHint?.Text ?? "<null>"));
+            var cycleDialogTexts = cycleDialog.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+            Check(cycleDialogTexts.Contains("新增·冲突"), "Cycle-conflicting Added sequence missing 「新增·冲突」 badge");
+            var cycleSelectAddedBtn = cycleDialog.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "SelectAddedOnlyButton");
+            Check((cycleSelectAddedBtn.Content as string) == "仅选推荐新增",
+                "SelectAddedOnlyButton content mismatch: " + cycleSelectAddedBtn.Content);
 
             const string seqKey = "play_sequences:seq_kokuminteki_kyakkou";
             var cycleBoxes = cycleDialog.GetLogicalDescendants().OfType<CheckBox>().Where(cb => cb.Tag is string).ToDictionary(cb => (string)cb.Tag!, StringComparer.Ordinal);
@@ -346,6 +352,98 @@ internal static class DefaultStrategyDiffQa
 
             Click(cycleCancelBtn);
             WaitForNoOwnedWindows(host);
+
+            // 3b. Battle v2 新可选字段（B1 压缩插入位/排除卡、B2 安全再动开关、B4 换出强化策略、B5 饮料单回合最多）
+            // 实时对比对话框渲染、全选应用、幂等性以及显式默认 vs 缺省零误报验证。
+            var v2UserDoc = (JObject)defaultDoc.DeepClone();
+            var v2DefDoc = (JObject)defaultDoc.DeepClone();
+            var v2SwapId = catalog.CardIdByName["スポットライト+"];
+            var v2SwapKey = v2SwapId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var v2ExclId = catalog.CardIdByName["衝動+"];
+            v2DefDoc["professions"]!["集中"]!["battle"]!["early_deck_compression"] = new JObject
+            {
+                ["enabled"] = true,
+                ["min_remaining_turns"] = 4,
+                ["scope"] = "unconfigured_only",
+                ["priority"] = 11.5m,
+                ["prioritize_safe_extra_play"] = false,
+                ["exclude_card_ids"] = new JArray(v2ExclId)
+            };
+            var v2DefAcq = (JObject)v2DefDoc["professions"]!["集中"]!["acquisition"]!;
+            var v2UserAcq = (JObject)v2UserDoc["professions"]!["集中"]!["acquisition"]!;
+            v2DefAcq["swap_out_card_ids"] = new JArray(v2SwapId);
+            v2UserAcq["swap_out_card_ids"] = new JArray(v2SwapId);
+            v2DefAcq["swap_out_upgrade_policy"] = "inherit_for_preferred";
+            v2DefAcq["swap_out_options"] = new JObject
+            {
+                [v2SwapKey] = new JObject
+                {
+                    ["prefer_uncustomized"] = true,
+                    ["allow_customized"] = true,
+                    ["upgrade_preference"] = "prefer_upgraded"
+                }
+            };
+            var v2DefRule14 = ((JArray)v2DefDoc["professions"]!["集中"]!["drinks"]!["battle_rules"]!)
+                .OfType<JObject>().Single(r => (int?)r["drink_id"] == 14);
+            v2DefRule14["max_uses_per_turn"] = 1;
+
+            var v2Report = HifDefaultStrategyDiff.BuildDiff(v2UserDoc, v2DefDoc, "集中", catalog.CardName, catalog.DrinkName);
+            Check(v2Report.Entries.Any(e => e.Key == HifDefaultStrategyDiff.KeyBattleSettings)
+                  && v2Report.Entries.Any(e => e.Key == HifDefaultStrategyDiff.KeyAcquisitionSettings)
+                  && v2Report.Entries.Any(e => e.Key == $"swap_out_cards:{v2SwapId}")
+                  && v2Report.Entries.Any(e => e.Key == "drink_rules:14" && e.DefaultSummary.Contains("单回合最多 1 瓶")),
+                "Battle v2 diff entries missing expected keys: " + string.Join(", ", v2Report.Entries.Select(e => e.Key)));
+
+            var v2Dialog = new HifDefaultStrategyDiffDialog(
+                v2Report,
+                keys => HifDefaultStrategyDiff.ApplySelected(v2UserDoc, v2DefDoc, "集中", keys));
+            v2Dialog.Show();
+            Pump();
+            try
+            {
+                var v2Texts = v2Dialog.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();
+                Check(v2Texts.Any(t => t.Contains("限1回卡插入位=11.5") && t.Contains("先打安全再动卡=关") && t.Contains("不参与早中期优先出限1回卡 1 张")),
+                    "Battle v2 diff dialog missing B1/B2 limit-1 summary");
+                Check(v2Texts.Any(t => t.Contains("换出强化卡策略=仅优先获取卡继承 +：换出强化版（其余换未强化版）")),
+                    "Battle v2 diff dialog missing B4 swap_out_upgrade_policy summary");
+                Check(v2Texts.Any(t => t.Contains("强化偏好=优先换出强化版")),
+                    "Battle v2 diff dialog missing B4 per-card upgrade_preference summary");
+                Check(v2Texts.Any(t => t.Contains("单回合最多 1 瓶")),
+                    "Battle v2 diff dialog missing B5 max_uses_per_turn summary");
+                var forbiddenTerms = new[] { "HUD", "覆写", "提权", "降权", "回血", "兜底", "早中期压缩", "自动压缩", "门控", "落盘" };
+                Check(v2Texts.All(t => forbiddenTerms.All(term => !t.Contains(term, StringComparison.Ordinal))),
+                    "Battle v2 diff dialog leaked forbidden jargon");
+
+                Click(v2Dialog.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "SelectAllButton"));
+                Click(v2Dialog.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "ApplySelectedButton"));
+                Pump();
+                Check(v2Dialog.Confirmed && v2Dialog.MergedDocument != null,
+                    "Battle v2 diff dialog failed to confirm ApplySelected");
+
+                var v2After = HifDefaultStrategyDiff.BuildDiff(
+                    v2Dialog.MergedDocument!, v2DefDoc, "集中", catalog.CardName, catalog.DrinkName);
+                Check(v2After.Entries.Count == 0,
+                    "Battle v2 diff apply was not idempotent: " + string.Join(", ", v2After.Entries.Select(e => e.Key)));
+
+                // 显式默认值与缺省值对比不应产生虚假差异。
+                var explicitDefUser = (JObject)defaultDoc.DeepClone();
+                explicitDefUser["professions"]!["集中"]!["acquisition"]!["swap_out_upgrade_policy"] = "prefer_unupgraded";
+                explicitDefUser["professions"]!["集中"]!["acquisition"]!["swap_out_options"] = new JObject
+                {
+                    [v2SwapKey] = new JObject { ["upgrade_preference"] = "inherit" }
+                };
+                ((JArray)explicitDefUser["professions"]!["集中"]!["drinks"]!["battle_rules"]!)
+                    .OfType<JObject>().Single(r => (int?)r["drink_id"] == 14)["max_uses_per_turn"] = JValue.CreateNull();
+                var explicitDefReport = HifDefaultStrategyDiff.BuildDiff(
+                    explicitDefUser, defaultDoc, "集中", catalog.CardName, catalog.DrinkName);
+                Check(explicitDefReport.Entries.Count == 0,
+                    "Explicit Battle v2 defaults produced spurious diff entries: " + string.Join(", ", explicitDefReport.Entries.Select(e => e.Key)));
+            }
+            finally
+            {
+                if (v2Dialog.IsVisible) v2Dialog.Close();
+                Pump();
+            }
 
             // 4. 缺失内置默认策略文件：友好展示错误横幅，不崩溃。
             emptyTempRoot = Path.Combine(Path.GetTempPath(), $"hif_diff_qa_missing_{Guid.NewGuid():N}");

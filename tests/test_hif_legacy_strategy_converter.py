@@ -1482,6 +1482,100 @@ class TestLegacyShareRoundTripAndF49dd82FullConversion(unittest.TestCase):
         roundtrip = json.loads(json.dumps(res["strategy"], ensure_ascii=False))
         self.assertEqual(strategy_v2.validate_strategy_v2(roundtrip, catalog=self.cat), [])
 
+        # recognition_profiles 提示不再硬编码过时卡数 489
+        rec_issues = [it for it in res["issues"] if it["path"] == "cards_priority.recognition_profiles"]
+        self.assertEqual(len(rec_issues), 1)
+        self.assertNotIn("489", rec_issues[0]["message"])
+        self.assertIn("全目录卡牌直识", rec_issues[0]["message"])
+
+    def test_merge_preserves_auto_clear_trouble_false_when_not_writing_cards(self):
+        base = strategy_v2.blank_strategy_v2()
+        base["professions"]["集中"]["acquisition"]["auto_clear_trouble"] = False
+        base["professions"]["好调"]["acquisition"]["auto_clear_trouble"] = False
+
+        # merge 仅迁饮料/日程（write_cards=False）时不覆写既有 auto_clear_trouble=False
+        res_merge = conv.convert_legacy_strategy_data(
+            drink_profiles={"profiles": {"集中": [{"id": 1, "purchase_enabled": True}]}},
+            schedule_overrides_by_profession={"好调": {"teacher_event": True}},
+            base_strategy=base,
+            merge_mode="merge",
+            catalog=self.cat,
+        )
+        self.assertEqual(strategy_v2.validate_strategy_v2(res_merge["strategy"], catalog=self.cat), [])
+        self.assertFalse(res_merge["strategy"]["professions"]["集中"]["acquisition"]["auto_clear_trouble"])
+        self.assertFalse(res_merge["strategy"]["professions"]["好调"]["acquisition"]["auto_clear_trouble"])
+
+        # merge 写入 cards_priority（write_cards=True）或 overwrite 模式时设为 True
+        res_cards = conv.convert_legacy_strategy_data(
+            cards_priority={"priority_profiles": {"集中": [{"key": "脚光+", "priority": 0}]}},
+            base_strategy=base,
+            merge_mode="merge",
+            catalog=self.cat,
+        )
+        self.assertTrue(res_cards["strategy"]["professions"]["集中"]["acquisition"]["auto_clear_trouble"])
+        self.assertFalse(res_cards["strategy"]["professions"]["好调"]["acquisition"]["auto_clear_trouble"])
+
+        res_over = conv.convert_legacy_strategy_data(
+            drink_profiles={"profiles": {"集中": [{"id": 1, "purchase_enabled": True}]}},
+            base_strategy=base,
+            merge_mode="overwrite",
+            catalog=self.cat,
+        )
+        self.assertTrue(res_over["strategy"]["professions"]["集中"]["acquisition"]["auto_clear_trouble"])
+
+    def test_schedule_patch_supports_revert_random_flags_and_omits_false(self):
+        base = strategy_v2.blank_strategy_v2()
+        base["professions"]["集中"]["schedule"]["revert_random_upgrade"] = True
+        base["professions"]["集中"]["schedule"]["revert_random_change"] = True
+
+        # False 省略归一化（同时能把既有 True 关掉），True 保留，非布尔告警保留原值
+        res = conv.convert_legacy_strategy_data(
+            schedule_overrides_by_profession={
+                "集中": {
+                    "revert_random_upgrade": False,
+                    "revert_random_change": "invalid_bool",
+                },
+                "好调": {
+                    "revert_random_upgrade": True,
+                    "revert_random_change": False,
+                },
+            },
+            base_strategy=base,
+            merge_mode="merge",
+            catalog=self.cat,
+        )
+        self.assertEqual(strategy_v2.validate_strategy_v2(res["strategy"], catalog=self.cat), [])
+        conc_sched = res["strategy"]["professions"]["集中"]["schedule"]
+        kt_sched = res["strategy"]["professions"]["好调"]["schedule"]
+        self.assertNotIn("revert_random_upgrade", conc_sched)
+        self.assertIs(conc_sched["revert_random_change"], True)
+        self.assertIs(kt_sched["revert_random_upgrade"], True)
+        self.assertNotIn("revert_random_change", kt_sched)
+        self.assertEqual(_issues_by_category(res["issues"], "deprecated_field"), [])
+        invalid_issues = _issues_by_category(res["issues"], "invalid_value", level="warning")
+        self.assertTrue(any("revert_random_change" in it["path"] for it in invalid_issues))
+
+    def test_sequence_waiting_messages_use_updated_terminology(self):
+        res = conv.convert_legacy_strategy_data(
+            cards_priority={
+                "followup_profiles": {
+                    "集中": {
+                        "国民的アイドル+": {"targets": ["脚光+"], "use_black_vinegar": True},
+                    }
+                },
+                "play_sequence_profiles": {
+                    "好调": {
+                        "存在感+": {"targets": [], "drinks": {"before": ["初星水"], "waiting": ["初星黒酢"]}},
+                    }
+                },
+            },
+            merge_mode="overwrite",
+            catalog=self.cat,
+        )
+        msgs = [it["message"] for it in res["issues"]]
+        self.assertTrue(any("缺后续卡用饮" in m for m in msgs))
+        self.assertFalse(any("等待用饮" in m for m in msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

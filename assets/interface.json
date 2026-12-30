@@ -1,7 +1,7 @@
 {
   "interface_version": 2,
   "name": "MaaGakumasu-HIF",
-  "version": "v261229.1",
+  "version": "v261231.1",
   "contact": "https://github.com/miyu1019/MaaGakumasu",
   "icon": "./logo.ico",
   "license": "./LICENSE",
@@ -517,7 +517,7 @@
           "name": "自动",
           "label": "$自动",
           "pipeline_override": {
-            "WorkChooseShow": {
+            "WorkChooseLive": {
               "custom_recognition": "WorkChooseAuto"
             }
           }

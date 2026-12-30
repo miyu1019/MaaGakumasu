@@ -238,7 +238,12 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
             if (panel.Children.All(child => child.Tag as string != HifStrategyLinks.Tag
                 && (child as Border)?.Child?.Tag as string != HifStrategyLinks.Tag))
             {
-                var link = CreateOptionSurface(HifStrategyLinks.Create(() => HifLayout.ProfessionOf(source.InterfaceItem)));
+                interfaceOption.InitializeIcon();
+                var labelPanel = CreateLabelPanel(interfaceOption.DisplayName, option.Name, interfaceOption.Description, interfaceOption.Document);
+                var icon = CreateIcon(interfaceOption);
+                icon.Margin = new Thickness(0, 0, 6, 0);
+                labelPanel.Children.Insert(0, icon);
+                var link = CreateOptionSurface(HifStrategyLinks.Create(() => HifLayout.ProfessionOf(source.InterfaceItem), labelPanel));
                 link.Margin = new Thickness(0, 4);
                 link.Tag = HifStrategyLinks.Tag;
                 panel.Children.Add(link);
@@ -615,10 +620,20 @@ public partial class TaskOptionGenerator(TaskQueueViewModel viewModel, Action sa
     {
         var validation = interfaceOption.ValidateInput(input.Name ?? string.Empty, textBox.Text ?? string.Empty);
         if (validation.IsValid)
+        {
             textBox.Bind(TextBox.BorderBrushProperty, new DynamicResourceExtension("SukiControlBorderBrush"));
+            ToolTip.SetTip(textBox, null);
+        }
         else
+        {
             textBox.BorderBrush = Brushes.Red;
-
+            var rawMessage = string.IsNullOrWhiteSpace(validation.ErrorMessage)
+                ? "输入格式不正确"
+                : validation.ErrorMessage;
+            var localized = LanguageHelper.GetLocalizedString(rawMessage);
+            ToolTip.SetTip(textBox, string.IsNullOrWhiteSpace(localized) ? rawMessage : localized);
+            ToolTip.SetShowDelay(textBox, 100);
+        }
     }
 
     private void HandleAdvancedInputChange(AutoCompleteBox box, MaaInterface.MaaInterfaceSelectAdvanced option, string field, string type, MaaInterfaceAdvancedOption interfaceOption)

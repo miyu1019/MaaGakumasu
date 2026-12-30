@@ -5,6 +5,7 @@ using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using MFAAvalonia.Helper;
 using MFAAvalonia.Views.Pages.Hif;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json.Linq;
 
 /// <summary>专项 QA ②：HUD 条件编辑器与校验层 Fail-Safe 铁律（6 项左侧 Buff 严禁 ==0/!=0/&lt;=0/&lt;1/&gt;=0 及动态职业显隐）。</summary>
@@ -90,8 +91,8 @@ internal static class HudFailSafeQa
             var host = QaHost.Show(editor);
             try
             {
-                // 点击「＋ 添加 HUD 条件」
-                var addBtn = editor.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == "＋ 添加 HUD 条件");
+                // 点击「＋ 添加战斗条件」
+                var addBtn = editor.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == "＋ 添加战斗条件");
                 addBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Pump();
                 Check(conds.Count == 1 && changes > 0, "Add HUD condition button did not append condition");
@@ -134,9 +135,80 @@ internal static class HudFailSafeQa
                 Check((string?)condObj["op"] == "==" && (int)condObj["value"]! >= 1, "UI allowed buff:concentration == 0");
                 Check(HifStrategyV2Store.ValidateHudCondition(condObj).Count == 0, "UI produced invalid condition: " + condObj);
 
-                // 核实 Fail-Safe 提示文案可见。
-                Check(editor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("Fail-Safe")),
-                    "Fail-Safe note was not visible when left-side Buff condition is present");
+                // 核实常规左侧状态安全保护文案收进同行 TooltipBlock 与指标下拉 Tooltip（不再常驻内联灰字）。
+                Check(editor.GetLogicalDescendants().OfType<TooltipBlock>().Any(t => t.IsVisible && t.TooltipText.Contains("安全保护") && t.TooltipText.Contains("阈值至少为 1")),
+                    "Safety note TooltipBlock was not visible or missing regular wording when left-side status condition is present");
+                var currentMetricBox = editor.GetLogicalDescendants().OfType<ComboBox>().First();
+                var metricBoxTip = ToolTip.GetTip(currentMetricBox) as string ?? "";
+                Check(metricBoxTip.Contains("安全保护") && metricBoxTip.Contains("阈值至少为 1"),
+                    "Left-side status metricBox missing safety tooltip: " + metricBoxTip);
+                Check(!editor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("安全保护")),
+                    "Regular left-side status condition should not show always-on inline safety TextBlock");
+
+                // 验证 HUD 指标标签、单位与强气统一（P0-01 / P1-01）。
+                var concSpecs = HifHudConditionEditor.MetricsForProfession("集中").ToDictionary(m => m.Key, m => m);
+                Check(concSpecs["is_final_attr_turn"].Label == "是否与末回合同属性", "is_final_attr_turn label mismatch: " + concSpecs["is_final_attr_turn"].Label);
+                Check(concSpecs["multiplier_pct"].Label == "当前得分倍率" && concSpecs["multiplier_pct"].Unit == "%", "multiplier_pct label/unit mismatch");
+                Check(concSpecs["extra_turn"].Unit == "回合", "extra_turn missing unit 回合");
+                var sumSample = HifHudConditionEditor.Summarize(new JArray(
+                    new JObject { ["metric"] = "multiplier_pct", ["op"] = ">=", ["value"] = 150 },
+                    new JObject { ["metric"] = "extra_turn", ["op"] = ">=", ["value"] = 1 },
+                    new JObject { ["metric"] = "pointer_state", ["op"] = "==", ["value"] = "strong" }));
+                Check(sumSample.Contains("当前得分倍率 ≥ 150%") && !sumSample.Contains("(%)") && sumSample.Contains("1回合") && sumSample.Contains("強気") && !sumSample.Contains("强气"),
+                    "HUD summary format/terminology mismatch: " + sumSample);
+
+                // P0-13：additional_card_uses / double_card_effect 在 UI 中防呆（Minimum>=1、切 op 不出 =0/<=0/<1），导入 ==0 时显示永不触发警告。
+                var iconConds = new JArray(new JObject { ["metric"] = "additional_card_uses", ["op"] = ">=", ["value"] = 1 });
+                var iconEditor = new HifHudConditionEditor(iconConds, () => "集中", () => { });
+                var iconHost = QaHost.Show(iconEditor);
+                try
+                {
+                    Pump();
+                    Check(iconEditor.GetLogicalDescendants().OfType<TooltipBlock>().Any(t => t.IsVisible && t.TooltipText.Contains("状态图标")),
+                        "Regular additional_card_uses condition missing TooltipBlock");
+                    Check(!iconEditor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("状态图标")),
+                        "Regular additional_card_uses condition should not show always-on inline TextBlock");
+                    var iconNum = iconEditor.GetLogicalDescendants().OfType<NumericUpDown>().Single();
+                    Check(iconNum.Minimum >= 1, "additional_card_uses NumericUpDown allowed value 0");
+                    iconNum.Value = 0;
+                    Pump();
+                    Check((int)iconConds[0]!["value"]! >= 1, "UI allowed additional_card_uses = 0 under >=");
+                    var iconOpBox = iconEditor.GetLogicalDescendants().OfType<ComboBox>().Skip(1).First();
+                    var iconOpLabels = ((IList<string>)iconOpBox.ItemsSource!).ToList();
+                    iconOpBox.SelectedIndex = iconOpLabels.IndexOf("<");
+                    Pump();
+                    Check((int)iconConds[0]!["value"]! >= 2, "Switching additional_card_uses op to < did not clamp value >= 2: " + iconConds[0]);
+
+                    // 导入已有 double_card_effect == 0 须展示可见「永远不会触发」警告。
+                    iconConds.Clear();
+                    iconConds.Add(new JObject { ["metric"] = "double_card_effect", ["op"] = "==", ["value"] = 0 });
+                    iconEditor.Refresh();
+                    Pump();
+                    Check(iconEditor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("永远不会触发")),
+                        "Imported double_card_effect == 0 did not show never-trigger warning");
+                }
+                finally
+                {
+                    QaHost.Close(iconEditor);
+                }
+
+                // 体力上限/百分比提示已收进 TooltipBlock，不再常驻内联灰字。
+                conds.Clear();
+                conds.Add(new JObject { ["metric"] = "stamina_max", ["op"] = ">=", ["value"] = 50 });
+                editor.Refresh();
+                Pump();
+                Check(editor.GetLogicalDescendants().OfType<TooltipBlock>().Any(t => t.IsVisible && t.TooltipText.Contains("体力上限")),
+                    "stamina_max condition missing TooltipBlock");
+                Check(!editor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("体力上限在进入本战前自动读取")),
+                    "stamina_max condition should not show always-on inline TextBlock");
+
+                // 导入左侧状态低值比较时安全保护提示须说明完整显示与折叠截断语义。
+                conds.Clear();
+                conds.Add(new JObject { ["metric"] = "buff:concentration", ["op"] = "<=", ["value"] = 2 });
+                editor.Refresh();
+                Pump();
+                Check(editor.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsVisible && (t.Text ?? "").Contains("安全保护") && (t.Text ?? "").Contains("折叠截断")),
+                    "Imported low-value buff condition missing updated truncated-bar fail-safe wording");
             }
             finally
             {
@@ -173,16 +245,17 @@ internal static class HudFailSafeQa
             var reopenedStore = HifStrategyV2Store.Load();
             var restoredCardRules = (JArray)reopenedStore.Battle("集中")["card_rules"]!;
             var restoredDrinkRules = (JArray)reopenedStore.Drinks("集中")["battle_rules"]!;
-            Check(restoredCardRules.OfType<JObject>().Any(r => (int?)r["card_id"] == 163 && ((JArray)r["conditions"]!).Count == 3),
-                "Card HUD rule lost after save/reopen");
+            var qaCardRule = restoredCardRules.OfType<JObject>()
+                .FirstOrDefault(r => (int?)r["card_id"] == 163 && ((JArray)r["conditions"]!).Count == 3);
+            Check(qaCardRule != null, "Card HUD rule lost after save/reopen");
             Check(restoredDrinkRules.OfType<JObject>().Any(r => (string?)r["id"] == "dr_hud_qa" && (string?)r["trigger"] == "hud_condition"),
                 "Drink HUD rule lost after save/reopen");
 
             // 篡改左侧 Buff == 0：Save 与 Share 必须双向拦截，磁盘文件保持原样。
-            restoredCardRules[0]!["conditions"]![2]!["op"] = "==";
-            restoredCardRules[0]!["conditions"]![2]!["value"] = 0;
+            qaCardRule!["conditions"]![2]!["op"] = "==";
+            qaCardRule["conditions"]![2]!["value"] = 0;
             try { reopenedStore.Save(); throw new Exception("HifStrategyV2Store.Save accepted buff:concentration == 0"); }
-            catch (InvalidOperationException ex) { Check(ex.Message.Contains("Fail-Safe"), "Unexpected error message: " + ex.Message); }
+            catch (InvalidOperationException ex) { Check(ex.Message.Contains("安全保护") && ex.Message.Contains("Fail-Safe"), "Unexpected error message: " + ex.Message); }
             Check(File.ReadAllText(path) == savedText, "Rejected Save modified strategy_v2.json");
 
             try

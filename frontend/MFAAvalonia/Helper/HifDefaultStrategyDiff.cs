@@ -61,10 +61,10 @@ public static class HifDefaultStrategyDiff
     public const string SectionPriorityCards = "出牌优先级";
     public const string SectionPlaySequences = "出牌编排";
     public const string SectionDrinks = "饮料策略";
-    public const string SectionTargetCards = "优先获卡";
+    public const string SectionTargetCards = "优先获取";
     public const string SectionSwapOutCards = "授业换出";
     public const string SectionCustomCards = "定制目标";
-    public const string SectionScheduleAndShop = "日程与商店";
+    public const string SectionScheduleAndShop = "本战流程";
 
     public const string KeySchedule = "schedule";
     public const string KeyShop = "shop";
@@ -103,7 +103,8 @@ public static class HifDefaultStrategyDiff
         JObject defaultDoc,
         string profession,
         Func<int, string>? cardNameResolver = null,
-        Func<int, string>? drinkNameResolver = null)
+        Func<int, string>? drinkNameResolver = null,
+        Func<int, int, string>? customOptionNameResolver = null)
     {
         ArgumentNullException.ThrowIfNull(userDoc);
         ArgumentNullException.ThrowIfNull(defaultDoc);
@@ -123,9 +124,9 @@ public static class HifDefaultStrategyDiff
                 entries.Add(entry);
         }
 
-        DiffBattle(userProf?["battle"] as JObject, defaultProf!["battle"] as JObject, cardNameResolver, drinkNameResolver, AddEntry);
-        DiffAcquisition(userProf?["acquisition"] as JObject, defaultProf["acquisition"] as JObject, cardNameResolver, AddEntry);
-        DiffDrinks(userProf?["drinks"] as JObject, defaultProf["drinks"] as JObject, drinkNameResolver, AddEntry);
+        DiffBattle(userProf?["battle"] as JObject, defaultProf!["battle"] as JObject, cardNameResolver, drinkNameResolver, customOptionNameResolver, AddEntry);
+        DiffAcquisition(userProf?["acquisition"] as JObject, defaultProf["acquisition"] as JObject, cardNameResolver, customOptionNameResolver, AddEntry);
+        DiffDrinks(userProf?["drinks"] as JObject, defaultProf["drinks"] as JObject, cardNameResolver, drinkNameResolver, AddEntry);
         DiffScheduleAndShop(userProf?["schedule"] as JObject, defaultProf["schedule"] as JObject, AddEntry);
 
         return new HifDefaultDiffReport(profession, isDefaultEmpty: false, entries);
@@ -195,6 +196,7 @@ public static class HifDefaultStrategyDiff
         JObject? defaultBattle,
         Func<int, string>? cardNameResolver,
         Func<int, string>? drinkNameResolver,
+        Func<int, int, string>? customOptionNameResolver,
         Action<HifDefaultDiffEntry> addEntry)
     {
         if (defaultBattle == null) return;
@@ -219,9 +221,9 @@ public static class HifDefaultStrategyDiff
                     HifDefaultDiffKind.Added,
                     DefaultSelected: true,
                     "无条件规则",
-                    SummarizeCardRules(defGroup)));
+                    SummarizeCardRules(defGroup, cardNameResolver, customOptionNameResolver)));
             }
-            else if (!TokenListEquivalent(userGroup, defGroup))
+            else if (!CardRuleListEquivalent(userGroup, defGroup))
             {
                 addEntry(new HifDefaultDiffEntry(
                     $"{PrefixCardRules}{cardId}",
@@ -229,22 +231,22 @@ public static class HifDefaultStrategyDiff
                     name,
                     HifDefaultDiffKind.Modified,
                     DefaultSelected: false,
-                    SummarizeCardRules(userGroup),
-                    SummarizeCardRules(defGroup)));
+                    SummarizeCardRules(userGroup, cardNameResolver, customOptionNameResolver),
+                    SummarizeCardRules(defGroup, cardNameResolver, customOptionNameResolver)));
             }
         }
 
-        // 3. 额外回合禁用卡（集合语义）
+        // 3. 追加回合禁用卡（集合语义）
         DiffOrderedIdList(
             ReadIntIds(userBattle?["no_extra_turn_card_ids"]),
             ReadIntIds(defaultBattle["no_extra_turn_card_ids"]),
             PrefixNoExtraTurnCards,
             SectionPriorityCards,
             ordered: false,
-            id => $"{ResolveCardName(id, cardNameResolver)}（额外回合禁用）",
+            id => $"{ResolveCardName(id, cardNameResolver)}（追加回合禁用）",
             "未禁用",
             _ => "已禁用",
-            _ => "额外回合不出",
+            _ => "追加回合不出",
             addEntry);
 
         // 4. 保留优先卡（按默认 hold_priority_ordered 决定是否检查相对顺位）
@@ -258,20 +260,12 @@ public static class HifDefaultStrategyDiff
             ordered: holdOrdered,
             id => $"{ResolveCardName(id, cardNameResolver)}（保留优先）",
             "未加入",
-            r => $"当前保留顺位 #{r}",
-            r => holdOrdered ? $"内置保留顺位 #{r}" : "内置保留名单",
+            r => $"保留顺位 #{r}",
+            r => holdOrdered ? $"保留顺位 #{r}" : "加入保留名单",
             addEntry);
 
-        // 5. 出牌通用设置
-        DiffCompoundSettings(
-            KeyBattleSettings,
-            SectionPriorityCards,
-            "出牌通用设置",
-            userBattle,
-            defaultBattle,
-            ["unknown_priority", "unconfigured_card_policy", "unconfigured_card_preference", "hold_priority_ordered"],
-            FormatBattleSettingField,
-            addEntry);
+        // 5. 出牌通用设置（含可选 prefer_customized / early_deck_compression，仅在内置默认声明时参与比对）
+        DiffBattleSettings(userBattle, defaultBattle, cardNameResolver, addEntry);
 
         // 6. 出牌编排（按 id 或同 source_card_id 匹配，并判环防默认勾选或合入成环）
         var defSeqs = ReadObjects(defaultBattle["play_sequences"]);
@@ -305,11 +299,11 @@ public static class HifDefaultStrategyDiff
                     userSummary,
                     SummarizeSequence(defSeq, cardNameResolver, drinkNameResolver)));
             }
-            else if (!TokensEquivalent(matchedUser, defSeq))
+            else if (!SequenceEquivalent(matchedUser, defSeq))
             {
                 var baseSummary = SummarizeSequence(matchedUser, cardNameResolver, drinkNameResolver);
                 var userSummary = cyclesWithUser
-                    ? $"{baseSummary}（合入将与已有编排形成循环冲突）"
+                    ? $"{baseSummary}（应用后将与已有编排形成循环冲突）"
                     : baseSummary;
                 addEntry(new HifDefaultDiffEntry(
                     seqKey,
@@ -395,7 +389,7 @@ public static class HifDefaultStrategyDiff
             {
                 var replacements = defRules
                     .Where(r => TryGetInt(r["card_id"], out var cid) && cid == cardId)
-                    .Select(r => r.DeepClone())
+                    .Select(r => (JToken)CanonicalizeCardRule(r))
                     .ToList();
                 ReplaceObjectsByIntField(userRules, "card_id", cardId, replacements);
             }
@@ -434,7 +428,20 @@ public static class HifDefaultStrategyDiff
             CopyNamedProperties(
                 userBattle,
                 defaultBattle,
-                ["unknown_priority", "unconfigured_card_policy", "unconfigured_card_preference", "hold_priority_ordered"]);
+                ["unknown_priority", "unconfigured_card_policy", "unconfigured_card_preference", "hold_priority_ordered", "prefer_customized", "early_deck_compression"]);
+            userBattle.Remove("decision_mode");
+            if (defaultBattle["prefer_customized"] != null
+                && userBattle["prefer_customized"]?.Type == JTokenType.Boolean
+                && (bool)userBattle["prefer_customized"]!)
+                userBattle.Remove("prefer_customized");
+            if (defaultBattle["early_deck_compression"] != null)
+            {
+                var effEdc = HifStrategyV2Store.EffectiveEarlyDeckCompression(userBattle);
+                if (!effEdc.Enabled)
+                    userBattle.Remove("early_deck_compression");
+                else
+                    userBattle["early_deck_compression"] = CanonicalizeEarlyDeckCompression(effEdc);
+            }
         }
 
         // 6. play_sequences（替换同 id 或同 source_card_id，杜绝重复起始卡）
@@ -458,17 +465,133 @@ public static class HifDefaultStrategyDiff
                         userSeqs.RemoveAt(i);
                     }
                 }
-                var clone = defSeq.DeepClone();
+                var clone = CanonicalizeSequence(defSeq);
                 if (insertAt >= 0 && insertAt <= userSeqs.Count)
                     userSeqs.Insert(insertAt, clone);
                 else
                     userSeqs.Add(clone);
             }
             if (HasSequenceCycle(userSeqs.OfType<JObject>()))
-                throw new InvalidOperationException("合入所选出牌编排后将与现有编排形成循环引用，请取消冲突项或先调整已有编排。");
+                throw new InvalidOperationException("应用所选出牌编排后将与现有编排形成循环编排，请取消冲突项或先调整已有编排。");
             userBattle["play_sequences"] = userSeqs;
         }
     }
+
+    private static void DiffBattleSettings(
+        JObject? userBattle,
+        JObject defaultBattle,
+        Func<int, string>? cardNameResolver,
+        Action<HifDefaultDiffEntry> addEntry)
+    {
+        var baseFields = new[]
+        {
+            "unknown_priority",
+            "unconfigured_card_policy",
+            "unconfigured_card_preference",
+            "hold_priority_ordered"
+        };
+        var defSubset = new JObject();
+        var userSubset = new JObject();
+        foreach (var field in baseFields)
+        {
+            if (defaultBattle[field] is { } defVal)
+                defSubset[field] = defVal.DeepClone();
+            if (userBattle?[field] is { } userVal)
+                userSubset[field] = userVal.DeepClone();
+        }
+        var userHasBase = userSubset.Count > 0;
+        if (defaultBattle["prefer_customized"] is { } defPrefer)
+        {
+            defSubset["prefer_customized"] = defPrefer.DeepClone();
+            if (userBattle?["prefer_customized"] is { } uPrefer)
+                userSubset["prefer_customized"] = uPrefer.DeepClone();
+            else if (userHasBase)
+                userSubset["prefer_customized"] = true;
+        }
+        if (defaultBattle["early_deck_compression"] is JObject)
+        {
+            defSubset["early_deck_compression"] = CanonicalizeEarlyDeckCompression(
+                HifStrategyV2Store.EffectiveEarlyDeckCompression(defaultBattle));
+            if (userBattle?["early_deck_compression"] is JObject || userHasBase)
+            {
+                userSubset["early_deck_compression"] = CanonicalizeEarlyDeckCompression(
+                    HifStrategyV2Store.EffectiveEarlyDeckCompression(userBattle));
+            }
+        }
+        if (defSubset.Count == 0) return;
+
+        if (userSubset.Count == 0)
+        {
+            var summary = SummarizeBattleSettingsAdded(defSubset, cardNameResolver);
+            addEntry(new HifDefaultDiffEntry(
+                KeyBattleSettings,
+                SectionPriorityCards,
+                "出牌通用设置",
+                HifDefaultDiffKind.Added,
+                DefaultSelected: true,
+                "未配置",
+                summary));
+            return;
+        }
+
+        if (!TokensEquivalent(userSubset, defSubset))
+        {
+            var (userSummary, defSummary) = SummarizeBattleSettingsDiff(userSubset, defSubset, cardNameResolver);
+            addEntry(new HifDefaultDiffEntry(
+                KeyBattleSettings,
+                SectionPriorityCards,
+                "出牌通用设置",
+                HifDefaultDiffKind.Modified,
+                DefaultSelected: false,
+                userSummary,
+                defSummary));
+        }
+    }
+
+    private static JObject CanonicalizeEarlyDeckCompression(HifEarlyDeckCompressionConfig cfg) =>
+        HifStrategyV2Store.BuildEarlyDeckCompressionObject(cfg);
+
+    private static JObject CanonicalizeCardRule(JObject rule)
+    {
+        var clone = (JObject)rule.DeepClone();
+        if (clone["custom_filter"]?.Type == JTokenType.String
+            && string.Equals((string)clone["custom_filter"]!, "any", StringComparison.Ordinal))
+            clone.Remove("custom_filter");
+        if (clone["min_custom_count"]?.Type == JTokenType.Null)
+            clone.Remove("min_custom_count");
+        if (clone["custom_option_ids"] is JArray { Count: 0 })
+            clone.Remove("custom_option_ids");
+        HifStrategyV2Store.NormalizeOptionalIdList(clone, "hand_contains_card_ids");
+        HifStrategyV2Store.NormalizeOptionalIdList(clone, "hand_excludes_card_ids");
+        return clone;
+    }
+
+    private static bool CardRuleListEquivalent(List<JObject> a, List<JObject> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (!TokensEquivalent(CanonicalizeCardRule(a[i]), CanonicalizeCardRule(b[i])))
+                return false;
+        }
+        return true;
+    }
+
+    private static JObject CanonicalizeSequence(JObject seq)
+    {
+        var clone = (JObject)seq.DeepClone();
+        foreach (var cfKey in new[] { "source_custom_filter", "target_custom_filter" })
+        {
+            if (clone[cfKey]?.Type == JTokenType.String
+                && string.Equals((string)clone[cfKey]!, "any", StringComparison.Ordinal))
+                clone.Remove(cfKey);
+        }
+        HifStrategyV2Store.NormalizePullSource(clone);
+        return clone;
+    }
+
+    private static bool SequenceEquivalent(JObject a, JObject b) =>
+        TokensEquivalent(CanonicalizeSequence(a), CanonicalizeSequence(b));
 
     private static void DiffPriorityCards(
         JObject? userBattle,
@@ -491,8 +614,8 @@ public static class HifDefaultStrategyDiff
             var defRank = i + 1;
             var defVal = ReadPriorityValue(defaultBattle, id, i);
             var defSummary = defHasCustom
-                ? $"内置顺位 #{defRank}（优先级 {FormatPriorityValue(defVal)}）"
-                : $"内置顺位 #{defRank}";
+                ? $"顺位 #{defRank}（优先级 {FormatPriorityValue(defVal)}）"
+                : $"顺位 #{defRank}";
 
             if (!userRank.TryGetValue(id, out var uIdx))
             {
@@ -513,8 +636,8 @@ public static class HifDefaultStrategyDiff
             if (!orderMatches || !valueMatches)
             {
                 var userSummary = userHasCustom || defHasCustom
-                    ? $"当前顺位 #{uIdx + 1}（优先级 {FormatPriorityValue(userVal)}）"
-                    : $"当前顺位 #{uIdx + 1}";
+                    ? $"顺位 #{uIdx + 1}（优先级 {FormatPriorityValue(userVal)}）"
+                    : $"顺位 #{uIdx + 1}";
                 addEntry(new HifDefaultDiffEntry(
                     $"{PrefixPriorityCards}{id}",
                     SectionPriorityCards,
@@ -724,11 +847,12 @@ public static class HifDefaultStrategyDiff
         JObject? userAcq,
         JObject? defaultAcq,
         Func<int, string>? cardNameResolver,
+        Func<int, int, string>? customOptionNameResolver,
         Action<HifDefaultDiffEntry> addEntry)
     {
         if (defaultAcq == null) return;
 
-        // 1. 优先获卡（顺序敏感）
+        // 1. 优先获取（顺序敏感）
         DiffOrderedIdList(
             ReadIntIds(userAcq?["preferred_card_ids"]),
             ReadIntIds(defaultAcq["preferred_card_ids"]),
@@ -737,8 +861,8 @@ public static class HifDefaultStrategyDiff
             ordered: true,
             id => ResolveCardName(id, cardNameResolver),
             "未加入",
-            r => $"当前获卡顺位 #{r}",
-            r => $"内置获卡顺位 #{r}",
+            r => $"优先获取顺位 #{r}",
+            r => $"优先获取顺位 #{r}",
             addEntry);
 
         // 2. 授业换出（合并 swap_out_card_ids 与 swap_out_options[cardId]）
@@ -759,7 +883,9 @@ public static class HifDefaultStrategyDiff
             foreach (var prop in defSwapOpts.Properties())
             {
                 if (int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cid)
-                    && cid > 0 && !allDefaultSwapIds.Contains(cid))
+                    && cid > 0
+                    && CanonicalizeSwapOutOption(prop.Value) != null
+                    && !allDefaultSwapIds.Contains(cid))
                     allDefaultSwapIds.Add(cid);
             }
         }
@@ -769,8 +895,8 @@ public static class HifDefaultStrategyDiff
             var idKey = cardId.ToString(CultureInfo.InvariantCulture);
             var inDefList = defSwapSet.Contains(cardId);
             var inUserList = userSwapSet.Contains(cardId);
-            var defOpt = defSwapOpts?[idKey];
-            var userOpt = userSwapOpts?[idKey];
+            var defOpt = CanonicalizeSwapOutOption(defSwapOpts?[idKey]);
+            var userOpt = CanonicalizeSwapOutOption(userSwapOpts?[idKey]);
             var userHasAny = inUserList || userOpt != null;
             var name = ResolveCardName(cardId, cardNameResolver);
 
@@ -803,16 +929,8 @@ public static class HifDefaultStrategyDiff
             }
         }
 
-        // 3. 授业换出通用设置（auto_clear_trouble）
-        DiffCompoundSettings(
-            KeyAcquisitionSettings,
-            SectionSwapOutCards,
-            "授业换出通用设置",
-            userAcq,
-            defaultAcq,
-            ["auto_clear_trouble"],
-            FormatAcquisitionSettingField,
-            addEntry);
+        // 3. 授业换出通用设置（auto_clear_trouble + 可选 swap_out_upgrade_policy）
+        DiffAcquisitionSettings(userAcq, defaultAcq, addEntry);
 
         // 4. 定制目标（按 card_id 唯一匹配）
         var defCusts = ReadObjects(defaultAcq["customizations"]);
@@ -837,9 +955,9 @@ public static class HifDefaultStrategyDiff
                     HifDefaultDiffKind.Added,
                     DefaultSelected: true,
                     "未配置",
-                    SummarizeCustomization(defEntry)));
+                    SummarizeCustomization(defEntry, customOptionNameResolver)));
             }
-            else if (!TokensEquivalent(userEntry, defEntry))
+            else if (!CustomizationEquivalent(userEntry, defEntry))
             {
                 addEntry(new HifDefaultDiffEntry(
                     $"{PrefixCustomCards}{cardId}",
@@ -847,8 +965,8 @@ public static class HifDefaultStrategyDiff
                     name,
                     HifDefaultDiffKind.Modified,
                     DefaultSelected: false,
-                    SummarizeCustomization(userEntry),
-                    SummarizeCustomization(defEntry)));
+                    SummarizeCustomization(userEntry, customOptionNameResolver),
+                    SummarizeCustomization(defEntry, customOptionNameResolver)));
             }
         }
     }
@@ -894,17 +1012,25 @@ public static class HifDefaultStrategyDiff
             foreach (var cardId in selectedSwaps)
             {
                 var idKey = cardId.ToString(CultureInfo.InvariantCulture);
-                if (defOpts?[idKey] is { } defOpt)
-                    userOpts[idKey] = defOpt.DeepClone();
+                var canonicalOpt = CanonicalizeSwapOutOption(defOpts?[idKey]);
+                if (canonicalOpt != null)
+                    userOpts[idKey] = canonicalOpt;
                 else
                     userOpts.Remove(idKey);
             }
             userAcq["swap_out_options"] = userOpts;
         }
 
-        // 3. auto_clear_trouble
+        // 3. auto_clear_trouble + 可选 swap_out_upgrade_policy
         if (activeKeys.Contains(KeyAcquisitionSettings))
-            CopyNamedProperties(userAcq, defaultAcq, ["auto_clear_trouble"]);
+        {
+            CopyNamedProperties(userAcq, defaultAcq, ["auto_clear_trouble", "swap_out_upgrade_policy"]);
+            if (userAcq["swap_out_upgrade_policy"]?.Type == JTokenType.String
+                && string.Equals((string)userAcq["swap_out_upgrade_policy"]!, HifStrategyV2Store.DefaultSwapOutUpgradePolicy, StringComparison.Ordinal))
+            {
+                userAcq.Remove("swap_out_upgrade_policy");
+            }
+        }
 
         // 4. customizations
         var selectedCustomIds = ExtractSelectedIntIds(activeKeys, PrefixCustomCards);
@@ -920,6 +1046,73 @@ public static class HifDefaultStrategyDiff
         }
     }
 
+    private static void DiffAcquisitionSettings(
+        JObject? userAcq,
+        JObject defaultAcq,
+        Action<HifDefaultDiffEntry> addEntry)
+    {
+        var defSubset = new JObject();
+        var userSubset = new JObject();
+        if (defaultAcq["auto_clear_trouble"] is { } defAutoClear)
+            defSubset["auto_clear_trouble"] = defAutoClear.DeepClone();
+        if (userAcq?["auto_clear_trouble"] is { } userAutoClear)
+            userSubset["auto_clear_trouble"] = userAutoClear.DeepClone();
+
+        var userHasBase = userSubset.Count > 0;
+        if (defaultAcq["swap_out_upgrade_policy"] != null)
+        {
+            defSubset["swap_out_upgrade_policy"] = HifStrategyV2Store.GetSwapOutUpgradePolicy(defaultAcq);
+            if (userAcq?["swap_out_upgrade_policy"] != null || userHasBase)
+                userSubset["swap_out_upgrade_policy"] = HifStrategyV2Store.GetSwapOutUpgradePolicy(userAcq);
+        }
+        if (defSubset.Count == 0) return;
+
+        if (userSubset.Count == 0)
+        {
+            if (defSubset.Count == 1
+                && defSubset["swap_out_upgrade_policy"]?.Type == JTokenType.String
+                && string.Equals((string)defSubset["swap_out_upgrade_policy"]!, HifStrategyV2Store.DefaultSwapOutUpgradePolicy, StringComparison.Ordinal))
+            {
+                return;
+            }
+            var summary = string.Join("，", defSubset.Properties().Select(p => FormatAcquisitionSettingField(p.Name, p.Value)));
+            addEntry(new HifDefaultDiffEntry(
+                KeyAcquisitionSettings,
+                SectionSwapOutCards,
+                "授业换出通用设置",
+                HifDefaultDiffKind.Added,
+                DefaultSelected: true,
+                "未配置",
+                summary));
+            return;
+        }
+
+        if (!TokensEquivalent(userSubset, defSubset))
+        {
+            var (userSummary, defSummary) = SummarizeObjectDiff(userSubset, defSubset, FormatAcquisitionSettingField);
+            addEntry(new HifDefaultDiffEntry(
+                KeyAcquisitionSettings,
+                SectionSwapOutCards,
+                "授业换出通用设置",
+                HifDefaultDiffKind.Modified,
+                DefaultSelected: false,
+                userSummary,
+                defSummary));
+        }
+    }
+
+    private static JObject? CanonicalizeSwapOutOption(JToken? token)
+    {
+        if (token is not JObject obj) return null;
+        var clone = (JObject)obj.DeepClone();
+        if (clone["upgrade_preference"]?.Type == JTokenType.String
+            && string.Equals((string)clone["upgrade_preference"]!, HifStrategyV2Store.DefaultSwapOutCardUpgradePref, StringComparison.Ordinal))
+        {
+            clone.Remove("upgrade_preference");
+        }
+        return clone.Count == 0 ? null : clone;
+    }
+
     #endregion
 
     #region Drinks Diff & Apply
@@ -932,6 +1125,7 @@ public static class HifDefaultStrategyDiff
     private static void DiffDrinks(
         JObject? userDrinks,
         JObject? defaultDrinks,
+        Func<int, string>? cardNameResolver,
         Func<int, string>? drinkNameResolver,
         Action<HifDefaultDiffEntry> addEntry)
     {
@@ -999,7 +1193,8 @@ public static class HifDefaultStrategyDiff
                         inDefBuy ? defBuyRank[drinkId] + 1 : 0,
                         inDefDisabled,
                         defDrinkRules,
-                        defLimit)));
+                        defLimit,
+                        cardNameResolver)));
                 continue;
             }
 
@@ -1035,14 +1230,16 @@ public static class HifDefaultStrategyDiff
                         inUserBuy ? userBuyRank[drinkId] + 1 : 0,
                         inUserDisabled,
                         userDrinkRules,
-                        userLimit),
+                        userLimit,
+                        cardNameResolver),
                     SummarizeDrink(
                         inDefPref ? defPrefRank[drinkId] + 1 : 0,
                         inDefKeep ? defKeepRank[drinkId] + 1 : 0,
                         inDefBuy ? defBuyRank[drinkId] + 1 : 0,
                         inDefDisabled,
                         defDrinkRules,
-                        defLimit)));
+                        defLimit,
+                        cardNameResolver)));
             }
         }
 
@@ -1118,7 +1315,7 @@ public static class HifDefaultStrategyDiff
                 var replacements = new List<JToken>();
                 foreach (var defRule in defRules.Where(r => TryGetInt(r["drink_id"], out var did) && did == drinkId))
                 {
-                    var clone = (JObject)defRule.DeepClone();
+                    var clone = CanonicalizeDrinkRule(defRule);
                     var ruleId = GetNonEmptyString(clone["id"]) ?? $"dr_{drinkId}";
                     if (!otherUsedIds.Add(ruleId))
                     {
@@ -1296,7 +1493,7 @@ public static class HifDefaultStrategyDiff
             }
             else if (!TokensEquivalent(userSchedObj, defSchedObj))
             {
-                var (userSummary, defSummary) = SummarizeObjectDiff(userSchedObj, defSchedObj, FormatScheduleField);
+                var (userSummary, defSummary) = SummarizeScheduleDiff(userSchedObj, defSchedObj);
                 addEntry(new HifDefaultDiffEntry(
                     KeySchedule,
                     SectionScheduleAndShop,
@@ -1750,6 +1947,25 @@ public static class HifDefaultStrategyDiff
                     {
                         continue;
                     }
+                    if (string.Equals(prop.Name, "decision_mode", StringComparison.Ordinal)
+                        && bObj.ContainsKey("priority_card_ids"))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(prop.Name, "early_deck_compression", StringComparison.Ordinal)
+                        && bObj.ContainsKey("priority_card_ids")
+                        && prop.Value is JObject edcObj
+                        && !(edcObj["enabled"]?.Type == JTokenType.Boolean && (bool)edcObj["enabled"]!))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(prop.Name, "prefer_customized", StringComparison.Ordinal)
+                        && bObj.ContainsKey("priority_card_ids")
+                        && prop.Value.Type == JTokenType.Boolean
+                        && (bool)prop.Value!)
+                    {
+                        continue;
+                    }
                     if (IsOptionalScheduleBoolFlag(prop.Name)
                         && bObj.ContainsKey("day3_action")
                         && prop.Value.Type == JTokenType.Boolean
@@ -1757,7 +1973,21 @@ public static class HifDefaultStrategyDiff
                     {
                         continue;
                     }
+                    if (string.Equals(prop.Name, "swap_out_upgrade_policy", StringComparison.Ordinal)
+                        && bObj.ContainsKey("swap_out_card_ids")
+                        && prop.Value.Type == JTokenType.String
+                        && string.Equals((string)prop.Value!, HifStrategyV2Store.DefaultSwapOutUpgradePolicy, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
                     return false;
+                }
+                if (string.Equals(prop.Name, "swap_out_options", StringComparison.Ordinal)
+                    && bObj.ContainsKey("swap_out_card_ids")
+                    && prop.Value is JObject swapOptsObj
+                    && swapOptsObj.Properties().All(p => p.Value is JObject && CanonicalizeSwapOutOption(p.Value) == null))
+                {
+                    continue;
                 }
                 if (!MatchesBlankSubset(prop.Value, blankVal))
                     return false;
@@ -1813,6 +2043,20 @@ public static class HifDefaultStrategyDiff
         return true;
     }
 
+    private static JObject CanonicalizeDrinkRule(JObject rule)
+    {
+        var clone = (JObject)rule.DeepClone();
+        HifStrategyV2Store.NormalizeOptionalIdList(clone, "hand_contains_card_ids");
+        HifStrategyV2Store.NormalizeOptionalIdList(clone, "hand_excludes_card_ids");
+        if (clone["min_playable_cards"]?.Type == JTokenType.Null)
+            clone.Remove("min_playable_cards");
+        if (clone["max_uses_per_turn"]?.Type == JTokenType.Null)
+            clone.Remove("max_uses_per_turn");
+        if (clone["make_hand_room"]?.Type == JTokenType.Boolean && !(bool)clone["make_hand_room"]!)
+            clone.Remove("make_hand_room");
+        return clone;
+    }
+
     private static bool DrinkRulesEquivalent(
         List<JObject> userRules,
         List<JObject> defaultRules,
@@ -1823,10 +2067,10 @@ public static class HifDefaultStrategyDiff
         if (userRules.Count != defaultRules.Count) return false;
         for (var i = 0; i < userRules.Count; i++)
         {
-            if (TokensEquivalent(userRules[i], defaultRules[i])) continue;
+            var uCopy = CanonicalizeDrinkRule(userRules[i]);
+            var dCopy = CanonicalizeDrinkRule(defaultRules[i]);
+            if (TokensEquivalent(uCopy, dCopy)) continue;
 
-            var uCopy = (JObject)userRules[i].DeepClone();
-            var dCopy = (JObject)defaultRules[i].DeepClone();
             var relaxed = false;
 
             // 若默认规则 id 已被用户其他饮料占用导致合入时自动去重改名，忽略 id 字段差异
@@ -2223,58 +2467,336 @@ public static class HifDefaultStrategyDiff
     private static string FormatBool(JToken? token) =>
         token?.Type == JTokenType.Boolean ? ((bool)token! ? "开" : "关") : "未设置";
 
-    private static string SummarizeCardRules(List<JObject> rules)
+    private static string FormatCardIdList(List<int> ids, Func<int, string>? cardNameResolver)
+    {
+        var preview = string.Join("/", ids.Take(2).Select(id => ResolveCardName(id, cardNameResolver)));
+        return ids.Count > 2 ? $"{preview}等{ids.Count}张" : preview;
+    }
+
+    private static string ResolveCustomOptionName(int cardId, int optionId, Func<int, int, string>? resolver)
+    {
+        var resolved = resolver?.Invoke(cardId, optionId);
+        return string.IsNullOrWhiteSpace(resolved) ? $"#{optionId}" : resolved;
+    }
+
+    private static bool CustomizationEquivalent(JObject a, JObject b) =>
+        TokensEquivalent(CanonicalizeCustomization(a), CanonicalizeCustomization(b));
+
+    private static JObject CanonicalizeCustomization(JObject entry)
+    {
+        var clone = (JObject)entry.DeepClone();
+        if (clone["protect_from_swap_out"]?.Type != JTokenType.Boolean)
+            clone["protect_from_swap_out"] = true;
+        return clone;
+    }
+
+    private static string SummarizeCardRules(
+        List<JObject> rules,
+        Func<int, string>? cardNameResolver,
+        Func<int, int, string>? customOptionNameResolver = null)
     {
         if (rules.Count == 0) return "无条件规则";
         var parts = new List<string>();
         foreach (var rule in rules.Take(2))
         {
             var attrs = new List<string>();
-            if (rule["priority_override"] is { Type: not JTokenType.Null } po) attrs.Add($"覆写={po}");
-            if (rule["priority_boost"] is { Type: not JTokenType.Null } pb) attrs.Add($"加权={pb}");
-            if (rule["max_uses_per_battle"] is { Type: not JTokenType.Null } mu) attrs.Add($"限{mu}次");
-            if (rule["gate"]?.Type == JTokenType.Boolean) attrs.Add((bool)rule["gate"]! ? "满足才出" : "非门控");
-            var condCount = (rule["conditions"] as JArray)?.Count ?? 0;
-            if (condCount > 0) attrs.Add($"{condCount}条条件");
+            var cardId = TryGetInt(rule["card_id"], out var cid) ? cid : 0;
+            var explicitGate = rule["gate"]?.Type == JTokenType.Boolean ? (bool?)rule["gate"] : null;
+            var hasOverride = rule["priority_override"] is { Type: not JTokenType.Null };
+            var hasBoost = TryGetFiniteNumber(rule["priority_boost"], out var boostVal) && Math.Abs(boostVal) > 1e-9;
+            if (hasOverride)
+            {
+                var poText = TryGetFiniteNumber(rule["priority_override"], out var poVal)
+                    ? FormatPriorityValue(poVal)
+                    : rule["priority_override"]!.ToString();
+                attrs.Add($"指定优先级={poText}");
+            }
+            if (hasBoost)
+                attrs.Add(boostVal > 0 ? $"提前 +{FormatPriorityValue(boostVal)}" : $"延后 {FormatPriorityValue(Math.Abs(boostVal))}");
+            else if (explicitGate == false && !hasOverride)
+                attrs.Add("提前 +0（无变化）");
+            if (rule["max_uses_per_battle"] is { Type: not JTokenType.Null } mu) attrs.Add($"本场限 {mu} 次");
+            if (explicitGate == true || (explicitGate == null && !hasOverride && !hasBoost)) attrs.Add("满足条件才出牌");
+            var cf = (string?)rule["custom_filter"];
+            if (cf == "customized") attrs.Add("仅定制版");
+            else if (cf == "uncustomized") attrs.Add("仅未定制版");
+            if (TryGetInt(rule["min_custom_count"], out var mcc) && mcc is >= 1 and <= 3)
+                attrs.Add($"定制≥{mcc}项");
+            var optIds = ReadIntIds(rule["custom_option_ids"]);
+            if (optIds.Count > 0)
+            {
+                var optPreview = string.Join("/", optIds.Take(2).Select(oid => ResolveCustomOptionName(cardId, oid, customOptionNameResolver)))
+                    + (optIds.Count > 2 ? "…" : "");
+                attrs.Add($"指定{optIds.Count}项定制（{optPreview}）");
+            }
+            var handContains = ReadIntIds(rule["hand_contains_card_ids"]);
+            if (handContains.Count > 0)
+                attrs.Add($"手牌包含{FormatCardIdList(handContains, cardNameResolver)}");
+            var handExcludes = ReadIntIds(rule["hand_excludes_card_ids"]);
+            if (handExcludes.Count > 0)
+                attrs.Add($"手牌不含{FormatCardIdList(handExcludes, cardNameResolver)}");
+            var condSummary = SummarizeHudConditions(rule["conditions"]);
+            if (!string.IsNullOrEmpty(condSummary)) attrs.Add(condSummary);
             parts.Add(attrs.Count > 0 ? string.Join("/", attrs) : "默认规则");
         }
         var body = string.Join("；", parts);
         return rules.Count > 2 ? $"{rules.Count} 条（{body} 等）" : $"{rules.Count} 条（{body}）";
     }
 
-    private static string FormatBattleSettingField(string field, JToken? val) => field switch
+    private static string SummarizeHudConditions(JToken? token)
     {
-        "unknown_priority" => $"未配置卡优先级={(val == null ? "未设置" : val.ToString())}",
+        if (token is not JArray arr || arr.Count == 0) return "";
+        var items = new List<string>();
+        foreach (var cond in arr.OfType<JObject>().Take(3))
+            items.Add(FormatHudCondition(cond));
+        var joined = string.Join(" 且 ", items);
+        return arr.Count > 3 ? $"{joined} 等{arr.Count}条条件" : joined;
+    }
+
+    private static string FormatHudCondition(JObject cond)
+    {
+        var metric = (string?)cond["metric"] ?? "";
+        var op = (string?)cond["op"] ?? "";
+        var label = HifStrategyV2Store.HudMetricLabels.TryGetValue(metric, out var mapped) ? mapped : metric;
+        if (metric == "multiplier_pct" && label.EndsWith(" (%)", StringComparison.Ordinal))
+            label = label[..^4];
+        var opText = op switch
+        {
+            "<=" => "≤",
+            ">=" => "≥",
+            "==" => "=",
+            "!=" => "≠",
+            "in" => " 属于 ",
+            "not_in" => " 不属于 ",
+            _ => op
+        };
+        string valText;
+        if (metric == "attribute")
+        {
+            static string MapAttr(string raw) => raw switch { "vocal" => "Vo", "dance" => "Da", "visual" => "Vi", _ => raw };
+            valText = cond["value"] is JArray list
+                ? string.Join("/", list.Values<string>().Where(v => v != null).Select(v => MapAttr(v!)))
+                : MapAttr((string?)cond["value"] ?? "");
+        }
+        else if (metric == "pointer_state")
+        {
+            static string MapPtr(string raw) => raw switch { "full_power" => "全力", "strong" => "強気", "preserve" => "温存", _ => raw };
+            valText = cond["value"] is JArray list
+                ? string.Join("/", list.Values<string>().Where(v => v != null).Select(v => MapPtr(v!)))
+                : MapPtr((string?)cond["value"] ?? "");
+        }
+        else if (cond["value"]?.Type == JTokenType.Boolean)
+        {
+            valText = (bool)cond["value"]! ? "是" : "否";
+        }
+        else
+        {
+            var unit = metric switch
+            {
+                "remaining_turns" or "turns_until_last_main_attr" or "extra_turn" => "回合",
+                "remaining_card_uses" or "additional_card_uses" or "double_card_effect" => "次",
+                "hand_card_count" => "张",
+                "stamina_pct" or "multiplier_pct" => "%",
+                _ => ""
+            };
+            valText = (cond["value"]?.ToString() ?? "") + unit;
+        }
+        return $"{label}{opText}{valText}";
+    }
+
+    private static string SummarizeBattleSettingsAdded(JObject defSubset, Func<int, string>? cardNameResolver)
+    {
+        var parts = new List<string>();
+        var unconfiguredHandled = false;
+        foreach (var prop in defSubset.Properties())
+        {
+            if (prop.Name is "unconfigured_card_policy" or "unconfigured_card_preference")
+            {
+                if (!unconfiguredHandled)
+                {
+                    parts.Add(FormatUnconfiguredCombined(defSubset));
+                    unconfiguredHandled = true;
+                }
+                continue;
+            }
+            parts.Add(FormatBattleSettingField(prop.Name, prop.Value, cardNameResolver));
+        }
+        return string.Join("，", parts);
+    }
+
+    private static (string UserSummary, string DefaultSummary) SummarizeBattleSettingsDiff(
+        JObject userSubset,
+        JObject defSubset,
+        Func<int, string>? cardNameResolver)
+    {
+        var userParts = new List<string>();
+        var defParts = new List<string>();
+        var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in defSubset.Properties())
+            if (seen.Add(p.Name)) keys.Add(p.Name);
+        foreach (var p in userSubset.Properties())
+            if (seen.Add(p.Name)) keys.Add(p.Name);
+
+        var unconfiguredHandled = false;
+        foreach (var k in keys)
+        {
+            if (k is "unconfigured_card_policy" or "unconfigured_card_preference")
+            {
+                if (unconfiguredHandled) continue;
+                unconfiguredHandled = true;
+                var policySame = TokensEquivalent(userSubset["unconfigured_card_policy"], defSubset["unconfigured_card_policy"]);
+                var prefSame = TokensEquivalent(userSubset["unconfigured_card_preference"], defSubset["unconfigured_card_preference"]);
+                if (policySame && prefSame) continue;
+                var uText = FormatUnconfiguredCombined(userSubset);
+                var dText = FormatUnconfiguredCombined(defSubset);
+                if (string.Equals(uText, dText, StringComparison.Ordinal))
+                {
+                    // 极少数仅非活跃子字段（如 mental 模式下隐藏的 remaining_turns_lte）不同时补明细节，避免同文对比
+                    uText = FormatUnconfiguredCombined(userSubset, includeDetailedPreference: true);
+                    dText = FormatUnconfiguredCombined(defSubset, includeDetailedPreference: true);
+                }
+                userParts.Add(uText);
+                defParts.Add(dText);
+                continue;
+            }
+
+            var uVal = userSubset[k];
+            var dVal = defSubset[k];
+            if (TokensEquivalent(uVal, dVal)) continue;
+            userParts.Add(FormatBattleSettingField(k, uVal, cardNameResolver));
+            defParts.Add(FormatBattleSettingField(k, dVal, cardNameResolver));
+        }
+
+        var userSummary = userParts.Count == 0 ? "与默认一致" : string.Join("，", userParts.Take(4)) + (userParts.Count > 4 ? $" 等 {userParts.Count} 项" : "");
+        var defSummary = defParts.Count == 0 ? "与默认一致" : string.Join("，", defParts.Take(4)) + (defParts.Count > 4 ? $" 等 {defParts.Count} 项" : "");
+        return (userSummary, defSummary);
+    }
+
+    private static string FormatUnconfiguredCombined(JObject subset, bool includeDetailedPreference = false)
+    {
+        var policyToken = subset["unconfigured_card_policy"];
+        var pref = subset["unconfigured_card_preference"] as JObject;
+        var hasPolicy = policyToken != null;
+        if (!hasPolicy && pref != null)
+            return $"未配置卡偏好={FormatUnconfiguredPreference(pref)}";
+        if (hasPolicy && pref == null)
+            return $"未配置卡策略={FormatUnconfiguredPolicy((string?)policyToken)}";
+        if (!hasPolicy)
+            return "未配置卡策略=未设置";
+
+        var rawPolicy = (string?)policyToken;
+        var normPolicy = rawPolicy == "smart" ? "default" : rawPolicy;
+        var mode = (string?)pref!["mode"] ?? "none";
+        var lateTurns = TryGetInt(pref["remaining_turns_lte"], out var lt) ? lt : 3;
+        var up = pref["prefer_upgraded"]?.Type == JTokenType.Boolean && (bool)pref["prefer_upgraded"]!;
+        var upSuffix = up ? "，优先使用强化卡" : "";
+
+        string formatted;
+        if (normPolicy == "default" && mode == "none")
+        {
+            formatted = $"未配置卡策略=自动分层（收尾≤{lateTurns}回合{upSuffix}）";
+        }
+        else if (normPolicy == "mental" && mode == "mental")
+        {
+            formatted = up ? "未配置卡策略=优先精神卡 (M)（优先使用强化卡）" : "未配置卡策略=优先精神卡 (M)";
+        }
+        else if (normPolicy == "active" && mode == "active")
+        {
+            formatted = up ? "未配置卡策略=优先行动卡 (A)（优先使用强化卡）" : "未配置卡策略=优先行动卡 (A)";
+        }
+        else if (normPolicy == "remaining_turns" && mode == "remaining_turns")
+        {
+            var early = FormatCardTypePreference((string?)pref["early"], "mental");
+            var late = FormatCardTypePreference((string?)pref["late"], "active");
+            formatted = $"未配置卡策略=按剩余回合切换（前{early}/后{late}，收尾≤{lateTurns}回合{upSuffix}）";
+        }
+        else
+        {
+            formatted = $"未配置卡策略={FormatUnconfiguredPolicy(rawPolicy)}（偏好={FormatUnconfiguredPreference(pref)}）";
+        }
+
+        if (includeDetailedPreference)
+        {
+            var early = FormatCardTypePreference((string?)pref["early"], "mental");
+            var late = FormatCardTypePreference((string?)pref["late"], "active");
+            formatted += $"[前{early}/后{late}/≤{lateTurns}回合]";
+        }
+        return formatted;
+    }
+
+    private static string FormatBattleSettingField(string field, JToken? val, Func<int, string>? cardNameResolver = null) => field switch
+    {
+        "prefer_customized" => $"同名卡优先出定制版={FormatBool(val)}",
+        "early_deck_compression" => $"早中期优先出限1回卡={FormatEarlyDeckCompression(val as JObject, cardNameResolver)}",
+        "unknown_priority" => $"未配置卡默认优先级={(val == null ? "未设置" : val.ToString())}",
         "unconfigured_card_policy" => $"未配置卡策略={FormatUnconfiguredPolicy((string?)val)}",
         "unconfigured_card_preference" => $"未配置卡偏好={FormatUnconfiguredPreference(val as JObject)}",
-        "hold_priority_ordered" => $"保留按顺位={FormatBool(val)}",
+        "hold_priority_ordered" => $"按勾选顺位保留={FormatBool(val)}",
         _ => $"{field}={val?.ToString() ?? "未设置"}"
     };
 
+    private static string FormatEarlyDeckCompression(JObject? cfg, Func<int, string>? cardNameResolver = null)
+    {
+        if (cfg == null || cfg["enabled"]?.Type != JTokenType.Boolean || !(bool)cfg["enabled"]!)
+            return "关";
+        var minTurns = TryGetInt(cfg["min_remaining_turns"], out var mt)
+            ? mt
+            : HifStrategyV2Store.DefaultEarlyCompressionMinTurns;
+        var scopeLabel = (string?)cfg["scope"] switch
+        {
+            "include_configured" => "包含已配置的限1回卡",
+            _ => "仅未配置的限1回卡"
+        };
+        var parts = new List<string> { $"剩余回合≥{minTurns}", scopeLabel };
+        if (cfg["priority"] is { Type: not JTokenType.Null } prioToken
+            && TryGetFiniteNumber(prioToken, out var prioVal) && prioVal >= 0)
+            parts.Add($"限1回卡插入位={FormatPriorityValue(prioVal)}");
+        if (cfg["prioritize_safe_extra_play"]?.Type == JTokenType.Boolean
+            && !(bool)cfg["prioritize_safe_extra_play"]!)
+            parts.Add("先打安全再动卡=关");
+        var excludedIds = ReadIntIds(cfg["exclude_card_ids"]);
+        if (excludedIds.Count > 0)
+        {
+            var namesSuffix = cardNameResolver != null ? $"（{FormatCardIdList(excludedIds, cardNameResolver)}）" : "";
+            parts.Add($"不参与早中期优先出限1回卡 {excludedIds.Count} 张{namesSuffix}");
+        }
+        return $"开（{string.Join("，", parts)}）";
+    }
+
     private static string FormatUnconfiguredPolicy(string? policy) => policy switch
     {
-        "default" or "smart" => "默认",
-        "mental" => "优先精神卡",
-        "active" => "优先行动卡",
+        "default" or "smart" => "自动分层",
+        "mental" => "优先精神卡 (M)",
+        "active" => "优先行动卡 (A)",
         "remaining_turns" => "按剩余回合切换",
         null => "未设置",
         _ => policy
+    };
+
+    private static string FormatCardTypePreference(string? raw, string fallback) => (raw ?? fallback) switch
+    {
+        "mental" => "精神卡 (M)",
+        "active" => "行动卡 (A)",
+        "none" => "不偏好",
+        var other => other
     };
 
     private static string FormatUnconfiguredPreference(JObject? pref)
     {
         if (pref == null) return "未设置";
         var mode = (string?)pref["mode"] ?? "none";
+        var lateTurns = TryGetInt(pref["remaining_turns_lte"], out var lt) ? lt : 3;
         var up = pref["prefer_upgraded"]?.Type == JTokenType.Boolean && (bool)pref["prefer_upgraded"]!;
-        var modeLabel = mode switch
+        var upSuffix = up ? "，优先使用强化卡" : "";
+        return mode switch
         {
-            "none" => "无",
-            "mental" => "精神优先",
-            "active" => "行动优先",
-            "remaining_turns" => $"前{(string?)pref["early"] ?? "mental"}/后{(string?)pref["late"] ?? "active"}(≤{pref["remaining_turns_lte"] ?? 3})",
-            _ => mode
+            "none" => $"自动分层（收尾≤{lateTurns}回合{upSuffix}）",
+            "mental" => up ? "优先精神卡 (M)（优先使用强化卡）" : "优先精神卡 (M)",
+            "active" => up ? "优先行动卡 (A)（优先使用强化卡）" : "优先行动卡 (A)",
+            "remaining_turns" => $"前{FormatCardTypePreference((string?)pref["early"], "mental")}/后{FormatCardTypePreference((string?)pref["late"], "active")}（收尾≤{lateTurns}回合{upSuffix}）",
+            _ => up ? $"{mode}（优先使用强化卡）" : mode
         };
-        return up ? $"{modeLabel}+优先强化" : modeLabel;
     }
 
     private static string FormatSequenceDisplayName(JObject seq, Func<int, string>? cardNameResolver)
@@ -2310,14 +2832,14 @@ public static class HifDefaultStrategyDiff
             parts.Add($"等待{waitTurns}回合");
             var policy = (string?)seq["target_policy"] switch
             {
-                "reserve_first" => "首次组合前保留",
-                "combo_only" => "仅用于衔接",
+                "reserve_first" => "首次组合前先不出",
+                "combo_only" => "只用于衔接",
                 "normal" => "可单独出",
                 var other => other ?? "可单独出"
             };
             parts.Add(policy);
             if (seq["wait_after_success"]?.Type == JTokenType.Boolean && (bool)seq["wait_after_success"]!)
-                parts.Add("成功后继续等待");
+                parts.Add("组合完成后，再次打出起始卡仍空过等待");
         }
         else
         {
@@ -2332,13 +2854,60 @@ public static class HifDefaultStrategyDiff
             if (before.Count > 0)
                 parts.Add($"前置饮={string.Join("/", before.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
             if (waiting.Count > 0)
-                parts.Add($"缺后续饮={string.Join("/", waiting.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
+                parts.Add($"缺后续卡用饮={string.Join("/", waiting.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
             if (after.Count > 0)
                 parts.Add($"后置饮={string.Join("/", after.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
+            if (drinks["targets"] is JObject targetDrinks)
+            {
+                var orderedTargetIds = new List<int>(targets);
+                foreach (var prop in targetDrinks.Properties())
+                {
+                    if (TryParseCanonicalPositiveIntKey(prop.Name, out var extraTid) && !orderedTargetIds.Contains(extraTid))
+                        orderedTargetIds.Add(extraTid);
+                }
+                foreach (var tid in orderedTargetIds)
+                {
+                    if (targetDrinks[tid.ToString(CultureInfo.InvariantCulture)] is not JObject td) continue;
+                    var tBefore = ReadIntIds(td["before"]);
+                    var tAfter = ReadIntIds(td["after"]);
+                    var tParts = new List<string>();
+                    if (tBefore.Count > 0)
+                        tParts.Add($"前置={string.Join("/", tBefore.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
+                    if (tAfter.Count > 0)
+                        tParts.Add($"后置={string.Join("/", tAfter.Select(d => ResolveDrinkName(d, drinkNameResolver)))}");
+                    if (tParts.Count > 0)
+                        parts.Add($"后续（{ResolveCardName(tid, cardNameResolver)}）用饮：{string.Join("，", tParts)}");
+                }
+            }
         }
 
-        var condCount = (seq["conditions"] as JArray)?.Count ?? 0;
-        if (condCount > 0) parts.Add($"{condCount}条条件");
+        if (seq["pull_source"] is JObject pullSource)
+        {
+            var pullDrinks = ReadIntIds(pullSource["drink_ids"]);
+            if (pullDrinks.Count > 0)
+            {
+                var psParts = new List<string>
+                {
+                    $"缺起始卡用饮={string.Join("/", pullDrinks.Select(d => ResolveDrinkName(d, drinkNameResolver)))}"
+                };
+                var psConds = SummarizeHudConditions(pullSource["conditions"]);
+                if (!string.IsNullOrEmpty(psConds))
+                    psParts.Add(psConds);
+                if (pullSource["make_hand_room"]?.Type == JTokenType.Boolean && (bool)pullSource["make_hand_room"]!)
+                    psParts.Add("满 5 张先腾空位");
+                parts.Add(string.Join("，", psParts));
+            }
+        }
+
+        var srcCf = (string?)seq["source_custom_filter"];
+        if (srcCf == "customized") parts.Add("起始仅定制");
+        else if (srcCf == "uncustomized") parts.Add("起始仅未定制");
+        var tgtCf = (string?)seq["target_custom_filter"];
+        if (tgtCf == "customized") parts.Add("后续仅定制");
+        else if (tgtCf == "uncustomized") parts.Add("后续仅未定制");
+
+        var condSummary = SummarizeHudConditions(seq["conditions"]);
+        if (!string.IsNullOrEmpty(condSummary)) parts.Add(condSummary);
         return string.Join("｜", parts);
     }
 
@@ -2349,23 +2918,45 @@ public static class HifDefaultStrategyDiff
         if (optionToken is JObject opt)
         {
             if (opt["prefer_uncustomized"]?.Type == JTokenType.Boolean)
-                parts.Add($"优先未定制={FormatBool(opt["prefer_uncustomized"])}");
+                parts.Add($"优先换出未定制版={FormatBool(opt["prefer_uncustomized"])}");
             if (opt["allow_customized"]?.Type == JTokenType.Boolean)
-                parts.Add($"允许换出已定制={FormatBool(opt["allow_customized"])}");
+                parts.Add($"允许换出定制版={FormatBool(opt["allow_customized"])}");
+            if (opt["upgrade_preference"]?.Type == JTokenType.String
+                && (string)opt["upgrade_preference"]! is { } upPref
+                && !string.Equals(upPref, HifStrategyV2Store.DefaultSwapOutCardUpgradePref, StringComparison.Ordinal))
+            {
+                var label = HifStrategyV2Store.SwapOutCardUpgradePrefLabels.TryGetValue(upPref, out var mapped)
+                    ? mapped
+                    : upPref;
+                parts.Add($"强化偏好={label}");
+            }
         }
         return parts.Count > 0 ? string.Join("，", parts) : "未配置";
     }
 
     private static string FormatAcquisitionSettingField(string field, JToken? val) => field switch
     {
-        "auto_clear_trouble" => $"自动清理麻烦卡={FormatBool(val)}",
+        "auto_clear_trouble" => $"自动清理烦恼卡={FormatBool(val)}",
+        "swap_out_upgrade_policy" => $"换出强化卡策略={FormatSwapOutUpgradePolicy((string?)val)}",
         _ => $"{field}={val?.ToString() ?? "未设置"}"
     };
 
-    private static string SummarizeCustomization(JObject entry)
+    private static string FormatSwapOutUpgradePolicy(string? policy)
     {
+        var effective = string.IsNullOrWhiteSpace(policy)
+            ? HifStrategyV2Store.DefaultSwapOutUpgradePolicy
+            : policy;
+        return HifStrategyV2Store.SwapOutUpgradePolicyLabels.TryGetValue(effective, out var label)
+            ? label
+            : effective;
+    }
+
+    private static string SummarizeCustomization(JObject entry, Func<int, int, string>? customOptionNameResolver = null)
+    {
+        var cardId = TryGetInt(entry["card_id"], out var cid) ? cid : 0;
         var optCount = 0;
         var totalTarget = 0;
+        var itemLabels = new List<string>();
         if (entry["options"] is JObject optObj)
         {
             foreach (var p in optObj.Properties())
@@ -2374,16 +2965,55 @@ public static class HifDefaultStrategyDiff
                 {
                     optCount++;
                     totalTarget += cnt;
+                    var optLabel = int.TryParse(p.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var oid)
+                        ? ResolveCustomOptionName(cardId, oid, customOptionNameResolver)
+                        : p.Name;
+                    itemLabels.Add($"{optLabel}×{cnt}");
                 }
             }
         }
         else if (entry["options"] is JArray optArr)
         {
-            optCount = optArr.Count;
-            totalTarget = optArr.Count;
+            foreach (var item in optArr)
+            {
+                if (item.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)item))
+                {
+                    optCount++;
+                    totalTarget++;
+                    itemLabels.Add((string)item!);
+                }
+                else if (TryGetInt(item, out var directId))
+                {
+                    optCount++;
+                    totalTarget++;
+                    itemLabels.Add(ResolveCustomOptionName(cardId, directId, customOptionNameResolver));
+                }
+                else if (item is JObject obj)
+                {
+                    var cnt = TryGetInt(obj["target"] ?? obj["count"], out var c) && c > 0 ? c : 1;
+                    optCount++;
+                    totalTarget += cnt;
+                    string optLabel;
+                    if (obj["name"]?.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)obj["name"]))
+                        optLabel = (string)obj["name"]!;
+                    else if (TryGetInt(obj["option_id"], out var oid))
+                        optLabel = ResolveCustomOptionName(cardId, oid, customOptionNameResolver);
+                    else
+                        optLabel = "定制项";
+                    itemLabels.Add($"{optLabel}×{cnt}");
+                }
+                else
+                {
+                    optCount++;
+                    totalTarget++;
+                }
+            }
         }
-        var protect = entry["protect_from_swap_out"]?.Type == JTokenType.Boolean && (bool)entry["protect_from_swap_out"]!;
-        return $"定制项 {optCount} 项（目标 {totalTarget} 次），防换出={(protect ? "开" : "关")}";
+        var protect = entry["protect_from_swap_out"]?.Type != JTokenType.Boolean || (bool)entry["protect_from_swap_out"]!;
+        var detail = itemLabels.Count > 0
+            ? $"{string.Join("、", itemLabels.Take(3))}{(itemLabels.Count > 3 ? "…" : "")}，目标 {totalTarget} 次"
+            : $"目标 {totalTarget} 次";
+        return $"定制项 {optCount} 项（{detail}），换出时保护定制版={(protect ? "开" : "关")}";
     }
 
     private static string SummarizeDrink(
@@ -2392,7 +3022,8 @@ public static class HifDefaultStrategyDiff
         int buyRank,
         bool disabled,
         List<JObject> rules,
-        NormalizedDrinkLimit limit)
+        NormalizedDrinkLimit limit,
+        Func<int, string>? cardNameResolver)
     {
         var parts = new List<string>();
         if (disabled) parts.Add("禁用");
@@ -2400,53 +3031,131 @@ public static class HifDefaultStrategyDiff
         if (keepRank > 0) parts.Add($"保留#{keepRank}");
         if (buyRank > 0) parts.Add($"购买#{buyRank}");
         if (limit.Max.HasValue) parts.Add($"持有≤{limit.Max.Value}");
-        if (limit.PreBattle2Max.HasValue) parts.Add($"二战前≤{limit.PreBattle2Max.Value}");
+        if (limit.PreBattle2Max.HasValue) parts.Add($"本战 2 前≤{limit.PreBattle2Max.Value}");
         foreach (var rule in rules.Take(2))
-            parts.Add(FormatDrinkRule(rule));
+            parts.Add(FormatDrinkRule(rule, cardNameResolver));
         if (rules.Count > 2) parts.Add($"等{rules.Count}条规则");
         return parts.Count > 0 ? string.Join("、", parts) : "未配置";
     }
 
-    private static string FormatDrinkRule(JObject rule)
+    private static string FormatDrinkRule(JObject rule, Func<int, string>? cardNameResolver)
     {
         var trigger = (string?)rule["trigger"] switch
         {
-            "first_turn" => "第1回合",
+            "first_turn" => "每场第 1 回合",
             "remaining_turn" => rule["turn"] != null ? $"剩余回合={rule["turn"]}" : "剩余回合",
-            "combo_only" => "仅编排用饮",
-            "never" => "不自动用",
-            "hud_condition" => "HUD条件",
+            "combo_only" => "只在出牌编排中使用",
+            "never" => "不自动使用",
+            "hud_condition" => "按战斗条件触发",
             var other => other ?? "默认时机"
         };
-        var extras = new List<string> { trigger };
-        if (rule["follow_default"]?.Type == JTokenType.Boolean && (bool)rule["follow_default"]!)
-            extras.Add("跟随默认");
+        var followDefault = rule["follow_default"]?.Type == JTokenType.Boolean && (bool)rule["follow_default"]!;
+        var extras = new List<string> { followDefault ? $"跟随默认（{trigger}）" : trigger };
         if (rule["first_battle_enabled"]?.Type == JTokenType.Boolean && !(bool)rule["first_battle_enabled"]!)
-            extras.Add("一战禁用");
+            extras.Add("本战 1 禁用");
         if (rule["second_battle_enabled"]?.Type == JTokenType.Boolean && !(bool)rule["second_battle_enabled"]!)
-            extras.Add("二战禁用");
+            extras.Add("本战 2 禁用");
         if (TryGetInt(rule["first_battle_max_uses"], out var fbm) && fbm >= 0)
-            extras.Add($"一战上限{fbm}");
-        var condCount = (rule["conditions"] as JArray)?.Count ?? 0;
-        if (condCount > 0) extras.Add($"{condCount}条条件");
-        var retCount = (rule["retrieve_card_ids"] as JArray)?.Count ?? 0;
-        if (retCount > 0) extras.Add($"取回{retCount}卡");
+            extras.Add($"本战 1 上限 {fbm} 瓶");
+        if (TryGetInt(rule["max_uses_per_turn"], out var mut) && mut >= 1)
+            extras.Add($"单回合最多 {mut} 瓶");
+        var condSummary = SummarizeHudConditions(rule["conditions"]);
+        if (!string.IsNullOrEmpty(condSummary)) extras.Add(condSummary);
+        var retrieveIds = ReadIntIds(rule["retrieve_card_ids"]);
+        if (retrieveIds.Count > 0)
+            extras.Add($"选卡目标顺位 {retrieveIds.Count} 张（{FormatCardIdList(retrieveIds, cardNameResolver)}）");
+        var handContains = ReadIntIds(rule["hand_contains_card_ids"]);
+        if (handContains.Count > 0) extras.Add($"手牌包含{FormatCardIdList(handContains, cardNameResolver)}");
+        var handExcludes = ReadIntIds(rule["hand_excludes_card_ids"]);
+        if (handExcludes.Count > 0) extras.Add($"手牌不含{FormatCardIdList(handExcludes, cardNameResolver)}");
+        if (TryGetInt(rule["min_playable_cards"], out var mpc) && mpc >= 1)
+            extras.Add($"可出牌≥{mpc}张");
+        if (rule["make_hand_room"]?.Type == JTokenType.Boolean && (bool)rule["make_hand_room"]!)
+            extras.Add("满 5 张先腾空位");
         return string.Join("/", extras);
+    }
+
+    private static string FormatDrinkUseCap(JToken? token)
+    {
+        if (!TryGetInt(token, out var cap) || cap < 0)
+            return "不限量";
+        return $"最多 {cap} 瓶";
     }
 
     private static string FormatDrinkSettingField(string field, JToken? val) => field switch
     {
         "first_battle_policy" when val is JObject fbp =>
-            $"首战用饮={FormatBool(fbp["enabled"])}(上限={fbp["max_uses"] ?? -1}/未配置={fbp["unconfigured_max_uses"] ?? -1})",
+            $"一战饮料总上限={FormatDrinkUseCap(fbp["max_uses"])}，未配置饮料一战使用={FormatBool(fbp["enabled"])}（单种上限={FormatDrinkUseCap(fbp["unconfigured_max_uses"])}）",
         "default_timing" when val is JObject dt =>
-            $"默认时机={((string?)dt["mode"] switch { "first_turn" => "第1回合", "never" => "不自动用", "remaining_turn" => $"剩余回合={dt["turn"] ?? 4}", var m => m ?? "默认" })}",
+            $"默认时机={((string?)dt["mode"] switch { "first_turn" => "每场第 1 回合", "never" => "不自动使用", "remaining_turn" => $"剩余回合={dt["turn"] ?? 4}", var m => m ?? "默认" })}",
         _ => $"{field}={val?.ToString() ?? "未设置"}"
     };
 
+    private static string FormatLessonCategory(string? category) => category switch
+    {
+        "好调" => "好调/好印象/強気",
+        "集中" => "集中/元気/全力",
+        "不限" => "不限",
+        null => "未设置",
+        _ => category
+    };
+
+    private static string FormatRestDays(JArray arr)
+    {
+        var days = arr.Where(t => TryGetInt(t, out _)).Select(t => (int)t!).OrderBy(d => d).ToList();
+        return days.Count == 0 ? "休息日=无" : $"休息日=第 {string.Join("、", days)} 天";
+    }
+
+    private static (string UserSummary, string DefaultSummary) SummarizeScheduleDiff(JObject userObj, JObject defaultObj)
+    {
+        var dayActionDiffers = !TokensEquivalent(userObj["day3_action"], defaultObj["day3_action"])
+            || !TokensEquivalent(userObj["day6_action"], defaultObj["day6_action"]);
+
+        var userParts = new List<string>();
+        var defParts = new List<string>();
+        var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in defaultObj.Properties())
+            if (seen.Add(p.Name)) keys.Add(p.Name);
+        foreach (var p in userObj.Properties())
+            if (seen.Add(p.Name)) keys.Add(p.Name);
+
+        foreach (var k in keys)
+        {
+            var uVal = userObj[k];
+            var dVal = defaultObj[k];
+            if (TokensEquivalent(uVal, dVal)) continue;
+            // 第 3/6 天行动已发生变化时，同步派生的 rest_days 不重复占用预览槽位
+            if (k == "rest_days" && dayActionDiffers && NonDay36RestDaysMatch(uVal as JArray, dVal as JArray))
+                continue;
+            userParts.Add(FormatScheduleField(k, uVal));
+            defParts.Add(FormatScheduleField(k, dVal));
+        }
+
+        if (userParts.Count == 0 && !TokensEquivalent(userObj["rest_days"], defaultObj["rest_days"]))
+        {
+            userParts.Add(FormatScheduleField("rest_days", userObj["rest_days"]));
+            defParts.Add(FormatScheduleField("rest_days", defaultObj["rest_days"]));
+        }
+
+        var userText = userParts.Count == 0 ? "与默认一致" : string.Join("，", userParts.Take(4)) + (userParts.Count > 4 ? $" 等 {userParts.Count} 项" : "");
+        var defText = defParts.Count == 0 ? "与默认一致" : string.Join("，", defParts.Take(4)) + (defParts.Count > 4 ? $" 等 {defParts.Count} 项" : "");
+        return (userText, defText);
+    }
+
+    private static bool NonDay36RestDaysMatch(JArray? a, JArray? b)
+    {
+        static List<int> OtherDays(JArray? arr) =>
+            arr == null
+                ? []
+                : arr.Where(t => TryGetInt(t, out _)).Select(t => (int)t!).Where(d => d != 3 && d != 6).Distinct().OrderBy(d => d).ToList();
+        return OtherDays(a).SequenceEqual(OtherDays(b));
+    }
+
     private static string SummarizeScheduleCore(JObject sch)
     {
-        var l1 = $"{sch["lesson1_attr"]}/{sch["lesson1_category"]}";
-        var l2 = $"{sch["lesson2_attr"]}/{sch["lesson2_category"]}";
+        var l1 = $"{sch["lesson1_attr"]}/{FormatLessonCategory((string?)sch["lesson1_category"])}";
+        var l2 = $"{sch["lesson2_attr"]}/{FormatLessonCategory((string?)sch["lesson2_category"])}";
         var d3 = FormatDay3Action((string?)sch["day3_action"]);
         var d6 = FormatDay6Action((string?)sch["day6_action"]);
         var swap = FormatSecondSwapMode((string?)sch["second_swap_mode"]);
@@ -2464,24 +3173,24 @@ public static class HifDefaultStrategyDiff
 
     private static string FormatScheduleField(string field, JToken? val) => field switch
     {
-        "lesson1_attr" => $"授业1属性={val?.ToString() ?? "未设置"}",
-        "lesson1_category" => $"授业1类型={val?.ToString() ?? "未设置"}",
-        "lesson2_attr" => $"授业2属性={val?.ToString() ?? "未设置"}",
-        "lesson2_category" => $"授业2类型={val?.ToString() ?? "未设置"}",
-        "sp_priority" when val is JArray arr => $"SP顺位={string.Join(">", arr.Select(t => t.ToString()))}",
-        "rest_days" when val is JArray arr => $"休息日=[{string.Join(",", arr.Select(t => t.ToString()))}]",
-        "day3_action" => $"第3天={FormatDay3Action((string?)val)}",
-        "day6_action" => $"第6天={FormatDay6Action((string?)val)}",
-        "teacher_event" => $"教师事件={FormatBool(val)}",
-        "lesson_redraw" => $"授业重抽={FormatBool(val)}",
-        "supply_redraw" => $"支给重抽={FormatBool(val)}",
-        "revert_random_upgrade" => $"随机强化撤回={FormatBool(val)}",
-        "revert_random_change" => $"随机换卡撤回={FormatBool(val)}",
+        "lesson1_attr" => $"授业 1 属性={val?.ToString() ?? "未设置"}",
+        "lesson1_category" => $"授业 1 分类={FormatLessonCategory((string?)val)}",
+        "lesson2_attr" => $"授业 2 属性={val?.ToString() ?? "未设置"}",
+        "lesson2_category" => $"授业 2 分类={FormatLessonCategory((string?)val)}",
+        "sp_priority" when val is JArray arr => $"SP 顺位={string.Join(">", arr.Select(t => t.ToString()))}",
+        "rest_days" when val is JArray arr => FormatRestDays(arr),
+        "day3_action" => $"第 3 天={FormatDay3Action((string?)val)}",
+        "day6_action" => $"第 6 天={FormatDay6Action((string?)val)}",
+        "teacher_event" => $"老师活动（4 选 1 候选卡）={FormatBool(val)}",
+        "lesson_redraw" => $"授业再抽选={FormatBool(val)}",
+        "supply_redraw" => $"支给再抽选={FormatBool(val)}",
+        "revert_random_upgrade" => $"随机强化事件自动撤回={FormatBool(val)}",
+        "revert_random_change" => $"随机换卡事件自动撤回={FormatBool(val)}",
         "second_swap_mode" => $"二次换卡={FormatSecondSwapMode((string?)val)}",
-        "exam1_retry_threshold" => $"一战重试阈值={val?.ToString() ?? "0"}",
-        "exam2_fail_policy" => $"二战败退={FormatExam2FailPolicy((string?)val)}",
-        "recall_swap_mode" => $"回忆换卡={FormatRecallSwapMode((string?)val)}",
-        "use_items" when val is JObject ui => $"道具(支援Pt={FormatBool(ui["support_point"])}/笔记={FormatBool(ui["note"])})",
+        "exam1_retry_threshold" => $"本战 1 再挑战分数线={val?.ToString() ?? "0"}",
+        "exam2_fail_policy" => $"本战 2 败退={FormatExam2FailPolicy((string?)val)}",
+        "recall_swap_mode" => $"选拔回忆={FormatRecallSwapMode((string?)val)}",
+        "use_items" when val is JObject ui => $"道具（支援Pt={FormatBool(ui["support_point"])}/笔记={FormatBool(ui["note"])}）",
         _ => $"{field}={val?.ToString() ?? "未设置"}"
     };
 
@@ -2504,8 +3213,8 @@ public static class HifDefaultStrategyDiff
 
     private static string FormatSecondSwapMode(string? mode) => mode switch
     {
-        "none" => "无",
-        "prefer_first_out" => "优先换出首入卡",
+        "none" => "不做额外处理",
+        "prefer_first_out" => "优先换出首次换入卡",
         "consult_delete" => "相谈删卡",
         null => "未设置",
         _ => mode
@@ -2513,39 +3222,58 @@ public static class HifDefaultStrategyDiff
 
     private static string FormatExam2FailPolicy(string? policy) => policy switch
     {
-        "stop" => "停止",
-        "retry" => "重试",
-        "continue" => "继续",
-        "retry_then_continue" => "重试后继续",
-        "retry_then_stop" => "重试后停止",
+        "stop" => "停止任务",
+        "retry" => "自动再挑战",
+        "continue" => "继续下一局",
+        "retry_then_continue" => "再挑战后继续下一局",
+        "retry_then_stop" => "再挑战后停止任务",
         null => "未设置",
         _ => policy
     };
 
     private static string FormatRecallSwapMode(string? mode) => mode switch
     {
-        "skip" => "跳过",
-        "first" => "仅首次",
-        "always" => "每次",
-        "manual_first" => "首次手动",
-        "manual_every" => "每次手动",
+        "skip" => "不更换",
+        "first" or "manual_first" => "首局暂停手动更换",
+        "always" or "manual_every" => "每次暂停手动更换",
         null => "未设置",
         _ => mode
     };
 
-    private static string SummarizeShopFull(JObject shop) =>
-        $"定制商店={FormatBool(shop["enabled"])}，回复留P={shop["heal_reserve"] ?? 0}，购饮留P={shop["drink_reserve"] ?? 0}";
+    private static string SummarizeShopFull(JObject shop)
+    {
+        var parts = new List<string>();
+        if (shop["enabled"] != null)
+            parts.Add($"启用中场技能卡定制={FormatBool(shop["enabled"])}");
+        if (shop["interval_heal"]?.Type == JTokenType.Boolean && (bool)shop["interval_heal"]!)
+            parts.Add("中场未满体力自动回体=开");
+        if (shop["consult_buy_drink"]?.Type == JTokenType.Boolean && (bool)shop["consult_buy_drink"]!)
+            parts.Add("相谈购买饮料=开");
+        if (shop["custom_end_buy_drink"]?.Type == JTokenType.Boolean && (bool)shop["custom_end_buy_drink"]!)
+            parts.Add("定制结束后购买饮料=开");
+        if (shop["keep_drink_by_priority"]?.Type == JTokenType.Boolean && (bool)shop["keep_drink_by_priority"]!)
+            parts.Add("饮料栏满按优先级留饮=开");
+        if (shop["drink_fallback_buy"]?.Type == JTokenType.Boolean && (bool)shop["drink_fallback_buy"]!)
+            parts.Add("饮料补购（仅配置文件）=开");
+        if (shop["heal_reserve"] != null)
+            parts.Add($"回体保留 P 点数={shop["heal_reserve"]}");
+        if (shop["drink_reserve"] != null)
+            parts.Add($"买饮保留 P 点数={shop["drink_reserve"]}");
+        if (parts.Count == 0)
+            parts.AddRange(shop.Properties().Select(p => FormatShopField(p.Name, p.Value)));
+        return string.Join("，", parts);
+    }
 
     private static string FormatShopField(string field, JToken? val) => field switch
     {
-        "enabled" => $"定制商店={FormatBool(val)}",
-        "interval_heal" => $"间隔回复={FormatBool(val)}",
-        "consult_buy_drink" => $"相谈购饮={FormatBool(val)}",
-        "custom_end_buy_drink" => $"定制后购饮={FormatBool(val)}",
-        "keep_drink_by_priority" => $"按顺位留饮={FormatBool(val)}",
-        "drink_fallback_buy" => $"饮料兜底购={FormatBool(val)}",
-        "heal_reserve" => $"回复保留P点={val?.ToString() ?? "0"}",
-        "drink_reserve" => $"购饮保留P点={val?.ToString() ?? "0"}",
+        "enabled" => $"启用中场技能卡定制={FormatBool(val)}",
+        "interval_heal" => $"中场未满体力自动回体={FormatBool(val)}",
+        "consult_buy_drink" => $"相谈购买饮料={FormatBool(val)}",
+        "custom_end_buy_drink" => $"定制结束后购买饮料={FormatBool(val)}",
+        "keep_drink_by_priority" => $"饮料栏满按优先级留饮={FormatBool(val)}",
+        "drink_fallback_buy" => $"饮料补购（仅配置文件）={FormatBool(val)}",
+        "heal_reserve" => $"回体保留 P 点数={val?.ToString() ?? "0"}",
+        "drink_reserve" => $"买饮保留 P 点数={val?.ToString() ?? "0"}",
         _ => $"{field}={val?.ToString() ?? "未设置"}"
     };
 

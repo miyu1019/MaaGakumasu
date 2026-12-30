@@ -7,12 +7,16 @@ import re
 import sys
 import json
 import time
+import tempfile
 import unittest
 import subprocess
 import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 from contextlib import contextmanager, redirect_stdout
+
+import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,7 +81,7 @@ class HifVisionBenchTest(unittest.TestCase):
     def setUpClass(cls):
         cls.bench = _load_bench_module_without_maa()
 
-    def test_imports_and_runs_all_five_suites_strictly_without_maa(self):
+    def test_imports_and_runs_all_six_suites_strictly_without_maa(self):
         t0 = time.perf_counter()
         with _block_maa_imports():
             report = self.bench.run_benchmarks("all", seed=42, full=False, repo_root=DATA_ROOT)
@@ -86,6 +90,7 @@ class HifVisionBenchTest(unittest.TestCase):
         self.assertTrue(report["all_passed"], report["gates_failed"])
         self.assertEqual(report["gates_failed"], [])
         self.assertEqual(tuple(report["suites"].keys()), self.bench.SUITE_NAMES)
+        self.assertIn("custom_badge", self.bench.SUITE_NAMES)
         self.assertLess(elapsed, 5.0)
 
         # 关键零容忍安全不变量断言
@@ -94,9 +99,15 @@ class HifVisionBenchTest(unittest.TestCase):
         self.assertEqual(report["suites"]["hand_panel"]["metrics"]["merged_box_mis_trim_rate"], 0.0)
         self.assertEqual(report["suites"]["drink_vision"]["metrics"]["cross_rarity_false_skip_rate"], 0.0)
         self.assertEqual(report["suites"]["drink_vision"]["metrics"]["drinks_loaded"], 28)
-        self.assertEqual(report["suites"]["card_fallback"]["metrics"]["catalog_size"], 489)
+        self.assertEqual(report["suites"]["card_fallback"]["metrics"]["catalog_size"], 490)
         self.assertEqual(report["suites"]["card_fallback"]["metrics"]["sister_collision_rate"], 0.0)
         self.assertGreaterEqual(report["suites"]["drink_keep"]["metrics"]["scroll_delta_pass_rate"], 0.95)
+        cb_metrics = report["suites"]["custom_badge"]["metrics"]
+        self.assertEqual(cb_metrics["hard_negative_fpr"], 0.0)
+        self.assertEqual(cb_metrics["pale_false_abstain_rate"], 0.0)
+        self.assertEqual(cb_metrics["flash_abstain_rate"], 1.0)
+        self.assertGreaterEqual(cb_metrics["positive_recall"], 0.99)
+        self.assertGreaterEqual(cb_metrics["count_accuracy"], 0.99)
 
     def test_seed_determinism_and_single_suite_consistency(self):
         r1 = self.bench.run_benchmarks("all", seed=123, full=False, repo_root=DATA_ROOT)
@@ -161,19 +172,36 @@ class HifVisionBenchTest(unittest.TestCase):
         self.assertFalse(json.loads(buf_check.getvalue())["all_passed"])
         self.assertFalse(json.loads(buf_nocheck.getvalue())["all_passed"])
 
-    def test_cv2_none_graceful_degradation(self):
-        with patch.object(self.bench, "cv2", None):
-            for pure_suite in ("extra_turn", "hand_panel", "card_fallback"):
-                rep = self.bench.run_benchmarks(pure_suite, seed=42, full=False, repo_root=DATA_ROOT)
-                self.assertTrue(rep["all_passed"], f"{pure_suite}: {rep['gates_failed']}")
-            dv_rep = self.bench.run_benchmarks("drink_vision", seed=42, full=False, repo_root=DATA_ROOT)
-            self.assertFalse(dv_rep["all_passed"])
-            self.assertFalse(dv_rep["suites"]["drink_vision"]["metrics"]["cv2_available"])
-            self.assertEqual(dv_rep["suites"]["drink_vision"]["metrics"]["use_button_accuracy"], 1.0)
-            dk_rep = self.bench.run_benchmarks("drink_keep", seed=42, full=False, repo_root=DATA_ROOT)
-            self.assertFalse(dk_rep["all_passed"])
-            self.assertFalse(dk_rep["suites"]["drink_keep"]["metrics"]["cv2_available"])
-            self.assertEqual(dk_rep["suites"]["drink_keep"]["metrics"]["black_transition_pass_rate"], 1.0)
+    def test_real_manifest_cli_mode_supports_composite_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 模拟带右侧模板拼接条的 786×1280 图像，验证 --real-manifest 自动裁切 [:, :720]。
+            frame = np.full((1280, 786, 3), 60, dtype=np.uint8)
+            self.bench._paint_synthetic_custom_card(frame, [18, 884, 188, 250], card_kind="hand", custom_count=1, noise_sigma=0.0)
+            self.bench._paint_synthetic_custom_card(frame, [265, 884, 188, 250], card_kind="hand", glowstick_hard_neg=True, noise_sigma=0.0)
+            self.bench._paint_synthetic_custom_card(frame, [483, 884, 188, 250], card_kind="hand", custom_count=2, flash_mode="partial")
+            img_path = tmp_dir / "sample_frame.png"
+            self.assertTrue(cv2.imwrite(str(img_path), frame))
+            manifest_path = tmp_dir / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "cases": [
+                        {"image": "sample_frame.png", "box": [18, 884, 188, 250], "expected": True, "expected_count": 1},
+                        {"image": "sample_frame.png", "box": [265, 884, 188, 250], "expected": False, "expected_count": 0},
+                        {"image": "sample_frame.png", "box": [483, 884, 188, 250], "expected": None, "expected_count": None},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.bench.main(["--real-manifest", str(manifest_path), "--check", "--json"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["all_passed"])
+            m = out["suites"]["real_manifest"]["metrics"]
+            self.assertEqual((m["tp"], m["fp"], m["tn"], m["fn"], m["abstain_ok"]), (1, 0, 1, 0, 1))
+            self.assertEqual(m["count_accuracy"], 1.0)
 
     def test_no_maa_import_no_drive_letter_and_line_length_constraint(self):
         drive_re = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]")

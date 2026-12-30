@@ -22,6 +22,9 @@ class Page:
     def image(self):
         image = np.full((1280, 720, 3), 255, np.uint8)
         if self.submitted:
+            # 模拟已离开上限页后的普通非平帧（避免被纯白闪屏过渡门禁拦截）。
+            image[40:140, 40:680] = (175, 175, 175)
+            cv2.putText(image, 'NextPage', (60, 105), cv2.FONT_HERSHEY_SIMPLEX, .9, (40, 40, 40), 2)
             return image
         content = np.full((self.height, 720, 3), 255, np.uint8)
         for y, text in ((30, 'Received'), (420, 'Held')):
@@ -418,6 +421,7 @@ class KeepDrinkTest(unittest.TestCase):
         # 实测 20261031：领取动画后场景过渡超过单步 8 秒，随后才出现行动页。
         page = Page(selected=(True, False, True, True))
         blank = np.full((1280, 720, 3), 230, np.uint8)
+        blank[40:140, 40:680] = 160
         for transition, expected in ((15.0, '下一可操作页面已稳定'), (60.0, '交回HIF入口识别')):
             with self.subTest(transition=transition):
                 page.submitted, page.clicks = False, []
@@ -1114,6 +1118,593 @@ class CommonAndDrinksContractTest(unittest.TestCase):
         with patch.object(COMMON.time, "monotonic", side_effect=lambda: clock[0]), \
                 hif_patch("_hif_retry_network", side_effect=retry_then_stop):
             self.assertEqual(COMMON._hif_nonbattle_screencap(stop_ctx, max_retry_seconds=10.0), "network")
+
+    def test_keep_page_dimming_080x_to_100x_and_1080p_rows_scrollbar_and_info_glyph(self):
+        page = Page(selected=(False, True, True, False), capacity=3)
+        base = page.image()
+        # 在可见 3 行贴入 INFO_GLYPH 与标准浅灰轨道，验证 0.80x..1.0x 与 1080p 全链路不崩塌。
+        if KEEP.INFO_GLYPH is not None:
+            gh, gw = KEEP.INFO_GLYPH.shape[:2]
+            for top, _height in page.bounds[:3]:
+                patch_i = base[KEEP.VIEW[1] + top + 10 : KEEP.VIEW[1] + top + 10 + gh, 125 : 125 + gw]
+                patch_i[:] = (100, 100, 100)
+                patch_i[KEEP.INFO_GLYPH > 128] = (252, 252, 252)
+        base[KEEP.VIEW[1] : KEEP.VIEW[3], 676:686] = 255
+        cv2.rectangle(base, (677, 290), (683, 1050), (224, 224, 224), -1)
+        cv2.rectangle(base, (678, 320), (682, 620), (145, 145, 145), -1)
+
+        for scale in (1.0, 0.98, 0.90, 0.85, 0.80):
+            with self.subTest(scale=scale):
+                dimmed = np.clip(base.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+                rows = KEEP.page_rows(dimmed)
+                self.assertEqual(len(rows), 3, scale)
+                self.assertEqual([r["selected"] for r in rows], [False, True, True])
+                if KEEP.INFO_GLYPH is not None:
+                    self.assertTrue(all(r["info"] is not None for r in rows), scale)
+                geom = KEEP.scrollbar_geometry(dimmed)
+                self.assertIsNotNone(geom, scale)
+                self.assertLessEqual(geom[1] - geom[0], 750)
+                self.assertLessEqual(abs(geom[0] - 320), 1)
+                self.assertLessEqual(abs(geom[1] - 621), 1)
+                self.assertLessEqual(abs(geom[2] - 290), 1)
+                self.assertLessEqual(abs(geom[3] - 1051), 1)
+
+        scaled_1080 = cv2.resize(base, (1080, 1920))
+        self.assertEqual(len(KEEP.page_rows(scaled_1080)), 3)
+        self.assertIsNotNone(KEEP.scrollbar_geometry(scaled_1080))
+        # 非 9:16 横屏拒绝
+        landscape = np.full((720, 1280, 3), 255, np.uint8)
+        self.assertEqual(KEEP.page_rows(landscape), [])
+        self.assertIsNone(KEEP.scrollbar(landscape))
+
+    def test_page_rows_handles_three_tall_unselected_rows_with_sub_5pct_white_gap(self):
+        # 3 个高效果未选灰行（254px×3=762px），白缝仅 32px/794px (~4.0% < 5%)；p99 必须在 1.0x 与 0.80x 完整识别 3 行。
+        img = np.full((1280, 720, 3), 255, np.uint8)
+        vy0 = KEEP.VIEW[1]
+        for top in (6, 268, 530):
+            bottom = top + 254
+            cy = vy0 + (top + bottom) // 2
+            cv2.rectangle(img, (53, vy0 + top), (666, vy0 + bottom - 1), (247, 247, 247), -1)
+            cv2.rectangle(img, (65, cy - 36), (137, cy + 36), (60, 140, 210), -1)
+            cv2.rectangle(img, (616, cy - 13), (642, cy + 13), (200, 200, 200), -1)
+            cv2.line(img, (621, cy), (626, cy + 5), (255, 255, 255), 3)
+            cv2.line(img, (626, cy + 5), (637, cy - 6), (255, 255, 255), 3)
+
+        for scale in (1.0, 0.80):
+            with self.subTest(scale=scale):
+                frame = np.clip(img.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+                rows = KEEP.page_rows(frame)
+                self.assertEqual(len(rows), 3, scale)
+                self.assertEqual([r["selected"] for r in rows], [False, False, False])
+
+    def test_keep_page_rejects_non_keep_fp_patches_and_dim_viewport_swallow(self):
+        # 复现 Run #4 ProduceEndNext 非上限页误检：x=608:627 偏窄灰块、右侧行底不均且无白勾对比 -> 0 行
+        fake_non_keep = np.full((1280, 720, 3), 235, np.uint8)
+        fake_non_keep[457:584, 653:658] = 185
+        fake_non_keep[457:520, 653:658] = (120, 180, 210)
+        fake_non_keep[537:569, 608:627] = (185, 185, 197)
+        self.assertEqual(KEEP.page_rows(fake_non_keep), [])
+
+        # 0.80x 纯灰或全高 780px 误吞滚动条均必须返回 None
+        solid_dim_gray = np.full((1280, 720, 3), 180, np.uint8)
+        self.assertIsNone(KEEP.scrollbar(solid_dim_gray))
+        self.assertIsNone(KEEP.scrollbar_geometry(solid_dim_gray))
+        too_tall = np.full((1280, 720, 3), 255, np.uint8)
+        too_tall[KEEP.VIEW[1] + 5 : KEEP.VIEW[3] - 5, 678:682] = 145  # h=784 > 730
+        self.assertIsNone(KEEP.scrollbar(too_tall))
+
+    def test_wait_after_submit_explicit_page_not_vetoed_by_page_rows_fp_and_white_flash_ignored(self):
+        # 1) state[0] == 'page' 时，即便 page_rows 误报非空行，也不得阻止 departed 离开上限页
+        page = Page(selected=(True, False, True, True))
+        fake_row = [{"y": 500, "box": [616, 487, 26, 26], "selected": False, "bounds": [53, 450, 614, 110], "icon": None, "info": None}]
+        action = action_for(page)
+        context = SimpleNamespace(tasker=SimpleNamespace(controller=page, stopping=False))
+        flow = KEEP.KeepDrinkFlow(action, context)
+        clock = [10.0]
+        with patch.object(KEEP, "page_rows", return_value=fake_row), \
+                patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            self.assertTrue(flow.run())
+        self.assertEqual(page.clicks, [(360, 1158)])
+
+        # 2) 纯白闪屏属于平坦过渡帧：_is_black_transition_frame=True、view_stable=False，且不会把纯白闪屏误算为 departed
+        white = np.full((1280, 720, 3), 255, np.uint8)
+        noisy_black = np.zeros((1280, 720, 3), np.uint8)
+        noisy_black[0, 0] = (255, 255, 255)
+        self.assertTrue(KEEP._is_black_transition_frame(white))
+        self.assertTrue(KEEP._is_black_transition_frame(noisy_black))
+        self.assertFalse(KEEP.view_stable(white, white))
+        self.assertFalse(KEEP.view_stable(noisy_black, noisy_black))
+
+        cap_frame = Page(selected=(True, False, True, True)).image()
+        frames = [white, white, white, white] + [cap_frame] * 10
+        idx = [0]
+        clock2 = [50.0]
+        action2 = SimpleNamespace(
+            _screencap=lambda _c: frames[min(idx.__setitem__(0, idx[0] + 1) or idx[0] - 1, len(frames) - 1)],
+            _keep_after_submit_state=lambda _c, img: ("cap", None) if np.array_equal(img, cap_frame) else ("unknown", None),
+            _window_open=lambda _c, img: np.array_equal(img, cap_frame),
+            _log_throttled=lambda *_a: None,
+        )
+        flow2 = KEEP.KeepDrinkFlow(action2, SimpleNamespace(tasker=SimpleNamespace(stopping=False)))
+        flow2.keep_image = cap_frame.copy()
+        flow2.keep_clicked_at = 48.0
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock2[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock2.__setitem__(0, clock2[0] + s)):
+            self.assertFalse(flow2.wait_after_submit())
+
+    def test_scrollbar_ignores_dark_outer_background_from_x693_across_scales_and_1080p(self):
+        page = Page(selected=(False, True, True, False), capacity=3)
+        base = page.image()
+        base[KEEP.VIEW[1] : KEEP.VIEW[3], 676:693] = 255
+        cv2.rectangle(base, (677, 273), (683, 1066), (224, 224, 224), -1)
+        cv2.rectangle(base, (678, 273), (682, 801), (145, 145, 145), -1)
+        # 复现实机 720p 弹窗白底止于 x=692，x>=693 为暗色外背景（事件1/事件2实测 luma 30..115）。
+        base[:, 693:] = (35, 42, 55)
+        base[273:325, 693:] = (110, 114, 118)
+        base[590:685, 693:] = (70, 82, 95)
+
+        for scale in (1.0, 0.80):
+            with self.subTest(scale=scale):
+                frame = np.clip(base.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+                bar = KEEP.scrollbar(frame)
+                geom = KEEP.scrollbar_geometry(frame)
+                self.assertIsNotNone(bar, scale)
+                self.assertIsNotNone(geom, scale)
+                self.assertLessEqual(abs(geom[0] - 273), 1)
+                self.assertLessEqual(abs(geom[1] - 802), 1)
+                self.assertLessEqual(abs(geom[2] - 273), 1)
+                self.assertLessEqual(abs(geom[3] - 1067), 1)
+
+        scaled_1080 = cv2.resize(base, (1080, 1920))
+        geom_1080 = KEEP.scrollbar_geometry(scaled_1080)
+        self.assertIsNotNone(geom_1080)
+        self.assertLessEqual(abs(geom_1080[0] - 273), 2)
+        self.assertLessEqual(abs(geom_1080[1] - 802), 2)
+        self.assertLessEqual(abs(geom_1080[2] - 273), 2)
+        self.assertLessEqual(abs(geom_1080[3] - 1067), 2)
+
+    def test_top_fallback_requires_two_stationary_swipes_with_received_near_top(self):
+        # 1) 已在顶部且 received<=VIEW[1]+80，即使滑块几何异常（gap>4），连续2次上滑静止才兜底确认 offset=0
+        page = Page(selected=(False, False, True, True), capacity=3)
+        action = action_for(page)
+        context = SimpleNamespace(tasker=SimpleNamespace(controller=page, stopping=False))
+        flow = KEEP.KeepDrinkFlow(action, context)
+        clock = [10.0]
+        with patch.object(KEEP, "scrollbar_geometry", return_value=(323, 589, 273, 1025)), \
+                patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            img = flow.top()
+        self.assertIsNotNone(img)
+        self.assertEqual(flow.offset, 0)
+        self.assertEqual(len(page.swipes), 2)
+        self.assertIn("received", flow._top_headers)
+
+        # 2) 单次吞滑绝不提前兜底：第1次上滑被吞静止，第2次正常滑到顶
+        page2 = Page(selected=(False, False, True, True), capacity=3)
+        page2.offset = 60
+        swallow = [1]
+        orig_swipe = page2.post_swipe
+
+        def flaky_swipe(x1, y1, x2, y2, duration):
+            if swallow[0]:
+                swallow[0] -= 1
+                page2.swipes.append((y1, y2))
+                return SimpleNamespace(wait=lambda: SimpleNamespace(succeeded=True))
+            return orig_swipe(x1, y1, x2, y2, duration)
+
+        page2.post_swipe = flaky_swipe
+        action2 = action_for(page2)
+        flow2 = KEEP.KeepDrinkFlow(action2, SimpleNamespace(tasker=SimpleNamespace(controller=page2, stopping=False)))
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            flow2.top()
+        self.assertEqual(page2.offset, 0)
+        self.assertEqual(len(page2.swipes), 2)
+
+        # 3) received 超过 VIEW[1]+80 或缺失时，连滑2次静止仍报错不误判到顶
+        for bad_headers in ({"received": KEEP.VIEW[1] + 95}, {"held": 400}):
+            with self.subTest(bad_headers=bad_headers):
+                page3 = Page(selected=(False, False, True, True), capacity=3)
+                action3 = action_for(page3)
+                action3._page_headers = lambda *_a, h=bad_headers: dict(h)
+                flow3 = KEEP.KeepDrinkFlow(action3, SimpleNamespace(tasker=SimpleNamespace(controller=page3, stopping=False)))
+                with patch.object(KEEP, "scrollbar_geometry", return_value=(323, 589, 273, 1025)), \
+                        patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                    with self.assertRaisesRegex(KEEP.KeepPageError, "无法确认列表顶部"):
+                        flow3.top()
+
+    def test_priority_mode_never_submits_blindly_when_scan_fails_even_if_remaining_zero(self):
+        # 复现事件2：开启优先级保留且初始已满额（remaining==0、残す亮橙），扫描两轮失败绝不得静默盲点残す！
+        page = Page(selected=(True, False, True, True), capacity=3)
+        action = action_for(page)
+        context = SimpleNamespace(tasker=SimpleNamespace(controller=page, stopping=False))
+        flow = KEEP.KeepDrinkFlow(action, context, priority=["new2", "held1", "new1", "held2"])
+        flow.top = Mock(side_effect=KEEP.KeepPageError("无法确认列表顶部"))
+        clock = [10.0]
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            with self.assertRaisesRegex(KEEP.KeepPageError, "无法确认列表顶部"):
+                flow.run()
+        self.assertEqual(flow.top.call_count, 2)
+        self.assertEqual(page.clicks, [])
+        self.assertFalse(page.submitted)
+
+        # 经 ProduceHIFKeepDrinkAuto.run() 走 WARNING + _hif_timeout 有界恢复，不改 WARNING 格式
+        real_action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+        real_action._screencap = lambda _c: page.image()
+        real_action._window_open = lambda *_a: True
+        real_action._priority_enabled = lambda _c: True
+        warns = []
+        fake_log = SimpleNamespace(debug=lambda *_a: None, info=lambda *_a: None, warning=warns.append, error=lambda *_a: None)
+        ctx = SimpleNamespace(get_node_data=lambda _n: None, tasker=SimpleNamespace(controller=page, stopping=False))
+        with patch.object(KEEP.KeepDrinkFlow, "top", side_effect=KEEP.KeepPageError("无法确认列表顶部")), \
+                hif_patch("_hif_drink_priority_names", side_effect=[["new2"], []]), \
+                hif_patch("_safe_profession_view", return_value=None), \
+                hif_patch("_hif_timeout", return_value=True) as mock_timeout, \
+                hif_patch("logger", fake_log):
+            self.assertTrue(real_action.run(ctx, None))
+        self.assertEqual(page.clicks, [])
+        self.assertEqual(warns, ["HIF饮料持有上限页: 无法确认列表顶部，转入等待恢复"])
+        self.assertEqual(mock_timeout.call_args.args[1], "ProduceHIFDrinkFullKeepFlag")
+
+    def test_scan_dedup_reuses_top_headers_skips_pre_stable_and_delegates_swipe(self):
+        # 1) 优先级模式跳过 prepare() 预抓 stable_image()，且 scan() 首帧复用 top() 的 headers
+        page = Page(selected=(False, False, True, True), capacity=3)
+        header_calls = [0]
+        stable_calls = [0]
+        action = action_for(page)
+        orig_headers = action._page_headers
+
+        def counting_headers(ctx, img):
+            header_calls[0] += 1
+            return orig_headers(ctx, img)
+
+        action._page_headers = counting_headers
+        context = SimpleNamespace(tasker=SimpleNamespace(controller=page, stopping=False))
+        flow = KEEP.KeepDrinkFlow(action, context, priority=["new2", "held1", "new1", "held2"])
+        orig_stable = flow.stable_image
+
+        def counting_stable():
+            stable_calls[0] += 1
+            return orig_stable()
+
+        flow.stable_image = counting_stable
+        clock = [10.0]
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            flow.prepare()
+        # 扫描共2屏（顶+底）：仅调用2次 _page_headers（无首帧重复），且跳过预抓并复用 _current_image（仅 top + 扫描下滑共2次）
+        self.assertEqual(header_calls[0], 2)
+        self.assertIsNone(flow._top_headers)
+        self.assertEqual(stable_calls[0], 2)
+        self.assertEqual(page.selected, [True, True, True, False])
+
+        # 2) move() 优先委托 action._swipe，且 ProduceHIFKeepDrinkAuto._swipe 委托 swipe_running(..., end_hold=350)
+        swipe_calls = []
+        action._swipe = lambda ctx, x1, y1, x2, y2, dur: (
+            swipe_calls.append((x1, y1, x2, y2, dur)) or (page.post_swipe(x1, y1, x2, y2, dur) is not None)
+        )
+        flow2 = KEEP.KeepDrinkFlow(action, context)
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            flow2.move(1, page.image(), measure=False)
+        self.assertEqual(len(swipe_calls), 1)
+        self.assertEqual(swipe_calls[0][4], 650)
+
+        with patch.object(COMMON, "swipe_running", return_value=True) as mock_swipe:
+            self.assertTrue(PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto._swipe(context, 430, 945, 430, 813, 650))
+        mock_swipe.assert_called_once_with(context, 430, 945, 430, 813, 650, end_hold=350)
+
+    def test_toggle_pixel_flip_gate_skips_ocr_before_flip_and_orders_nearest_in_phase(self):
+        # 1) 点后前2帧复选框未翻色时不烧 remaining OCR，翻色后2帧确认
+        page = Page(selected=(False, False, True, True), capacity=3)
+        delay_frames = [2]
+        orig_click = page.post_click
+        pending_idx = [None]
+
+        def delayed_click(x, y):
+            page.clicks.append((x, y))
+            pending_idx[0] = next(
+                i for i, (top, h) in enumerate(page.bounds)
+                if abs(KEEP.VIEW[1] + top + h // 2 - page.offset - y) < 20
+            )
+            return SimpleNamespace(wait=lambda: None)
+
+        orig_image = page.image
+
+        def delayed_image():
+            if pending_idx[0] is not None:
+                if delay_frames[0] > 0:
+                    delay_frames[0] -= 1
+                else:
+                    page.selected[pending_idx[0]] = not page.selected[pending_idx[0]]
+                    pending_idx[0] = None
+            return orig_image()
+
+        page.post_click = delayed_click
+        page.image = delayed_image
+        rem_calls = [0]
+        action = action_for(page)
+        orig_rem = action._selection_remaining
+
+        def counting_rem(*args):
+            rem_calls[0] += 1
+            return orig_rem(*args)
+
+        action._selection_remaining = counting_rem
+        context = SimpleNamespace(tasker=SimpleNamespace(controller=page, stopping=False))
+        flow = KEEP.KeepDrinkFlow(action, context)
+        flow._current_image = orig_image()
+        flow._current_remaining = 1
+        entry = {"position": KEEP.VIEW[1] + 80 + 55, "group": "received", "selected": False, "name": "new1"}
+        clock = [10.0]
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            flow.toggle(entry, True)
+        self.assertTrue(entry["selected"])
+        self.assertEqual(len(page.clicks), 1)
+        # 翻色前2帧未调用 OCR，翻色后仅2帧确认 -> 精确2次 remaining OCR
+        self.assertEqual(rem_calls[0], 2)
+
+        # 2) optimize() 同阶段内按距当前视口最近排序（仍在底屏时先取消底部条目再取消顶部条目）
+        entries = [
+            {"position": 360, "group": "received", "selected": True, "name": None, "icon": "r0"},
+            {"position": 480, "group": "received", "selected": False, "name": None, "icon": "r1"},
+            {"position": 900, "group": "held", "selected": True, "name": None, "icon": "h0"},
+            {"position": 1020, "group": "held", "selected": False, "name": None, "icon": "h1"},
+        ]
+        names_map = {"r0": "d_low1", "r1": "d_high1", "h0": "d_low2", "h1": "d_high2"}
+        toggles = []
+        act2 = SimpleNamespace(_keep_icon_name=lambda row: names_map[row["icon"]], _log_throttled=lambda *_a: None)
+        flow2 = KEEP.KeepDrinkFlow(act2, SimpleNamespace(tasker=SimpleNamespace(stopping=False)), priority=["d_high1", "d_high2"])
+        flow2.entries = entries
+        flow2.capacity = 2
+        flow2.offset = 300  # 当前视口位于底屏 [573..1367]
+        flow2.toggle = lambda e, sel: toggles.append((e["position"], sel)) or e.__setitem__("selected", sel)
+        self.assertTrue(flow2.optimize())
+        # 先取消后勾选；取消阶段先处理当前视口内的 900，再处理 360；勾选阶段先处理当前视口内的 1020，再处理 480
+        self.assertEqual(toggles, [(900, False), (360, False), (1020, True), (480, True)])
+
+    def test_after_submit_drink_precedes_sp_banner_jitter_loading_and_ready_ui(self):
+        action = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+        res = lambda text, box: SimpleNamespace(text=text, box=box)
+
+        # 1) 具体饮料名优先于顶部 SP 横幅
+        both = [
+            res("ダンスSPレッスン終了時、", [167, 465, 279, 25]),
+            res("ランダムなPドリンクを2つ獲得", [186, 501, 371, 25]),
+            res("ビタミンドリンク", [235, 851, 255, 38]),
+        ]
+        ctx_ocr = lambda rows: SimpleNamespace(run_recognition=lambda *_a, **_k: SimpleNamespace(hit=True, filtered_results=rows))
+        self.assertEqual(action._keep_after_submit_state(ctx_ocr(both), None), ("reward", "ビタミンドリンク"))
+
+        # 2) NOW LOADING / 剧情 / 卡片浮层 / 本战分类
+        self.assertEqual(
+            action._keep_after_submit_state(ctx_ocr([res("NOW LOADING...", [490, 1210, 210, 28])]), None),
+            ("loading", None),
+        )
+        self.assertEqual(
+            action._keep_after_submit_state(
+                ctx_ocr([res("SKIP", [60, 1180, 90, 30]), res("早送り", [560, 1180, 110, 30])]), None
+            ),
+            ("ready", "story"),
+        )
+        self.assertEqual(
+            action._keep_after_submit_state(
+                ctx_ocr([res("SKIP", [60, 1180, 90, 30]), res("AUTO", [440, 1180, 90, 30])]), None
+            ),
+            ("ready", "story"),
+        )
+        for overlay_text in ("静かな意志を強化しました", "基本カードにチェンジしました", "タップして次へ"):
+            self.assertEqual(
+                action._keep_after_submit_state(
+                    ctx_ocr([res("H.I.F本戦まで", [45, 60, 140, 25]), res(overlay_text, [120, 960, 440, 32])]), None
+                ),
+                ("ready", "overlay"),
+                overlay_text,
+            )
+        self.assertEqual(
+            action._keep_after_submit_state(ctx_ocr([res("残りターン", [20, 12, 110, 28])]), None),
+            ("ready", "battle"),
+        )
+        # 仅 H.I.F本戦まで（无就绪浮层文案）仍归 page，须走 view_stable
+        self.assertEqual(
+            action._keep_after_submit_state(ctx_ocr([res("H.I.F本戦まで", [45, 60, 140, 25])]), None),
+            ("page", None),
+        )
+
+        # 3) reward 子标签抖动不重置 stable + loading 降频至 0.5s 且不早退 + departed 后 ready 2帧免 view_stable 返回 True
+        flicker_a = np.full((1280, 720, 3), 80, np.uint8)
+        flicker_a[:640, :] = 190
+        flicker_b = np.full((1280, 720, 3), 180, np.uint8)
+        flicker_b[:640, :] = 70
+        seq_states = [
+            ("reward", "ビタミンドリンク"),
+            ("reward", "SPレッスン追加飲料"),
+            ("reward", "ビタミンドリンク"),
+            ("loading", None),
+            ("loading", None),
+            ("page", None),     # H.I.F本戦まで 动画闪烁（view_stable=False）不得早退
+            ("page", None),
+            ("page", None),
+            ("ready", "overlay"),
+            ("ready", "overlay"),
+        ]
+        idx = [0]
+        sleeps = []
+        taps = []
+        clock = [100.0]
+
+        def next_img(_c):
+            return flicker_a if idx[0] % 2 == 0 else flicker_b
+
+        def next_state(_c, _img):
+            s = seq_states[min(idx[0], len(seq_states) - 1)]
+            idx[0] += 1
+            return s
+
+        act_sim = SimpleNamespace(
+            _screencap=next_img,
+            _keep_after_submit_state=next_state,
+            _window_open=lambda *_a: False,
+            _log_throttled=lambda *_a: None,
+        )
+        ctrl = SimpleNamespace(post_click=lambda x, y: taps.append((x, y)) or SimpleNamespace(wait=lambda: None))
+        flow = KEEP.KeepDrinkFlow(act_sim, SimpleNamespace(tasker=SimpleNamespace(controller=ctrl, stopping=False)))
+        flow.keep_image = flicker_a.copy()
+        flow.keep_clicked_at = 99.0
+
+        def fake_sleep(sec):
+            sleeps.append(round(sec, 2))
+            clock[0] += sec
+
+        with patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=fake_sleep):
+            self.assertTrue(flow.wait_after_submit())
+        # 子标签抖动3帧即触发1次跳动画点击
+        self.assertEqual(taps, [(22, 22)])
+        # loading 帧走 0.5s（共2次：0.2+0.2+0.1，总计 >= 0.5s/次）
+        self.assertGreaterEqual(sleeps.count(0.1), 2)
+        # 消费完 3 个 page 闪烁帧后，仅 2 个 ready 帧即返回 True（总索引恰好为 len(seq_states)）
+        self.assertEqual(idx[0], len(seq_states))
+
+    def test_transparent_single_info_summary_reasons_and_connecting_threshold(self):
+        # 1) 优先级模式每页仅 1 条 INFO 汇总（含扫描数、保留清单与放弃原因：禁用/超上限/未入名单/顺位较低）
+        entries = [
+            {"position": 350, "group": "received", "selected": False, "name": None, "icon": "r0"},
+            {"position": 470, "group": "received", "selected": False, "name": None, "icon": "r1"},
+            {"position": 590, "group": "received", "selected": False, "name": None, "icon": "r2"},
+            {"position": 750, "group": "held", "selected": True, "name": None, "icon": "h0"},
+            {"position": 870, "group": "held", "selected": True, "name": None, "icon": "h1"},
+            {"position": 990, "group": "held", "selected": True, "name": None, "icon": "h2"},
+        ]
+        names_map = {
+            "r0": "初星黒酢",
+            "r1": "センブリソーダ",
+            "r2": "初星ホエイプロテイン",
+            "h0": "初星黒酢",
+            "h1": "初星スペシャル青汁",
+            "h2": "ビタミンドリンク",
+        }
+        infos, debugs, warns = [], [], []
+        fake_log = SimpleNamespace(
+            info=infos.append, debug=debugs.append, warning=warns.append, error=lambda *_a: None,
+        )
+        act = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+        act._keep_icon_name = lambda row: names_map[row["icon"]]
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        flow = KEEP.KeepDrinkFlow(
+            act,
+            ctx,
+            priority=["初星黒酢", "センブリソーダ", "ビタミンドリンク"],
+            disabled=["初星スペシャル青汁"],
+            profession="集中",
+            max_counts={"初星黒酢": 1},
+        )
+        flow.entries = entries
+        flow.capacity = 2
+        flow.toggle = lambda e, sel: e.__setitem__("selected", sel)
+        with hif_patch("logger", fake_log):
+            self.assertTrue(flow.optimize())
+            # 连续两页在 30s 内经 _log_direct 均不被跨页吞掉
+            flow2 = KEEP.KeepDrinkFlow(
+                act,
+                ctx,
+                priority=["初星黒酢", "センブリソーダ", "ビタミンドリンク"],
+                disabled=["初星スペシャル青汁"],
+                profession="集中",
+                max_counts={"初星黒酢": 1},
+            )
+            flow2.entries = [dict(e) for e in entries]
+            flow2.capacity = 2
+            flow2.toggle = lambda e, sel: e.__setitem__("selected", sel)
+            self.assertTrue(flow2.optimize())
+        self.assertEqual(len(infos), 2, infos)
+        summary = infos[0]
+        self.assertIn("扫描共6瓶", summary)
+        self.assertIn("按优先级保留「センブリソーダ、初星黒酢」", summary)
+        self.assertIn("初星黒酢（超过持有上限(1)）", summary)
+        self.assertIn("初星スペシャル青汁（禁用）", summary)
+        self.assertIn("初星ホエイプロテイン（未入名单）", summary)
+        self.assertIn("ビタミンドリンク（顺位较低）", summary)
+        self.assertEqual(warns, [])
+
+        # 2) CONNECTING < 3s 仅 DEBUG，连续 >= 3s 仅升 1 条 INFO
+        conn_infos, conn_debugs = [], []
+        conn_log = SimpleNamespace(
+            info=conn_infos.append, debug=conn_debugs.append, warning=lambda *_a: None, error=lambda *_a: None,
+        )
+        page_img = Page(selected=(True, False, True, True)).image()
+        next_img = np.full((1280, 720, 3), 175, np.uint8)
+        next_img[:200, :] = 60
+        clock = [10.0]
+        ticks = [0]
+
+        def conn_state(*_):
+            ticks[0] += 1
+            return ("connecting", None) if ticks[0] <= 20 else ("page", None)
+
+        act_c = PRODUCE.ProduceHIF__ProduceHIFKeepDrinkAuto()
+        act_c._screencap = lambda _c: next_img
+        act_c._keep_after_submit_state = conn_state
+        act_c._window_open = lambda *_a: False
+        flow_c = KEEP.KeepDrinkFlow(act_c, ctx)
+        flow_c.keep_image = page_img
+        flow_c.keep_clicked_at = 10.0
+        with hif_patch("logger", conn_log), \
+                patch.object(KEEP.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(KEEP.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            self.assertTrue(flow_c.wait_after_submit())
+        self.assertEqual(len(conn_infos), 1, conn_infos)
+        self.assertIn("网络连接中", conn_infos[0])
+        self.assertTrue(any("正在连接" in m for m in conn_debugs), conn_debugs)
+
+    def test_optimize_duplicate_drink_minimal_diff_keeps_already_selected_received_copy(self):
+        # received 同名饮已选、held 同名饮未选，且需替换另一瓶 -> 最小差集匹配不冗余双向翻转同名饮
+        for priority, max_counts in (
+            (["センブリソーダ", "初星黒酢"], None),
+            (["初星黒酢", "センブリソーダ"], {"初星黒酢": 1}),
+        ):
+            with self.subTest(priority=priority, max_counts=max_counts):
+                entries = [
+                    {"position": 360, "group": "received", "selected": True, "name": None, "icon": "r0"},
+                    {"position": 480, "group": "received", "selected": False, "name": None, "icon": "r1"},
+                    {"position": 700, "group": "held", "selected": False, "name": None, "icon": "h0"},
+                    {"position": 820, "group": "held", "selected": True, "name": None, "icon": "h1"},
+                ]
+                names_map = {"r0": "初星黒酢", "r1": "センブリソーダ", "h0": "初星黒酢", "h1": "初星水"}
+                toggles = []
+                act = SimpleNamespace(_keep_icon_name=lambda row: names_map[row["icon"]], _log_throttled=lambda *_a: None)
+                flow = KEEP.KeepDrinkFlow(
+                    act,
+                    SimpleNamespace(tasker=SimpleNamespace(stopping=False)),
+                    priority=priority,
+                    profession="集中",
+                    max_counts=max_counts,
+                )
+                flow.entries = entries
+                flow.capacity = 2
+                flow.toggle = lambda e, sel: toggles.append((e["position"], sel)) or e.__setitem__("selected", sel)
+                self.assertTrue(flow.optimize())
+                # 仅取消 held 初星水(820) 并勾选 received センブリソーダ(480)，不碰已选 received 初星黒酢(360) 与未选 held 初星黒酢(700)
+                self.assertEqual(toggles, [(820, False), (480, True)])
+
+    def test_page_rows_yellow_row_antialiased_top_bottom_edges_preserve_icon(self):
+        page = Page(selected=(False, True, True, False), capacity=3)
+        img = page.image()
+        # 模拟选中黄行（高度 110px）首尾各 2px 抗锯齿混白边横跨 x=59:144（内缩前 ys 跨 110>105 误丢 icon）
+        for top, height in (page.bounds[1], page.bounds[2]):
+            y0 = KEEP.VIEW[1] + top
+            img[y0 : y0 + 2, 53:667] = (232, 248, 255)
+            img[y0 + height - 2 : y0 + height, 53:667] = (232, 248, 255)
+        rows = KEEP.page_rows(img)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([r["selected"] for r in rows], [False, True, True])
+        for row in rows:
+            self.assertIsNotNone(row["icon"])
+            self.assertEqual(row["icon"].shape, (72, 72, 3))
 
 
 if __name__ == '__main__':

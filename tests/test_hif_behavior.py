@@ -550,7 +550,7 @@ class WantedCardSwapTest(unittest.TestCase):
                 patch.object(PRODUCE.ProduceHIF__ProduceHIFConsultAuto, "buy_custom_end_drinks") as buy:
             self.assertFalse(action._run_inner(context, None))
         buy.assert_called_once_with(context)
-        self.assertEqual(timeout.call_args.args[2], "离店前回血")
+        self.assertEqual(timeout.call_args.args[2], "离店前回体")
 
     def test_stop_during_post_custom_heal_prevents_exit(self):
         action = PRODUCE.ProduceHIF__ProduceHIFCardCustomAuto()
@@ -2019,7 +2019,7 @@ class WantedCardSwapTest(unittest.TestCase):
                 with patch.object(COMMON.time, "sleep", return_value=None), hif_patch("logger") as logs:
                     self.assertTrue(action.run(context, None))
                 self.assertEqual(controller.clicks, [(10, 10), (20, 20), (30, 30), (30, 30)])
-                self.assertTrue(any("选择面板优先换出卡(顺位1)" in call.args[0]
+                self.assertTrue(any("换出优先换出卡（第1位）" in call.args[0]
                                     for call in logs.info.call_args_list))
 
     def test_exchange_recorded_card_beats_panel_in_both_swap_modes(self):
@@ -2062,7 +2062,7 @@ class WantedCardSwapTest(unittest.TestCase):
                                 patch.object(COMMON.time, "sleep", return_value=None), hif_patch("logger") as logs:
                             self.assertTrue(action.run(context, None))
                         self.assertEqual(controller.clicks[-1], (30, 30))
-                        self.assertTrue(any("选择首次换入卡 a" in call.args[0]
+                        self.assertTrue(any("换出首次换入卡" in call.args[0]
                                             for call in logs.info.call_args_list))
 
     def test_second_exchange_uses_panel_when_recorded_card_is_absent(self):
@@ -2710,14 +2710,15 @@ class WantedCardSwapTest(unittest.TestCase):
         cards._close_drink_detail = lambda _context: closed.append(True) or True
         cards._wait_for_drink_list_stable = lambda *_args, **_kwargs: True
         cards._use_drink = lambda _context: self.fail("未知或未到期饮料不可使用")
-        logs = []
+        info_logs, debug_logs = [], []
         context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
-        with hif_patch("logger", SimpleNamespace(info=logs.append)), \
+        with hif_patch("logger", SimpleNamespace(info=info_logs.append, debug=debug_logs.append)), \
              patch.object(COMMON.time, "sleep", return_value=None):
             self.assertFalse(cards._consume_battle_drinks(context, ["センブリソーダ"], "test"))
         self.assertEqual(closed, [True, True])
-        self.assertTrue(any("初星水" in message and "未导入" in message for message in logs))
-        self.assertTrue(any("読めない飲料" in message and "无法识别" in message for message in logs))
+        self.assertEqual(info_logs, [])
+        self.assertTrue(any("初星水" in message and "未配置" in message for message in debug_logs))
+        self.assertTrue(any("読めない飲料" in message and "无法识别" in message for message in debug_logs))
 
     def test_battle_drink_uses_first_due_slot_without_cancel_or_reopen(self):
         cards = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -3136,7 +3137,8 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
                 cv2_stub = SimpleNamespace(imencode=imencode)
                 logger = SimpleNamespace(
                     warning=lambda message: self.fail(f"普通手牌诊断不应输出警告: {message}"),
-                    info=lambda message: logs.append(message) if message.startswith("HIF手牌诊断:") else None)
+                    info=lambda message: self.fail(f"普通手牌诊断不应刷屏INFO: {message}"),
+                    debug=lambda message: logs.append(message) if message.startswith("HIF手牌诊断:") else None)
                 ticks = iter([1001, 1002])
                 with tempfile.TemporaryDirectory() as tmpdir, \
                         hif_patch("BASE_DIR", tmpdir), hif_patch("cv2", cv2_stub), hif_patch("logger", logger), \
@@ -3592,8 +3594,8 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
 
     def test_hif_decision_log_distinguishes_identity_from_priority_source(self):
         for profession in ("集中", "全力"):
-            for key, source in ((None, "兜底（暂未识别）"),
-                                ("落ち着きの基本+", "兜底（未单独配置）"),
+            for key, source in ((None, "默认（暂未识别）"),
+                                ("落ち着きの基本+", "未配置默认"),
                                 ("存在感+", "卡牌配置")):
                 with self.subTest(profession=profession, key=key):
                     action = self.action(profession)
@@ -3601,14 +3603,15 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
                     action.unknown_priority = 20
                     action.use_conditions = {}
                     action.conditional_priority_rules = {}
-                    logs = []
+                    info_logs, debug_logs = [], []
                     cards = [{"key": key, "box": [100,884,180,250], "conf": 0.9}]
-                    with hif_patch("logger", SimpleNamespace(info=logs.append)):
+                    with hif_patch("logger", SimpleNamespace(info=info_logs.append, debug=debug_logs.append)):
                         decision = action._decide(None, cards)
                     self.assertEqual(decision["key"], key)
-                    self.assertTrue(any(f"优先级来源={source}" in log for log in logs))
-                    self.assertFalse(any("未知卡" in log for log in logs))
-                    self.assertTrue(any(f"按优先级拟出牌={key or '暂未识别'}" in log for log in logs))
+                    self.assertTrue(any(f"优先级来源={source}" in log for log in debug_logs))
+                    self.assertFalse(any("未知卡" in log for log in (*info_logs, *debug_logs)))
+                    expected_label = key.rstrip("+") if key else "暂未识别"
+                    self.assertTrue(any(f"拟出牌「{expected_label}」" in log for log in info_logs), info_logs)
 
     def test_empty_hand_needs_two_observations_and_unknown_never_skips(self):
         action = self.action()
@@ -3681,7 +3684,9 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action.use_conditions = {"アドリブ+": [{"remaining_turns_lte": 2}]}
         hand = [{"key": "アドリブ+", "box": [100, 884, 180, 250], "conf": 0.95}]
         self.assertEqual(action._decide_legacy(None, hand)["type"], "skip")
-        self.assertEqual(action._hif_skip_reason, "使用条件限制")
+        self.assertIn("使用限制未满足", action._hif_skip_reason)
+        self.assertIn("アドリブ", action._hif_skip_reason)
+        self.assertIn("剩余≤2回合", action._hif_skip_reason)
 
     def test_detail_cache_is_cleared_when_hand_changes(self):
         action = self.action()
@@ -3909,15 +3914,16 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         action._hif_selected_index = lambda *_a, pending=True: 0 if pending else -1
         action._hif_has_select = lambda *_a: False
         action._hif_panel_top = lambda *_a: None
-        tick, info, warnings = [0.0], [], []
+        tick, debug_logs, info, warnings = [0.0], [], [], []
         def clock():
             tick[0] += 0.25
             return tick[0]
         with patch.object(COMMON.time, "sleep", return_value=None), patch.object(PRODUCE._hif_recovery, "now", clock), \
-                hif_patch("logger", SimpleNamespace(debug=lambda _line: None, info=info.append, warning=warnings.append)):
+                hif_patch("logger", SimpleNamespace(debug=debug_logs.append, info=info.append, warning=warnings.append)):
             self.assertIsNone(action._hif_select_card(context, image, 0))
         self.assertEqual(clicks, [])
-        self.assertTrue(any("原选中状态已消失（本次未点击）" in line for line in info))
+        self.assertEqual(info, [])
+        self.assertTrue(any("原选中状态已消失（本次未点击）" in line for line in debug_logs))
         self.assertFalse(any("重试" in line or "点击未命中" in line for line in warnings))
 
     def test_failed_controller_click_does_not_enter_selected_state_wait_or_retry(self):
@@ -3934,7 +3940,7 @@ class HifBattleCardRecognitionTest(unittest.TestCase):
         with hif_patch("logger", SimpleNamespace(info=lambda _line: None, warning=warnings.append)):
             self.assertIsNone(action._hif_select_card(context, image, 0))
         self.assertEqual(clicks, [(190, 1009)])
-        self.assertTrue(any("点击执行未成功: 第1张 @ (190, 1009) job_id=333" in line for line in warnings))
+        self.assertTrue(any("第1张" in line and "未成功" in line for line in warnings), warnings)
         self.assertFalse(any("重试" in line for line in warnings))
 
     def test_waiting_after_click_does_not_log_stale_preclick_hint(self):
@@ -4228,26 +4234,22 @@ class CopyCardEventTest(unittest.TestCase):
         self.assertTrue(cancelled)
 
     def test_selectable_slots_skip_dimmed_and_empty_cells(self):
+        import cv2 as real_cv2
+        import numpy as real_np
+
         action = PRODUCE.ProduceHIF__ProduceHIFCardCopyAuto()
         bright = {action.CARD_GRID[index] for index in (0, 2, 5)}
-
-        class Region:
-            def __init__(self, lit):
-                self.size, self.lit = 1, lit
-
-            def max(self, axis):
-                return self
-
-            def __gt__(self, value):
-                return SimpleNamespace(mean=lambda: 0.3 if self.lit else 0.0)
-
-            def mean(self):
-                return 120.0 if self.lit else 40.0
-
-        image = type('Image', (), {'shape': (1280, 720, 3), '__getitem__': lambda _self, key: Region(
-            (key[1].start + 32, key[0].start + 32) in bright)})()
-        self.assertEqual(action._selectable_slots(image), [0, 2, 5])
-        self.assertEqual(action._selectable_slots(object()), list(range(len(action.CARD_GRID))))
+        dimmed = {action.CARD_GRID[index] for index in (1, 3)}
+        image = real_np.full((1280, 720, 3), 25, dtype=real_np.uint8)
+        for cx, cy in bright:
+            image[cy - 50:cy + 50, cx - 50:cx + 50] = (240, 220, 200)
+            image[cy - 50:cy + 50:2, cx - 50:cx + 50:2] = (80, 120, 230)
+        for cx, cy in dimmed:
+            image[cy - 50:cy + 50, cx - 50:cx + 50] = (75, 78, 82)
+            image[cy - 36:cy + 36, cx - 36:cx + 36] = (128, 130, 132)
+        with hif_patch("cv2", real_cv2), hif_patch("np", real_np):
+            self.assertEqual(action._selectable_slots(image), [0, 2, 5])
+            self.assertEqual(action._selectable_slots(object()), list(range(len(action.CARD_GRID))))
 
     def test_wanted_list_order_beats_grid_order(self):
         self.assertEqual(self.exercise(['基本卡+', '低优先卡+', '首选卡+'], ['首选卡', '低优先卡'])[1], ['首选卡+'] * 2)
@@ -4475,7 +4477,7 @@ class CustomCardNameMatchTest(unittest.TestCase):
             action = self.action()
             action._match_card_face = lambda *_args: self.fail("Exact OCR must not need card art")
             logs = []
-            with self.subTest(text=text), patch.object(COMMON.logger, "info", side_effect=logs.append):
+            with self.subTest(text=text), patch.object(COMMON.logger, "debug", side_effect=logs.append):
                 self.assertEqual(action._match_card_name(self.context(action, text), object()), "スポットライト+")
                 self.assertEqual(logs, [f"HIF技能卡定制: 卡名区域OCR读出=[{text}]"])
                 self.assertFalse(any("子串命中" in line for line in logs))

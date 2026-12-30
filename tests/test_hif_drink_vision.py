@@ -243,11 +243,26 @@ class DrinkVisionAndPolicyTest(unittest.TestCase):
             self.assertIsNone(drink_vision.read_juice_label_crop(crop, lambda *_: [NS(text="青汁", score=0.99)]))
 
     def test_drink_policy_effect_scoring_and_disabled_protection(self):
-        # 青汁共通 95 分高于普通 R 级水/茶
-        self.assertGreater(
-            drink_policy.score_drink("初星スペシャル青汁", "集中"),
-            drink_policy.score_drink("初星水", "集中"),
-        )
+        # 青汁全 6 职业默认 -10 垫底，严格输给干净的 初星水 / 烏龍茶，仅高于禁用饮料
+        all_professions = ("好调", "集中", "好印象", "元気", "全力", "強気")
+        for prof in all_professions:
+            with self.subTest(profession=prof):
+                aojiru_score = drink_policy.score_drink("初星スペシャル青汁", prof)
+                self.assertEqual(aojiru_score[0], -10)
+                self.assertLess(aojiru_score, drink_policy.score_drink("初星水", prof))
+                self.assertLess(aojiru_score, drink_policy.score_drink("烏龍茶", prof))
+                pick_clean = drink_policy.choose_fallback_drink(
+                    ["初星スペシャル青汁", "初星水", "烏龍茶"], profession=prof,
+                )
+                self.assertEqual(pick_clean, 1)
+                # 其余候选均禁用时，未禁用的青汁仍高于禁用饮料
+                pick_only_enabled = drink_policy.choose_fallback_drink(
+                    ["初星水", "初星スペシャル青汁"],
+                    profession=prof,
+                    disabled_names=["初星水"],
+                )
+                self.assertEqual(pick_only_enabled, 1)
+
         # 流派专属效果：好印象喝おしゃれハーブティー(85分) > 非本流派 初星スーパーソーダ(0分)
         self.assertGreater(
             drink_policy.score_drink("おしゃれハーブティー", "好印象")[0],
@@ -261,7 +276,7 @@ class DrinkVisionAndPolicyTest(unittest.TestCase):
         )
         self.assertEqual(idx, 2)  # 初星ホエイプロテイン (cardUsesRemaining+=1, 81分) 胜过 初星水
 
-        # 满栏保留：用户显式名单绝对优先，未配置按流派效果评分，disabled 垫底
+        # 满栏保留：用户显式名单绝对优先（含显式配置青汁），未配置按流派效果评分，disabled 垫底
         entries = [
             {"name": "初星水", "group": "received"},
             {"name": "初星スペシャル青汁", "group": "received"},
@@ -273,6 +288,12 @@ class DrinkVisionAndPolicyTest(unittest.TestCase):
             entries, 2, priority=["烏龍茶"], disabled=["初星スペシャル青汁"], profession="集中",
         )
         self.assertEqual(kept, {2, 3})
+
+        # 用户显式名单配置青汁时仍最高优先，不受 -10 默认分影响
+        kept_explicit_aojiru = drink_keep.keep_indices(
+            entries, 2, priority=["初星スペシャル青汁"], disabled=(), profession="集中",
+        )
+        self.assertEqual(kept_explicit_aojiru, {1, 3})
 
     def test_default_drink_profiles_has_no_legacy_disabled_field(self):
         raw = json.loads((ROOT / "extensions/hif/defaults/strategy_v2.json").read_text(encoding="utf-8"))

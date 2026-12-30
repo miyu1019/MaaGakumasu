@@ -60,7 +60,9 @@ internal static class LegacyV1ArchiveQa
             var titleText = ((TextBlock)Field(view, "_legacyBannerTitle")).Text ?? "";
             var bodyText = ((TextBlock)Field(view, "_legacyBannerBody")).Text ?? "";
             Check(banner.Name == "LegacyV1ArchiveBanner" && banner.IsVisible, "Legacy v1 archive banner was not shown");
-            Check(titleText.Contains("Schema v2") && titleText.Contains("归档"), "Banner title missing upgrade/archive wording: " + titleText);
+            Check(titleText.Contains("新版策略格式") && titleText.Contains("归档"), "Banner title missing upgrade/archive wording: " + titleText);
+            Check(bodyText.Contains("convert_legacy_config_转换旧版配置.bat", StringComparison.Ordinal),
+                "Banner body missing legacy converter batch script hint: " + bodyText);
             foreach (var name in legacyPayloads.Keys)
                 Check(bodyText.Contains(name), "Banner body did not list archived legacy file: " + name);
 

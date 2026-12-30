@@ -1,4 +1,4 @@
-"""出牌决策与全部纯 Python 辅助模块不得依赖 maa，且视觉辅助在 cv2 缺失时须优雅降级。"""
+"""出牌决策与全部纯 Python 辅助/战斗引擎模块严禁依赖 maa（允许直接依赖已锁入运行包的 cv2）。"""
 import sys
 import types
 import pathlib
@@ -11,9 +11,10 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HIF_HELPERS_DIR = ROOT / "extensions/hif"
+BATTLE_ENGINE_DIR = HIF_HELPERS_DIR / "battle_engine"
 ACTION_DIR = ROOT / "extensions/hif/agent/hif/action"
 
-EXPECTED_PURE_HELPER_MODULES: tuple[str, ...] = (
+CORE_PURE_HELPER_MODULES: frozenset[str] = frozenset({
     "battle_vision",
     "card_fallback",
     "drink_keep",
@@ -27,20 +28,27 @@ EXPECTED_PURE_HELPER_MODULES: tuple[str, ...] = (
     "run_history",
     "show_screen",
     "strategy_v2",
-)
+})
+
+
+def _discover_zero_maa_module_names() -> tuple[str, ...]:
+    names: list[str] = []
+    for path in sorted(HIF_HELPERS_DIR.glob("*.py")):
+        if path.stem != "__init__":
+            names.append(f"extensions.hif.{path.stem}")
+    if BATTLE_ENGINE_DIR.is_dir():
+        for path in sorted(BATTLE_ENGINE_DIR.rglob("*.py")):
+            if path.stem == "__init__":
+                continue
+            rel = path.relative_to(ROOT).with_suffix("")
+            names.append(".".join(rel.parts))
+    return tuple(names)
 
 
 class _BlockMaa:
     def find_spec(self, name, path=None, target=None):
         if name == "maa" or name.startswith("maa."):
             raise ImportError(f"maa must not be imported: {name}")
-        return None
-
-
-class _BlockCv2:
-    def find_spec(self, name, path=None, target=None):
-        if name == "cv2" or name.startswith("cv2."):
-            raise ImportError(f"cv2 blocked for degradation check: {name}")
         return None
 
 
@@ -217,45 +225,47 @@ class DecisionStandaloneTest(unittest.TestCase):
         e2e._hud_snapshot = hv.BattleHudSnapshot(remaining_turns=2)
         self.assertEqual(e2e._decide(None, hand_e2e)["key"], "国民的アイドル+")
 
-    def test_all_pure_python_hif_helpers_import_without_maa_or_cv2(self):
-        discovered = tuple(sorted(p.stem for p in HIF_HELPERS_DIR.glob("*.py") if p.stem != "__init__"))
-        self.assertEqual(discovered, EXPECTED_PURE_HELPER_MODULES)
+    def test_all_pure_python_hif_helpers_import_without_maa(self):
+        discovered = _discover_zero_maa_module_names()
+        discovered_top = {name.removeprefix("extensions.hif.") for name in discovered if name.count(".") == 2}
+        self.assertTrue(CORE_PURE_HELPER_MODULES.issubset(discovered_top), discovered_top)
 
         utils = self._fake_utils()
-        blocked = {
-            key: None
+        saved_maa = {
+            key: sys.modules[key]
             for key in list(sys.modules)
-            if key == "maa" or key.startswith("maa.") or key == "cv2" or key.startswith("cv2.")
+            if key == "maa" or key.startswith("maa.")
         }
         sentinel = object()
         ext_pkg = sys.modules.get("extensions")
         orig_ext_hif = getattr(ext_pkg, "hif", sentinel) if ext_pkg is not None else sentinel
         hif_keys = [k for k in list(sys.modules) if k == "extensions.hif" or k.startswith("extensions.hif.")]
-        saved = {k: sys.modules.pop(k) for k in hif_keys}
+        saved_hif = {k: sys.modules.pop(k) for k in hif_keys}
         try:
-            with patch.dict(sys.modules, {"utils": utils, **blocked}), \
+            with patch.dict(sys.modules, {"utils": utils, **{k: None for k in saved_maa}}), \
                     patch.object(sys, "path", [str(ROOT), *sys.path]), \
-                    patch.object(sys, "meta_path", [_BlockMaa(), _BlockCv2(), *sys.meta_path]):
+                    patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
                 imported = {}
                 for mod_name in discovered:
-                    mod = importlib.import_module(f"extensions.hif.{mod_name}")
+                    mod = importlib.import_module(mod_name)
                     self.assertIsNotNone(mod, mod_name)
                     imported[mod_name] = mod
 
-                self.assertIsNone(imported["drink_keep"].cv2)
-                self.assertIsNone(imported["drink_vision"].cv2)
-                self.assertIsNone(imported["run_history"].cv2)
-                frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
-                self.assertEqual(imported["drink_keep"].page_rows(frame), [])
-                self.assertIsNone(imported["drink_keep"].scrollbar(frame))
-                self.assertIsNone(imported["drink_keep"].scroll_delta(frame, frame, 1))
-                self.assertEqual(imported["drink_keep"].icon_scores(frame[:64, :64], [], ROOT), [])
-                self.assertIsNone(imported["drink_keep"].icon_name(frame[:64, :64], [], ROOT))
-                self.assertFalse(imported["show_screen"].unrotated_show(frame))
+                frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+                self.assertEqual(imported["extensions.hif.drink_keep"].page_rows(frame), [])
+                self.assertIsNone(imported["extensions.hif.drink_keep"].scrollbar(frame))
+                self.assertFalse(imported["extensions.hif.show_screen"].unrotated_show(frame))
+                self.assertEqual(
+                    imported["extensions.hif.battle_vision"].detect_custom_badge(frame, [18, 884, 188, 250]),
+                    (False, 0),
+                )
         finally:
             for k in [k for k in list(sys.modules) if k == "extensions.hif" or k.startswith("extensions.hif.")]:
                 sys.modules.pop(k, None)
-            sys.modules.update(saved)
+            sys.modules.update(saved_hif)
+            for k in [k for k in list(sys.modules) if k == "maa" or k.startswith("maa.")]:
+                sys.modules.pop(k, None)
+            sys.modules.update(saved_maa)
             if ext_pkg is not None:
                 if orig_ext_hif is sentinel:
                     if hasattr(ext_pkg, "hif"):

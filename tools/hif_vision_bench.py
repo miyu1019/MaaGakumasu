@@ -1,8 +1,9 @@
-"""HIF 本战离线视觉/OCR/留饮合成压测基准工具（纯 Python + numpy / 可选 cv2，严格零 maa 依赖）。
+"""HIF 本战离线视觉/OCR/留饮合成压测基准工具（纯 Python + numpy + cv2，严格零 maa 依赖）。
 
 用法：
   python -X utf8 -B tools/hif_vision_bench.py --check
   python -X utf8 -B tools/hif_vision_bench.py --suite all --seed 42 --json
+  python -X utf8 -B tools/hif_vision_bench.py --real-manifest path/to/manifest.json --check
 """
 from __future__ import annotations
 
@@ -15,12 +16,8 @@ from pathlib import Path
 from typing import Any, Optional
 from collections import defaultdict
 
+import cv2
 import numpy as np
-
-try:
-    import cv2
-except ImportError:  # pragma: no cover - cv2 缺失时的降级分支
-    cv2 = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -31,7 +28,14 @@ from extensions.hif import drink_vision as dv  # noqa: E402
 from extensions.hif import battle_vision as bv  # noqa: E402
 from extensions.hif import card_fallback as cf  # noqa: E402
 
-SUITE_NAMES: tuple[str, ...] = ("extra_turn", "hand_panel", "drink_vision", "drink_keep", "card_fallback")
+SUITE_NAMES: tuple[str, ...] = (
+    "extra_turn",
+    "hand_panel",
+    "drink_vision",
+    "drink_keep",
+    "card_fallback",
+    "custom_badge",
+)
 
 # 5×7 纯 numpy 像素字模（用于合成 +1..+12 额外回合胶囊，零字体/cv2 依赖）。
 _GLYPH_5X7: dict[str, tuple[str, ...]] = {
@@ -373,7 +377,10 @@ def _draw_detail_panel(
 
 def _draw_select_badge(frame: np.ndarray, box: list[int], *, orange: bool = True) -> None:
     cx = int(box[0] + box[2] / 2)
-    frame[1116:1148, max(0, cx - 36) : min(bv.FRAME_WIDTH, cx + 36)] = (30, 145, 245) if orange else (210, 225, 235)
+    x0, x1 = max(0, cx - 36), min(bv.FRAME_WIDTH, cx + 36)
+    frame[1116:1148, x0:x1] = (30, 145, 245) if orange else (210, 225, 235)
+    if orange and x1 - x0 >= 30:
+        frame[1126:1138, x0 + 12 : x1 - 12 : 3] = (248, 248, 248)
 
 
 def run_hand_panel_suite(rng: np.random.Generator, *, full: bool = False) -> dict[str, Any]:
@@ -442,7 +449,7 @@ def run_hand_panel_suite(rng: np.random.Generator, *, full: bool = False) -> dic
 
     # 4) is_raised_hand_box: 建议卡小抬起 8..17px vs 未选中光晕框 / 无徽标 / 无白板
     raise_c = _BinaryCounter()
-    baseline_y = 920
+    baseline_y = 890
     panel_open = np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 70, dtype=np.uint8)
     _draw_detail_panel(panel_open, panel_top=550, dx=0, title_pattern_id=0)
     plain_stage = np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 70, dtype=np.uint8)
@@ -723,25 +730,26 @@ def _compose_keep_frame(
 def run_drink_keep_suite(rng: np.random.Generator, *, full: bool = False) -> dict[str, Any]:
     t0 = time.perf_counter()
 
-    # 1) _is_black_transition_frame（纯 numpy）
+    # 1) _is_black_transition_frame（纯 numpy，覆盖纯黑/纯灰/纯白闪过渡帧）
     bt_ok = bt_total = 0
     pos_blacks = [
-        np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), v, dtype=np.uint8) for v in (0, 12, 80, 205)
+        np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), v, dtype=np.uint8) for v in (0, 12, 80, 205, 220, 245)
     ]
     for _ in range(6 if full else 4):
-        base_val = int(rng.integers(5, 195))
+        base_val = int(rng.integers(5, 245))
         jitter = rng.integers(-4, 5, size=(bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), dtype=np.int16)
-        pos_blacks.append(np.clip(base_val + jitter, 0, 215).astype(np.uint8))
+        pos_blacks.append(np.clip(base_val + jitter, 0, 255).astype(np.uint8))
     for img in pos_blacks:
         bt_total += 1
         bt_ok += int(dk._is_black_transition_frame(img))
 
     dark_with_ui = np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 18, dtype=np.uint8)
     dark_with_ui[500:560, 200:520] = (60, 150, 240)
+    white_with_ui = np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 245, dtype=np.uint8)
+    white_with_ui[500:560, 200:520] = (40, 120, 240)
     grad = np.repeat(np.linspace(10, 90, bv.FRAME_HEIGHT, dtype=np.uint8)[:, None, None], bv.FRAME_WIDTH, axis=1)
     neg_blacks: list[Any] = [
-        np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 245, dtype=np.uint8),
-        np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 220, dtype=np.uint8),
+        white_with_ui,
         None,
         np.zeros((100, 100), dtype=np.uint8),
         dark_with_ui,
@@ -1051,6 +1059,314 @@ def run_card_fallback_suite(
     return _build_suite_result(t0, metrics, thresholds)
 
 
+def _paint_synthetic_custom_card(
+    frame: np.ndarray,
+    box: list[int],
+    *,
+    card_kind: str = "hand",
+    custom_count: Optional[int] = None,
+    pale_card: bool = False,
+    dim_factor: float = 1.0,
+    glowstick_hard_neg: bool = False,
+    solid_green_no_digit: bool = False,
+    green_background: bool = False,
+    flash_mode: Optional[str] = None,
+    noise_sigma: float = 1.5,
+    rng: Optional[np.random.Generator] = None,
+) -> None:
+    bx, by, bw, bh = box
+    spec = bv._CUSTOM_BADGE_SPECS[card_kind]
+    if green_background:
+        card = np.full((bh, bw, 3), (108, 199, 56), dtype=np.uint8)
+    elif pale_card:
+        # 浅白正常卡：低饱和且 min_ch>=210，但 >=230 占比 <0.90（走铭牌暗墨护栏放行）。
+        card = np.full((bh, bw, 3), (242, 238, 236), dtype=np.uint8)
+        cv2.rectangle(card, (0, 0), (bw - 1, bh - 1), (206, 206, 210), 8)
+        cv2.rectangle(card, (18, 42), (bw - 18, bh // 2 - 6), (214, 214, 218), -1)
+    else:
+        card = np.full((bh, bw, 3), (178, 200, 224), dtype=np.uint8)
+        cv2.rectangle(card, (0, 0), (bw - 1, bh - 1), (50, 173, 243), 8)
+
+    # 白底卡名条暗墨笔划（正常卡 >=20 暗墨，半白闪洗白后 <20）。
+    if card_kind == "hand":
+        ny0 = max(0, bh - 34)
+        card[ny0:bh, 2 : bw - 2] = (244, 244, 244)
+        for idx in range(5):
+            gx = 20 + idx * 18
+            if gx + 10 < bw - 6:
+                card[bh - 22 : bh - 10, gx : gx + 3] = (38, 38, 38)
+                card[bh - 18 : bh - 15, gx : gx + 10] = (38, 38, 38)
+
+    cx = int(round(bw * spec["cx_norm"]))
+    cy = int(round(bh * spec["cy_norm"]))
+    rad_outer = 16 if card_kind == "hand" else 13
+    rad_core = 13 if card_kind == "hand" else 11
+
+    if glowstick_hard_neg:
+        # 模拟 シュプレヒコール+ 黄绿荧光棒（OpenCV H≈53，R≈B）斜穿底中角标区。
+        cv2.line(card, (cx - 10, cy - 34), (cx + 12, cy + 16), (112, 214, 134), 12)
+        cv2.line(card, (cx - 10, cy - 34), (cx + 12, cy + 16), (146, 236, 162), 6)
+
+    if custom_count is not None or solid_green_no_digit:
+        cv2.circle(card, (cx, cy), rad_outer, (140, 226, 98), -1)
+        cv2.circle(card, (cx, cy), rad_core, (108, 199, 56), -1)
+        if custom_count in bv.CUSTOM_BADGE_DIGIT_GLYPHS:
+            glyph = np.array(
+                [[1 if ch == "#" else 0 for ch in row] for row in bv.CUSTOM_BADGE_DIGIT_GLYPHS[custom_count]],
+                dtype=np.uint8,
+            )
+            gsize = 18 if card_kind == "hand" else 14
+            if gsize != 18:
+                glyph = cv2.resize(glyph, (gsize, gsize), interpolation=cv2.INTER_NEAREST)
+            gh = gsize // 2
+            sub = card[cy - gh : cy - gh + gsize, cx - gh : cx - gh + gsize]
+            if sub.shape[:2] == glyph.shape:
+                sub[glyph > 0] = (232, 255, 226)
+        elif custom_count == 3:
+            # 未建字模的 '3' 定制，期望降级返回 (True, None)。
+            cv2.putText(card, "3", (cx - 6, cy + 7), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (232, 255, 226), 2)
+
+    if flash_mode == "full":
+        card[:, :] = (250, 250, 250)
+    elif flash_mode == "partial":
+        # 半白闪：冲淡绿标并洗白铭牌（暗墨 <20、中区 p25>=205、p75_s<=40）。
+        card = np.clip(card.astype(np.float32) * 0.14 + 255.0 * 0.86, 0, 255).astype(np.uint8)
+    elif dim_factor < 1.0:
+        card = np.clip(card.astype(np.float32) * float(dim_factor), 0, 255).astype(np.uint8)
+
+    if rng is not None and noise_sigma > 0.0 and flash_mode is None:
+        card = _apply_photo_jitter(card, rng, brightness_range=(-2.0, 2.0), noise_sigma=noise_sigma)
+    frame[by : by + bh, bx : bx + bw] = card
+
+
+def run_custom_badge_suite(rng: np.random.Generator, *, full: bool = False) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    frame = np.full((bv.FRAME_HEIGHT, bv.FRAME_WIDTH, 3), 75, dtype=np.uint8)
+
+    pos_total = pos_hits = count_hits = 0
+    hand_box = [18, 884, 188, 250]
+    sugg_box = [8, 871, 204, 274]
+    grid_box = [219, 777, 132, 132]
+    thumb_box = [35, 266, 143, 143]
+
+    for count in (1, 2):
+        for kind, box, use_box, ylbl in (
+            ("hand", hand_box, hand_box, "cards"),
+            ("hand", hand_box, sugg_box, "suggestions"),
+            ("grid", grid_box, grid_box, None),
+            ("detail_thumb", thumb_box, thumb_box, None),
+        ):
+            repeats = 4 if full else 2
+            for _ in range(repeats):
+                _paint_synthetic_custom_card(frame, box, card_kind=kind, custom_count=count, rng=rng)
+                det, got_cnt = bv.detect_custom_badge(frame, use_box, card_kind=kind, yolo_label=ylbl)
+                pos_total += 1
+                pos_hits += int(det is True)
+                count_hits += int(got_cnt == count)
+
+    hn_total = hn_fp = 0
+    for kind, box in (("hand", hand_box), ("grid", grid_box), ("detail_thumb", thumb_box)):
+        for kwargs in (
+            {"glowstick_hard_neg": True},
+            {"solid_green_no_digit": True},
+            {"green_background": True},
+            {},
+        ):
+            for _ in range(3 if full else 2):
+                _paint_synthetic_custom_card(frame, box, card_kind=kind, rng=rng, **kwargs)
+                det, got_cnt = bv.detect_custom_badge(frame, box, card_kind=kind)
+                hn_total += 1
+                hn_fp += int(det is not False or got_cnt != 0)
+
+    pale_total = pale_abstain = pale_err = 0
+    for count in (None, 1, 2):
+        for _ in range(4 if full else 2):
+            _paint_synthetic_custom_card(frame, hand_box, card_kind="hand", custom_count=count, pale_card=True, rng=rng)
+            det, got_cnt = bv.detect_custom_badge(frame, hand_box, card_kind="hand")
+            pale_total += 1
+            if det is None:
+                pale_abstain += 1
+            if count is None:
+                pale_err += int(det is not False or got_cnt != 0)
+            else:
+                pale_err += int(det is not True or got_cnt != count)
+
+    flash_total = flash_ok = 0
+    for fmode in ("full", "partial"):
+        for count in (None, 1, 2):
+            _paint_synthetic_custom_card(frame, hand_box, card_kind="hand", custom_count=count, flash_mode=fmode)
+            det, got_cnt = bv.detect_custom_badge(frame, hand_box, card_kind="hand")
+            flash_total += 1
+            flash_ok += int(det is None and got_cnt is None)
+
+    dim_total = dim_hits = dim_cnt_hits = 0
+    for fac in ((0.75, 0.55, 0.40, 0.35, 0.30) if full else (0.65, 0.40, 0.30)):
+        for count in (1, 2):
+            _paint_synthetic_custom_card(frame, hand_box, card_kind="hand", custom_count=count, dim_factor=fac, rng=rng)
+            det, got_cnt = bv.detect_custom_badge(frame, hand_box, card_kind="hand")
+            dim_total += 1
+            dim_hits += int(det is True)
+            dim_cnt_hits += int(got_cnt == count)
+
+    jit_total = jit_hits = 0
+    _paint_synthetic_custom_card(frame, [40, 884, 188, 250], card_kind="hand", custom_count=2, noise_sigma=0.0)
+    offsets = (-6, -3, 0, 3, 6) if full else (-6, 0, 6)
+    for dx in offsets:
+        for dy in offsets:
+            det, got_cnt = bv.detect_custom_badge(frame, [40 + dx, 884 + dy, 188, 250], card_kind="hand")
+            jit_total += 1
+            jit_hits += int(det is True and got_cnt == 2)
+
+    _paint_synthetic_custom_card(frame, hand_box, card_kind="hand", noise_sigma=0.0)
+    neg_times = []
+    for _ in range(80):
+        ts = time.perf_counter()
+        bv.detect_custom_badge(frame, hand_box, card_kind="hand")
+        neg_times.append((time.perf_counter() - ts) * 1000.0)
+    neg_p50_ms = round(float(np.percentile(neg_times, 50)), 4)
+
+    metrics = {
+        "positive_samples": pos_total,
+        "positive_recall": _rate(pos_hits, pos_total),
+        "count_accuracy": _rate(count_hits, pos_total),
+        "hard_negative_samples": hn_total,
+        "hard_negative_fp": hn_fp,
+        "hard_negative_fpr": _rate(hn_fp, hn_total),
+        "pale_samples": pale_total,
+        "pale_false_abstain_rate": _rate(pale_abstain, pale_total),
+        "pale_error_rate": _rate(pale_err, pale_total),
+        "flash_samples": flash_total,
+        "flash_abstain_rate": _rate(flash_ok, flash_total),
+        "dimmed_samples": dim_total,
+        "dimmed_recall": _rate(dim_hits, dim_total),
+        "dimmed_count_accuracy": _rate(dim_cnt_hits, dim_total),
+        "jitter_samples": jit_total,
+        "jitter_recall": _rate(jit_hits, jit_total),
+    }
+    thresholds = {
+        "positive_recall": (">=", 0.99),
+        "count_accuracy": (">=", 0.99),
+        "hard_negative_fpr": ("<=", 0.0),
+        "pale_false_abstain_rate": ("<=", 0.0),
+        "pale_error_rate": ("<=", 0.0),
+        "flash_abstain_rate": (">=", 1.0),
+        "dimmed_recall": (">=", 0.99),
+        "dimmed_count_accuracy": (">=", 0.99),
+        "jitter_recall": (">=", 0.99),
+    }
+    suite_res = _build_suite_result(t0, metrics, thresholds)
+    suite_res["neg_p50_ms"] = neg_p50_ms
+    return suite_res
+
+
+def _normalize_real_frame(img: np.ndarray) -> np.ndarray:
+    """兼容 MaaFw TemplateMatch 右侧拼接条（1280×(720+tpl)），统一裁回 720×1280 竖屏帧。"""
+    if img.ndim == 3 and img.shape[0] == bv.FRAME_HEIGHT and img.shape[1] > bv.FRAME_WIDTH:
+        return img[:, : bv.FRAME_WIDTH, :3]
+    return img
+
+
+def run_real_manifest_benchmark(manifest_path: Path) -> dict[str, Any]:
+    """按外部 JSON 清单复跑真实截图定制角标回归。"""
+    t0 = time.perf_counter()
+    resolved = Path(manifest_path).resolve()
+    payload = json.loads(resolved.read_text(encoding="utf-8"))
+    image_root_raw = payload.get("image_root")
+    base_dir = Path(image_root_raw) if image_root_raw else resolved.parent
+    cases = list(payload.get("cases", ()))
+
+    frame_cache: dict[str, Optional[np.ndarray]] = {}
+    tp = fp = tn = fn = abstain_ok = abstain_err = missing_files = 0
+    cnt_ok = cnt_tot = 0
+    neg_ms: list[float] = []
+    pos_ms: list[float] = []
+    mismatches: list[dict[str, Any]] = []
+
+    for idx, case in enumerate(cases):
+        raw_img = str(case.get("image", ""))
+        img_path = Path(raw_img)
+        if not img_path.is_absolute():
+            img_path = base_dir / img_path
+        key = str(img_path)
+        if key not in frame_cache:
+            loaded = cv2.imread(key) if img_path.is_file() else None
+            frame_cache[key] = _normalize_real_frame(loaded) if loaded is not None else None
+        frame = frame_cache[key]
+        if frame is None:
+            missing_files += 1
+            mismatches.append({"index": idx, "reason": "missing_image", "image": raw_img})
+            continue
+        box = case.get("box")
+        kind = str(case.get("card_kind", "hand"))
+        ylbl = case.get("yolo_label")
+        expected = case.get("expected")
+        expected_cnt = case.get("expected_count")
+
+        ts = time.perf_counter()
+        det, got_cnt = bv.detect_custom_badge(frame, box, card_kind=kind, yolo_label=ylbl)
+        elapsed_ms = (time.perf_counter() - ts) * 1000.0
+        if expected is True:
+            pos_ms.append(elapsed_ms)
+            if det is True:
+                tp += 1
+            else:
+                fn += 1
+                mismatches.append({"index": idx, "image": raw_img, "box": box, "expected": True, "got": [det, got_cnt]})
+            if expected_cnt is not None:
+                cnt_tot += 1
+                if got_cnt == expected_cnt:
+                    cnt_ok += 1
+                else:
+                    mismatches.append({"index": idx, "image": raw_img, "expected_count": expected_cnt, "got_count": got_cnt})
+        elif expected is False:
+            neg_ms.append(elapsed_ms)
+            if det is False:
+                tn += 1
+            else:
+                fp += 1
+                mismatches.append({"index": idx, "image": raw_img, "box": box, "expected": False, "got": [det, got_cnt]})
+        else:
+            if det is None and got_cnt is None:
+                abstain_ok += 1
+            else:
+                abstain_err += 1
+                mismatches.append({"index": idx, "image": raw_img, "box": box, "expected": None, "got": [det, got_cnt]})
+
+    metrics = {
+        "cases_total": len(cases),
+        "missing_files": missing_files,
+        "tp": tp, "fp": fp, "tn": tn, "fn": fn,
+        "abstain_ok": abstain_ok, "abstain_err": abstain_err,
+        "precision": _rate(tp, tp + fp) if (tp + fp) else 1.0,
+        "recall": _rate(tp, tp + fn) if (tp + fn) else 1.0,
+        "fpr": _rate(fp, fp + tn) if (fp + tn) else 0.0,
+        "count_accuracy": _rate(cnt_ok, cnt_tot) if cnt_tot else 1.0,
+        "neg_p50_ms": round(float(np.percentile(neg_ms, 50)), 4) if neg_ms else 0.0,
+        "neg_p95_ms": round(float(np.percentile(neg_ms, 95)), 4) if neg_ms else 0.0,
+        "pos_p50_ms": round(float(np.percentile(pos_ms, 50)), 4) if pos_ms else 0.0,
+        "pos_p95_ms": round(float(np.percentile(pos_ms, 95)), 4) if pos_ms else 0.0,
+        "mismatch_samples": mismatches[:10],
+    }
+    thresholds = {
+        "missing_files": ("<=", 0.0),
+        "fpr": ("<=", 0.0),
+        "recall": (">=", 1.0),
+        "abstain_err": ("<=", 0.0),
+        "count_accuracy": (">=", 1.0),
+    }
+    suite_res = _build_suite_result(t0, metrics, thresholds)
+    return {
+        "tool": "hif_vision_bench",
+        "mode": "real_manifest",
+        "manifest": resolved.name,
+        "cv2_available": _has_cv2(),
+        "elapsed_ms": suite_res["elapsed_ms"],
+        "all_passed": suite_res["passed"],
+        "gates_failed": [f"real_manifest:{msg}" for msg in suite_res["failures"]],
+        "suites": {"real_manifest": suite_res},
+    }
+
+
 # ---------------------------------------------------------------------------
 # Runner & CLI
 # ---------------------------------------------------------------------------
@@ -1072,6 +1388,7 @@ def run_benchmarks(
         "drink_vision": lambda r: run_drink_vision_suite(r, full=full, repo_root=repo_root),
         "drink_keep": lambda r: run_drink_keep_suite(r, full=full),
         "card_fallback": lambda r: run_card_fallback_suite(r, full=full, repo_root=repo_root),
+        "custom_badge": lambda r: run_custom_badge_suite(r, full=full),
     }
     for name in selected:
         if name not in runners:
@@ -1096,8 +1413,9 @@ def run_benchmarks(
 
 
 def _format_human_summary(report: dict[str, Any]) -> str:
+    seed_str = f" seed={report['seed']}" if "seed" in report else ""
     lines = [
-        f"HIF Vision Bench | mode={report['mode']} seed={report['seed']} "
+        f"HIF Vision Bench | mode={report['mode']}{seed_str} "
         f"cv2={report['cv2_available']} elapsed={report['elapsed_ms']:.1f}ms "
         f"status={'PASS' if report['all_passed'] else 'FAIL'}",
     ]
@@ -1123,10 +1441,22 @@ def _format_human_summary(report: dict[str, Any]) -> str:
             f"cf={m['cf_vs_recovery_rate']:.4f} cjk={m['cjk_confusable_recovery_rate']:.4f} "
             f"kana={m['kana_recovery_rate']:.4f} sister_col={m['sister_collision_rate']:.4f}"
         ),
+        "custom_badge": lambda m: (
+            f"R={m['positive_recall']:.4f} cnt={m['count_accuracy']:.4f} "
+            f"hn_fpr={m['hard_negative_fpr']:.4f} pale_abs={m['pale_false_abstain_rate']:.4f} "
+            f"flash_abs={m['flash_abstain_rate']:.4f} dim={m['dimmed_recall']:.4f} "
+            f"jit={m['jitter_recall']:.4f}"
+        ),
+        "real_manifest": lambda m: (
+            f"n={m['cases_total']} TP={m['tp']} FP={m['fp']} TN={m['tn']} FN={m['fn']} "
+            f"abs={m['abstain_ok']}/{m['abstain_ok'] + m['abstain_err']} cnt={m['count_accuracy']:.4f} "
+            f"neg_p50={m['neg_p50_ms']:.3f}ms pos_p50={m['pos_p50_ms']:.3f}ms"
+        ),
     }
     for name, entry in report["suites"].items():
         tag = "PASS" if entry["passed"] else "FAIL"
-        lines.append(f"  [{tag}] {name:<13} ({entry['elapsed_ms']:>6.1f}ms) {fmt[name](entry['metrics'])}")
+        extra = f" neg_p50={entry['neg_p50_ms']:.3f}ms" if "neg_p50_ms" in entry else ""
+        lines.append(f"  [{tag}] {name:<13} ({entry['elapsed_ms']:>6.1f}ms) {fmt[name](entry['metrics'])}{extra}")
         for fail in entry["failures"]:
             lines.append(f"         ! {fail}")
     return "\n".join(lines)
@@ -1139,12 +1469,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出结构化 JSON 报告")
     parser.add_argument("--check", action="store_true", help="门禁模式：任一关键指标低于安全阈值返回非零退出码")
     parser.add_argument("--full", action="store_true", help="完整扰动采样模式（默认快速模式 <3s）")
+    parser.add_argument("--real-manifest", type=Path, default=None, help="可选本地实机样本 JSON 清单路径")
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    report = run_benchmarks(args.suite, seed=args.seed, full=args.full)
+    if args.real_manifest is not None:
+        report = run_real_manifest_benchmark(args.real_manifest)
+    else:
+        report = run_benchmarks(args.suite, seed=args.seed, full=args.full)
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.as_json else _format_human_summary(report))
     return 1 if (args.check and not report["all_passed"]) else 0
 

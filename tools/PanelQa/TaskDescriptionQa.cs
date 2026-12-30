@@ -87,8 +87,10 @@ static class TaskDescriptionQa
     {
         var previousInterface = MaaProcessor.Interface;
         var longSwitchDesc = "仅 HIF 路线。以战斗开始时左上角的 9 回合判定为本战1；开启后该场每回合点击 SKIP，不出牌。这是一段超长多行说明文本。\n第二行补充说明。";
-        var inputFieldDesc = "分数低于此则重开本战1";
+        var inputFieldDesc = "分数低于此则再挑战本战 1";
+        var inputPatternMsg = "请输入6位以上数字(如700000)";
         var richSelectDesc = "摘要说明\n**加粗强调**与详细提示";
+        var strategyLinkDesc = "打开左侧「HIF 策略」页编辑当前职业策略；保存后下次启动任务生效。";
 
         var mockInterface = new MaaInterface
         {
@@ -120,9 +122,20 @@ static class TaskDescriptionQa
                             Label = "本战1再挑战分数线",
                             Description = inputFieldDesc,
                             Default = "700000",
-                            PipelineType = "int"
+                            PipelineType = "int",
+                            Verify = @"^\d{6,}$",
+                            PatternMsg = inputPatternMsg
                         }
                     ]
+                },
+                ["HIF.HIF战斗出牌优先级配置"] = new()
+                {
+                    Name = "HIF.HIF战斗出牌优先级配置",
+                    Type = "select",
+                    Label = "HIF 策略配置",
+                    Description = strategyLinkDesc,
+                    DefaultCases = ["打开原生面板"],
+                    Cases = [new() { Name = "打开原生面板" }]
                 },
                 ["HIF.角色职业"] = new()
                 {
@@ -149,7 +162,8 @@ static class TaskDescriptionQa
             [
                 new() { Name = "HIF.SKIP本战1" },
                 new() { Name = "HIF.重开分数线" },
-                new() { Name = "HIF.角色职业" }
+                new() { Name = "HIF.角色职业" },
+                new() { Name = "HIF.HIF战斗出牌优先级配置" }
             ]
         };
 
@@ -185,11 +199,29 @@ static class TaskDescriptionQa
                 .Where(t => t.IsVisible && !string.IsNullOrWhiteSpace(t.TooltipText))
                 .Select(t => t.TooltipText)
                 .ToList();
-            foreach (var expected in new[] { longSwitchDesc, inputFieldDesc, richSelectDesc })
+            foreach (var expected in new[] { longSwitchDesc, inputFieldDesc, richSelectDesc, strategyLinkDesc })
             {
                 if (!tooltips.Contains(expected))
                     throw new Exception($"Missing TooltipBlock hover description for: {expected}");
             }
+            if (!textBlocks.Any(t => t == "HIF 策略配置"))
+                throw new Exception("HIF.HIF战斗出牌优先级配置 row lost its 「HIF 策略配置」 title");
+            if (!buttons.Any(b => b.Content as string == "HIF 策略"))
+                throw new Exception("HIF.HIF战斗出牌优先级配置 row missing 「HIF 策略」 button");
+
+            var inputBox = panel.GetVisualDescendants().OfType<TextBox>().Single(t => t.Text == "700000");
+            if (ToolTip.GetTip(inputBox) != null)
+                throw new Exception("Valid default input should not have a validation error tooltip");
+            inputBox.Text = "50000";
+            for (var i = 0; i < 2; i++) Dispatcher.UIThread.RunJobs();
+            if (inputBox.BorderBrush != Brushes.Red)
+                throw new Exception("Invalid input did not turn BorderBrush red");
+            if (ToolTip.GetTip(inputBox) as string != inputPatternMsg)
+                throw new Exception($"Invalid input did not expose validation tooltip: {ToolTip.GetTip(inputBox)}");
+            inputBox.Text = "700000";
+            for (var i = 0; i < 2; i++) Dispatcher.UIThread.RunJobs();
+            if (ToolTip.GetTip(inputBox) != null)
+                throw new Exception("Restoring valid input did not clear validation tooltip");
         }
         finally
         {

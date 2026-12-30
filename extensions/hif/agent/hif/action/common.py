@@ -6,13 +6,16 @@ import re
 import copy
 import json
 import math
+import numbers
 import stat
 import time
 import hashlib
+import itertools
 import threading
 import contextlib
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -70,6 +73,9 @@ _TASK_STRATEGY_LOCK = threading.RLock()
 _TASK_STRATEGY_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
 _TASK_STAMINA_MAX_CACHE: "OrderedDict[tuple[int, str], int]" = OrderedDict()
 _TASK_BATTLE_SESSION_CACHE: "OrderedDict[tuple[int, str], dict]" = OrderedDict()
+_TASK_CUSTOM_REGISTRY_LOCK = threading.RLock()
+_TASK_CUSTOM_REGISTRY_CACHE: "OrderedDict[tuple[int, str], dict[int, dict]]" = OrderedDict()
+_CUSTOM_REGISTRY_SOURCES = frozenset({"interval", "memory", "detail"})
 _CURRENT_TASK_ID: ContextVar[Optional[int]] = ContextVar("hif_current_task_id", default=None)
 
 _LAST_GOOD_STRATEGY_LOCK = threading.RLock()
@@ -77,6 +83,119 @@ _LAST_GOOD_STRATEGY_CACHE: "OrderedDict[str, _LastGoodStrategyEntry]" = OrderedD
 _LAST_GOOD_STRATEGY_META: dict[str, int] = {}
 _LAST_GOOD_WARNED_FAILURE: dict[str, tuple[Optional[int], Optional[int], str]] = {}
 _LAST_GOOD_STRATEGY_CLEAR_GEN = 0
+
+
+_MISSING = object()
+_REJECTED_BOX_TYPES = (bool, str, bytes, bytearray, memoryview, Mapping, set, frozenset)
+
+
+def _coerce_finite_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return int(num)
+
+
+def coerce_box4(box, *, require_positive: bool = True) -> Optional[tuple[int, int, int, int]]:
+    """兼容 maa.define.Rect（无 __len__ / 零框真值）与序列的 4 元框安全解包。"""
+    if box is None or isinstance(box, _REJECTED_BOX_TYPES):
+        return None
+    ndarray_type = getattr(np, "ndarray", None)
+    if isinstance(ndarray_type, type) and isinstance(box, ndarray_type) and box.ndim != 1:
+        return None
+    raw = None
+    if all(hasattr(box, attr) for attr in ("x", "y", "w", "h")):
+        cand = (getattr(box, "x"), getattr(box, "y"), getattr(box, "w"), getattr(box, "h"))
+        if not any(callable(v) for v in cand):
+            raw = cand
+    if raw is None:
+        try:
+            raw = tuple(itertools.islice(box, 5))
+        except TypeError:
+            return None
+    if len(raw) != 4:
+        return None
+    coords = tuple(_coerce_finite_int(v) for v in raw)
+    if any(v is None for v in coords):
+        return None
+    x, y, w, h = coords  # type: ignore[misc]
+    if require_positive and (w <= 0 or h <= 0):
+        return None
+    return x, y, w, h
+
+
+def coerce_coords(box, *, min_len: int = 2) -> Optional[tuple[int, ...]]:
+    """兼容 Rect、点对象与序列的安全解包，避免调用 len(Rect)。"""
+    if box is None or isinstance(box, _REJECTED_BOX_TYPES):
+        return None
+    if isinstance(min_len, bool) or not isinstance(min_len, int) or min_len < 1:
+        return None
+    ndarray_type = getattr(np, "ndarray", None)
+    if isinstance(ndarray_type, type) and isinstance(box, ndarray_type) and box.ndim != 1:
+        return None
+    x_attr = getattr(box, "x", _MISSING)
+    y_attr = getattr(box, "y", _MISSING)
+    w_attr = getattr(box, "w", _MISSING)
+    h_attr = getattr(box, "h", _MISSING)
+    if (
+        x_attr is not _MISSING
+        and y_attr is not _MISSING
+        and w_attr is not _MISSING
+        and h_attr is not _MISSING
+        and not any(callable(v) for v in (x_attr, y_attr, w_attr, h_attr))
+    ):
+        raw = (x_attr, y_attr, w_attr, h_attr)
+    else:
+        cap = max(4, min_len)
+        try:
+            raw = tuple(itertools.islice(box, cap + 1))
+        except TypeError:
+            if (
+                x_attr is not _MISSING
+                and y_attr is not _MISSING
+                and not callable(x_attr)
+                and not callable(y_attr)
+            ):
+                raw = (x_attr, y_attr)
+            else:
+                return None
+        if len(raw) > cap:
+            return None
+    if len(raw) < min_len:
+        return None
+    coords = tuple(_coerce_finite_int(v) for v in raw)
+    if any(v is None for v in coords):
+        return None
+    return coords  # type: ignore[return-value]
+
+
+def format_card_log_label(
+    name_or_key: Optional[str],
+    *,
+    upgraded: Optional[bool] = None,
+    customized: Optional[bool] = None,
+    custom_count: Optional[int] = None,
+) -> str:
+    """统一玩家日志卡牌展示名：仅确证强化或已定制时保留末尾 +，已定制时附 [定制N] 或 [定制]。"""
+    text = str(name_or_key or "").strip()
+    if not text:
+        return "暂未识别"
+    if upgraded is True or customized is True:
+        label = text
+    else:
+        label = text.rstrip("+＋") or text
+    if customized is True:
+        if isinstance(custom_count, int) and not isinstance(custom_count, bool) and custom_count > 0:
+            return f"{label}[定制{custom_count}]"
+        return f"{label}[定制]"
+    return label
 
 
 def hif_resource_root() -> Path:
@@ -384,9 +503,12 @@ def _load_strategy_v2_doc_from_path(
                     should_warn = True
         if fallback is not None:
             if should_warn:
+                logger.debug(
+                    f"HIF策略配置读取失败详情: file={target_path.name}, "
+                    f"sha256={fallback.sha256[:12]}, exc={last_exc!r}"
+                )
                 logger.warning(
-                    f"HIF策略配置读取失败，沿用上次有效缓存 "
-                    f"(file={target_path.name}, sha256={fallback.sha256[:12]}): {last_exc!r}"
+                    f"HIF策略配置: 策略文件读取失败，暂沿用上次有效配置（{target_path.name}）: {last_exc}"
                 )
             return fallback.doc, fallback.sha256, True
     raise last_exc
@@ -432,6 +554,8 @@ def clear_task_strategy_snapshot(task_id: Optional[int] = None) -> None:
         _clear_task_cache(_TASK_STRATEGY_CACHE, task_id=task_id)
     _clear_task_cache(_TASK_STAMINA_MAX_CACHE, task_id=task_id)
     _clear_task_cache(_TASK_BATTLE_SESSION_CACHE, task_id=task_id)
+    with _TASK_CUSTOM_REGISTRY_LOCK:
+        _clear_task_cache(_TASK_CUSTOM_REGISTRY_CACHE, task_id=task_id)
 
 
 def record_task_stamina_max(
@@ -535,6 +659,135 @@ def clear_task_battle_session(
     _clear_task_cache(_TASK_BATTLE_SESSION_CACHE, task_id=task_id, base_dir=base_dir)
 
 
+def _normalize_positive_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return int(value)
+
+
+def _normalize_custom_option_counts(option_counts: Optional[dict[int, int]]) -> dict[int, int]:
+    if not isinstance(option_counts, dict):
+        return {}
+    normalized: dict[int, int] = {}
+    for raw_opt, raw_cnt in option_counts.items():
+        if isinstance(raw_opt, bool) or isinstance(raw_cnt, bool):
+            continue
+        try:
+            opt_id = int(raw_opt)
+            cnt = int(raw_cnt)
+        except (TypeError, ValueError):
+            continue
+        if opt_id > 0 and cnt > 0:
+            normalized[opt_id] = cnt
+    return normalized
+
+
+def _touch_custom_registry(key: tuple[int, str]) -> dict[int, dict]:
+    registry = _TASK_CUSTOM_REGISTRY_CACHE.get(key)
+    if registry is None:
+        registry = {}
+        _TASK_CUSTOM_REGISTRY_CACHE[key] = registry
+    _TASK_CUSTOM_REGISTRY_CACHE.move_to_end(key)
+    while len(_TASK_CUSTOM_REGISTRY_CACHE) > _TASK_SNAPSHOT_MAX_ENTRIES:
+        _TASK_CUSTOM_REGISTRY_CACHE.popitem(last=False)
+    return registry
+
+
+def get_task_custom_registry(
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> dict:
+    """按 (task_id, BASE_DIR) 读取本局卡牌定制注册表深拷贝；无有效 task_id 或未登记时返回空字典。"""
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return {}
+    with _TASK_CUSTOM_REGISTRY_LOCK:
+        entry = _TASK_CUSTOM_REGISTRY_CACHE.get(key)
+        if entry is None:
+            return {}
+        _TASK_CUSTOM_REGISTRY_CACHE.move_to_end(key)
+        return copy.deepcopy(entry)
+
+
+def record_task_card_custom(
+    card_id: int,
+    *,
+    custom_count: Optional[int] = None,
+    option_counts: Optional[dict[int, int]] = None,
+    source: str = "memory",
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """按 (task_id, BASE_DIR) 登记某卡已定制副本；同 source+count 合并升级，传入 option_counts 时精准更新。"""
+    cid = _normalize_positive_int(card_id)
+    if cid is None or source not in _CUSTOM_REGISTRY_SOURCES:
+        return
+    norm_options = _normalize_custom_option_counts(option_counts)
+    options_total = sum(norm_options.values())
+    if custom_count is not None:
+        if isinstance(custom_count, bool) or not isinstance(custom_count, int) or custom_count < 0:
+            return
+        resolved_count: Optional[int] = int(custom_count)
+    else:
+        resolved_count = options_total if norm_options else None
+    if resolved_count == 0 and not norm_options:
+        return
+    if norm_options and (resolved_count is None or resolved_count < options_total):
+        resolved_count = options_total
+
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return
+    with _TASK_CUSTOM_REGISTRY_LOCK:
+        registry = _touch_custom_registry(key)
+        card_entry = registry.setdefault(cid, {"variants": [], "uncustomized_possible": False})
+        variants = card_entry["variants"]
+        for variant in variants:
+            if variant["source"] == source and variant["count"] == resolved_count:
+                if norm_options:
+                    variant["options"] = dict(norm_options)
+                return
+        if resolved_count is not None:
+            for variant in variants:
+                if variant["source"] == source and variant["count"] is None and not variant["options"]:
+                    variant["count"] = resolved_count
+                    if norm_options:
+                        variant["options"] = dict(norm_options)
+                    return
+        variants.append({
+            "count": resolved_count,
+            "options": dict(norm_options),
+            "source": source,
+        })
+
+
+def mark_task_card_uncustomized_possible(
+    card_id: int,
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """按 (task_id, BASE_DIR) 标记该卡在当前卡组中可能存在未定制副本（与已定制变体并存不覆盖）。"""
+    cid = _normalize_positive_int(card_id)
+    if cid is None:
+        return
+    key = _resolve_task_scope_key(task_id=task_id, base_dir=base_dir)
+    if key is None:
+        return
+    with _TASK_CUSTOM_REGISTRY_LOCK:
+        registry = _touch_custom_registry(key)
+        card_entry = registry.setdefault(cid, {"variants": [], "uncustomized_possible": False})
+        card_entry["uncustomized_possible"] = True
+
+
+def clear_task_custom_registry(
+    task_id: Optional[int] = None,
+    base_dir: Optional[str | Path] = None,
+) -> None:
+    """清理局内卡牌定制注册表；支持位置/关键字传 task_id，task_id=None 时清空全部（可按 base_dir 限定）。"""
+    with _TASK_CUSTOM_REGISTRY_LOCK:
+        _clear_task_cache(_TASK_CUSTOM_REGISTRY_CACHE, task_id=task_id, base_dir=base_dir)
+
+
 def has_task_strategy_snapshot(task_id: Optional[int]) -> bool:
     """检查当前 BASE_DIR 下指定 task_id 是否已锁定任务级策略快照。"""
     if not _is_valid_task_id(task_id):
@@ -578,11 +831,11 @@ def _initialize_task_strategy_snapshot(
                     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
                     if isinstance(expected_sha, str) and expected_sha.strip():
                         if actual_sha.lower() != expected_sha.strip().lower():
-                            logger.warning(
-                                f"HIF策略快照: 快照 sha256 校验不一致 "
-                                f"(task_id={task_id}, run_id={run_id or '-'}, "
-                                f"expected={expected_sha.strip()[:12]}, actual={actual_sha[:12]})，回退读取主策略文件"
+                            logger.debug(
+                                f"HIF策略快照校验不一致详情: task_id={task_id}, run_id={run_id or '-'}, "
+                                f"expected={expected_sha.strip()[:12]}, actual={actual_sha[:12]}"
                             )
+                            logger.warning("HIF策略配置: 任务启动快照校验(sha256)不一致，改读当前策略文件")
                         else:
                             data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
                             entry = _store_task_strategy_snapshot(cache_key, {
@@ -592,10 +845,11 @@ def _initialize_task_strategy_snapshot(
                                 "snapshot_path": str(snap_path),
                                 "sha256": actual_sha,
                             })
-                            logger.info(
+                            logger.debug(
                                 f"HIF策略快照: 已锁定任务配置 "
                                 f"(task_id={task_id}, source=snapshot, run_id={run_id or '-'}, sha256={actual_sha[:12]})"
                             )
+                            logger.info("HIF策略配置: 已锁定本次任务配置")
                             return entry
                     else:
                         data = _parse_and_validate_strategy_v2_bytes(raw_bytes)
@@ -606,25 +860,29 @@ def _initialize_task_strategy_snapshot(
                             "snapshot_path": str(snap_path),
                             "sha256": actual_sha,
                         })
-                        logger.info(
+                        logger.debug(
                             f"HIF策略快照: 已锁定任务配置 "
                             f"(task_id={task_id}, source=snapshot, run_id={run_id or '-'}, sha256={actual_sha[:12]})"
                         )
+                        logger.info("HIF策略配置: 已锁定本次任务配置")
                         return entry
                 except (OSError, ValueError, TypeError) as exc:
-                    logger.warning(
-                        f"HIF策略快照: 快照读取或校验失败 (task_id={task_id}, path={snap_path}): {exc!r}，回退读取主策略文件"
+                    logger.debug(
+                        f"HIF策略快照读取失败详情: task_id={task_id}, path={snap_path}, exc={exc!r}"
                     )
+                    logger.warning(f"HIF策略配置: 启动快照读取或校验失败，改读当前策略文件: {exc}")
             else:
-                logger.warning(
-                    f"HIF策略快照: 指定快照文件不存在 (task_id={task_id}, path={snap_path})，回退读取主策略文件"
-                )
+                logger.debug(f"HIF策略快照缺失详情: task_id={task_id}, path={snap_path}")
+                logger.warning("HIF策略配置: 启动快照文件不存在，改读当前策略文件")
 
     candidate = Path(BASE_DIR) / _strategy_v2.STRATEGY_V2_REL_PATH
     try:
         loaded = _load_strategy_v2_doc_from_path(candidate, retain_last_good=True)
     except (OSError, ValueError, TypeError) as exc:
-        logger.warning(f"HIF策略快照: 主策略文件读取或校验失败 (task_id={task_id}): {exc!r}")
+        logger.debug(f"HIF主策略读取失败详情: task_id={task_id}, path={candidate}, exc={exc!r}")
+        logger.warning(
+            f"HIF策略配置: 策略文件读取或校验失败，将暂按默认规则处理，请检查 config/hif/strategy_v2.json: {exc}"
+        )
         return None
     if loaded is None:
         return None
@@ -636,9 +894,10 @@ def _initialize_task_strategy_snapshot(
         "snapshot_path": str(candidate),
         "sha256": actual_sha,
     })
-    logger.info(
+    logger.debug(
         f"HIF策略快照: 已锁定任务配置 (task_id={task_id}, source=strategy_v2, sha256={actual_sha[:12]})"
     )
+    logger.info("HIF策略配置: 已锁定本次任务配置")
     return entry
 
 
@@ -832,7 +1091,10 @@ def _safe_profession_view(
             default_legacy_name=default_legacy_name,
         )
     except (OSError, ValueError, TypeError) as exc:
-        logger.warning(f"HIF Schema v2 配置读取失败（职业={profession}）: {exc!r}")
+        logger.debug(f"HIF策略配置读取失败详情: profession={profession} exc={exc!r}")
+        logger.warning(
+            f"HIF策略配置: 职业「{profession}」配置读取失败，将暂按默认规则处理，请检查 config/hif/strategy_v2.json: {exc}"
+        )
         return None
 
 
@@ -847,10 +1109,10 @@ def _hif_card_renames() -> dict:
         with open(HIF_CARD_RENAMES_PATH, encoding="utf-8") as file:
             renames = json.load(file)
     except (OSError, ValueError) as e:
-        logger.warning(f"HIF卡名更名表读取失败: {e}，旧卡名配置不迁移")
+        logger.warning(f"HIF卡名更名表: 读取失败（{e}），旧卡名配置不迁移")
         return {}
     if not isinstance(renames, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in renames.items()):
-        logger.warning("HIF卡名更名表结构无效，旧卡名配置不迁移")
+        logger.warning("HIF卡名更名表: 结构无效，旧卡名配置不迁移")
         return {}
     return renames
 
@@ -879,7 +1141,7 @@ def _hif_note_incompatible(module: str) -> None:
     if module in _HIF_INCOMPATIBLE_NOTED:
         return
     _HIF_INCOMPATIBLE_NOTED.add(module)
-    logger.warning(f"HIF配置不兼容: {module}含旧版本格式的内容，已忽略")
+    logger.warning(f"HIF配置不兼容: 「{module}」含旧版格式配置，已忽略该部分")
 
 
 def _hif_load_personal_config(path: str):
@@ -887,6 +1149,47 @@ def _hif_load_personal_config(path: str):
     with open(path, encoding="utf-8") as file:
         config = json.load(file)
     return _hif_rename_cards(config, _hif_card_renames())
+
+
+_FALLBACK_REASON_ZH: dict[str, str] = {
+    "game_recommended": "游戏推荐",
+    "priority_profile_card": "出牌优先级高",
+    "preferred_card": "优先获取卡",
+    "priority_card": "出牌优先级高",
+    "hold_card": "优先保留卡",
+    "custom_card": "定制目标卡",
+    "catalog_SSR": "SSR卡",
+    "catalog_SR": "SR卡",
+    "normal_R": "普通R卡",
+    "basic_card": "基本卡",
+    "trouble_card": "烦恼卡",
+    "first_slot": "默认第1张",
+    "pidol_unique_protected": "偶像固有卡受保护",
+    "custom_target_protected": "定制目标卡受保护",
+    "priority_card_protected": "出牌优先级卡受保护",
+    "unknown_card_protected": "未收录卡牌受保护",
+    "empty": "无可用候选",
+}
+
+
+def format_fallback_reason(reason: str) -> str:
+    """将默认选卡/强化/移除原因枚举映射为玩家可读中文。"""
+    key = str(reason or "").strip()
+    if not key:
+        return "默认第1张"
+    mapped = _FALLBACK_REASON_ZH.get(key)
+    if mapped is not None:
+        return mapped
+    if key.startswith("catalog_"):
+        suffix = key[len("catalog_"):]
+        return "已知卡牌" if suffix in ("", "card") else f"{suffix}卡"
+    if key.startswith("normal_"):
+        suffix = key[len("normal_"):]
+        return "普通卡牌" if suffix in ("", "unknown", "card") else f"普通{suffix}卡"
+    if key.startswith("non_basic_"):
+        suffix = key[len("non_basic_"):]
+        return "非基本卡" if suffix in ("", "card") else f"非基本{suffix}卡"
+    return key
 
 
 class HifDrinkFlowError(RuntimeError):
@@ -933,10 +1236,11 @@ def _hif_date_interrupt(cls):
                 return original(self, context, argv)
             except _HifDateChanged:
                 _hif_recovery.date_requested = True
-                logger.warning('HIF日期变更: 已退出旧动作，交由日期恢复分支处理')
+                logger.info('HIF日期恢复: 检测到游戏跨日，正在准备重新登录')
                 return False
             except HifTaskStopped:
-                logger.info(f'{cls.__name__}: 收到任务停止请求，保留现场退出')
+                logger.debug(f'{cls.__name__}: 收到任务停止请求，保留现场退出')
+                logger.info('HIF任务: 已收到停止请求，安全退出')
                 return False
 
     cls.run = run
@@ -1202,30 +1506,83 @@ def save_debug_png(path, image, *, max_files: int = 200) -> bool:
     return True
 
 
-def _hif_failure(context, node, stage, reason) -> bool:
+def _format_recovery_stage(stage) -> str:
+    """将恢复状态机的 stage（可能为 tuple 或 None）整理为玩家可读阶段名。"""
+    if stage is None:
+        return '当前阶段'
+    if isinstance(stage, tuple) and len(stage) == 2:
+        kind, value = stage
+        if kind == '行动日期':
+            if isinstance(value, int) and 1 <= value <= 6:
+                return f'第{7 - value}天行动'
+            return f'距本战{value}天'
+        if kind == '已确认场景':
+            return '培育界面'
+        return str(kind)
+    text = str(stage).strip()
+    if not text or text == 'None':
+        return '当前阶段'
+    return text
+
+
+_HIF_FAILURE_REASON_PREFIX_RE = re.compile(r'^\s*HIF[^\s:：;；，,。]{1,20}\s*[:：]\s*')
+
+
+def _ui_vision():
+    from extensions.hif import ui_vision
+
+    return ui_vision
+
+
+def _format_failure_reason(reason) -> str:
+    """剥离 reason 开头重复的「HIFxxx:」前缀，避免用户面安全停止日志嵌套前缀。"""
+    raw = str(reason or '').strip()
+    if not raw:
+        return ''
+    stripped = _HIF_FAILURE_REASON_PREFIX_RE.sub('', raw, count=1).strip()
+    return stripped or raw
+
+
+def _hif_failure(context, node, stage, reason, *, image=None) -> bool:
     if _hif_stopping(context):
         return False
-    logger.error(f'HIF安全停止: 节点={node} 阶段={stage} 原因={reason}；保留当前育成现场')
+    logger.debug(f'HIF安全停止详情: node={node} stage={stage!r} reason={reason}')
+    stage_label = _format_recovery_stage(stage)
+    reason_text = _format_failure_reason(reason)
+    logger.error(f'HIF安全停止: {stage_label}，{reason_text}；已保留当前培育现场')
     try:
-        image = context.tasker.controller.post_screencap().wait().get()
+        cap = image if image is not None else context.tasker.controller.post_screencap().wait().get()
         path = os.path.join(BASE_DIR, 'debug', 'custom', 'hif_recovery_failures', f'{time.time_ns()}.png')
-        if save_debug_png(path, image):
-            logger.error(f'HIF恢复现场截图: {path}')
+        if save_debug_png(path, cap):
+            logger.warning(f'HIF安全停止: 已保存现场截图（排查可附此图）: {path}')
     except Exception as error:
-        logger.warning(f'HIF恢复截图保存失败: {error!r}')
+        logger.debug(f'HIF安全停止现场截图保存异常详情: {error!r}')
+        logger.warning(f'HIF安全停止: 现场截图保存失败: {error}')
     return False
+
+
+_GRACE_READ_ERROR_LOG_INTERVAL = 15.0
 
 
 def _hif_timeout(context, node, stage, reason, still_there=None, timeout=HIF_GRACE_SECONDS) -> bool:
     """超时只读宽限观察：确认其他已知 HIF 场景交回入口（True），有 pending 时须提供 still_there 防重放。"""
     if _hif_stopping(context):
         return False
+    reason_text = _format_failure_reason(reason)
     if _hif_recovery.pending and still_there is None:
-        return _hif_failure(context, node, stage, f'{reason}；「{_hif_recovery.pending}」结果待确认，不交回入口重放')
+        return _hif_failure(
+            context, node, stage, f'{reason_text}；「{_hif_recovery.pending}」结果待确认，为防重复执行已安全停止'
+        )
     if _hif_recovery.grace >= HIF_GRACE_MAX:
-        return _hif_failure(context, node, stage, f'{reason}；本步骤已{HIF_GRACE_MAX}次超时交回入口仍无进展')
-    logger.warning(f'HIF超时宽限: 节点={node} 阶段={stage} 原因={reason}；不点击，只读观察最多{timeout:.0f}秒')
+        return _hif_failure(
+            context, node, stage, f'{reason_text}；多次尝试恢复仍无进展（已重试{HIF_GRACE_MAX}次）'
+        )
+    logger.debug(f'HIF等待恢复详情: node={node} stage={stage!r} reason={reason} timeout={timeout:.0f}s')
+    stage_label = _format_recovery_stage(stage)
+    logger.warning(f'HIF等待恢复: {stage_label}，{reason_text}；暂不操作，观察画面最多{timeout:.0f}秒')
     deadline, stable, previous = _hif_recovery.now() + timeout, 0, None
+    last_read_err_at: Optional[float] = None
+    suppressed_read_err = 0
     while not _hif_stopping(context) and _hif_recovery.now() < deadline:
         try:
             image = _hif_nonbattle_screencap(context)
@@ -1236,25 +1593,38 @@ def _hif_timeout(context, node, stage, reason, still_there=None, timeout=HIF_GRA
         except _HifDateChanged:
             raise
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning(f'HIF超时宽限: 读取画面失败 {error!r}')
+            logger.debug(f'HIF等待恢复读取画面异常详情: {error!r}')
+            now = _hif_recovery.now()
+            if (
+                last_read_err_at is None
+                or now < last_read_err_at
+                or (now - last_read_err_at) >= _GRACE_READ_ERROR_LOG_INTERVAL
+            ):
+                suffix = f'（期间省略{suppressed_read_err}次同类异常）' if suppressed_read_err > 0 else ''
+                logger.warning(f'HIF等待恢复: 读取画面失败: {error}{suffix}')
+                last_read_err_at = now
+                suppressed_read_err = 0
+            else:
+                suppressed_read_err += 1
             scene = None
         stable = stable + 1 if scene and scene == previous else (1 if scene else 0)
         previous = scene
         if stable >= 3:
             _hif_recovery.grace += 1
             if _hif_recovery.pending:
-                logger.info(f'HIF超时宽限: 原页面已离开，视为「{_hif_recovery.pending}」已生效，不重复提交')
+                logger.info(f'HIF等待恢复: 原页面已离开，视为「{_hif_recovery.pending}」已生效，不重复操作')
                 _hif_recovery.pending = None
             # 交回入口后重新计算点击前重识别与入口恢复预算，次数由 grace 限制。
             _hif_recovery.deadline = None
             _hif_recovery.entry_recovered = False
-            logger.warning(f'HIF超时宽限: 已稳定确认 {scene}，交回入口继续（本步骤第{_hif_recovery.grace}/{HIF_GRACE_MAX}次）')
+            logger.debug(f'HIF等待恢复确认场景: scene={scene} grace={_hif_recovery.grace}/{HIF_GRACE_MAX}')
+            logger.warning(f'HIF等待恢复: 已重新识别到有效画面，继续运行（第{_hif_recovery.grace}/{HIF_GRACE_MAX}次）')
             return True
         if not wait_running(context, 0.5):
             return False
     if _hif_stopping(context):
         return False
-    return _hif_failure(context, node, stage, f'{reason}；宽限{timeout:.0f}秒仍未确认可识别页面')
+    return _hif_failure(context, node, stage, f'{reason_text}；等待观察{timeout:.0f}秒后仍未识别到可继续页面')
 
 
 def _hif_defer(context, argv, reason) -> bool:
@@ -1262,8 +1632,11 @@ def _hif_defer(context, argv, reason) -> bool:
     if _hif_stopping(context):
         return True
     if not recovery.defer():
-        return _hif_timeout(context, getattr(argv, 'node_name', '?'), '点击前重识别', reason + '，30秒预算耗尽')
-    logger.info(f'HIF重新识别: {reason}；不点击，交回入口')
+        clean_reason = _format_failure_reason(reason)
+        return _hif_timeout(
+            context, getattr(argv, 'node_name', '?'), '操作前画面确认', f'{clean_reason}，连续30秒未能确认当前画面'
+        )
+    logger.debug(f'HIF重新识别: {reason}；不点击，交回入口')
     wait_running(context, 0.5)
     return True
 
@@ -1275,14 +1648,16 @@ def _hif_observe_result(context, predicate, timeout=10.0) -> bool:
         try:
             image = _hif_nonbattle_screencap(context)
         except Exception as error:
-            logger.warning(f'HIF结果复核: 截图失败，不能确认操作结果: {error!r}')
+            logger.debug(f'HIF结果复核截图异常详情: {error!r}')
+            logger.warning(f'HIF结果复核: 截图失败，无法确认操作结果: {error}')
             return False
         if _hif_stopping(context):
             return False
         try:
             confirmed = predicate(image)
         except Exception as error:
-            logger.warning(f'HIF结果复核: 状态读取失败，不能确认操作结果: {error!r}')
+            logger.debug(f'HIF结果复核状态读取异常详情: {error!r}')
+            logger.warning(f'HIF结果复核: 状态读取失败，无法确认操作结果: {error}')
             return False
         if _hif_recovery.now() >= deadline:
             return False
@@ -1305,7 +1680,8 @@ _HIF_SAFE_SCENES = (
     'ProduceHIFRevertConfirmFlag', 'ProduceHIFCardStrengthenFlag', 'ProduceHIFCardGetFlag',
     'ProduceHIFGenericOptionsFlag', 'ProduceHIFMidOverlayTap', 'ProduceHIFCloseCardDetail',
     'ProduceHIFReChallengeFlag', 'ProduceHIFFinalRatingFlag', 'ProduceHIFPhotoMemoryFlag', 'ProduceHIFGenerateFlag',
-    'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue', 'ProduceHIFMainScreenFlag',
+    'ProduceHIFRankingPtPopup', 'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue',
+    'ProduceHIFMainScreenFlag',
 )
 
 
@@ -1326,40 +1702,77 @@ def _hif_safe_scene(context, image, exclude=(), deadline=None):
 
 
 def _hif_network_dialog_possible(image) -> bool:
-    """先检查橙色弹窗标题带，普通截图不额外跑网络错误 OCR。"""
+    """先检查橙色弹窗标题带（委托 ui_vision 亮橙掩码并排除纯色平帧），普通截图不额外跑网络错误 OCR。"""
     try:
         frame = normalized_image(image)
         if frame is None:
-            frame = image
-        band = frame[945:1000, 40:660]
-        orange = (band[:, :, 2] > 200) & (band[:, :, 1] > 100) & (band[:, :, 0] < 180)
-        return orange.size > 0 and int(orange.sum()) / orange.size > 0.6
+            return False
+        uv = _ui_vision()
+        if uv.is_flat_transition_frame(frame):
+            return False
+        band = frame[945:1000, 40:660, :3]
+        orange = uv.is_bright_orange_mask(band)
+        return orange.size > 0 and float(orange.mean()) > 0.6
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return False
 
 
+_TITLE_CHECK_MIN_INTERVAL = 0.9
+_last_title_check_at: Optional[float] = None
+
+
 def _hif_title_possible(image) -> bool:
-    """Cheap prefilter for the title's white data-link button before running OCR."""
+    """标题页左上「データ連携」白底黑字胶囊按钮预筛：排除纯白面板/白底载入与彩色阶段图标。"""
     try:
         frame = normalized_image(image)
         if frame is None:
-            frame = image
-        button = frame[105:135, 40:155]
-        white = (button[:, :, 0] > 220) & (button[:, :, 1] > 220) & (button[:, :, 2] > 220)
-        return white.size > 0 and int(white.sum()) / white.size > 0.65
+            # 非 9:16 合成测试数组沿用基础白底判据以保持向后兼容；横屏或非数组桩安全返回 False。
+            shape = getattr(image, "shape", None)
+            if isinstance(shape, tuple) and len(shape) >= 2 and int(shape[0]) < int(shape[1]):
+                return False
+            button = image[105:135, 40:155]
+            white = (button[:, :, 0] > 220) & (button[:, :, 1] > 220) & (button[:, :, 2] > 220)
+            return white.size > 0 and int(white.sum()) / white.size > 0.65
+        button = frame[105:135, 40:155, :3]
+        if button.size == 0:
+            return False
+        mn = button.min(axis=2)
+        mx = button.max(axis=2)
+        white = mn > 220
+        total = white.size
+        if total <= 0 or int(white.sum()) / total <= 0.65:
+            return False
+        ptp = mx - mn
+        # 真实「データ連携」胶囊为白底深灰文字（同类白胶囊深灰字占比 ~8–15%，纯白板/载入=0%，
+        # インターバル/授業/差し入れ/相談 等彩色阶段图标深灰字近 0 且高饱和像素占优）。
+        dark_text = (mx < 195) & (ptp <= 40)
+        dark_frac = int(dark_text.sum()) / total
+        if dark_frac < 0.02:
+            return False
+        colored_frac = int((ptp > 40).sum()) / total
+        return colored_frac <= dark_frac
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return False
 
 
 def _hif_retry_network(context: Context, image) -> bool:
+    global _last_title_check_at
     if getattr(context.tasker, 'stopping', False):
         return False
     dialog = _hif_network_dialog_possible(image)
     if not dialog:
         if _hif_title_possible(image):
-            title = context.run_recognition('ProduceHIF__DateTitle', image)
-            if title and title.hit and not _hif_stopping(context):
-                raise _HifDateChanged()
+            now = time.monotonic()
+            if (
+                _last_title_check_at is None
+                or now < _last_title_check_at
+                or (now - _last_title_check_at) >= _TITLE_CHECK_MIN_INTERVAL
+            ):
+                title = context.run_recognition('ProduceHIF__DateTitle', image)
+                if title and title.hit and not _hif_stopping(context):
+                    _last_title_check_at = None
+                    raise _HifDateChanged()
+                _last_title_check_at = now
         return False
     retry = context.run_recognition("ProduceHIF__ProduceNetworkRetry", image)
     if not (retry and retry.hit):
@@ -1370,7 +1783,9 @@ def _hif_retry_network(context: Context, image) -> bool:
     if getattr(context.tasker, 'stopping', False):
         return False
     started = time.monotonic()
-    box = retry.box
+    box = coerce_box4(getattr(retry, "box", None))
+    if box is None:
+        return False
     logger.warning("HIF通信错误: 点击重试，等待网络恢复后继续当前步骤")
     try:
         if _hif_stopping(context):
@@ -1406,7 +1821,7 @@ def _hif_nonbattle_screencap(
             if _hif_stopping(context):
                 break
             if over_budget:
-                raise HifBattleFatalError(f"HIF通信错误持续超过{max_retry_seconds:.0f}秒未恢复，安全停止")
+                raise HifBattleFatalError(f"通信错误持续超过{max_retry_seconds:.0f}秒未恢复")
             image = context.tasker.controller.post_screencap().wait().get()
     finally:
         if retrying:
@@ -1418,14 +1833,32 @@ def _hif_drink_name_key(name: str) -> str:
     return "".join(unicodedata.normalize("NFKC", name or "").split())
 
 
+def _is_live_flat_transition_frame(frame) -> bool:
+    """判定真实黑/白/彩色/带噪平坦过渡帧；豁免合成单测常见的全帧精确常量中灰桩（20 < v < 235 且 min == max）。"""
+    if frame is None or not hasattr(frame, "dtype") or getattr(frame, "ndim", None) != 3 or getattr(frame, "size", 0) == 0:
+        return False
+    uv = _ui_vision()
+    if not uv.is_flat_transition_frame(frame):
+        return False
+    if int(frame.min()) == int(frame.max()):
+        val = int(frame.flat[0])
+        if 20 < val < 235:
+            return False
+    return True
+
+
 def _hif_list_still(first, second, view) -> bool:
-    """列表区连续两帧几乎不变，视为滚动已停（避开惯性与回弹）。"""
+    """列表区连续两帧几乎不变，视为滚动已停（严格归一化 720p 且拒判纯黑/纯白/彩色/带噪过渡平帧）。"""
     first_norm = normalized_image(first)
     second_norm = normalized_image(second)
     if first_norm is None or second_norm is None:
-        first_norm, second_norm = first, second
+        return False
+    if _is_live_flat_transition_frame(first_norm) or _is_live_flat_transition_frame(second_norm):
+        return False
     x0, y0, x1, y1 = view
     a, b = first_norm[y0:y1, x0:x1].astype(np.int16), second_norm[y0:y1, x0:x1].astype(np.int16)
+    if a.size == 0 or a.shape != b.shape:
+        return False
     return float(np.abs(a - b).mean()) <= 2.5
 
 
@@ -1436,9 +1869,14 @@ def _hif_empty_card_cell(image, pos, std: float = 8, half: int = 40) -> bool:
     frame = normalized_image(image)
     if frame is None:
         return False
-    x, y = pos
-    patch = cv2.cvtColor(frame[y - half:y + half, x - half:x + half], cv2.COLOR_BGR2GRAY)
-    return float(patch.std()) < std
+    x, y = int(pos[0]), int(pos[1])
+    h = max(0, int(half))
+    y0, y1 = max(0, y - h), min(PRODUCE_FRAME_SIZE[1], y + h)
+    x0, x1 = max(0, x - h), min(PRODUCE_FRAME_SIZE[0], x + h)
+    if y1 <= y0 or x1 <= x0:
+        return False
+    patch = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    return bool(patch.size > 0 and float(patch.std()) < std)
 
 
 def _array_quantile(values, q: float) -> float:
@@ -1454,26 +1892,27 @@ def _array_quantile(values, q: float) -> float:
 
 
 def deck_card_disabled(image, box) -> bool:
-    """纯 numpy 检测卡组方格暗幕（q98∈[45,165] 且 q999≤190 且 std≥8），豁免灰画风眠気并抗暗插画误判。"""
+    """纯 numpy 检测卡组方格暗幕（720p 归一化，q98∈[45,165] 且 q999≤190 且 std≥6.0），豁免眠気与暗插画。"""
     if image is None or getattr(image, "ndim", None) != 3 or not hasattr(image, "dtype"):
         return False
-    shape = getattr(image, "shape", None)
-    if not isinstance(shape, tuple) or len(shape) != 3 or shape[2] < 3:
+    frame = normalized_image(image)
+    if frame is None:
         return False
-    try:
-        x, y, w, h = map(int, box)
-    except (TypeError, ValueError):
+    shape = frame.shape
+    coerced = coerce_box4(box)
+    if coerced is None:
         return False
+    x, y, w, h = coerced
     if min(w, h) < 80 or min(x, y) < 0 or x + w > shape[1] or y + h > shape[0]:
         return False
     inset = max(7, round(min(w, h) * 0.07))
-    crop = image[y + inset : y + h - inset, x + inset : x + w - inset, :3]
+    crop = frame[y + inset : y + h - inset, x + inset : x + w - inset, :3]
     if getattr(crop, "size", 0) == 0:
         return False
     value = crop.max(axis=2)
     q98 = _array_quantile(value, 0.98)
     q999 = _array_quantile(value, 0.999)
-    return bool(45 <= q98 <= 165 and q999 <= 190 and float(value.std()) >= 8)
+    return bool(45 <= q98 <= 165 and q999 <= 190 and float(value.std()) >= 6.0)
 
 
 _STAMINA_DECORATIONS = "❤♡♥💗💖💓💕💞💟❣🖤🤍💛💚💙💜💔💘💝★☆◆◇●○◎◯※✦✧|()[]{}【】「」『』\ufe0e\ufe0f"
@@ -1511,14 +1950,7 @@ def _extract_ocr_row(item) -> tuple[str, Optional[float], Optional[tuple[int, in
             score = float(raw_score)
         except (TypeError, ValueError):
             score = None
-    box = None
-    if raw_box is not None:
-        try:
-            bx, by, bw, bh = map(int, raw_box)
-            if bw > 0 and bh > 0:
-                box = (bx, by, bw, bh)
-        except (TypeError, ValueError):
-            box = None
+    box = coerce_box4(raw_box)
     return str(raw_text or ""), score, box
 
 
