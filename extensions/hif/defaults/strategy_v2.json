@@ -134,7 +134,19 @@
         "no_extra_turn_card_ids": [],
         "hold_priority_card_ids": [],
         "hold_priority_ordered": true,
-        "card_rules": [],
+        "card_rules": [
+          {
+            "card_id": 163,
+            "gate": false,
+            "priority_boost": 20,
+            "priority_override": null,
+            "max_uses_per_battle": null,
+            "hand_contains_card_ids": [762],
+            "conditions": [
+              {"metric": "buff:good_condition", "op": ">", "value": 3}
+            ]
+          }
+        ],
         "play_sequences": [
           {
             "id": "seq_kokuminteki_kyakkou",
@@ -160,7 +172,16 @@
                 }
               }
             },
-            "conditions": []
+            "conditions": [],
+            "pull_source": {
+              "drink_ids": [22],
+              "conditions": [
+                {"metric": "buff:good_condition", "op": ">", "value": 3},
+                {"metric": "hand_card_count", "op": "<=", "value": 4},
+                {"metric": "remaining_card_uses", "op": ">=", "value": 1}
+              ],
+              "make_hand_room": true
+            }
           }
         ]
       },

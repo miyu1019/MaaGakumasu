@@ -19,6 +19,8 @@ try:
 except ImportError:  # pragma: no cover - 依赖缺失时的降级分支
     cv2 = None
 
+from extensions.hif.ui_vision import coerce_box4
+
 HISTORY_REL_PATH = Path("data") / "hif" / "run_history.jsonl"
 SCREENSHOTS_REL_DIR = Path("data") / "hif" / "screenshots"
 
@@ -65,6 +67,12 @@ _VALID_RANK_SET = frozenset(VALID_RANKS)
 _RANK_ORDER = {rank: idx for idx, rank in enumerate(VALID_RANKS)}
 _DATE_LIKE_PATTERN = re.compile(r"(?<!\d)\d{4}[/-]\d{1,2}[/-]\d{1,2}(?!\d)")
 _SCORE_TOKEN_PATTERN = re.compile(r"(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{4,8})(?!\d)")
+_RANKING_POPUP_SETTLEMENT_MARKERS = (
+    "プロデューサーランキング",
+    "合計プロデューサーランキング",
+    "ランキングpt更新",
+    "アイドルへの道",
+)
 _SAFE_FILENAME_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 
 _HISTORY_LOCK = threading.RLock()
@@ -184,7 +192,8 @@ def _extract_ocr_item_fields(item: Any) -> tuple[str, Optional[list[float]], flo
         text = str(getattr(item, "text", "") or "")
         box = getattr(item, "box", None)
         score = getattr(item, "score", getattr(item, "confidence", 1.0))
-    valid_box = [float(v) for v in box[:4]] if isinstance(box, (list, tuple)) and len(box) >= 4 else None
+    coerced = coerce_box4(box, require_positive=True)
+    valid_box = [float(v) for v in coerced] if coerced is not None else None
     try:
         conf = float(score)
     except (TypeError, ValueError):
@@ -373,9 +382,19 @@ def parse_final_evaluation_ocr(
     return {"final_score": final_score, "rank": rank, "ocr_rank": ocr_rank}
 
 
+def _is_ranking_pt_popup_settlement(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    normalized_tokens = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", tok)).lower() for tok in tokens]
+    joined = "".join(normalized_tokens)
+    return any(marker in joined for marker in _RANKING_POPUP_SETTLEMENT_MARKERS)
+
+
 def parse_settlement_ocr(texts: Iterable[str]) -> dict[str, Any]:
     """从完结/评价页 OCR 文本提取 final_score（上限 99,999）与 rank，并按阈值表交叉修正。"""
     cleaned_tokens = [str(item).strip() for item in (texts or ()) if item is not None and str(item).strip()]
+    if _is_ranking_pt_popup_settlement(cleaned_tokens):
+        return {"final_score": None, "rank": None}
     merged_tokens = _merge_adjacent_rank_tokens(cleaned_tokens)
 
     standalone_ranks: list[str] = []
