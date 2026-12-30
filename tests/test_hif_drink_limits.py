@@ -395,6 +395,7 @@ class DrinkLimitsTest(unittest.TestCase):
             "id": "dr_epoch",
             "name": "初星黒酢",
             "conditions": [{"metric": "stamina", "op": "<=", "value": 20}],
+            "max_uses_per_turn": 1,
         })
         ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
         snap = hv.BattleHudSnapshot(remaining_turns=1, stamina=10)
@@ -638,13 +639,14 @@ class DrinkLimitsTest(unittest.TestCase):
         self.assertEqual(reentered1._drink_used_counts, {"初星水": 1})
         self.assertFalse(reentered1._process_battle_drink_timing(ctx, 4))
 
-        # 2) HUD 用饮 B 级宽限超时 -> _record_pending_drink_used 同步补写 _drink_hud_attempted，重入绝不双喝
+        # 2) HUD 用饮（显式 max_uses_per_turn=1）B 级宽限超时 -> _record_pending_drink_used 同步补写 _drink_hud_attempted，重入绝不双喝
         act2 = make_b_level_action()
         act2._read_battle_drink_identity = lambda *_a: ("初星黒酢", "初星黒酢")
         hud_rule = {
             "id": "dr_grace",
             "name": "初星黒酢",
             "conditions": [{"metric": "stamina", "op": "<=", "value": 20}],
+            "max_uses_per_turn": 1,
         }
         act2._register_hud_drink_rule(hud_rule)
         snap = hv.BattleHudSnapshot(remaining_turns=5, stamina=10)
@@ -755,6 +757,369 @@ class DrinkLimitsTest(unittest.TestCase):
         self.assertEqual(action2._drink_first_battle_limits["初星黒酢"], -1)
         self.assertFalse(action2._battle_drink_limit_reached("初星黒酢"))
         self.assertEqual(action2._due_battle_drink_names(6), [])
+
+
+class HudDrinkUncappedPerTurnTest(unittest.TestCase):
+    """回归：条件用饮 max_uses_per_turn 省略（0 = 不限）与显式限次及弹窗恢复链路契约。"""
+
+    @staticmethod
+    def _make_hud_action(rule: dict, drink_id_to_name: dict[int, str], card_id_to_key: dict[int, str] | None = None):
+        action = PRODUCE.ProduceHIF__ProduceCardsAuto()
+        action.profession = "集中"
+        action.hif_battle_number = 2
+        action._drinks_unavailable = False
+        action._drink_disabled_names = set()
+        action._drink_second_battle_disabled = set()
+        action._drink_used_counts = {}
+        action._drink_absent_names = set()
+        action._drink_hud_attempted = set()
+        action._drink_rule_turn_key = None
+        action._drink_rule_turn_uses = {}
+        action._drink_turn_cap_carryover = {}
+        action._drink_turn_cap_carryover_rollovers = {}
+        action._last_turn_count = 5
+        action._drink_catalog_by_key = {
+            COMMON._hif_drink_name_key(name): name for name in drink_id_to_name.values()
+        }
+        action._apply_strategy_v2_drinks(
+            {"default_timing": {"mode": "never"}, "battle_rules": [rule]},
+            drink_id_to_name=drink_id_to_name,
+            card_id_to_key=card_id_to_key or {},
+        )
+        return action
+
+    @staticmethod
+    def _wire_bar(action, inventory: list[str]):
+        scans = [0]
+        selected = [0]
+        drank: list[str] = []
+
+        def fake_boxes(_c):
+            scans[0] += 1
+            return [[i * 40, 0, 20, 20] for i in range(len(inventory))]
+
+        def fake_use(_c, **_k):
+            name = inventory.pop(selected[0])
+            drank.append(name)
+            return True
+
+        action._battle_drink_boxes = fake_boxes
+        action._open_drink_detail = lambda _c, pos, _l: (selected.__setitem__(0, pos[0] // 40) or True)
+        action._read_battle_drink_identity = lambda _c: (inventory[selected[0]], inventory[selected[0]])
+        action._use_drink = fake_use
+        action._close_drink_detail = lambda _c: True
+        action._wait_for_battle_drink_return = lambda _c: True
+        action._wait_for_drink_list_stable = lambda *_a, **_k: True
+        action._drink_prescreen_image = lambda _c: None
+        return drank, scans
+
+    def test_uncapped_hud_drink_consumes_two_bottles_in_same_turn_then_stops_without_empty_rescan(self):
+        from extensions.hif import hud_vision as hv
+
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        snap = hv.BattleHudSnapshot(remaining_turns=5, stamina=10, stamina_max=40)
+
+        # 1a) 持 2 瓶目标饮（0 = 不限）且条件持续满足：同回合连喝 2 瓶（2->1->0），第 3 次零空扫
+        action = self._make_hud_action(
+            {
+                "id": "dr_uncapped_2",
+                "drink_id": 7,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+            },
+            {7: "初星黒酢"},
+        )
+        inventory = ["初星黒酢", "初星黒酢"]
+        drank, scans = self._wire_bar(action, inventory)
+
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(action._process_hud_drink_rules(ctx, snap))
+            self.assertEqual(drank, ["初星黒酢"])
+            self.assertEqual(action._drink_rule_turn_uses.get("dr_uncapped_2"), 1)
+            self.assertNotIn((0, 5, "dr_uncapped_2"), action._drink_hud_attempted)
+            self.assertEqual(action._drink_turn_cap_carryover, {})
+
+            self.assertTrue(action._process_hud_drink_rules(ctx, snap))
+            self.assertEqual(drank, ["初星黒酢", "初星黒酢"])
+            self.assertEqual(action._drink_rule_turn_uses.get("dr_uncapped_2"), 2)
+            self.assertTrue(action._drinks_unavailable)
+            scans_after_empty = scans[0]
+
+            self.assertFalse(action._process_hud_drink_rules(ctx, snap))
+            self.assertEqual(scans[0], scans_after_empty)
+
+        # 1b) 持 2 瓶目标饮 + 1 瓶杂饮（栏不空）：连喝 2 瓶后扫到杂饮确认缺饮并锁本回合，第 4 次零空扫
+        action_mix = self._make_hud_action(
+            {
+                "id": "dr_uncapped_mix",
+                "drink_id": 7,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+            },
+            {7: "初星黒酢", 8: "烏龍茶"},
+        )
+        inv_mix = ["初星黒酢", "烏龍茶", "初星黒酢"]
+        drank_mix, scans_mix = self._wire_bar(action_mix, inv_mix)
+
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(action_mix._process_hud_drink_rules(ctx, snap))
+            self.assertTrue(action_mix._process_hud_drink_rules(ctx, snap))
+            self.assertEqual(drank_mix, ["初星黒酢", "初星黒酢"])
+            self.assertEqual(inv_mix, ["烏龍茶"])
+            self.assertNotIn((0, 5, "dr_uncapped_mix"), action_mix._drink_hud_attempted)
+
+            # 第 3 次确认剩余仅为杂饮：used=False 且 completed=True -> 写缺饮与 attempted
+            self.assertFalse(action_mix._process_hud_drink_rules(ctx, snap))
+            self.assertIn("初星黒酢", action_mix._drink_absent_names)
+            self.assertIn((0, 5, "dr_uncapped_mix"), action_mix._drink_hud_attempted)
+            scans_locked = scans_mix[0]
+
+            # 第 4 次彻底零空扫
+            self.assertFalse(action_mix._process_hud_drink_rules(ctx, snap))
+            self.assertEqual(scans_mix[0], scans_locked)
+
+        # 1c) 瞬时读栏失败（completed=False）不锁 attempted；视觉预筛跳过杂饮（completed=True）锁 attempted 且不误写缺饮
+        action_vis = self._make_hud_action(
+            {
+                "id": "dr_uncapped_vis",
+                "drink_id": 7,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+            },
+            {7: "初星黒酢", 8: "烏龍茶"},
+        )
+        action_vis._wait_for_drink_list_stable = lambda *_a, **_k: True
+        action_vis._battle_drink_boxes = lambda *_a, **_k: None
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertFalse(action_vis._process_hud_drink_rules(ctx, snap))
+        self.assertEqual(action_vis._drink_hud_attempted, set())
+
+        action_vis._battle_drink_boxes = lambda *_a, **_k: [[27, 1165, 70, 70]]
+        action_vis._drink_prescreen_image = lambda *_a, **_k: object()
+        action_vis._prescreen_battle_drink_slot = lambda *_a, **_k: {
+            "matched_name": "烏龍茶",
+            "score": 0.97,
+            "margin": 0.25,
+            "reason": "non_target_high_conf",
+            "can_skip": True,
+        }
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertFalse(action_vis._process_hud_drink_rules(ctx, snap))
+        self.assertEqual(action_vis._drink_absent_names, set())
+        self.assertIn((0, 5, "dr_uncapped_vis"), action_vis._drink_hud_attempted)
+
+    def test_uncapped_hud_drink_stops_when_hud_or_hand_condition_becomes_unmet(self):
+        from extensions.hif import hud_vision as hv
+
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+
+        # 2a) 喝完第 1 瓶后 HUD 条件（手牌张数 <= 3）不再满足 -> 第 2 瓶不喝；同回合重新满足后仍可喝第 2 瓶
+        action_hud = self._make_hud_action(
+            {
+                "id": "dr_hand_count",
+                "drink_id": 14,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "hand_card_count", "op": "<=", "value": 3}],
+            },
+            {14: "センブリソーダ"},
+        )
+        inv_hud = ["センブリソーダ", "センブリソーダ"]
+        drank_hud, _ = self._wire_bar(action_hud, inv_hud)
+
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(
+                action_hud._process_hud_drink_rules(ctx, hv.BattleHudSnapshot(remaining_turns=5, hand_card_count=3))
+            )
+            self.assertEqual(drank_hud, ["センブリソーダ"])
+            self.assertNotIn((0, 5, "dr_hand_count"), action_hud._drink_hud_attempted)
+
+            # 抽牌后手牌涨至 5 张，条件不再满足 -> 不喝第 2 瓶
+            self.assertFalse(
+                action_hud._process_hud_drink_rules(ctx, hv.BattleHudSnapshot(remaining_turns=5, hand_card_count=5))
+            )
+            self.assertEqual(drank_hud, ["センブリソーダ"])
+            self.assertEqual(len(inv_hud), 1)
+            self.assertNotIn((0, 5, "dr_hand_count"), action_hud._drink_hud_attempted)
+
+            # 同回合出牌把手牌打回 3 张 -> 未锁 attempted，可继续喝第 2 瓶
+            self.assertTrue(
+                action_hud._process_hud_drink_rules(ctx, hv.BattleHudSnapshot(remaining_turns=5, hand_card_count=3))
+            )
+            self.assertEqual(drank_hud, ["センブリソーダ", "センブリソーダ"])
+            self.assertEqual(inv_hud, [])
+
+        # 2b) 喝完第 1 瓶后手牌条件（hand_excludes_card_ids 不含 脚光+）不再满足 -> 第 2 瓶不喝
+        action_hand = self._make_hud_action(
+            {
+                "id": "dr_kurozu_hand",
+                "drink_id": 7,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "remaining_turns", "op": ">=", "value": 1}],
+                "hand_excludes_card_ids": [762],
+                "retrieve_card_ids": [762],
+            },
+            {7: "初星黒酢"},
+            {762: "脚光+"},
+        )
+        inv_hand = ["初星黒酢", "初星黒酢"]
+        drank_hand, _ = self._wire_bar(action_hand, inv_hand)
+        snap5 = hv.BattleHudSnapshot(remaining_turns=5)
+
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(
+                action_hand._process_hud_drink_rules(
+                    ctx,
+                    snap5,
+                    identified=[{"key": "存在感+", "box": [20, 884, 150, 240]}],
+                    full_hand_info=({"存在感+"}, False),
+                )
+            )
+            self.assertEqual(drank_hand, ["初星黒酢"])
+            self.assertNotIn((0, 5, "dr_kurozu_hand"), action_hand._drink_hud_attempted)
+
+            # 取回 脚光+ 入手后手牌条件不再满足 -> 第 2 瓶不喝
+            self.assertFalse(
+                action_hand._process_hud_drink_rules(
+                    ctx,
+                    snap5,
+                    identified=[{"key": "存在感+", "box": [20, 884, 150, 240]}, {"key": "脚光+", "box": [200, 884, 150, 240]}],
+                    full_hand_info=({"存在感+", "脚光+"}, False),
+                )
+            )
+            self.assertEqual(drank_hand, ["初星黒酢"])
+            self.assertEqual(len(inv_hand), 1)
+
+    def test_capped_hud_drink_max_uses_per_turn_1_locks_same_turn_strictly(self):
+        from extensions.hif import hud_vision as hv
+
+        ctx = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        action = self._make_hud_action(
+            {
+                "id": "dr_cap1",
+                "drink_id": 7,
+                "trigger": "hud_condition",
+                "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+                "max_uses_per_turn": 1,
+            },
+            {7: "初星黒酢"},
+        )
+        inv = ["初星黒酢", "初星黒酢"]
+        drank, scans = self._wire_bar(action, inv)
+        snap5 = hv.BattleHudSnapshot(remaining_turns=5, stamina=10, stamina_max=40)
+
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(action._process_hud_drink_rules(ctx, snap5))
+            self.assertEqual(drank, ["初星黒酢"])
+            self.assertEqual(action._drink_rule_turn_uses.get("dr_cap1"), 1)
+            self.assertIn((0, 5, "dr_cap1"), action._drink_hud_attempted)
+            scans_after_first = scans[0]
+
+            # 同回合严格锁死，不再触碰饮料栏
+            self.assertFalse(action._process_hud_drink_rules(ctx, snap5))
+            self.assertEqual(drank, ["初星黒酢"])
+            self.assertEqual(scans[0], scans_after_first)
+
+            # 换回合 T4 清零计数并解除本回合锁定，喝第 2 瓶
+            action._last_turn_count = 4
+            snap4 = hv.BattleHudSnapshot(remaining_turns=4, stamina=10, stamina_max=40)
+            self.assertTrue(action._process_hud_drink_rules(ctx, snap4))
+            self.assertEqual(drank, ["初星黒酢", "初星黒酢"])
+            self.assertIn((0, 4, "dr_cap1"), action._drink_hud_attempted)
+
+    def test_pending_drink_dedup_recovery_path_uncapped_vs_capped(self):
+        from extensions.hif import hud_vision as hv
+
+        PRODUCE._hif_recovery.reset(None)
+        self.addCleanup(PRODUCE._hif_recovery.reset, None)
+
+        ctx = SimpleNamespace(
+            tasker=SimpleNamespace(
+                stopping=False,
+                controller=SimpleNamespace(post_screencap=lambda: SimpleNamespace(
+                    wait=lambda: SimpleNamespace(get=lambda: object()))),
+            ),
+            run_recognition=lambda *_a, **_k: SimpleNamespace(hit=False),
+        )
+        snap5 = hv.BattleHudSnapshot(remaining_turns=5, stamina=10, stamina_max=40)
+
+        # 4a) 选卡型条件用饮（初星黒酢）在 0 = 不限下经弹窗 B 级超时恢复提交：绝不误锁 attempted，同回合可喝第 2 瓶
+        uncapped_rule = {
+            "id": "dr_kurozu_uncapped",
+            "drink_id": 7,
+            "trigger": "hud_condition",
+            "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+            "retrieve_card_ids": [762],
+        }
+        act_uncap = self._make_hud_action(uncapped_rule, {7: "初星黒酢"}, {762: "脚光+"})
+        inv_uncap = ["初星黒酢", "初星黒酢"]
+        self._wire_bar(act_uncap, inv_uncap)
+        act_uncap._wait_for_battle_drink_return = lambda _c: False
+
+        with patch.object(COMMON, "_hif_observe_result", return_value=False), \
+             patch.object(COMMON, "save_debug_png", return_value=False), \
+             patch.object(COMMON.time, "sleep", return_value=None):
+            with self.assertRaises(PRODUCE.HifDrinkFlowError) as raised_u:
+                act_uncap._process_hud_drink_rules(ctx, snap5)
+        self.assertNotIsInstance(raised_u.exception, COMMON.HifBattleFatalError)
+        self.assertEqual(PRODUCE._hif_recovery.pending, "用饮:初星黒酢")
+        self.assertEqual(act_uncap._pending_drink_dedup, ("hud", (0, 5, "dr_kurozu_uncapped")))
+        self.assertIsNone(act_uncap._pending_drink_turn_meta["max_uses_per_turn"])
+        PRODUCE._hif_recovery.pending = None
+
+        self.assertTrue(act_uncap._record_pending_drink_used("用饮:初星黒酢"))
+        self.assertEqual(act_uncap._drink_used_counts.get("初星黒酢"), 1)
+        self.assertEqual(act_uncap._drink_rule_turn_uses.get("dr_kurozu_uncapped"), 1)
+        self.assertNotIn((0, 5, "dr_kurozu_uncapped"), act_uncap._drink_hud_attempted)
+        self.assertIsNone(getattr(act_uncap, "_pending_drink_dedup", None))
+        self.assertIsNone(getattr(act_uncap, "_pending_drink_turn_meta", None))
+
+        # 会话导出恢复重入同回合 T5：条件仍满足且余 1 瓶，可继续喝第 2 瓶
+        sess_u = act_uncap._export_battle_drink_session()
+        reentered_u = self._make_hud_action(uncapped_rule, {7: "初星黒酢"}, {762: "脚光+"})
+        reentered_u._restore_battle_drink_session(sess_u)
+        drank_u2, scans_u2 = self._wire_bar(reentered_u, inv_uncap)
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(reentered_u._process_hud_drink_rules(ctx, snap5))
+            self.assertEqual(drank_u2, ["初星黒酢"])
+            self.assertEqual(reentered_u._drink_used_counts.get("初星黒酢"), 2)
+            self.assertTrue(reentered_u._drinks_unavailable)
+            scans_done = scans_u2[0]
+            self.assertFalse(reentered_u._process_hud_drink_rules(ctx, snap5))
+            self.assertEqual(scans_u2[0], scans_done)
+
+        # 4b) 同上链路设 max_uses_per_turn=1：经恢复提交正确锁死 attempted，同回合重入不再喝第 2 瓶
+        cap1_rule = {
+            "id": "dr_kurozu_cap1",
+            "drink_id": 7,
+            "trigger": "hud_condition",
+            "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
+            "retrieve_card_ids": [762],
+            "max_uses_per_turn": 1,
+        }
+        act_cap1 = self._make_hud_action(cap1_rule, {7: "初星黒酢"}, {762: "脚光+"})
+        inv_cap1 = ["初星黒酢", "初星黒酢"]
+        self._wire_bar(act_cap1, inv_cap1)
+        act_cap1._wait_for_battle_drink_return = lambda _c: False
+
+        with patch.object(COMMON, "_hif_observe_result", return_value=False), \
+             patch.object(COMMON, "save_debug_png", return_value=False), \
+             patch.object(COMMON.time, "sleep", return_value=None):
+            with self.assertRaises(PRODUCE.HifDrinkFlowError) as raised_c:
+                act_cap1._process_hud_drink_rules(ctx, snap5)
+        self.assertNotIsInstance(raised_c.exception, COMMON.HifBattleFatalError)
+        PRODUCE._hif_recovery.pending = None
+
+        self.assertTrue(act_cap1._record_pending_drink_used("用饮:初星黒酢"))
+        self.assertEqual(act_cap1._drink_used_counts.get("初星黒酢"), 1)
+        self.assertEqual(act_cap1._drink_rule_turn_uses.get("dr_kurozu_cap1"), 1)
+        self.assertIn((0, 5, "dr_kurozu_cap1"), act_cap1._drink_hud_attempted)
+
+        sess_c = act_cap1._export_battle_drink_session()
+        reentered_c = self._make_hud_action(cap1_rule, {7: "初星黒酢"}, {762: "脚光+"})
+        reentered_c._restore_battle_drink_session(sess_c)
+        reentered_c._consume_battle_drinks = lambda *_a, **_k: self.fail("max_uses_per_turn=1 恢复重入同回合不得再喝")
+        self.assertIn((0, 5, "dr_kurozu_cap1"), reentered_c._drink_hud_attempted)
+        self.assertFalse(reentered_c._process_hud_drink_rules(ctx, snap5))
 
 
 if __name__ == "__main__":

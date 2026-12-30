@@ -572,12 +572,25 @@ class NoBlackBoxInterventionTest(unittest.TestCase):
             },
         ]
         consumed = []
-        act._consume_battle_drinks = lambda _c, names, *_a, **_k: (consumed.append(list(names)) or True)
+        stock = {"特製ハツボシエキス": 1, "初星ホエイプロテイン": 1, "初星スーパーソーダ": 1}
+
+        def fake_consume(_c, names, *_a, **_k):
+            for drink_name in names:
+                if stock.get(drink_name, 0) > 0:
+                    stock[drink_name] -= 1
+                    consumed.append(list(names))
+                    act._last_drink_consume_completed = True
+                    return True
+            act._last_drink_consume_completed = True
+            return False
+
+        act._consume_battle_drinks = fake_consume
         ctx = NS(tasker=NS(stopping=False))
         snap_strong2 = {"remaining_turns": 5, "pointer_state": "strong2"}
         self.assertTrue(act._process_hud_drink_rules(ctx, snap_strong2, identified=[_card("最高傑作", 10)]))
         self.assertTrue(act._process_hud_drink_rules(ctx, snap_strong2, identified=[_card("最高傑作", 10)]))
         self.assertTrue(act._process_hud_drink_rules(ctx, snap_strong2, identified=[_card("最高傑作", 10)]))
+        self.assertFalse(act._process_hud_drink_rules(ctx, snap_strong2, identified=[_card("最高傑作", 10)]))
         self.assertEqual(
             consumed,
             [["特製ハツボシエキス"], ["初星ホエイプロテイン"], ["初星スーパーソーダ"]],

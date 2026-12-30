@@ -973,6 +973,7 @@ class FullHandGreyCardAndDrinkExcludesTest(unittest.TestCase):
                         "hand_contains_card_ids": [762],
                         "hand_excludes_card_ids": [163],
                         "make_hand_room": True,
+                        "max_uses_per_turn": 1,
                     }
                 ]
             },

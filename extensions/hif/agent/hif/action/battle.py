@@ -122,6 +122,7 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self._drink_rule_turn_uses = {}
         self._drink_turn_cap_carryover = {}
         self._drink_turn_cap_carryover_rollovers = {}
+        self._pending_drink_dedup = None
         self._pending_drink_turn_meta = None
         self._skip_miss_streak = 0
         self.card_hud_rules = {}
@@ -274,6 +275,7 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
             self._drink_rule_turn_uses = {}
             self._drink_turn_cap_carryover = {}
             self._drink_turn_cap_carryover_rollovers = {}
+            self._pending_drink_dedup = None
             self._pending_drink_turn_meta = None
             self._skip_miss_streak = 0
             self._last_hand_card_count = None
@@ -616,6 +618,7 @@ class ProduceHIF__ProduceCardsAuto(BattleRecognitionMixin, BattleDrinkMixin, Bat
         self._drink_rule_turn_uses = {}
         self._drink_turn_cap_carryover = {}
         self._drink_turn_cap_carryover_rollovers = {}
+        self._pending_drink_dedup = None
         self._pending_drink_turn_meta = None
         self._skip_miss_streak = 0
         self._hud_required_metrics = self._required_hud_metrics()

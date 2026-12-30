@@ -998,7 +998,7 @@ class BattleDrinkMixin:
                 self._record_drink_rule_turn_use(rule_id, meta_turn, epoch=meta_epoch)
                 turn_uses_map = self._sync_drink_rule_turn_uses(meta_turn, epoch=meta_epoch)
                 used_this_turn = int(turn_uses_map.get(rule_id, 0) or 0)
-            if not has_turn_cap or used_this_turn >= max_per_turn:
+            if has_turn_cap and used_this_turn >= max_per_turn:
                 self.__dict__.setdefault("_drink_hud_attempted", set()).add(key)
             if expected_after == 0 or self._drinks_unavailable_for_battle():
                 self._clear_all_drink_turn_cap_carryover()
@@ -3095,9 +3095,9 @@ class BattleDrinkMixin:
                 and (trigger != "remaining_turn" or rule.get("turn") is not None)
             )
             if used:
-                self._record_drink_rule_turn_use(rule_id, turn)
-                used_this_turn = int(turn_uses.get(rule_id, 0) or 0)
-                if not has_turn_cap or used_this_turn >= max_per_turn:
+                self._record_drink_rule_turn_use(rule_id, turn, epoch=epoch)
+                used_this_turn = int(self._sync_drink_rule_turn_uses(turn, epoch=epoch).get(rule_id, 0) or 0)
+                if has_turn_cap and used_this_turn >= max_per_turn:
                     attempted.add(dedup_key)
                 if self._last_drink_after_count == 0 or self._drinks_unavailable_for_battle():
                     self._clear_all_drink_turn_cap_carryover()
