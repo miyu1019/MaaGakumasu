@@ -537,8 +537,10 @@ public static partial class VersionChecker
             var sourceDirectory = Encoding.UTF8.GetString(sourceBytes);
             SetProgress(progress, 100);
 
-            // 清理与重启（复用ApplySecureUpdate）
+            // 清理与重启（上游旧 MaaFramework 更新链路兼容保留，HIF 更新走 HifUpdateService）
+#pragma warning disable CS0618
             await ApplySecureUpdate(sourceDirectory, utf8BaseDirectory, Process.GetCurrentProcess().MainModule.ModuleName);
+#pragma warning restore CS0618
         }
         finally
         {

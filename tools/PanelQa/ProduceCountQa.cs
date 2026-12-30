@@ -254,7 +254,7 @@ internal static class ProduceCountQa
             Check(ReadPersistedProduceTimes(instancePath) == "2",
                 "Mid-run stop with R=2 must write back produce_times=2");
 
-            // 4. 无限运行态：ShowRunProgress==true、ShowRunProgressBar==false、IterationLabel=="已完 N 局 · ∞"
+            // 4. 无限运行态：ShowRunProgress==true、ShowRunProgressBar==false、IterationLabel=="已完成 N 局 · ∞"
             infiniteToggle.IsChecked = true;
             Pump();
             Check(ReadPersistedProduceTimes(instancePath) == HifProduceCountLogic.InfiniteValue,
@@ -267,8 +267,8 @@ internal static class ProduceCountQa
             Pump();
 
             Check(dragItem.ShowRunProgress && !dragItem.ShowRunProgressBar
-                  && dragItem.IterationLabel == "已完 0 局 · ∞"
-                  && runtimeBadge.IsVisible && runtimeBadgeText.Text == "已完 0 局 · ∞"
+                  && dragItem.IterationLabel == "已完成 0 局 · ∞"
+                  && runtimeBadge.IsVisible && runtimeBadgeText.Text == "已完成 0 局 · ∞"
                   && !stepper.IsEnabled && infiniteToggle.IsChecked == true && !infiniteToggle.IsEnabled,
                 $"Infinite run start mismatch: show={dragItem.ShowRunProgress}, bar={dragItem.ShowRunProgressBar}, label={dragItem.IterationLabel}");
 
@@ -277,7 +277,7 @@ internal static class ProduceCountQa
                 Check(vm.MarkHifRunCompleted($"qa-inf-{n}", n, 0, -1, true, n == 1 ? "win" : "exam2_fail", runId3),
                     $"Infinite round {n} completion failed");
                 Pump();
-                var expectedLabel = $"已完 {n} 局 · ∞";
+                var expectedLabel = $"已完成 {n} 局 · ∞";
                 Check(dragItem.ShowRunProgress && !dragItem.ShowRunProgressBar
                       && dragItem.IterationLabel == expectedLabel && runtimeBadgeText.Text == expectedLabel,
                     $"Infinite round {n} progress mismatch: label={dragItem.IterationLabel}, badge={runtimeBadgeText.Text}");

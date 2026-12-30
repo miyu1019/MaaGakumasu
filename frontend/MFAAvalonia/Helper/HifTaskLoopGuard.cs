@@ -127,7 +127,7 @@ public sealed class HifTaskLoopGuard
     private readonly int _loopRepeatThreshold;
     private readonly TimeSpan _silentDuration;
     private readonly TimeSpan _loopGapReset;
-    private readonly Queue<(TimeSpan Timestamp, string Text)> _recent = new();
+    private readonly Queue<(TimeSpan Timestamp, string Key, string Display)> _recent = new();
 
     private TimeSpan _lastLog;
     private TimeSpan _repeatSince;
@@ -217,6 +217,10 @@ public sealed class HifTaskLoopGuard
         if (normalized.Length == 0)
             return;
 
+        var display = SanitizeForDisplay(message);
+        if (display.Length == 0)
+            display = normalized;
+
         var isPauseLog = IsManualPauseLog(normalized);
 
         lock (_sync)
@@ -229,7 +233,7 @@ public sealed class HifTaskLoopGuard
                 ClearPatternLocked();
                 _lastLog = now;
                 _repeatSince = now;
-                _lastLogSummary = Truncate(normalized, SummaryMaxLength);
+                _lastLogSummary = Truncate(display, SummaryMaxLength);
                 return;
             }
 
@@ -238,7 +242,7 @@ public sealed class HifTaskLoopGuard
                 ClearPatternLocked();
                 _lastLog = now;
                 _repeatSince = now;
-                _lastLogSummary = Truncate(normalized, SummaryMaxLength);
+                _lastLogSummary = Truncate(display, SummaryMaxLength);
                 return;
             }
 
@@ -256,8 +260,8 @@ public sealed class HifTaskLoopGuard
             }
 
             _lastLog = now;
-            _lastLogSummary = Truncate(normalized, SummaryMaxLength);
-            _recent.Enqueue((now, normalized));
+            _lastLogSummary = Truncate(display, SummaryMaxLength);
+            _recent.Enqueue((now, normalized, display));
             while (_recent.Count > MaxHistory)
                 _recent.Dequeue();
 
@@ -270,7 +274,7 @@ public sealed class HifTaskLoopGuard
                 var same = true;
                 for (var i = entries.Length - period * 3; i < entries.Length - period; i++)
                 {
-                    if (!string.Equals(entries[i].Text, entries[i + period].Text, StringComparison.Ordinal))
+                    if (!string.Equals(entries[i].Key, entries[i + period].Key, StringComparison.Ordinal))
                     {
                         same = false;
                         break;
@@ -365,6 +369,19 @@ public sealed class HifTaskLoopGuard
         return DiagnosticPrefixRegex.IsMatch(stripped);
     }
 
+    /// <summary>生成面向玩家的日志可读摘要（仅去除 ANSI、富文本标签、时间戳与级别前缀，保留原句完整性）。</summary>
+    public static string SanitizeForDisplay(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        var value = AnsiRegex.Replace(text, string.Empty);
+        value = MarkupTagRegex.Replace(value, string.Empty);
+        value = TimestampRegex.Replace(value, string.Empty).TrimStart();
+        value = SeverityPrefixRegex.Replace(value, string.Empty);
+        return WhitespaceRegex.Replace(value, " ").Trim();
+    }
+
     public static string Normalize(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -424,20 +441,35 @@ public sealed class HifTaskLoopGuard
     public static string FormatTriggerMessage(HifLoopGuardVerdict verdict)
     {
         var duration = FormatDuration(verdict.Elapsed);
-        var summaryPart = string.IsNullOrWhiteSpace(verdict.Summary)
-            ? string.Empty
-            : $"，摘要：{verdict.Summary}";
 
-        return verdict.Kind switch
+        if (verdict.Kind == HifLoopGuardTriggerKind.Loop)
         {
-            HifLoopGuardTriggerKind.Loop when verdict.Period <= 1 =>
-                $"HIF 看门狗检测到循环卡死（单条日志重复 {verdict.Repeats} 次，持续 {duration}{summaryPart}），已停止当前任务。",
-            HifLoopGuardTriggerKind.Loop =>
-                $"HIF 看门狗检测到循环卡死（周期 {verdict.Period} 连续命中 {verdict.Repeats} 条，持续 {duration}{summaryPart}），已停止当前任务。",
-            HifLoopGuardTriggerKind.Silent =>
-                $"HIF 看门狗检测到长时间无响应（已连续 {duration} 无新日志{(string.IsNullOrWhiteSpace(verdict.Summary) ? string.Empty : $"，最后日志：{verdict.Summary}")}），已停止当前任务。",
-            _ => string.Empty,
-        };
+            if (verdict.Period <= 1)
+            {
+                var detail = string.IsNullOrWhiteSpace(verdict.Summary)
+                    ? string.Empty
+                    : $"（内容：{verdict.Summary}）";
+                return $"HIF 防卡死保护：同一条日志在 {duration} 内重复出现 {verdict.Repeats} 次{detail}，已自动停止当前任务，请检查游戏画面或弹窗。";
+            }
+
+            // 首次命中 3 轮时 Repeats=3（已累计 period*3 条），后续每新增 1 条 Repeats+1。
+            var totalLines = verdict.Period * 3 + Math.Max(0, verdict.Repeats - 3);
+            var cycles = Math.Max(1, totalLines / verdict.Period);
+            var detailPart = string.IsNullOrWhiteSpace(verdict.Summary)
+                ? string.Empty
+                : $"，内容：{verdict.Summary}";
+            return $"HIF 防卡死保护：{verdict.Period} 条日志在 {duration} 内反复循环（约 {cycles} 轮{detailPart}），已自动停止当前任务，请检查游戏画面或弹窗。";
+        }
+
+        if (verdict.Kind == HifLoopGuardTriggerKind.Silent)
+        {
+            var lastLogPart = string.IsNullOrWhiteSpace(verdict.Summary)
+                ? string.Empty
+                : $"，最后日志：{verdict.Summary}";
+            return $"HIF 防卡死保护：已连续 {duration} 无进展{lastLogPart}，已自动停止当前任务，请检查游戏是否卡住。";
+        }
+
+        return string.Empty;
     }
 
     private void ClearPatternLocked()
@@ -449,10 +481,10 @@ public sealed class HifTaskLoopGuard
         _patternSummary = string.Empty;
     }
 
-    private static string CanonicalCycleKey((TimeSpan Timestamp, string Text)[] entries, int start, int period)
+    private static string CanonicalCycleKey((TimeSpan Timestamp, string Key, string Display)[] entries, int start, int period)
     {
         if (period == 1)
-            return entries[start].Text;
+            return entries[start].Key;
 
         string? best = null;
         var builder = new StringBuilder();
@@ -462,7 +494,7 @@ public sealed class HifTaskLoopGuard
             for (var j = 0; j < period; j++)
             {
                 if (j > 0) builder.Append('\u001f');
-                builder.Append(entries[start + ((offset + j) % period)].Text);
+                builder.Append(entries[start + ((offset + j) % period)].Key);
             }
 
             var candidate = builder.ToString();
@@ -473,17 +505,17 @@ public sealed class HifTaskLoopGuard
         return best ?? string.Empty;
     }
 
-    private static string BuildPatternSummary((TimeSpan Timestamp, string Text)[] entries, int start, int period)
+    private static string BuildPatternSummary((TimeSpan Timestamp, string Key, string Display)[] entries, int start, int period)
     {
         if (period <= 1)
-            return Truncate(entries[start].Text, SummaryMaxLength);
+            return Truncate(entries[start].Display, SummaryMaxLength);
 
         var shown = Math.Min(period, 2);
         var builder = new StringBuilder();
         for (var i = 0; i < shown; i++)
         {
             if (i > 0) builder.Append(" / ");
-            builder.Append(entries[start + i].Text);
+            builder.Append(entries[start + i].Display);
         }
 
         if (period > shown)
@@ -497,7 +529,9 @@ public sealed class HifTaskLoopGuard
         var totalSeconds = Math.Max(0, (int)Math.Floor(elapsed.TotalSeconds));
         var minutes = totalSeconds / 60;
         var seconds = totalSeconds % 60;
-        return seconds == 0 ? $"{minutes}分" : $"{minutes}分{seconds}秒";
+        if (minutes == 0)
+            return $"{seconds} 秒";
+        return seconds == 0 ? $"{minutes} 分钟" : $"{minutes} 分 {seconds} 秒";
     }
 
     private static string Truncate(string text, int maxLength)

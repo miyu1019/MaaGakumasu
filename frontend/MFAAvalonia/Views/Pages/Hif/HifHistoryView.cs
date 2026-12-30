@@ -31,8 +31,8 @@ public sealed class HifHistoryView : UserControl
     [
         (null, "全部结局"),
         ("win", "优胜"),
-        ("exam1_fail", "本战1失败"),
-        ("exam2_fail", "本战2败退"),
+        ("exam1_fail", "本战 1 败退"),
+        ("exam2_fail", "本战 2 败退"),
         ("stopped", "手动停止"),
         ("error", "异常")
     ];
@@ -40,8 +40,8 @@ public sealed class HifHistoryView : UserControl
     private static readonly (HifHistoryTimeRange Range, string Label)[] TimeRangeFilters =
     [
         (HifHistoryTimeRange.All, "全部"),
-        (HifHistoryTimeRange.Last7Days, "近7天"),
-        (HifHistoryTimeRange.Last30Days, "近30天")
+        (HifHistoryTimeRange.Last7Days, "近 7 天"),
+        (HifHistoryTimeRange.Last30Days, "近 30 天")
     ];
 
     private static readonly FilePickerFileType CsvFileType = new("CSV 表格") { Patterns = ["*.csv"] };
@@ -75,7 +75,7 @@ public sealed class HifHistoryView : UserControl
     private readonly TextBlock _batchCountText = new()
     {
         Name = "BatchSelectedCountText",
-        Text = "已选 0 项",
+        Text = "已选 0 条",
         FontSize = 12,
         FontWeight = FontWeight.SemiBold,
         VerticalAlignment = VerticalAlignment.Center
@@ -91,7 +91,7 @@ public sealed class HifHistoryView : UserControl
     private readonly Button _clearSelectionButton = new()
     {
         Name = "ClearSelectionButton",
-        Content = "取消全选",
+        Content = "清空选择",
         Classes = { "Basic" },
         FontSize = 12,
         Padding = new Thickness(7, 3),
@@ -100,7 +100,7 @@ public sealed class HifHistoryView : UserControl
     private readonly Button _deleteSelectedButton = new()
     {
         Name = "DeleteSelectedButton",
-        Content = "删除所选 (0)",
+        Content = "删除所选（0）",
         Classes = { "Basic" },
         Foreground = DangerTextBrush,
         FontSize = 12,
@@ -111,7 +111,7 @@ public sealed class HifHistoryView : UserControl
     private readonly Button _exitBatchButton = new()
     {
         Name = "ExitBatchButton",
-        Content = "完成",
+        Content = "退出批量",
         Classes = { "Basic" },
         FontSize = 12,
         Padding = new Thickness(8, 3)
@@ -140,7 +140,6 @@ public sealed class HifHistoryView : UserControl
     private HifRunHistorySummary _summary = HifRunHistoryStore.Summarize([]);
     private HifRunRecord? _selected;
     private int _corruptLineCount;
-    private bool _fileExists;
     private string? _selectedProfession;
     private string? _selectedOutcome;
     private HifHistoryTimeRange _selectedTimeRange = HifHistoryTimeRange.All;
@@ -214,7 +213,6 @@ public sealed class HifHistoryView : UserControl
         var loaded = HifRunHistoryStore.Load(_dataRootOverride);
         _allRecords = loaded.Records;
         _corruptLineCount = loaded.CorruptLineCount;
-        _fileExists = loaded.FileExists;
         ApplyFiltersAndRender(preferredRunId, feedbackPrefix);
     }
 
@@ -361,6 +359,7 @@ public sealed class HifHistoryView : UserControl
 
     private void BuildBatchBar()
     {
+        ToolTip.SetTip(_selectAllVisibleButton, "勾选当前筛选结果中的全部记录");
         var batchContent = new StackPanel { Spacing = 6 };
 
         var topRow = new DockPanel();
@@ -450,24 +449,7 @@ public sealed class HifHistoryView : UserControl
         _exportJsonButton.IsEnabled = _filteredRecords.Count > 0;
         _resetFilterButton.IsVisible = IsFilterActive();
 
-        var statusParts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(feedbackPrefix))
-            statusParts.Add(feedbackPrefix);
-        if (_allRecords.Count == 0)
-        {
-            statusParts.Add(_fileExists ? "暂无有效战绩" : "尚无战绩记录");
-        }
-        else if (_filteredRecords.Count == _allRecords.Count)
-        {
-            statusParts.Add($"共 {_allRecords.Count} 局");
-        }
-        else
-        {
-            statusParts.Add($"已筛选 {_filteredRecords.Count} / {_allRecords.Count} 局");
-        }
-        if (_corruptLineCount > 0)
-            statusParts.Add($"已跳过 {_corruptLineCount} 行损坏记录");
-        _statusText.Text = string.Join(" · ", statusParts);
+        SetStatusFeedback(feedbackPrefix);
 
         RenderKpiCards();
 
@@ -499,40 +481,85 @@ public sealed class HifHistoryView : UserControl
         RenderDetail(_selected);
     }
 
+    private void SetStatusFeedback(string? feedbackPrefix = null)
+    {
+        var statusParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(feedbackPrefix))
+            statusParts.Add(feedbackPrefix);
+        if (_allRecords.Count == 0)
+        {
+            statusParts.Add(_corruptLineCount > 0 ? "暂无有效战绩" : "尚无战绩记录");
+        }
+        else if (_filteredRecords.Count == _allRecords.Count)
+        {
+            statusParts.Add($"共 {_allRecords.Count} 局");
+        }
+        else
+        {
+            statusParts.Add($"已筛选 {_filteredRecords.Count} / {_allRecords.Count} 局");
+        }
+        if (_corruptLineCount > 0)
+            statusParts.Add($"已跳过 {_corruptLineCount} 行损坏记录");
+        _statusText.Text = string.Join(" · ", statusParts);
+    }
+
     private void RenderKpiCards()
     {
         _kpiWrap.Children.Clear();
         var s = _summary;
+        var failCount = s.Exam1FailCount + s.Exam2FailCount;
 
         _kpiWrap.Children.Add(KpiCard(
             "总局数 / 优胜率",
             s.TotalRuns > 0 ? $"{s.TotalRuns} 局 · {HifRunHistoryStore.FormatPercent(s.WinRate)}" : "0 局",
-            s.TotalRuns > 0 ? $"优胜 {s.WinCount} · 重开率 {HifRunHistoryStore.FormatPercent(s.RetryRate)}" : "完成培育后统计"));
+            s.TotalRuns > 0
+                ? $"优胜 {s.WinCount} · 败退 {failCount} · 手动停止 {s.StoppedCount} · 异常 {s.ErrorCount} · 再挑战率 {HifRunHistoryStore.FormatPercent(s.RetryRate)}"
+                : "完成培育后统计",
+            s.TotalRuns > 0
+                ? $"优胜 {s.WinCount} 局 · 本战 1 败退 {s.Exam1FailCount} 局 · 本战 2 败退 {s.Exam2FailCount} 局 · 手动停止 {s.StoppedCount} 局 · 异常 {s.ErrorCount} 局 · 总再挑战 {s.TotalRetries} 次"
+                : null));
 
         _kpiWrap.Children.Add(KpiCard(
             "最终评价分",
-            $"均 {HifRunHistoryStore.FormatScoreAvg(s.FinalScoreAvg)}",
-            $"最高 {HifRunHistoryStore.FormatScore(s.FinalScoreMax)}"));
+            s.FinalScoreAvg.HasValue ? $"均 {HifRunHistoryStore.FormatScoreAvg(s.FinalScoreAvg)}" : "—",
+            s.FinalScoreMax.HasValue ? $"最高 {HifRunHistoryStore.FormatScore(s.FinalScoreMax)}" : "暂无得分记录"));
 
         _kpiWrap.Children.Add(KpiCard(
             "本战 1 得分",
-            $"均 {HifRunHistoryStore.FormatScoreAvg(s.Exam1ScoreAvg)}",
-            $"最高 {HifRunHistoryStore.FormatScore(s.Exam1ScoreMax)} · 重开 {HifRunHistoryStore.FormatPercent(s.Exam1RetryRate)}"));
+            s.Exam1ScoreAvg.HasValue ? $"均 {HifRunHistoryStore.FormatScoreAvg(s.Exam1ScoreAvg)}" : "—",
+            s.TotalRuns > 0
+                ? $"最高 {HifRunHistoryStore.FormatScore(s.Exam1ScoreMax)} · 再挑战率 {HifRunHistoryStore.FormatPercent(s.Exam1RetryRate)}"
+                : "暂无记录",
+            s.TotalRuns > 0
+                ? "得分按已有本战 1 得分的对局统计；再挑战率分母为当前筛选全部对局数。"
+                : null));
 
         _kpiWrap.Children.Add(KpiCard(
             "本战 2 得分",
-            $"均 {HifRunHistoryStore.FormatScoreAvg(s.Exam2ScoreAvg)}",
-            $"最高 {HifRunHistoryStore.FormatScore(s.Exam2ScoreMax)} · 重开 {HifRunHistoryStore.FormatPercent(s.Exam2RetryRate)}"));
+            s.Exam2ScoreAvg.HasValue ? $"均 {HifRunHistoryStore.FormatScoreAvg(s.Exam2ScoreAvg)}" : "—",
+            s.TotalRuns > 0
+                ? $"最高 {HifRunHistoryStore.FormatScore(s.Exam2ScoreMax)} · 再挑战率（全局） {HifRunHistoryStore.FormatPercent(s.Exam2RetryRate)}"
+                : "暂无记录",
+            s.TotalRuns > 0
+                ? "得分按已有本战 2 得分的对局统计；再挑战率（全局）分母为当前筛选全部对局数（含未进入本战 2 的对局）。"
+                : null));
 
+        var validDurations = _filteredRecords
+            .Where(r => r.DurationSec > 0 && !double.IsNaN(r.DurationSec) && !double.IsInfinity(r.DurationSec))
+            .Select(r => r.DurationSec)
+            .ToList();
+        var durationSub = validDurations.Count > 0
+            ? $"最短 {HifRunHistoryStore.FormatDuration(validDurations.Min())} · 最长 {HifRunHistoryStore.FormatDuration(validDurations.Max())} · 累计 {HifRunHistoryStore.FormatDuration(validDurations.Sum())}"
+            : "暂无耗时记录";
         _kpiWrap.Children.Add(KpiCard(
             "平均单局耗时",
-            HifRunHistoryStore.FormatDuration(s.AvgDurationSec),
-            $"停止 {s.StoppedCount} · 异常 {s.ErrorCount} · 总重开 {s.TotalRetries} 次"));
+            s.TotalRuns > 0 ? HifRunHistoryStore.FormatDuration(s.AvgDurationSec) : "—",
+            durationSub));
 
         _kpiWrap.Children.Add(RankDistributionCard(s.RankDistribution));
     }
 
-    private static Border KpiCard(string title, string value, string sub)
+    private static Border KpiCard(string title, string value, string sub, string? tooltip = null)
     {
         var stack = new StackPanel { Spacing = 4 };
         stack.Children.Add(new TextBlock { Text = title, FontSize = 12, Opacity = HifTheme.SecondaryOpacity });
@@ -549,6 +576,8 @@ public sealed class HifHistoryView : UserControl
         };
         border[!Border.BorderBrushProperty] = new DynamicResourceExtension("SukiLightBorderBrush");
         border[!Border.BackgroundProperty] = new DynamicResourceExtension("SukiCardBackground");
+        if (!string.IsNullOrWhiteSpace(tooltip))
+            ToolTip.SetTip(border, tooltip);
         return border;
     }
 
@@ -659,7 +688,7 @@ public sealed class HifHistoryView : UserControl
         };
         var retries = record.Exam1Retries + record.Exam2Retries;
         if (retries > 0)
-            bottomParts.Add($"重开 {retries} 次");
+            bottomParts.Add($"再挑战 {retries} 次");
         if (record.Events.Count > 0)
             bottomParts.Add($"{record.Events.Count} 条事件");
 
@@ -762,7 +791,7 @@ public sealed class HifHistoryView : UserControl
 
         titleStack.Children.Add(new TextBlock
         {
-            Text = $"开始 {HifRunHistoryStore.FormatTimestampLocal(record.StartedAt)}  ·  结束 {HifRunHistoryStore.FormatTimestampLocal(record.FinishedAt)}  ·  耗时 {HifRunHistoryStore.FormatDuration(record.DurationSec)}",
+            Text = $"开始 {HifRunHistoryStore.FormatTimestampLocal(record.StartedAt)} · 结束 {HifRunHistoryStore.FormatTimestampLocal(record.FinishedAt)} · 耗时 {HifRunHistoryStore.FormatDuration(record.DurationSec)}",
             FontSize = 12,
             Opacity = HifTheme.SecondaryOpacity,
             TextWrapping = TextWrapping.Wrap
@@ -776,9 +805,11 @@ public sealed class HifHistoryView : UserControl
         });
         if (screenshotPath == null && !string.IsNullOrWhiteSpace(record.FinishScreenshot))
         {
+            var shotFileName = Path.GetFileName(record.FinishScreenshot.Replace('\\', '/'));
+            var shotLabel = string.IsNullOrWhiteSpace(shotFileName) ? record.FinishScreenshot : shotFileName;
             titleStack.Children.Add(new TextBlock
             {
-                Text = $"完结截图不可用或已清理：{record.FinishScreenshot}",
+                Text = $"完结截图不存在或已被清理（{shotLabel}）",
                 FontSize = 11.5,
                 Opacity = HifTheme.SecondaryOpacity,
                 TextWrapping = TextWrapping.Wrap
@@ -788,8 +819,11 @@ public sealed class HifHistoryView : UserControl
 
         _detailPanel.Children.Add(SectionCard(headerRow));
 
+        var finalScoreSub = record.Outcome is "stopped" or "error" || (record.FinalScore == null && string.IsNullOrEmpty(record.Rank))
+            ? "未结算"
+            : (!string.IsNullOrEmpty(record.Rank) ? "已结算" : "未识别评级");
         var metricsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        metricsWrap.Children.Add(DetailMetric("最终评价分", HifRunHistoryStore.FormatScore(record.FinalScore), record.Rank != null ? $"评级 {record.Rank}" : "未识别评级"));
+        metricsWrap.Children.Add(DetailMetric("最终评价分", HifRunHistoryStore.FormatScore(record.FinalScore), finalScoreSub));
         metricsWrap.Children.Add(DetailMetric("本战 1 得分", HifRunHistoryStore.FormatScore(record.Exam1Score), $"再挑战 {record.Exam1Retries} 次"));
         metricsWrap.Children.Add(DetailMetric("本战 2 得分", HifRunHistoryStore.FormatScore(record.Exam2Score), $"再挑战 {record.Exam2Retries} 次"));
         _detailPanel.Children.Add(metricsWrap);
@@ -797,7 +831,7 @@ public sealed class HifHistoryView : UserControl
         var eventSection = new StackPanel { Spacing = 8 };
         eventSection.Children.Add(new TextBlock
         {
-            Text = $"局内事件流水（{record.Events.Count} 条）",
+            Text = $"局内事件记录（{record.Events.Count} 条）",
             FontWeight = FontWeight.SemiBold,
             FontSize = 14
         });
@@ -958,8 +992,8 @@ public sealed class HifHistoryView : UserControl
 
         _batchBar.IsVisible = _batchMode && hasAny;
         var checkedCount = _checkedRunIds.Count;
-        _batchCountText.Text = $"已选 {checkedCount} 项";
-        _deleteSelectedButton.Content = $"删除所选 ({checkedCount})";
+        _batchCountText.Text = $"已选 {checkedCount} 条";
+        _deleteSelectedButton.Content = $"删除所选（{checkedCount}）";
         _deleteSelectedButton.IsEnabled = checkedCount > 0;
         _clearSelectionButton.IsEnabled = checkedCount > 0;
 
@@ -988,7 +1022,7 @@ public sealed class HifHistoryView : UserControl
             if (IsTaskRunning())
             {
                 lines.Add(string.Empty);
-                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+                lines.Add("提示：任务运行中，仅删除已保存的历史记录，不影响当前运行中的任务。");
             }
 
             if (!await ConfirmDeleteAsync("确认删除战绩", string.Join("\n", lines), "确认删除"))
@@ -1045,10 +1079,10 @@ public sealed class HifHistoryView : UserControl
             if (IsTaskRunning())
             {
                 lines.Add(string.Empty);
-                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+                lines.Add("提示：任务运行中，仅删除已保存的历史记录，不影响当前运行中的任务。");
             }
 
-            if (!await ConfirmDeleteAsync("确认批量删除战绩", string.Join("\n", lines), $"删除所选 ({idsToDelete.Count})"))
+            if (!await ConfirmDeleteAsync("确认批量删除战绩", string.Join("\n", lines), $"删除所选（{idsToDelete.Count}）"))
                 return null;
 
             var removedSet = idsToDelete.ToHashSet(StringComparer.Ordinal);
@@ -1101,7 +1135,7 @@ public sealed class HifHistoryView : UserControl
             if (IsTaskRunning())
             {
                 lines.Add(string.Empty);
-                lines.Add("提示：任务运行中，仅删除已落盘记录，不影响当前培育。");
+                lines.Add("提示：任务运行中，仅删除已保存的历史记录，不影响当前运行中的任务。");
             }
 
             if (!await ConfirmDeleteAsync("确认清空全部战绩", string.Join("\n", lines), "确认清空"))
@@ -1253,6 +1287,8 @@ public sealed class HifHistoryView : UserControl
         if (result.DeletedCount == 0 && !result.FileDeleted)
             return "未删除任何战绩记录（可能已被更新或文件暂被占用）";
         var shotSuffix = result.DeletedScreenshots > 0 ? $"，清理 {result.DeletedScreenshots} 张截图" : string.Empty;
+        if (result.DeletedCount == 0 && result.FileDeleted)
+            return $"已清空战绩文件{shotSuffix}";
         return $"{actionVerb} {result.DeletedCount} 条战绩{shotSuffix}";
     }
 
@@ -1262,7 +1298,7 @@ public sealed class HifHistoryView : UserControl
         {
             if (!File.Exists(validatedFullPath))
             {
-                _statusText.Text = "完结截图文件已不存在。";
+                SetStatusFeedback("完结截图文件已不存在");
                 return;
             }
             Process.Start(new ProcessStartInfo
@@ -1274,7 +1310,7 @@ public sealed class HifHistoryView : UserControl
         catch (Exception ex)
         {
             LoggerHelper.Warning($"打开 HIF 战绩截图失败：{validatedFullPath}，原因={ex.Message}");
-            _statusText.Text = $"无法打开截图：{ex.Message}";
+            SetStatusFeedback($"无法打开截图：{ex.Message}");
         }
     }
 
@@ -1297,12 +1333,12 @@ public sealed class HifHistoryView : UserControl
             await using (var stream = await file.OpenWriteAsync())
                 await HifRunHistoryStore.WriteCsvAsync(stream, _filteredRecords);
 
-            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩为 CSV";
+            SetStatusFeedback($"已导出 {_filteredRecords.Count} 条战绩为 CSV");
             LoggerHelper.UserAction("导出 HIF 战绩 CSV", $"条数={_filteredRecords.Count}", operation: "HifHistoryPage");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            _statusText.Text = $"导出 CSV 失败：{ex.Message}";
+            SetStatusFeedback($"导出 CSV 失败：{ex.Message}");
             LoggerHelper.Warning($"导出 HIF 战绩 CSV 失败：{ex.Message}");
         }
     }
@@ -1326,12 +1362,12 @@ public sealed class HifHistoryView : UserControl
             await using (var stream = await file.OpenWriteAsync())
                 await HifRunHistoryStore.WriteJsonAsync(stream, _filteredRecords, includeSummary: true);
 
-            _statusText.Text = $"已导出 {_filteredRecords.Count} 条战绩为 JSON";
+            SetStatusFeedback($"已导出 {_filteredRecords.Count} 条战绩为 JSON");
             LoggerHelper.UserAction("导出 HIF 战绩 JSON", $"条数={_filteredRecords.Count}", operation: "HifHistoryPage");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            _statusText.Text = $"导出 JSON 失败：{ex.Message}";
+            SetStatusFeedback($"导出 JSON 失败：{ex.Message}");
             LoggerHelper.Warning($"导出 HIF 战绩 JSON 失败：{ex.Message}");
         }
     }

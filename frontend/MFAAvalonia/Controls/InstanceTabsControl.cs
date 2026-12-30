@@ -705,6 +705,6 @@ public class InstanceTabsControl : TabControl
     {
         public bool CanExecute(object? parameter) => true;
         public void Execute(object? parameter) => action.Invoke();
-        public event EventHandler? CanExecuteChanged;
+        public event EventHandler? CanExecuteChanged { add { } remove { } }
     }
 }

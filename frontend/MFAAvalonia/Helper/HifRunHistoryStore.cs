@@ -562,8 +562,8 @@ public static class HifRunHistoryStore
     public static string OutcomeLabel(string? outcome) => outcome switch
     {
         "win" => "优胜",
-        "exam1_fail" => "本战1失败",
-        "exam2_fail" => "本战2败退",
+        "exam1_fail" => "本战 1 败退",
+        "exam2_fail" => "本战 2 败退",
         "stopped" => "手动停止",
         "error" => "异常",
         _ => "未知"
@@ -606,11 +606,14 @@ public static class HifRunHistoryStore
     public static string EventKindLabel(string? kind) => kind switch
     {
         "recall_swap_pause" => "选拔回忆暂停",
-        "exam1_fail" => "本战1失败",
-        "exam1_retry" => "本战1再挑战",
-        "exam2_defeat" => "本战2败退",
-        "exam2_retry" => "本战2再挑战",
-        "exam2_retry_exhausted" => "本战2再挑战耗尽",
+        "exam1_result" => "本战 1 得分",
+        "exam1_fail" => "本战 1 败退",
+        "exam1_retry" => "本战 1 再挑战",
+        "exam2_victory" => "本战 2 优胜",
+        "exam2_defeat" => "本战 2 败退",
+        "exam2_retry" => "本战 2 再挑战",
+        "exam2_retry_exhausted" => "本战 2 再挑战耗尽",
+        "exam2_retry_skipped_by_battle2_skip" => "跳过本战 2 再挑战",
         "card_swap" or "swap_card" or "exchange" => "换卡",
         "card_acquire" or "supply_card" => "获取技能卡",
         "card_delete" or "delete_card" => "删卡",
@@ -635,12 +638,27 @@ public static class HifRunHistoryStore
         foreach (var (key, value) in ev.Extra)
         {
             if (string.IsNullOrWhiteSpace(value)) continue;
+            if (key == "attempt")
+            {
+                parts.Add($"第 {value} 次");
+                continue;
+            }
+            if (key == "mode")
+            {
+                var modeLabel = value switch
+                {
+                    "skip" => "不更换",
+                    "first" or "manual_first" => "首局暂停手动更换",
+                    "always" or "every" or "manual_every" => "每次暂停手动更换",
+                    _ => value
+                };
+                parts.Add($"模式={modeLabel}");
+                continue;
+            }
             var label = key switch
             {
-                "mode" => "模式",
                 "count" => "次数",
                 "score" => "得分",
-                "attempt" => "第N次",
                 "remaining" => "剩余",
                 "card" or "card_name" => "卡牌",
                 "drink" or "drink_name" => "饮料",

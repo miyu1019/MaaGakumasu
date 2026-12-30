@@ -179,7 +179,7 @@ public static class HifProduceCountControl
         };
         AutomationProperties.SetAutomationId(stepper, StepperName);
         AutomationProperties.SetName(stepper, "培育次数");
-        ToolTip.SetTip(stepper, "设置本次培育局数（1～999，支持 ± / 直输 / 滚轮）；运行期间同步递减显示剩余局数");
+        ToolTip.SetTip(stepper, "设置本次培育局数（1～999）；运行中实时显示剩余局数");
 
         var infiniteToggle = new ToggleButton
         {
@@ -198,7 +198,7 @@ public static class HifProduceCountControl
         };
         AutomationProperties.SetAutomationId(infiniteToggle, InfiniteToggleName);
         AutomationProperties.SetName(infiniteToggle, "无限循环");
-        ToolTip.SetTip(infiniteToggle, "点击开启/关闭无限循环；开启后禁用步进器，再次点击切回原有限局数");
+        ToolTip.SetTip(infiniteToggle, "切换无限循环（∞）；关闭后恢复原定局数");
 
         var runtimeBadgeText = new TextBlock
         {

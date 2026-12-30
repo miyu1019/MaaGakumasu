@@ -1531,7 +1531,7 @@ internal static class CrossLangVectorsQa
         try
         {
             var catalog = HifStrategyCatalog.Load();
-            Check(catalog.CardsById.Count == 489 && catalog.DrinksById.Count == 28 && catalog.CustomOptionsByCardId.Count == 249,
+            Check(catalog.CardsById.Count == 490 && catalog.DrinksById.Count == 28 && catalog.CustomOptionsByCardId.Count == 249,
                 $"Unexpected catalog counts: cards={catalog.CardsById.Count}, drinks={catalog.DrinksById.Count}, custom={catalog.CustomOptionsByCardId.Count}");
 
             // 1. 公开默认策略经真实 HifStrategyV2Store 加载 -> 规范化保存 -> 重载往返自检

@@ -201,8 +201,9 @@ public class HifDefaultStrategyDiffTests
         Assert.Equal(HifDefaultStrategyDiff.SectionPlaySequences, addedSeq.Section);
         Assert.Contains("卡163", addedSeq.DisplayName);
         Assert.Contains("卡762", addedSeq.DisplayName);
-        Assert.Contains("缺后续饮=饮22", addedSeq.DefaultSummary);
+        Assert.Contains("缺后续卡用饮=饮22", addedSeq.DefaultSummary);
         Assert.DoesNotContain("等待饮=", addedSeq.DefaultSummary);
+        Assert.DoesNotContain("缺后续饮=", addedSeq.DefaultSummary);
 
         var addedDrink = Assert.Single(report.Entries, e => e.Key == "drink_rules:22");
         Assert.Equal(HifDefaultDiffKind.Added, addedDrink.Kind);
@@ -646,9 +647,10 @@ public class HifDefaultStrategyDiffTests
         Assert.False(report.IsDefaultEmpty);
         Assert.True(report.HasChanges);
 
-        // 真实集中默认含：13 张优先卡、1 条出牌编排、1 张优先获卡、1 张授业换出卡、6 瓶饮料规则（全为 Added），
+        // 真实集中默认含：13 张优先卡、1 条卡规则、1 条出牌编排、1 张优先获卡、1 张授业换出卡、6 瓶饮料规则（全为 Added），
         // 以及 unknown_priority 11.0 vs 13.0（battle_settings 为 Modified，默认不勾）
         Assert.Equal(13, report.Entries.Count(e => e.Key.StartsWith("priority_cards:", StringComparison.Ordinal)));
+        Assert.Single(report.Entries, e => e.Key == "card_rules:163");
         Assert.Single(report.Entries, e => e.Key == "play_sequences:seq_kokuminteki_kyakkou");
         Assert.Single(report.Entries, e => e.Key == "target_cards:111");
         Assert.Single(report.Entries, e => e.Key == "swap_out_cards:667");
@@ -656,7 +658,7 @@ public class HifDefaultStrategyDiffTests
         var battleSettings = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeyBattleSettings);
         Assert.Equal(HifDefaultDiffKind.Modified, battleSettings.Kind);
         Assert.False(battleSettings.DefaultSelected);
-        Assert.Equal(22, report.AddedCount);
+        Assert.Equal(23, report.AddedCount);
         Assert.Equal(1, report.ModifiedCount);
 
         // 3. 仅合入默认勾选（全部 Added）：新增项全部消失，仅余未勾选的 battle_settings
@@ -879,7 +881,7 @@ public class HifDefaultStrategyDiffTests
         var snapshot = userDoc.ToString();
         var ex = Assert.Throws<InvalidOperationException>(() => HifDefaultStrategyDiff.ApplySelected(
             userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { seqEntry.Key }));
-        Assert.Contains("循环引用", ex.Message);
+        Assert.Contains("循环编排", ex.Message);
         Assert.Equal(snapshot, userDoc.ToString());
     }
 
@@ -1079,13 +1081,13 @@ public class HifDefaultStrategyDiffTests
         Assert.False(mod22.DefaultSelected);
         Assert.Contains("持有≤1", mod22.UserSummary);
         Assert.Contains("持有≤2", mod22.DefaultSummary);
-        Assert.Contains("二战前≤1", mod22.DefaultSummary);
+        Assert.Contains("本战 2 前≤1", mod22.DefaultSummary);
 
         var add28 = Assert.Single(report.Entries, e => e.Key == "drink_rules:28");
         Assert.Equal(HifDefaultDiffKind.Added, add28.Kind);
         Assert.True(add28.DefaultSelected);
         Assert.Equal("饮28", add28.DisplayName);
-        Assert.Contains("二战前≤0", add28.DefaultSummary);
+        Assert.Contains("本战 2 前≤0", add28.DefaultSummary);
 
         // 先仅合入默认勾选（28 新增，不含 22 修改）
         var appliedAdded = HifDefaultStrategyDiff.ApplySelected(
@@ -1210,10 +1212,10 @@ public class HifDefaultStrategyDiffTests
         var diff = HifDefaultStrategyDiff.BuildDiff(userDoc, defaultDoc, "集中");
         var schedEntry = Assert.Single(diff.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
         Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
-        Assert.DoesNotContain("随机强化撤回", schedEntry.UserSummary);
-        Assert.DoesNotContain("随机换卡撤回", schedEntry.UserSummary);
-        Assert.DoesNotContain("随机强化撤回", schedEntry.DefaultSummary);
-        Assert.DoesNotContain("随机换卡撤回", schedEntry.DefaultSummary);
+        Assert.DoesNotContain("随机强化事件自动撤回", schedEntry.UserSummary);
+        Assert.DoesNotContain("随机换卡事件自动撤回", schedEntry.UserSummary);
+        Assert.DoesNotContain("随机强化事件自动撤回", schedEntry.DefaultSummary);
+        Assert.DoesNotContain("随机换卡事件自动撤回", schedEntry.DefaultSummary);
 
         var applied = HifDefaultStrategyDiff.ApplySelected(
             userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeySchedule });
@@ -1237,11 +1239,11 @@ public class HifDefaultStrategyDiffTests
         var schedEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
         Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
         Assert.False(schedEntry.DefaultSelected);
-        Assert.Contains("随机强化撤回=关", schedEntry.UserSummary);
-        Assert.Contains("随机换卡撤回=关", schedEntry.UserSummary);
+        Assert.Contains("随机强化事件自动撤回=关", schedEntry.UserSummary);
+        Assert.Contains("随机换卡事件自动撤回=关", schedEntry.UserSummary);
         Assert.DoesNotContain("未设置", schedEntry.UserSummary);
-        Assert.Contains("随机强化撤回=开", schedEntry.DefaultSummary);
-        Assert.Contains("随机换卡撤回=开", schedEntry.DefaultSummary);
+        Assert.Contains("随机强化事件自动撤回=开", schedEntry.DefaultSummary);
+        Assert.Contains("随机换卡事件自动撤回=开", schedEntry.DefaultSummary);
 
         // 仅勾选 schedule，不勾 shop：两开关落盘为 true，custom_shop.heal_reserve 维持原值 120
         var appliedSchedOnly = HifDefaultStrategyDiff.ApplySelected(
@@ -1278,10 +1280,10 @@ public class HifDefaultStrategyDiffTests
         var schedEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
         Assert.Equal(HifDefaultDiffKind.Modified, schedEntry.Kind);
         Assert.False(schedEntry.DefaultSelected);
-        Assert.Contains("随机强化撤回=开", schedEntry.UserSummary);
-        Assert.Contains("随机换卡撤回=关", schedEntry.UserSummary);
-        Assert.Contains("随机强化撤回=关", schedEntry.DefaultSummary);
-        Assert.Contains("随机换卡撤回=开", schedEntry.DefaultSummary);
+        Assert.Contains("随机强化事件自动撤回=开", schedEntry.UserSummary);
+        Assert.Contains("随机换卡事件自动撤回=关", schedEntry.UserSummary);
+        Assert.Contains("随机强化事件自动撤回=关", schedEntry.DefaultSummary);
+        Assert.Contains("随机换卡事件自动撤回=开", schedEntry.DefaultSummary);
 
         var applied = HifDefaultStrategyDiff.ApplySelected(
             userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { HifDefaultStrategyDiff.KeySchedule });
@@ -1317,8 +1319,8 @@ public class HifDefaultStrategyDiffTests
         Assert.False(upgradeReport.IsDefaultEmpty);
         var upgradeEntry = Assert.Single(upgradeReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
         Assert.Equal(HifDefaultDiffKind.Modified, upgradeEntry.Kind);
-        Assert.Equal("随机强化撤回=关", upgradeEntry.UserSummary);
-        Assert.Equal("随机强化撤回=开", upgradeEntry.DefaultSummary);
+        Assert.Equal("随机强化事件自动撤回=关", upgradeEntry.UserSummary);
+        Assert.Equal("随机强化事件自动撤回=开", upgradeEntry.DefaultSummary);
 
         // 3. 仅开启 revert_random_change = true 同样非空白
         var changeOnlyDefault = CreateBlankStrategyV2();
@@ -1327,8 +1329,8 @@ public class HifDefaultStrategyDiffTests
             (JObject)changeOnlyDefault["professions"]!["好调"]!, "好调"));
         var changeReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), changeOnlyDefault, "好调");
         var changeEntry = Assert.Single(changeReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
-        Assert.Equal("随机换卡撤回=关", changeEntry.UserSummary);
-        Assert.Equal("随机换卡撤回=开", changeEntry.DefaultSummary);
+        Assert.Equal("随机换卡事件自动撤回=关", changeEntry.UserSummary);
+        Assert.Equal("随机换卡事件自动撤回=开", changeEntry.DefaultSummary);
 
         // 4. 非 schedule 对象（如 battle）中出现的同名键不享受空白豁免
         var nonScheduleFalse = CreateBlankStrategyV2();
@@ -1609,6 +1611,330 @@ public class HifDefaultStrategyDiffTests
         var applied = HifDefaultStrategyDiff.ApplySelected(
             userDoc, defaultDoc, "集中", new HashSet<string>(StringComparer.Ordinal) { "priority_cards:762" });
         Assert.Null(applied["professions"]!["集中"]!["battle"]!["priority_values"]);
+    }
+
+    [Fact]
+    public void DiffSummaries_TranslateEnumsAndUnlimitedSentinels_AndAlignUnifiedGameTerminology()
+    {
+        var defaultDoc = BuildRichDefaultDoc("集中");
+        var defBattle = (JObject)defaultDoc["professions"]!["集中"]!["battle"]!;
+        defBattle["unconfigured_card_policy"] = "remaining_turns";
+        defBattle["unconfigured_card_preference"] = new JObject
+        {
+            ["mode"] = "remaining_turns",
+            ["early"] = "mental",
+            ["late"] = "active",
+            ["remaining_turns_lte"] = 3,
+            ["prefer_upgraded"] = true
+        };
+        defBattle["card_rules"] = new JArray(
+            new JObject
+            {
+                ["card_id"] = 816,
+                ["priority_override"] = 1.0,
+                ["priority_boost"] = 5,
+                ["max_uses_per_battle"] = 2,
+                ["gate"] = false,
+                ["conditions"] = new JArray(
+                    new JObject { ["metric"] = "pointer_state", ["op"] = "==", ["value"] = "strong" },
+                    new JObject { ["metric"] = "buff:good_condition", ["op"] = ">=", ["value"] = 2 })
+            },
+            new JObject
+            {
+                ["card_id"] = 762,
+                ["priority_boost"] = -3,
+                ["gate"] = true,
+                ["conditions"] = new JArray(
+                    new JObject { ["metric"] = "is_final_attr_turn", ["op"] = "==", ["value"] = true })
+            });
+        var defSeq = (JObject)((JArray)defBattle["play_sequences"]!)[0]!;
+        defSeq["target_policy"] = "combo_only";
+        defSeq["pull_source"] = new JObject
+        {
+            ["drink_ids"] = new JArray(22),
+            ["conditions"] = new JArray(new JObject { ["metric"] = "extra_turn", ["op"] = "==", ["value"] = 0 }),
+            ["make_hand_room"] = true
+        };
+        var defAcq = (JObject)defaultDoc["professions"]!["集中"]!["acquisition"]!;
+        defAcq["auto_clear_trouble"] = false;
+        var defDrinks = (JObject)defaultDoc["professions"]!["集中"]!["drinks"]!;
+        defDrinks["first_battle_policy"] = new JObject
+        {
+            ["enabled"] = true,
+            ["max_uses"] = -1,
+            ["unconfigured_max_uses"] = 2
+        };
+        defDrinks["default_timing"] = new JObject { ["mode"] = "never" };
+        defDrinks["battle_rules"] = new JArray(
+            new JObject
+            {
+                ["id"] = "dr_22",
+                ["drink_id"] = 22,
+                ["trigger"] = "hud_condition",
+                ["first_battle_enabled"] = false,
+                ["second_battle_enabled"] = true,
+                ["first_battle_max_uses"] = 1,
+                ["conditions"] = new JArray(
+                    new JObject { ["metric"] = "attribute", ["op"] = "==", ["value"] = "vocal" }),
+                ["retrieve_card_ids"] = new JArray(762, 163),
+                ["min_playable_cards"] = 2,
+                ["make_hand_room"] = true
+            });
+        var defSched = (JObject)defaultDoc["professions"]!["集中"]!["schedule"]!;
+        defSched["teacher_event"] = true;
+        defSched["lesson_redraw"] = true;
+        defSched["supply_redraw"] = true;
+        defSched["second_swap_mode"] = "prefer_first_out";
+        defSched["exam1_retry_threshold"] = 700000;
+        defSched["exam2_fail_policy"] = "retry_then_continue";
+        var defShop = (JObject)defSched["custom_shop"]!;
+        defShop["interval_heal"] = true;
+        defShop["keep_drink_by_priority"] = true;
+
+        var userDoc = CreateBlankStrategyV2();
+        userDoc["professions"]!["集中"]!["drinks"]!["first_battle_policy"] = new JObject
+        {
+            ["enabled"] = true,
+            ["max_uses"] = 1,
+            ["unconfigured_max_uses"] = -1
+        };
+        var report = HifDefaultStrategyDiff.BuildDiff(
+            userDoc,
+            defaultDoc,
+            "集中",
+            cardNameResolver: id => $"卡{id}",
+            drinkNameResolver: id => $"饮{id}");
+
+        var battleSettings = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeyBattleSettings);
+        Assert.Contains("未配置卡默认优先级=", battleSettings.DefaultSummary);
+        Assert.Contains("前精神卡 (M)/后行动卡 (A)", battleSettings.DefaultSummary);
+        Assert.DoesNotContain("未配置卡偏好=", battleSettings.DefaultSummary);
+        Assert.DoesNotContain("mental", battleSettings.DefaultSummary, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("active", battleSettings.DefaultSummary, StringComparison.OrdinalIgnoreCase);
+
+        var rule816 = Assert.Single(report.Entries, e => e.Key == "card_rules:816");
+        Assert.Contains("指定优先级=1", rule816.DefaultSummary);
+        Assert.Contains("提前 +5", rule816.DefaultSummary);
+        Assert.Contains("本场限 2 次", rule816.DefaultSummary);
+        Assert.Contains("指针状态=強気", rule816.DefaultSummary);
+        Assert.Contains("左侧状态 · 好调≥2", rule816.DefaultSummary);
+        Assert.DoesNotContain("覆写", rule816.DefaultSummary);
+        Assert.DoesNotContain("加权", rule816.DefaultSummary);
+        Assert.DoesNotContain("强气", rule816.DefaultSummary);
+
+        var rule762 = Assert.Single(report.Entries, e => e.Key == "card_rules:762");
+        Assert.Contains("延后 3", rule762.DefaultSummary);
+        Assert.DoesNotContain("延后 -3", rule762.DefaultSummary);
+        Assert.Contains("满足条件才出牌", rule762.DefaultSummary);
+
+        var seqEntry = Assert.Single(report.Entries, e => e.Key == "play_sequences:seq_kokuminteki_kyakkou");
+        Assert.Contains("只用于衔接", seqEntry.DefaultSummary);
+        Assert.Contains("缺起始卡用饮=饮22", seqEntry.DefaultSummary);
+        Assert.Contains("剩余追加回合 (+N)=0回合", seqEntry.DefaultSummary);
+        Assert.Contains("满 5 张先腾空位", seqEntry.DefaultSummary);
+        Assert.DoesNotContain("仅用于衔接", seqEntry.DefaultSummary);
+        Assert.DoesNotContain("用饮检索起始卡", seqEntry.DefaultSummary);
+
+        var acqSettings = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeyAcquisitionSettings);
+        Assert.Contains("自动清理烦恼卡=关", acqSettings.DefaultSummary);
+        Assert.DoesNotContain("麻烦卡", acqSettings.DefaultSummary);
+
+        var drink22 = Assert.Single(report.Entries, e => e.Key == "drink_rules:22");
+        Assert.Contains("按战斗条件触发", drink22.DefaultSummary);
+        Assert.Contains("本战 1 禁用", drink22.DefaultSummary);
+        Assert.Contains("本战 1 上限 1 瓶", drink22.DefaultSummary);
+        Assert.Contains("当前回合属性 (Vo/Da/Vi)=Vo", drink22.DefaultSummary);
+        Assert.Contains("选卡目标顺位 2 张（卡762/卡163）", drink22.DefaultSummary);
+        Assert.Contains("可出牌≥2张", drink22.DefaultSummary);
+        Assert.Contains("满 5 张先腾空位", drink22.DefaultSummary);
+        Assert.DoesNotContain("HUD", drink22.DefaultSummary);
+
+        var drinkSettings = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeyDrinkSettings);
+        Assert.Contains("一战饮料总上限=不限量，未配置饮料一战使用=开（单种上限=最多 2 瓶）", drinkSettings.DefaultSummary);
+        Assert.Contains("不限量", drinkSettings.UserSummary);
+        Assert.DoesNotContain("-1", drinkSettings.DefaultSummary);
+        Assert.DoesNotContain("-1", drinkSettings.UserSummary);
+        Assert.Contains("不自动使用", drinkSettings.DefaultSummary);
+
+        var schedEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Contains("老师活动（4 选 1 候选卡）=开", schedEntry.DefaultSummary);
+        Assert.Contains("授业再抽选=开", schedEntry.DefaultSummary);
+        Assert.DoesNotContain("重抽", schedEntry.DefaultSummary);
+        Assert.DoesNotContain("休息日=", schedEntry.DefaultSummary);
+
+        // 单独校验其余日程字段（避免 SummarizeObjectDiff 的 4 项预览截断）
+        var schedFocusDefault = CreateBlankStrategyV2();
+        var sfd = (JObject)schedFocusDefault["professions"]!["集中"]!["schedule"]!;
+        sfd["supply_redraw"] = true;
+        sfd["second_swap_mode"] = "prefer_first_out";
+        sfd["exam1_retry_threshold"] = 700000;
+        sfd["exam2_fail_policy"] = "retry_then_continue";
+        var schedFocusReport = HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), schedFocusDefault, "集中");
+        var schedFocusEntry = Assert.Single(schedFocusReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Contains("支给再抽选=开", schedFocusEntry.DefaultSummary);
+        Assert.Contains("二次换卡=优先换出首次换入卡", schedFocusEntry.DefaultSummary);
+        Assert.Contains("本战 1 再挑战分数线=700000", schedFocusEntry.DefaultSummary);
+        Assert.Contains("本战 2 败退=再挑战后继续下一局", schedFocusEntry.DefaultSummary);
+        Assert.DoesNotContain("重抽", schedFocusEntry.DefaultSummary);
+        Assert.DoesNotContain("首入卡", schedFocusEntry.DefaultSummary);
+        Assert.DoesNotContain("重试", schedFocusEntry.DefaultSummary);
+
+        var shopEntry = Assert.Single(report.Entries, e => e.Key == HifDefaultStrategyDiff.KeyShop);
+        Assert.Contains("中场未满体力自动回体=开", shopEntry.DefaultSummary);
+        Assert.Contains("饮料栏满按优先级留饮=开", shopEntry.DefaultSummary);
+        Assert.Contains("回体保留 P 点数=120", shopEntry.DefaultSummary);
+        Assert.DoesNotContain("回血", shopEntry.DefaultSummary);
+
+        // 依赖 fix-ux-store-ops 同步更新 HifStrategyV2Store.HudMetricLabels["is_final_attr_turn"]
+        Assert.Contains("是否与末回合同属性=是", rule762.DefaultSummary);
+    }
+
+    [Fact]
+    public void DiffSummaries_FixP0MisleadingText_ShopSwitches_ProtectDefaultTrue_AutoTier_TargetDrinks_AndRankPrefixes()
+    {
+        Assert.Equal("优先获取", HifDefaultStrategyDiff.SectionTargetCards);
+        Assert.Equal("本战流程", HifDefaultStrategyDiff.SectionScheduleAndShop);
+
+        // 1. P0-04: SummarizeShopFull 改名「启用中场技能卡定制」并补齐 4 个已开启开关与 P 点数统一写法
+        var sparseUser = new JObject { ["schema_version"] = 2, ["professions"] = new JObject() };
+        var shopDefault = BuildRichDefaultDoc("集中");
+        var defShop = (JObject)shopDefault["professions"]!["集中"]!["schedule"]!["custom_shop"]!;
+        defShop["enabled"] = false;
+        defShop["interval_heal"] = true;
+        defShop["consult_buy_drink"] = true;
+        defShop["custom_end_buy_drink"] = true;
+        defShop["keep_drink_by_priority"] = true;
+        defShop["drink_reserve"] = 80;
+        var shopAddedReport = HifDefaultStrategyDiff.BuildDiff(sparseUser, shopDefault, "集中");
+        var shopAdded = Assert.Single(shopAddedReport.Entries, e => e.Key == HifDefaultStrategyDiff.KeyShop);
+        Assert.Contains("启用中场技能卡定制=关", shopAdded.DefaultSummary);
+        Assert.DoesNotContain("定制商店=", shopAdded.DefaultSummary);
+        Assert.Contains("中场未满体力自动回体=开", shopAdded.DefaultSummary);
+        Assert.Contains("相谈购买饮料=开", shopAdded.DefaultSummary);
+        Assert.Contains("定制结束后购买饮料=开", shopAdded.DefaultSummary);
+        Assert.Contains("饮料栏满按优先级留饮=开", shopAdded.DefaultSummary);
+        Assert.Contains("回体保留 P 点数=120", shopAdded.DefaultSummary);
+        Assert.Contains("买饮保留 P 点数=80", shopAdded.DefaultSummary);
+
+        // 2. P0-09: protect_from_swap_out 缺省按 true 处理，名称对齐并列出定制项；省略 vs true 无虚假差异
+        var custUser = CreateBlankStrategyV2();
+        custUser["professions"]!["集中"]!["acquisition"]!["customizations"] = new JArray(
+            new JObject { ["card_id"] = 762, ["options"] = new JObject { ["101"] = 2 } }); // 省略 protect_from_swap_out（缺省 true）
+        var custDefSame = CreateBlankStrategyV2();
+        custDefSame["professions"]!["集中"]!["acquisition"]!["customizations"] = new JArray(
+            new JObject { ["card_id"] = 762, ["options"] = new JObject { ["101"] = 2 }, ["protect_from_swap_out"] = true });
+        Assert.False(HifDefaultStrategyDiff.BuildDiff(custUser, custDefSame, "集中").HasChanges);
+
+        var custDefFalse = CreateBlankStrategyV2();
+        custDefFalse["professions"]!["集中"]!["acquisition"]!["customizations"] = new JArray(
+            new JObject { ["card_id"] = 762, ["options"] = new JObject { ["102"] = 2 }, ["protect_from_swap_out"] = false });
+        var custDiff = HifDefaultStrategyDiff.BuildDiff(
+            custUser,
+            custDefFalse,
+            "集中",
+            cardNameResolver: id => $"卡{id}",
+            customOptionNameResolver: (_, oid) => oid == 101 ? "打点+10" : "体力-1");
+        var custEntry = Assert.Single(custDiff.Entries, e => e.Key == "custom_cards:762");
+        Assert.Contains("换出时保护定制版=开", custEntry.UserSummary);
+        Assert.Contains("打点+10×2", custEntry.UserSummary);
+        Assert.Contains("换出时保护定制版=关", custEntry.DefaultSummary);
+        Assert.Contains("体力-1×2", custEntry.DefaultSummary);
+        Assert.NotEqual(custEntry.UserSummary, custEntry.DefaultSummary);
+
+        // 3. P0-09: default/smart -> 自动分层；仅改 remaining_turns_lte 两侧文案不相同；mental 不重复输出
+        var tierUser = CreateBlankStrategyV2();
+        var tierDef = CreateBlankStrategyV2();
+        tierDef["professions"]!["集中"]!["battle"]!["unconfigured_card_preference"]!["remaining_turns_lte"] = 5;
+        tierDef["professions"]!["集中"]!["battle"]!["unconfigured_card_preference"]!["prefer_upgraded"] = true;
+        var tierDiff = HifDefaultStrategyDiff.BuildDiff(tierUser, tierDef, "集中");
+        var tierEntry = Assert.Single(tierDiff.Entries, e => e.Key == HifDefaultStrategyDiff.KeyBattleSettings);
+        Assert.Contains("自动分层（收尾≤3回合）", tierEntry.UserSummary);
+        Assert.Contains("自动分层（收尾≤5回合，优先使用强化卡）", tierEntry.DefaultSummary);
+        Assert.NotEqual(tierEntry.UserSummary, tierEntry.DefaultSummary);
+
+        var mentalDef = CreateBlankStrategyV2();
+        mentalDef["professions"]!["集中"]!["battle"]!["unconfigured_card_policy"] = "mental";
+        mentalDef["professions"]!["集中"]!["battle"]!["unconfigured_card_preference"]!["mode"] = "mental";
+        var mentalEntry = Assert.Single(
+            HifDefaultStrategyDiff.BuildDiff(tierUser, mentalDef, "集中").Entries,
+            e => e.Key == HifDefaultStrategyDiff.KeyBattleSettings);
+        Assert.Equal("未配置卡策略=优先精神卡 (M)", mentalEntry.DefaultSummary);
+
+        // 4. P0-09: SummarizeSequence 包含 drinks.targets[tid].before/after，且 wait_after_success 统一玩家文案
+        var seqUser = BuildRichDefaultDoc("集中");
+        var seqDef = BuildRichDefaultDoc("集中");
+        var seqDefObj = (JObject)seqDef["professions"]!["集中"]!["battle"]!["play_sequences"]![0]!;
+        seqDefObj["wait_after_success"] = true;
+        var seqDefTargets = (JObject)seqDefObj["drinks"]!["targets"]!;
+        seqDefTargets["762"]!["before"] = new JArray(14);
+        seqDefTargets["762"]!["after"] = new JArray(12);
+        var seqDiff = HifDefaultStrategyDiff.BuildDiff(
+            seqUser,
+            seqDef,
+            "集中",
+            cardNameResolver: id => $"卡{id}",
+            drinkNameResolver: id => $"饮{id}");
+        var seqMod = Assert.Single(seqDiff.Entries, e => e.Key == "play_sequences:seq_kokuminteki_kyakkou");
+        Assert.Contains("后续（卡762）用饮：前置=饮14，后置=饮12", seqMod.DefaultSummary);
+        Assert.Contains("组合完成后，再次打出起始卡仍空过等待", seqMod.DefaultSummary);
+        Assert.DoesNotContain("完成组合后再次遇到仍等待", seqMod.DefaultSummary);
+        Assert.NotEqual(seqMod.UserSummary, seqMod.DefaultSummary);
+
+        // 5. P1-02: 去掉 当前/内置 前缀防弹窗双重重复，且 HUD 倍率无双重 %、枚举属于有空格、换出/日程术语对齐
+        var rankUser = CreateBlankStrategyV2();
+        rankUser["professions"]!["集中"]!["battle"]!["priority_card_ids"] = new JArray(762, 816);
+        rankUser["professions"]!["集中"]!["battle"]!["hold_priority_card_ids"] = new JArray(87, 165);
+        rankUser["professions"]!["集中"]!["acquisition"]!["preferred_card_ids"] = new JArray(301, 111);
+        rankUser["professions"]!["集中"]!["battle"]!["card_rules"] = new JArray(
+            new JObject
+            {
+                ["card_id"] = 816,
+                ["conditions"] = new JArray(
+                    new JObject { ["metric"] = "multiplier_pct", ["op"] = ">=", ["value"] = 150 },
+                    new JObject { ["metric"] = "attribute", ["op"] = "in", ["value"] = new JArray("vocal", "dance") })
+            });
+        var rankDef = BuildRichDefaultDoc("集中");
+        var rankReport = HifDefaultStrategyDiff.BuildDiff(
+            rankUser, rankDef, "集中", cardNameResolver: id => $"卡{id}", drinkNameResolver: id => $"饮{id}");
+        var prioMod = Assert.Single(rankReport.Entries, e => e.Key == "priority_cards:762");
+        Assert.DoesNotContain("当前顺位", prioMod.UserSummary);
+        Assert.DoesNotContain("内置顺位", prioMod.DefaultSummary);
+        Assert.Contains("顺位 #1", prioMod.UserSummary);
+        Assert.Contains("顺位 #2", prioMod.DefaultSummary);
+
+        var holdMod = Assert.Single(rankReport.Entries, e => e.Key == "hold_priority_cards:87");
+        Assert.DoesNotContain("当前保留", holdMod.UserSummary);
+        Assert.DoesNotContain("内置保留", holdMod.DefaultSummary);
+
+        var acqMod = Assert.Single(rankReport.Entries, e => e.Key == "target_cards:301");
+        Assert.DoesNotContain("当前获卡", acqMod.UserSummary);
+        Assert.DoesNotContain("内置获卡", acqMod.DefaultSummary);
+        Assert.Contains("优先获取顺位 #1", acqMod.UserSummary);
+
+        var hudRuleMod = Assert.Single(rankReport.Entries, e => e.Key == "card_rules:816");
+        Assert.Contains("当前得分倍率≥150%", hudRuleMod.UserSummary);
+        Assert.DoesNotContain("(%)", hudRuleMod.UserSummary);
+        Assert.Contains(" 属于 Vo/Da", hudRuleMod.UserSummary);
+
+        var swapAdded = Assert.Single(rankReport.Entries, e => e.Key == "swap_out_cards:667");
+        Assert.Contains("优先换出未定制版=开", swapAdded.DefaultSummary);
+        Assert.Contains("允许换出定制版=关", swapAdded.DefaultSummary);
+
+        // 6. P1-02: 日程分类、recall_swap_mode、second_swap_mode=none 与独立 rest_days 格式
+        var schedMiscDef = CreateBlankStrategyV2();
+        var smd = (JObject)schedMiscDef["professions"]!["集中"]!["schedule"]!;
+        smd["lesson1_category"] = "集中";
+        smd["recall_swap_mode"] = "manual_first";
+        smd["exam2_fail_policy"] = "retry";
+        smd["rest_days"] = new JArray(3);
+        var smEntry = Assert.Single(
+            HifDefaultStrategyDiff.BuildDiff(CreateBlankStrategyV2(), schedMiscDef, "集中").Entries,
+            e => e.Key == HifDefaultStrategyDiff.KeySchedule);
+        Assert.Contains("授业 1 分类=集中/元気/全力", smEntry.DefaultSummary);
+        Assert.Contains("选拔回忆=首局暂停手动更换", smEntry.DefaultSummary);
+        Assert.Contains("本战 2 败退=自动再挑战", smEntry.DefaultSummary);
+        Assert.Contains("休息日=第 3 天", smEntry.DefaultSummary);
+        Assert.DoesNotContain("[3]", smEntry.DefaultSummary);
     }
 
     [Fact]

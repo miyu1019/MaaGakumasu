@@ -151,9 +151,10 @@ public static class HifDebugVisionGuard
                 {
                     var freedMb = freedBytes / (1024.0 * 1024.0);
                     var remainingMb = remainingBytes / (1024.0 * 1024.0);
+                    var skippedNote = skippedFiles > 0 ? $"（跳过 {skippedFiles} 个占用中文件）" : string.Empty;
                     LoggerHelper.Info(string.Create(
                         CultureInfo.InvariantCulture,
-                        $"HIF 调试图配额清理：已删除 {deletedFiles} 张旧图，释放 {freedMb:F1} MB，剩余 {remainingMb:F1} MB。"));
+                        $"HIF 调试截图自动清理：已清理 {deletedFiles} 张旧图，释放 {freedMb:F1} MB，当前调试截图目录占用 {remainingMb:F1} MB{skippedNote}。"));
                 }
                 catch
                 {

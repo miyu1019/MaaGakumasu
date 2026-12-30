@@ -889,6 +889,8 @@ public partial class TaskQueueViewModel : ViewModelBase, IDisposable
 
     public void StartTask() => StartTaskCore(true);
 
+    public void StartTask(bool resume) => StartTaskCore(resume);
+
     private void StartTaskCore(bool resume)
     {
         if (HifUpdateService.IsCommitting || HifUpdateService.IsVerifyingStartup) { ToastHelper.Info("HIF 更新", "正在验证更新，请稍候。"); return; }

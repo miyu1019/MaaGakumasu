@@ -4,6 +4,7 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using MFAAvalonia.Helper;
+using MFAAvalonia.Views.UserControls;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
@@ -108,21 +109,27 @@ public sealed class HifHudConditionEditor : UserControl
     private static readonly MetricSpec[] AllMetrics =
     [
         new("remaining_turns", "剩余回合", "int", "回合"),
+        new("remaining_card_uses", "技能卡使用次数", "int", "次"),
+        new("hand_card_count", "手牌张数", "int", "张"),
+        new("additional_card_uses", "技能卡使用数追加", "int", "次"),
+        new("double_card_effect", "技能卡追加发动", "int", "次"),
+        new("turns_until_last_main_attr", "距末次主属性回合", "int", "回合"),
+        new("is_final_attr_turn", "是否与末回合同属性", "bool"),
         new("stamina_pct", "体力百分比", "pct", "%"),
         new("stamina", "当前体力", "int"),
         new("stamina_max", "体力上限", "int"),
-        new("genki", "元气 (元気)", "int"),
-        new("multiplier_pct", "当前属性倍率", "int", "%"),
-        new("attribute", "属性色环 (Vo/Da/Vi)", "enum"),
-        new("extra_turn", "待兑现额外回合 (+N)", "int"),
+        new("genki", "元气", "int"),
+        new("multiplier_pct", "当前得分倍率", "int", "%"),
+        new("attribute", "当前回合属性 (Vo/Da/Vi)", "enum"),
+        new("extra_turn", "剩余追加回合 (+N)", "int", "回合"),
         new("full_power", "全力值", "int"),
         new("pointer_state", "指针状态", "enum"),
-        new("buff:good_condition", "左侧 Buff · 好調", "buff"),
-        new("buff:great_condition", "左侧 Buff · 絶好調", "buff"),
-        new("buff:concentration", "左侧 Buff · 集中", "buff"),
-        new("buff:good_impression", "左侧 Buff · 好印象", "buff"),
-        new("buff:enthusiasm", "左侧 Buff · やる気", "buff"),
-        new("buff:enthusiastic", "左侧 Buff · 熱意", "buff")
+        new("buff:good_condition", "左侧状态 · 好调", "buff"),
+        new("buff:great_condition", "左侧状态 · 绝好调", "buff"),
+        new("buff:concentration", "左侧状态 · 集中", "buff"),
+        new("buff:good_impression", "左侧状态 · 好印象", "buff"),
+        new("buff:enthusiasm", "左侧状态 · 干劲（やる気）", "buff"),
+        new("buff:enthusiastic", "左侧状态 · 热意", "buff")
     ];
 
     private static readonly Dictionary<string, MetricSpec> MetricByKey =
@@ -161,6 +168,18 @@ public sealed class HifHudConditionEditor : UserControl
         ("not_in", "均不属于")
     ];
 
+    private static readonly (string Op, string Label)[] BoolOps =
+    [
+        ("==", "等于"),
+        ("!=", "不等于")
+    ];
+
+    private static readonly (bool Value, string Label)[] BoolValues =
+    [
+        (true, "是"),
+        (false, "否")
+    ];
+
     private static readonly (string Value, string Label)[] AttributeValues =
     [
         ("vocal", "Vo（ボーカル）"),
@@ -182,15 +201,15 @@ public sealed class HifHudConditionEditor : UserControl
     private readonly StackPanel _rows = new() { Spacing = 6 };
     private readonly TextBlock _failSafeNote = new()
     {
-        Text = "Fail-Safe 保护：左侧 Buff 仅支持正向检出（≥ 1），未识别时保守视为不满足。",
+        Text = "安全保护：左侧状态不支持直接判断「为 0 / 不存在」；导入的低值比较（≤ / < / ≠ / > 0）仅在识别到该状态或左侧状态栏完整显示时生效，状态栏被折叠截断且未识别到时视为不满足。",
         FontSize = 11,
         Opacity = HifTheme.SecondaryOpacity,
         TextWrapping = TextWrapping.Wrap,
         IsVisible = false
     };
-    private readonly TextBlock _staminaMaxNote = new()
+    private readonly TextBlock _iconStatusNote = new()
     {
-        Text = "提示：最大体力在战前自动采集；中途续跑直进战斗无上限记录时，体力上限/百分比条件保守判为不满足。",
+        Text = "警告：「技能卡使用数追加 / 追加发动」仅在界面出现对应状态图标时可读到数值（≥ 1），未生效时不会读作 0；当前配置（= 0 / ≤ 0 / < 1）永远不会触发，请改为 ≥ 1 等正向判断。",
         FontSize = 11,
         Opacity = HifTheme.SecondaryOpacity,
         TextWrapping = TextWrapping.Wrap,
@@ -213,7 +232,7 @@ public sealed class HifHudConditionEditor : UserControl
 
         var add = new Button
         {
-            Content = "＋ 添加 HUD 条件",
+            Content = "＋ 添加战斗条件",
             Classes = { "Basic" },
             Padding = new Thickness(10, 3),
             MinHeight = 0,
@@ -232,7 +251,7 @@ public sealed class HifHudConditionEditor : UserControl
         };
         root.Children.Add(add);
         root.Children.Add(_failSafeNote);
-        root.Children.Add(_staminaMaxNote);
+        root.Children.Add(_iconStatusNote);
         Content = root;
         Render();
     }
@@ -244,6 +263,12 @@ public sealed class HifHudConditionEditor : UserControl
         var keys = new List<string>
         {
             "remaining_turns",
+            "remaining_card_uses",
+            "hand_card_count",
+            "additional_card_uses",
+            "double_card_effect",
+            "turns_until_last_main_attr",
+            "is_final_attr_turn",
             "stamina_pct",
             "stamina",
             "stamina_max",
@@ -306,6 +331,10 @@ public sealed class HifHudConditionEditor : UserControl
                     ? string.Join("/", list.Values<string>().Where(v => v != null).Select(v => MapEnum(v!)))
                     : MapEnum((string?)cond["value"] ?? "");
             }
+            else if (spec?.Kind == "bool" || cond["value"]?.Type == JTokenType.Boolean)
+            {
+                valText = cond["value"]?.Type == JTokenType.Boolean && !(bool)cond["value"]! ? "否" : "是";
+            }
             else
             {
                 var unit = spec?.Unit ?? "";
@@ -325,6 +354,14 @@ public sealed class HifHudConditionEditor : UserControl
         ">" => 1, // UI 下拉层面对 buff:* 统一约束阈值 >= 1
         _ => 1
     };
+
+    private static bool IsIconOnlyStatusMetric(string metric) =>
+        metric is "additional_card_uses" or "double_card_effect";
+
+    private static int IconOnlySafeMinimum(string op) => op == "<" ? 2 : 1;
+
+    private static bool IsNeverTriggerIconZero(string op, int value) =>
+        (op == "==" && value <= 0) || (op == "<=" && value <= 0) || (op == "<" && value <= 1);
 
     private static JObject SanitizeCondition(JObject cond, string metric)
     {
@@ -357,6 +394,15 @@ public sealed class HifHudConditionEditor : UserControl
             return cond;
         }
 
+        if (spec.Kind == "bool")
+        {
+            if (!HifStrategyV2Store.BoolOps.Contains(currentOp))
+                currentOp = "==";
+            cond["op"] = currentOp;
+            cond["value"] = cond["value"]?.Type == JTokenType.Boolean ? (bool)cond["value"]! : true;
+            return cond;
+        }
+
         if (spec.Kind == "buff")
         {
             if (currentOp is not (">=" or ">" or "==" or "<=" or "<" or "!="))
@@ -377,7 +423,7 @@ public sealed class HifHudConditionEditor : UserControl
         }
 
         if (!HifStrategyV2Store.NumericOps.Contains(currentOp))
-            currentOp = metric == "remaining_turns" ? "<=" : ">=";
+            currentOp = metric is "remaining_turns" or "turns_until_last_main_attr" or "hand_card_count" ? "<=" : ">=";
         cond["op"] = currentOp;
         if (spec.Kind == "pct")
         {
@@ -386,19 +432,70 @@ public sealed class HifHudConditionEditor : UserControl
         }
         else
         {
-            var iv = HifStrategyV2Store.IsInt(cond["value"], out var parsed) ? parsed : (metric == "multiplier_pct" ? 150 : 1);
+            var defaultVal = metric switch
+            {
+                "multiplier_pct" => 150,
+                "hand_card_count" => 4,
+                _ => 1
+            };
+            var iv = HifStrategyV2Store.IsInt(cond["value"], out var parsed) ? parsed : defaultVal;
             cond["value"] = Math.Max(0, iv);
         }
         return cond;
+    }
+
+    private static string? MetricTooltip(MetricSpec spec)
+    {
+        if (spec.Kind == "buff")
+            return "安全保护：左侧状态不支持判断「为 0 / 不存在」，阈值至少为 1；未识别到该状态时视为不满足。";
+        return spec.Key switch
+        {
+            "remaining_card_uses" => "当前回合剩余可使用的技能卡次数，普通回合为 1，有技能卡使用数追加时 ≥ 2。",
+            "hand_card_count" => "当前手牌总张数（含不可打出的技能卡与烦恼卡）；满 5 张手牌无法通过饮料或效果将技能卡加入手牌。",
+            "additional_card_uses" => "当前生效的技能卡使用数追加次数。仅在界面出现对应状态图标时可读到数值（≥ 1）；未生效或未识别到图标时视为不满足，请勿用于判断 = 0 / ≤ 0。",
+            "double_card_effect" => "当前生效的技能卡追加发动次数。仅在界面出现对应状态图标时可读到数值（≥ 1）；未生效或未识别到图标时视为不满足，请勿用于判断 = 0 / ≤ 0。",
+            "turns_until_last_main_attr" => "距离本场最后一次主属性回合还剩几回合（0 表示当前即为最后一次；已计入剩余追加回合 +N）。",
+            "is_final_attr_turn" => "当前回合属性是否与本场最后一回合相同（整场所有该属性回合均为「是」；若需限定最后一次，请配合「距末次主属性回合 = 0」）。",
+            "stamina_max" or "stamina_pct" => "体力上限在进入本战前自动读取；中途续跑直接进战而未读到上限时，体力上限/百分比条件默认视为不满足。",
+            "genki" => "当前元气护盾值（区别于左侧状态「干劲（やる気）」）。",
+            "extra_turn" => "当前剩余的追加回合数（回合数上方显示的 +N）。",
+            "pointer_state" => "仅全力 / 強気职业有效：当前指针状态（全力 / 強気 / 温存）。",
+            _ => null
+        };
+    }
+
+    private void RefreshNotes()
+    {
+        var hasLowBuffOp = false;
+        var hasNeverTriggerIconZero = false;
+
+        foreach (var cond in _conditions.OfType<JObject>())
+        {
+            var metricKey = (string?)cond["metric"] ?? "remaining_turns";
+            if (!MetricByKey.TryGetValue(metricKey, out var spec)) continue;
+            var op = (string?)cond["op"] ?? "";
+            if (spec.Kind == "buff"
+                && (op is "<=" or "<" or "!="
+                    || (op == ">" && HifStrategyV2Store.IsInt(cond["value"], out var buffVal) && buffVal == 0)))
+            {
+                hasLowBuffOp = true;
+            }
+            if (IsIconOnlyStatusMetric(metricKey)
+                && HifStrategyV2Store.IsInt(cond["value"], out var iconVal)
+                && IsNeverTriggerIconZero(op, iconVal))
+            {
+                hasNeverTriggerIconZero = true;
+            }
+        }
+
+        _failSafeNote.IsVisible = hasLowBuffOp;
+        _iconStatusNote.IsVisible = hasNeverTriggerIconZero;
     }
 
     private void Render()
     {
         _rows.Children.Clear();
         var profession = _professionProvider();
-        var hasBuff = false;
-        var hasLowBuffOp = false;
-        var hasStaminaMax = false;
 
         if (_conditions.Count == 0)
         {
@@ -410,7 +507,7 @@ public sealed class HifHudConditionEditor : UserControl
                 TextWrapping = TextWrapping.Wrap
             });
             _failSafeNote.IsVisible = false;
-            _staminaMaxNote.IsVisible = false;
+            _iconStatusNote.IsVisible = false;
             return;
         }
 
@@ -422,22 +519,21 @@ public sealed class HifHudConditionEditor : UserControl
             if (!MetricByKey.ContainsKey(metricKey)) metricKey = "remaining_turns";
             SanitizeCondition(cond, metricKey);
             var spec = MetricByKey[metricKey];
-            if (spec.Kind == "buff") hasBuff = true;
-            if (metricKey is "stamina_max" or "stamina_pct") hasStaminaMax = true;
 
             var line = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             var metrics = MetricsForProfession(profession, metricKey);
+            var metricTip = MetricTooltip(spec);
             var metricBox = new ComboBox
             {
                 ItemsSource = metrics.Select(m => m.Label).ToList(),
                 SelectedIndex = metrics.FindIndex(m => m.Key == metricKey),
-                Width = 178,
-                Margin = new Thickness(0, 0, 6, 4),
+                Width = 192,
+                Margin = metricTip == null ? new Thickness(0, 0, 6, 4) : default,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            if (metricKey is "stamina_max" or "stamina_pct")
-                ToolTip.SetTip(metricBox, "最大体力在战前自动采集；中途续跑直进战斗无上限记录时保守判假。");
+            if (metricTip != null)
+                ToolTip.SetTip(metricBox, metricTip);
             metricBox.SelectionChanged += (_, _) =>
             {
                 if (metricBox.SelectedIndex < 0 || metricBox.SelectedIndex >= metrics.Count) return;
@@ -452,26 +548,46 @@ public sealed class HifHudConditionEditor : UserControl
                 }
                 else
                 {
-                    cond["op"] = MetricByKey[nextMetric].Kind == "enum" ? "==" : (nextMetric == "remaining_turns" ? "<=" : ">=");
+                    var nextKind = MetricByKey[nextMetric].Kind;
+                    cond["op"] = nextKind is "enum" or "bool"
+                        ? "=="
+                        : (nextMetric is "remaining_turns" or "turns_until_last_main_attr" or "hand_card_count" ? "<=" : ">=");
                     cond.Remove("value");
                     SanitizeCondition(cond, nextMetric);
                 }
                 _onChanged();
                 Render();
             };
-            line.Children.Add(metricBox);
+            if (metricTip != null)
+            {
+                var metricGroup = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 4,
+                    Margin = new Thickness(0, 0, 6, 4),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                metricGroup.Children.Add(metricBox);
+                metricGroup.Children.Add(new TooltipBlock
+                {
+                    TooltipText = metricTip,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                line.Children.Add(metricGroup);
+            }
+            else
+            {
+                line.Children.Add(metricBox);
+            }
 
             var opChoices = spec.Kind switch
             {
                 "enum" => EnumOps.ToList(),
+                "bool" => BoolOps.ToList(),
                 "buff" => BuildBuffOpsForRow((string?)cond["op"] ?? ">="),
                 _ => FixedNumericOps.ToList()
             };
             var currentOp = (string?)cond["op"] ?? opChoices[0].Op;
-            if (spec.Kind == "buff"
-                && (currentOp is "<=" or "<" or "!="
-                    || (currentOp == ">" && HifStrategyV2Store.IsInt(cond["value"], out var buffValCheck) && buffValCheck == 0)))
-                hasLowBuffOp = true;
             var opIndex = opChoices.FindIndex(x => x.Op == currentOp);
             if (opIndex < 0) opIndex = 0;
 
@@ -479,7 +595,7 @@ public sealed class HifHudConditionEditor : UserControl
             {
                 ItemsSource = opChoices.Select(x => x.Label).ToList(),
                 SelectedIndex = opIndex,
-                Width = spec.Kind == "buff" ? 136 : spec.Kind == "enum" ? 104 : 76,
+                Width = spec.Kind == "buff" ? 136 : spec.Kind is "enum" or "bool" ? 104 : 76,
                 Margin = new Thickness(0, 0, 6, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -492,6 +608,12 @@ public sealed class HifHudConditionEditor : UserControl
                 if (spec.Kind == "buff")
                 {
                     var min = BuffSafeMinimum(nextOp);
+                    var cur = HifStrategyV2Store.IsInt(cond["value"], out var v) ? v : min;
+                    cond["value"] = Math.Max(min, cur);
+                }
+                else if (IsIconOnlyStatusMetric(metricKey))
+                {
+                    var min = IconOnlySafeMinimum(nextOp);
                     var cur = HifStrategyV2Store.IsInt(cond["value"], out var v) ? v : min;
                     cond["value"] = Math.Max(min, cur);
                 }
@@ -552,6 +674,25 @@ public sealed class HifHudConditionEditor : UserControl
                     line.Children.Add(valBox);
                 }
             }
+            else if (spec.Kind == "bool")
+            {
+                var curBool = cond["value"]?.Type != JTokenType.Boolean || (bool)cond["value"]!;
+                var valBox = new ComboBox
+                {
+                    ItemsSource = BoolValues.Select(v => v.Label).ToList(),
+                    SelectedIndex = curBool ? 0 : 1,
+                    Width = 84,
+                    Margin = new Thickness(0, 0, 6, 4),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                valBox.SelectionChanged += (_, _) =>
+                {
+                    if (valBox.SelectedIndex < 0 || valBox.SelectedIndex >= BoolValues.Length) return;
+                    cond["value"] = BoolValues[valBox.SelectedIndex].Value;
+                    _onChanged();
+                };
+                line.Children.Add(valBox);
+            }
             else if (spec.Kind == "pct")
             {
                 var numVal = HifStrategyV2Store.IsFiniteNumber(cond["value"], out var parsed) ? (decimal)parsed : 50m;
@@ -578,12 +719,19 @@ public sealed class HifHudConditionEditor : UserControl
             }
             else
             {
+                var isIconOnly = IsIconOnlyStatusMetric(metricKey);
+                var iconSafeMin = isIconOnly ? IconOnlySafeMinimum(currentOp) : 0;
+                var hasExistingInt = HifStrategyV2Store.IsInt(cond["value"], out var existingVal);
                 var min = spec.Kind == "buff"
-                    ? (currentOp == ">" && HifStrategyV2Store.IsInt(cond["value"], out var existingVal) && existingVal == 0 ? 0 : BuffSafeMinimum(currentOp))
-                    : 0;
-                var max = metricKey == "remaining_turns" ? 99 : metricKey == "multiplier_pct" ? 99999 : 9999;
+                    ? (currentOp == ">" && hasExistingInt && existingVal == 0 ? 0 : BuffSafeMinimum(currentOp))
+                    : isIconOnly
+                        ? (!hasExistingInt || existingVal >= iconSafeMin ? iconSafeMin : 0)
+                        : 0;
+                var max = metricKey is "remaining_turns" or "turns_until_last_main_attr" or "remaining_card_uses" or "hand_card_count" or "additional_card_uses" or "double_card_effect"
+                    ? 99
+                    : metricKey == "multiplier_pct" ? 99999 : 9999;
                 var step = metricKey == "multiplier_pct" ? 10 : 1;
-                var iv = HifStrategyV2Store.IsInt(cond["value"], out var parsed) ? parsed : min;
+                var iv = hasExistingInt ? existingVal : min;
                 var num = new NumericUpDown
                 {
                     Minimum = min,
@@ -602,10 +750,13 @@ public sealed class HifHudConditionEditor : UserControl
                     var rounded = Math.Clamp((int)Math.Round(v), min, max);
                     if (rounded != v) num.Value = rounded;
                     cond["value"] = rounded;
+                    if (spec.Kind == "buff" || isIconOnly) RefreshNotes();
                     _onChanged();
                 };
                 if (spec.Kind == "buff")
-                    ToolTip.SetTip(num, $"最小阈值 {min}（整数）");
+                    ToolTip.SetTip(num, $"最低可填 {min}（整数）");
+                else if (isIconOnly)
+                    ToolTip.SetTip(num, $"仅在出现对应状态图标时可读到数值（≥ 1），未生效时不会读作 0（建议至少填 {iconSafeMin}）。");
                 line.Children.Add(num);
                 if (!string.IsNullOrEmpty(spec.Unit))
                     line.Children.Add(new TextBlock { Text = spec.Unit, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 4), Opacity = HifTheme.SecondaryOpacity });
@@ -643,11 +794,7 @@ public sealed class HifHudConditionEditor : UserControl
             _rows.Children.Add(rowBorder);
         }
 
-        _failSafeNote.Text = hasLowBuffOp
-            ? "Fail-Safe 保护：左侧 Buff 严禁判定为 0/不存在；导入的低值比较（≤ / < / ≠ / > 0）仅在左侧栏未截断且确认时生效，未识别时保守视为不满足。"
-            : "Fail-Safe 保护：左侧 Buff 仅支持正向检出（≥ 1），未识别时保守视为不满足。";
-        _failSafeNote.IsVisible = hasBuff;
-        _staminaMaxNote.IsVisible = hasStaminaMax;
+        RefreshNotes();
     }
 
     private static List<(string Op, string Label)> BuildBuffOpsForRow(string currentOp)

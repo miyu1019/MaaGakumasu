@@ -111,6 +111,7 @@ foreach (var mode in modes)
         case "running-strategy-edit": RunningStrategyEditQa.Run(root); break;
         case "legacy-v1-archive": LegacyV1ArchiveQa.Run(root); break;
         case "hud-failsafe": HudFailSafeQa.Run(root); break;
+        case "custom-rules-ui": CustomRulesUiQa.Run(root); break;
         case "cross-lang-vectors": CrossLangVectorsQa.Run(root, args); break;
         case "history-view": HistoryViewQa.Run(root); break;
         case "dashboard-maximize": DashboardMaximizeQa.Run(); break;
