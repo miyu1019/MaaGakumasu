@@ -1314,6 +1314,7 @@ class HudConditionedDrinkRulesTest(unittest.TestCase):
                         "trigger": "hud_condition",
                         "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 40}],
                         "retrieve_card_ids": [762],
+                        "max_uses_per_turn": 1,
                     }
                 ]
             },
@@ -2504,7 +2505,25 @@ class ExtraTurnAndHudDrinkIntegrationTest(unittest.TestCase):
             "conditions": [{"metric": "stamina_pct", "op": "<=", "value": 50}],
         })
         consumed = []
-        action._consume_battle_drinks = lambda _c, wanted, *_a, **_k: consumed.append(list(wanted)) or True
+        stock_by_epoch = {
+            (0, "初星黒酢"): 1,
+            (0, "烏龍茶"): 1,
+            (1, "初星黒酢"): 1,
+            (1, "烏龍茶"): 1,
+        }
+
+        def fake_consume(_c, wanted, *_a, **_k):
+            epoch = action._current_turn_epoch()
+            for drink_name in wanted:
+                if stock_by_epoch.get((epoch, drink_name), 0) > 0:
+                    stock_by_epoch[(epoch, drink_name)] -= 1
+                    consumed.append(list(wanted))
+                    action._last_drink_consume_completed = True
+                    return True
+            action._last_drink_consume_completed = True
+            return False
+
+        action._consume_battle_drinks = fake_consume
         frame = np.full((1280, 720, 3), 120, dtype=np.uint8)
         badge_state = {"val": "absent"}
 
