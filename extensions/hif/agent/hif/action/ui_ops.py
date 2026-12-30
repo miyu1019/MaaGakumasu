@@ -39,7 +39,8 @@ def read_ocr_results(
             },
         )
     except Exception as exc:  # pylint: disable=broad-except
-        logger.warning(f"{log_label}: OCR异常 roi={roi} {exc!r}")
+        logger.debug(f"{log_label}: OCR异常 roi={roi} exc={exc!r}")
+        logger.warning(f"{log_label}: 文字识别异常: {exc}")
         return []
     if not (reco and reco.hit and reco.filtered_results):
         return []
@@ -93,9 +94,11 @@ def click_ocr_or_fallback(
             results.sort(key=lambda item: item.box[0])
         box = results[0].box
         pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
-        logger.info(f"{log_label}: 点击{label} @ {pos}")
+        logger.debug(f"{log_label}: 点击{label} @ {pos}")
+        logger.info(f"{log_label}: 点击{label}")
         return _perform_click(context, pos, delay, click_fn)
-    logger.info(f"{log_label}: 未识别到{label}，回退点击 @ {fallback}")
+    logger.debug(f"{log_label}: 未识别到{label}，回退点击 @ {fallback}")
+    logger.info(f"{log_label}: 未识别到{label}按钮，点击默认位置")
     return _perform_click(context, fallback, delay, click_fn)
 
 
@@ -135,7 +138,8 @@ def click_required_ocr(
                 if raise_on_stop:
                     common.check_stop(context)
                 pos = (last_box[0] + last_box[2] // 2, last_box[1] + last_box[3] // 2)
-                logger.info(f"{log_label}: 点击{label} @ {pos}")
+                logger.debug(f"{log_label}: 点击{label} @ {pos}")
+                logger.info(f"{log_label}: 点击{label}")
                 return _perform_click(context, pos, delay, click_fn)
         else:
             stable = 0
@@ -147,5 +151,5 @@ def click_required_ocr(
             if raise_on_stop:
                 common.check_stop(context)
             return False
-    logger.warning(f"{log_label}: 超时未稳定识别到{label}，不执行点击")
+    logger.warning(f"{log_label}: 超时未识别到{label}，取消点击")
     return False
