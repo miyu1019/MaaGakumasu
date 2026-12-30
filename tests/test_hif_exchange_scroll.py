@@ -185,7 +185,7 @@ class ExchangeScrollTest(unittest.TestCase):
         self.assertEqual(action._visible_rows(), [(1, 740), (2, 886), (3, 1032)])
 
     def test_basic_card_below_first_screen_is_found_after_scrolling(self):
-        action, context, clicks, swipes = self._action({(285, 1032): "魅せ方の基本+"}, [103])
+        action, context, clicks, swipes = self._action({(285, 1032): "魅せ方の基本"}, [103])
         action._replacement_targets = lambda _context: [action.TARGET]
         with patch.object(PRODUCE.ProduceHIF__ProduceHIFCardSwapAuto, '_delete_card_exchange_count', 0), \
                 patch.object(COMMON.time, 'sleep'), \

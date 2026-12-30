@@ -41,20 +41,20 @@ class CustomShopGraceTest(unittest.TestCase):
         self.assertIsNone(PRODUCE._hif_recovery.pending)
         result, clicks = self.heal(closes=False)
         self.assertFalse(result)
-        self.assertEqual(PRODUCE._hif_recovery.pending, '中场回血')
+        self.assertEqual(PRODUCE._hif_recovery.pending, '中场回体')
         self.assertEqual(clicks.count(CUSTOM.HEAL_CONFIRM_POS), 1)
 
     def test_pending_heal_stops_without_hand_back_or_exit_click(self):
         action = CUSTOM()
         action._click = lambda *_a, **_kw: self.fail('回血结果待确认时不能点击')
-        PRODUCE._hif_recovery.pending = '中场回血'
+        PRODUCE._hif_recovery.pending = '中场回体'
         with hif_patch('_hif_failure', return_value=False) as failure, hif_patch('_hif_timeout') as timeout:
-            self.assertFalse(action._skip_customization(self.context(), '中场回血后商店未恢复'))
+            self.assertFalse(action._skip_customization(self.context(), '中场回体后商店未恢复'))
         failure.assert_called_once()
         timeout.assert_not_called()
         # 真实宽限函数遇到无原页面判定的待确认操作也直接停止。
         with hif_patch('_hif_failure', return_value=False) as failure:
-            self.assertFalse(action._hand_back(self.context(), '离店前回血', 'timeout'))
+            self.assertFalse(action._hand_back(self.context(), '离店前回体', 'timeout'))
         failure.assert_called_once()
         self.assertEqual(CUSTOM._skip_heal_until, 0.0)
 

@@ -72,7 +72,11 @@ def _draw_detail_panel(img: np.ndarray, *, top_y: int = 380, bottom_y: int = 820
 def _draw_select_badge(img: np.ndarray, box: list[int], *, orange: bool = True) -> None:
     cx = int(box[0] + box[2] / 2)
     color = (40, 150, 245) if orange else (175, 175, 175)
-    img[1116:1148, max(0, cx - 36) : min(img.shape[1], cx + 36)] = color
+    x0, x1 = max(0, cx - 36), min(img.shape[1], cx + 36)
+    img[1116:1148, x0:x1] = color
+    if orange and x1 - x0 >= 30:
+        # 模拟橙色胶囊内部白色 "SELECT" 字迹 (>=40px)
+        img[1126:1138, x0 + 12 : x1 - 12 : 3] = (248, 248, 248)
 
 
 def _render_drink_list_frame(
@@ -443,17 +447,17 @@ class DrinkKeepExTest(unittest.TestCase):
         self.assertTrue(any("跨区已选组合与目标一致" in msg for msg in logs))
 
     def test_wait_after_submit_black_transition_frames_prevent_false_exit(self):
-        # _is_black_transition_frame 边界校验
+        # _is_black_transition_frame 边界校验（委托 ui_vision.is_flat_transition_frame，按 p99-p01 <= 20 判定）
         black = np.zeros((1280, 720, 3), dtype=np.uint8)
         dark_ptp20 = np.full((1280, 720, 3), 15, dtype=np.uint8)
-        dark_ptp20[0, 0] = (35, 15, 15)  # ptp=20, max=35 -> True
+        dark_ptp20[:640, :] = (35, 15, 15)  # span=20 -> True
         dark_ptp21 = dark_ptp20.copy()
-        dark_ptp21[0, 0] = (36, 15, 15)  # ptp=21 -> False
-        bright_white = np.full((1280, 720, 3), 255, dtype=np.uint8)  # ptp=0 但 max=255 -> False
+        dark_ptp21[:640, :] = (36, 15, 15)  # span=21 -> False
+        bright_white = np.full((1280, 720, 3), 255, dtype=np.uint8)  # 纯白过渡帧同样视为平帧 -> True
         self.assertTrue(dk._is_black_transition_frame(black))
         self.assertTrue(dk._is_black_transition_frame(dark_ptp20))
         self.assertFalse(dk._is_black_transition_frame(dark_ptp21))
-        self.assertFalse(dk._is_black_transition_frame(bright_white))
+        self.assertTrue(dk._is_black_transition_frame(bright_white))
 
         # 提交后先来 4 帧黑帧过渡，再回到原未变化 cap 页：黑帧绝不能累计 departed 导致误判下一页而提前 return True
         cap_frame = _render_drink_list_frame(
@@ -530,12 +534,14 @@ class DrinkVisionExTest(unittest.TestCase):
         active_img[1010:1050, 220:380] = (30, 145, 240)
         self.assertTrue(dv.is_drink_use_button_active(active_img, box))
 
-        # 精确 12% 边界：10% 拒判，15% 放行
+        # 统一亮橙内缩 35% 边界（非平帧背景，box=[200,1000,200,60] 内缩高 52px）：<35% 拒判，>=35% 放行
         low_img = np.full((1280, 720, 3), 180, dtype=np.uint8)
-        low_img[1000:1006, 200:400] = (30, 145, 240)  # 6/60 = 10%
+        low_img[:640, :] = 60
+        low_img[1004:1020, 200:400] = (30, 145, 240)  # 16/52 = 30.8% < 35%
         self.assertFalse(dv.is_drink_use_button_active(low_img, box))
         high_img = np.full((1280, 720, 3), 180, dtype=np.uint8)
-        high_img[1000:1009, 200:400] = (30, 145, 240)  # 9/60 = 15%
+        high_img[:640, :] = 60
+        high_img[1004:1026, 200:400] = (30, 145, 240)  # 22/52 = 42.3% >= 35%
         self.assertTrue(dv.is_drink_use_button_active(high_img, box))
 
         # 置灰禁用态、浅黄（r-g<=25）与异常入参均返回 False

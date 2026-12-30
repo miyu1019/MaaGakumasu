@@ -593,7 +593,7 @@ class FollowupTests(unittest.TestCase):
         base, effective, summary = action._full_power_priority({'key': 'A'}, 5)
         self.assertEqual((base, effective), (10, 6))
         self.assertIn('规则无效', summary)
-        self.assertIn('HUD提权', summary)
+        self.assertIn('条件提前', summary)
 
     def test_unconfigured_policy_smart_normalization_and_three_tier_upgraded_ranking(self):
         action = self.action({})

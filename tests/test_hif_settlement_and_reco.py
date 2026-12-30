@@ -134,7 +134,7 @@ class GenericOptionsPrefilterUpgradeTest(unittest.TestCase):
 
     def test_prefilter_constants_and_all_four_choose_templates_pass_normal_and_dimmed(self):
         cls = RECO.ProduceHIF__ProduceHIFGenericOptionsFlagAuto
-        self.assertEqual(cls.PREFILTER_MIN_BRIGHT, 160)
+        self.assertEqual(cls.PREFILTER_MIN_BRIGHT, 120)
         self.assertEqual(cls.PREFILTER_MAX_PTP, 50)
         self.assertEqual(cls.PREFILTER_SPAN_X, (65, 655))
         self.assertEqual(cls.PREFILTER_END_WIDTH, 60)
@@ -195,17 +195,17 @@ class GenericOptionsPrefilterUpgradeTest(unittest.TestCase):
         f_staggered[720:760, 140:655] = (240, 240, 240)
         negatives["staggered_rows"] = f_staggered
 
-        # 6) 亮度 159（低于 160）或色差 ptp=51（高于 50）或仅 11 行（低于 12）
+        # 6) 亮度 119（低于 120）或色差 ptp=51（高于 50）或仅 11 行（低于 12）
         f_dim = _textured_dark_frame(6)
-        f_dim[700:720, 65:655] = (159, 159, 159)
-        negatives["below_min_bright_159"] = f_dim
+        f_dim[700:720, 65:655] = (119, 119, 119)
+        negatives["below_min_bright_119"] = f_dim
 
         f_saturated = _textured_dark_frame(7)
-        f_saturated[700:720, 65:655] = (160, 180, 211)  # ptp=51 > 50
+        f_saturated[700:720, 65:655] = (120, 140, 171)  # ptp=51 > 50
         negatives["above_max_ptp_51"] = f_saturated
 
         f_short = _textured_dark_frame(8)
-        f_short[700:711, 65:655] = (160, 160, 160)  # 11 rows < 12
+        f_short[700:711, 65:655] = (120, 120, 120)  # 11 rows < 12
         negatives["only_11_rows"] = f_short
 
         for case_name, frame in negatives.items():
@@ -215,14 +215,15 @@ class GenericOptionsPrefilterUpgradeTest(unittest.TestCase):
                 self.assertIsNone(reco.analyze(ctx, NS(image=frame)).box)
                 self.assertEqual(calls, [])
 
-        # 精确边界通过：min=160, ptp=50, 恰好 12 行通栏
+        # 精确边界通过：min=120, ptp=50, 恰好 12 行通栏
         f_exact = _textured_dark_frame(9)
-        f_exact[700:712, 65:655] = (160, 185, 210)
+        f_exact[700:712, 65:655] = (120, 145, 170)
         self.assertTrue(RECO.ProduceHIF__ProduceHIFGenericOptionsFlagAuto._may_have_option_bars(f_exact, []))
 
     def test_prefilter_safe_passthrough_for_non_720p_stub_uniform_and_orange(self):
         cls = RECO.ProduceHIF__ProduceHIFGenericOptionsFlagAuto
-        self.assertTrue(cls._may_have_option_bars(np.zeros((720, 1280, 3), dtype=np.uint8), []))
+        self.assertFalse(cls._may_have_option_bars(np.zeros((720, 1280, 3), dtype=np.uint8), []))
+        self.assertFalse(cls._may_have_option_bars(np.zeros((1280, 720, 3), dtype=np.uint8), []))
         self.assertTrue(cls._may_have_option_bars(np.zeros((320, 180, 3), dtype=np.uint8), []))
         self.assertTrue(cls._may_have_option_bars(np.full((1280, 720, 3), 50, dtype=np.uint8), []))
         self.assertTrue(cls._may_have_option_bars(_textured_dark_frame(), [[52, 660, 616, 80]]))
@@ -248,7 +249,7 @@ class MidOverlayMergedBottomOcrTest(unittest.TestCase):
         for _label, roi, _pattern in reco.OVERLAY_CHECKS[1:]:
             self.assertTrue(reco._roi_contains_roi(reco.BOTTOM_OVERLAY_ROI, roi))
 
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 128, dtype=np.uint8)
 
         # 1) 空扫帧仅跑 2 次 OCR（顶部スター性獲得 + 合并底部 [31,894,639,331]），不再单独扫 DIALOGUE_SPEAKER_ROI
         miss_rois = []
@@ -293,7 +294,7 @@ class MidOverlayMergedBottomOcrTest(unittest.TestCase):
 
     def test_merged_bottom_ocr_exact_box_disambiguation_guards_and_yield_semantics(self):
         reco = RECO.ProduceHIF__ProduceHIFMidOverlayTapAuto()
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 128, dtype=np.uint8)
 
         def run_entries(entries, *, yield_node: str | None = None):
             def _fn(node, _img, pipeline_override=None):

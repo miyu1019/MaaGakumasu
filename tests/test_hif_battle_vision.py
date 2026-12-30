@@ -9,7 +9,18 @@ from unittest.mock import patch
 
 import numpy as np
 
-from test_hif_behavior import COMMON, PRODUCE
+TESTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+_ext_hif = sys.modules.get("extensions.hif")
+_pre_hif_attrs = set(vars(_ext_hif)) if _ext_hif is not None else set()
+from test_hif_behavior import COMMON, PRODUCE  # noqa: E402
+
+if _ext_hif is not None:
+    for _attr in set(vars(_ext_hif)) - _pre_hif_attrs:
+        if f"extensions.hif.{_attr}" not in sys.modules:
+            delattr(_ext_hif, _attr)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 

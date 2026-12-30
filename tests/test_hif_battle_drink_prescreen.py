@@ -165,6 +165,7 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         # 1) 高置信瓶身命中 -> weak 槽升级为 drink，返回 2 瓶框
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": "ジンジャーエール", "score": 0.88, "margin": 0.20, "can_skip": True,
                 "is_aojiru_candidate": False, "reason": "bottle_match",
@@ -177,6 +178,7 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         # 2) 低分弱猜测 -> 保持 weak（不误升格为 drink）
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": "ジンジャーエール", "score": 0.40, "margin": 0.01, "can_skip": False,
                 "is_aojiru_candidate": False, "reason": "low_score",
@@ -190,6 +192,7 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         for score, margin in ((0.78, 0.25), (0.85, 0.02), (0.80, 0.049)):
             action._drink_vision = NS(
                 load_drink_templates=lambda *_a: {},
+                _slot_crop_has_drink=lambda *_a, **_k: True,
                 classify_battle_slot_drink=lambda *_a, s=score, m=margin, **_k: {
                     "matched_name": "ジンジャーエール", "score": s, "margin": m, "can_skip": False,
                     "is_aojiru_candidate": False, "reason": "weak_border",
@@ -201,6 +204,7 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         # 2c) 达到边界 score=0.80 且 margin=0.05 时允许升格
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": "ジンジャーエール", "score": 0.80, "margin": 0.05, "can_skip": False,
                 "is_aojiru_candidate": False, "reason": "boundary_ok",
@@ -227,6 +231,7 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         )
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": None, "score": 0.45, "margin": 0.0, "can_skip": False,
                 "is_aojiru_candidate": True, "reason": "dark_can",
@@ -473,11 +478,21 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
         self.assertEqual(PRODUCE.ProduceHIF__ProduceCardsAuto.DRINK_DETAIL_CLOSE_TIMEOUT, 4.0)
 
     def test_low_ring_score_without_empty_cup_confirms_body_before_marking_low(self):
-        # P1-6：slot0 暗环分数 < 0.6 且无空杯时，须先走瓶身直查核验，封堵 boxes=[] 误写 _drink_absent_names 漏口
+        # BT-P0-4：圆环分 < 0.6 直接标 low（不误放空槽进瓶身直查），仅 >= 0.6 的 weak 槽才过占位门禁+瓶身直查核验
         bar = _make_bar_image({27: (15, 25, 35)})
-        action, context, _ = _build_battle_drink_harness([(27, 0.45)], (111, 197, 282), bar)
+        action_low, ctx_low, _ = _build_battle_drink_harness([(27, 0.45)], (111, 197, 282), bar)
+        action_low._drink_vision = NS(
+            load_drink_templates=lambda *_a: {"ok": True},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
+            classify_battle_slot_drink=lambda *_a, **_k: self.fail("score<0.6 应直接判 low，不应调用瓶身直查"),
+        )
+        with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
+            self.assertEqual(action_low._battle_drink_boxes(ctx_low, bar), [])
+
+        action, context, _ = _build_battle_drink_harness([(27, 0.65)], (111, 197, 282), bar)
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {"ok": True},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": "ジンジャーエール", "score": 0.88, "margin": 0.20, "can_skip": False,
                 "is_aojiru_candidate": False, "reason": "bottle_match",
@@ -487,16 +502,17 @@ class BattleDrinkPrescreenTest(unittest.TestCase):
             boxes = action._battle_drink_boxes(context, bar)
         self.assertEqual([b[0] for b in boxes], [27])
 
-        # 瓶身直查未通过高分+分差时仍保守回落 low（单帧为 empty）
+        # 瓶身直查未通过高分+分差时保持 weak（返回 None，不误判空槽）
         action._drink_vision = NS(
             load_drink_templates=lambda *_a: {"ok": True},
+            _slot_crop_has_drink=lambda *_a, **_k: True,
             classify_battle_slot_drink=lambda *_a, **_k: {
                 "matched_name": "ジンジャーエール", "score": 0.40, "margin": 0.01, "can_skip": False,
                 "is_aojiru_candidate": False, "reason": "low_score",
             },
         )
         with patch.object(COMMON.time, "sleep"), hif_patch("cv2", _FakeCv2):
-            self.assertEqual(action._battle_drink_boxes(context, bar), [])
+            self.assertIsNone(action._battle_drink_boxes(context, bar))
 
 
 if __name__ == "__main__":

@@ -177,7 +177,7 @@ class TestSupplyDrinkLimitsRuntime(_BarFrameMixin, unittest.TestCase):
         self.assertEqual(clicks[:3], list(action.SUPPLY_DRINK_SLOTS))
         self.assertEqual(clicks[3], action.SUPPLY_DRINK_SLOTS[1])
         self.assertEqual(clicks[4], (360, 1090))
-        self.assertTrue(any("持有上限降权" in msg and "初星黒酢(2/2)" in msg for msg in fake_log.infos), fake_log.infos)
+        self.assertTrue(any("已达持有上限延后" in msg and "初星黒酢 2/2" in msg for msg in fake_log.infos), fake_log.infos)
 
     def test_unfull_bar_demotes_at_cap_priority_below_uncapped_stream_fallback_above_disabled(self):
         bar_frame = self._make_bar_frame(["初星黒酢", "初星黒酢", None, None], slot_y=1178)
@@ -208,7 +208,7 @@ class TestSupplyDrinkLimitsRuntime(_BarFrameMixin, unittest.TestCase):
         # 复选第 3 瓶未满上限兜底 初星ホエイプロテイン，绝不选禁用青汁，也不选已满上限初星黒酢
         self.assertEqual(clicks[3], action.SUPPLY_DRINK_SLOTS[2])
         self.assertEqual(clicks[4], (360, 1090))
-        self.assertTrue(any("改选未满上限兜底" in msg and "初星ホエイプロテイン" in msg for msg in fake_log.infos))
+        self.assertTrue(any("改选未满上限备选" in msg and "初星ホエイプロテイン" in msg for msg in fake_log.infos))
 
         # 流派兜底内部同样降权已满上限的高分饮料（ホエイプロテイン 满 1/1 -> 改选未满上限 初星水）
         action2 = DRINKS.ProduceHIF__ProduceHIFDrinkAuto()
@@ -318,6 +318,8 @@ class TestSupplyDrinkLimitsRuntime(_BarFrameMixin, unittest.TestCase):
         # 2) 深色青汁罐经复用青汁 OCR 确认 -> 触发 cap=1 降权；OCR 未命中则保守进 unknown 不误降权
         dark_green_can = np.full((64, 64, 3), (22, 95, 22), dtype=np.uint8)
         dark_green_can[14:50, 18:46] = (18, 125, 28)
+        dark_green_can[14:50:4, 18:46] = (10, 45, 12)
+        dark_green_can[14:50, 18:46:4] = (32, 160, 40)
         aojiru_bar = self._make_bar_frame([dark_green_can, None, None, None], slot_y=1178)
         for ocr_hit, expected_slot in ((True, 1), (False, 0)):
             with self.subTest(ocr_hit=ocr_hit):
@@ -431,7 +433,7 @@ class TestFullBarMakeInventoryRoomLimits(_BarFrameMixin, unittest.TestCase):
                 action._cancel_inventory_detail = lambda *_a: True
                 action._discard_inventory_drink = lambda *_a: self.fail("待领饮料已达上限时不得舍弃任何手持饮料")
                 self.assertFalse(action._make_inventory_room(context, "初星黒酢", ["初星黒酢", "ブーストエキス"]))
-                self.assertTrue(any("已达通用持有上限(2/2)" in msg for msg in fake_log.infos), fake_log.infos)
+                self.assertTrue(any("已达持有上限（2/2）" in msg for msg in fake_log.infos), fake_log.infos)
 
                 # 2) 手持 3 瓶初星黒酢（超上限）且待领仍为初星黒酢：仍直接拒领，不得换同款
                 action_over = DRINKS.ProduceHIF__ProduceHIFDrinkAuto()

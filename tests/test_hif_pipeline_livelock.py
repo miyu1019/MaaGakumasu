@@ -154,20 +154,44 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         for required in (
             "[JumpBack]ProduceHIF__ProduceNetworkRetry",
             "ProduceHIF__DateRecover",
+            "[JumpBack]ProduceHIF__ProduceHIFRecoveryExpired",
+            "[JumpBack]ProduceHIF__ProduceHideNotice",
+            "[JumpBack]ProduceHIF__ProduceGuideHide",
+            "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
             "ProduceHIF__ProduceExit",
             "ProduceHIF__ProduceHIFFinalVictory",
             "ProduceHIF__ProduceHIFFinalDefeat",
             "ProduceHIF__ProduceHIFFailedFlag",
             "[JumpBack]ProduceHIF__ProduceHIFShow",
+            "[JumpBack]ProduceHIF__ProduceHIFRetryConfirm",
             "ProduceHIF__ProduceHIFRetryBattleReady",
+            "[JumpBack]ProduceHIF__ProduceHIFStaminaFullPopup",
+            "[JumpBack]ProduceHIF__ProduceHIFSupportOKFlag",
             "ProduceHIF__ProduceHIFCardCustomFlag",
-            "ProduceHIF__ProduceHIFCardSwapFlag",
-            "ProduceHIF__ProduceHIFDrinkFlag",
-            "ProduceHIF__ProduceHIFLessonFlag",
+            "ProduceHIF__ProduceHIFEndFlag",
+            "ProduceHIF__ProduceHIFReChallengeFlag",
+            "ProduceHIF__ProduceHIFNextFlag",
+            "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
+            "ProduceHIF__ProduceHIFFinishedFlag",
+            "[JumpBack]ProduceHIF__ProduceHIFMidOverlayTap",
             "[JumpBack]ProduceHIF__ProduceHIFButton",
+            "[JumpBack]ProduceHIF__ProduceSkipChatFlag",
             "[JumpBack]ProduceHIF__ProduceSkip",
         ):
             self.assertIn(required, r1_next)
+        for removed_day1_to_6 in (
+            "ProduceHIF__ProduceHIFLessonFlag",
+            "ProduceHIF__ProduceHIFTrainFlag",
+            "ProduceHIF__ProduceHIFOptionFlag",
+            "ProduceHIF__ProduceHIFGenericOptionsFlag",
+            "ProduceHIF__ProduceHIFSupplyCardFlag",
+            "ProduceHIF__ProduceHIFCardSwapFlag",
+            "ProduceHIF__ProduceHIFExchangeFlag",
+            "ProduceHIF__ProduceHIFConsultShopFlag",
+            "ProduceHIF__ProduceHIFRestFlag",
+            "ProduceHIF__ProduceHIFDrinkFlag",
+        ):
+            self.assertNotIn(removed_day1_to_6, r1_bare)
         self.assertEqual(r1_next[-1], "[JumpBack]ProduceHIF__Click_1")
 
         # 本战 2 优胜过渡子图 + 演出入口模板
@@ -306,7 +330,7 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
                 return NS(hit=True, filtered_results=[NS(text="4")])
             return NS(hit=False, filtered_results=[])
 
-        res = cards_flag.analyze(NS(run_recognition=run_rec), NS(image=portrait))
+        res = cards_flag.analyze(NS(run_recognition=run_rec), NS(image=np.full((1280, 720, 3), 128, dtype=np.uint8)))
         self.assertEqual(res.box, [0, 0, 1, 1])
         self.assertTrue(seen_turn_params[0].get("only_rec"))
         self.assertEqual(seen_turn_params[-1]["roi"], [14, 64, 88, 64])
@@ -647,7 +671,7 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         rechallenge_desc = options["HIF.本战1再挑战"]["description"]
         self.assertNotIn("顺位非第一", rechallenge_desc)
         self.assertIn("分数", rechallenge_desc)
-        self.assertIn("重开分数线", rechallenge_desc)
+        self.assertIn("本战1再挑战分数线", rechallenge_desc)
 
         self.assertNotIn("HIF.手动输入培育次数", options)
         count_opt = options["HIF.培育次数"]
@@ -700,17 +724,23 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
         entry_bare = [edge.split("]", 1)[-1] for edge in entry_next]
         r1_bare = [edge.split("]", 1)[-1] for edge in r1_next]
 
-        # 1) 新增/收紧的 [JumpBack] 节点在入口与本战1过渡链均带 [JumpBack] 且为无 next 纯叶子
+        # 1) 新增/收紧的 [JumpBack] 节点在入口均带 [JumpBack] 且为无 next 纯叶子；本战1过渡链保留中场/过场可达项
         new_jumpback_nodes = (
             "ProduceHIF__ProduceHIFStaminaFullPopup",
             "ProduceHIF__ProduceHIFSupportOKFlag",
             "ProduceHIF__ProduceHIFRevertConfirmFlag",
             "ProduceHIF__ProduceHIFMidOverlayTap",
         )
+        r1_jumpback_nodes = (
+            "ProduceHIF__ProduceHIFStaminaFullPopup",
+            "ProduceHIF__ProduceHIFSupportOKFlag",
+            "ProduceHIF__ProduceHIFMidOverlayTap",
+        )
         for node_name in new_jumpback_nodes:
             self.assertIn(f"[JumpBack]{node_name}", entry_next, node_name)
-            self.assertIn(f"[JumpBack]{node_name}", r1_next, node_name)
             self.assertNotIn("next", self.hif[node_name], f"[JumpBack] 节点不得含 next: {node_name}")
+        for node_name in r1_jumpback_nodes:
+            self.assertIn(f"[JumpBack]{node_name}", r1_next, node_name)
 
         # 2) MidOverlayTap 必须排在所有交互节点与 RevertConfirmFlag 之后、ProduceHIFButton 之前
         interactive_before_overlay = (
@@ -747,19 +777,34 @@ class TestHifPipelineLivelockAndAssets(unittest.TestCase):
                 if node_name in bare:
                     self.assertLess(bare.index(node_name), overlay_idx, f"{chain_name}: {node_name} 须在 MidOverlayTap 之前")
 
-            # CardGetFlag 在 DrinkFlag 与 SupplyCardFlag 之后；GenericOptionsFlag 在 OptionFlag 之后
-            self.assertLess(bare.index("ProduceHIF__ProduceHIFDrinkFlag"), bare.index("ProduceHIF__ProduceHIFCardGetFlag"), chain_name)
-            self.assertLess(bare.index("ProduceHIF__ProduceHIFSupplyCardFlag"), bare.index("ProduceHIF__ProduceHIFCardGetFlag"), chain_name)
-            self.assertLess(bare.index("ProduceHIF__ProduceHIFOptionFlag"), bare.index("ProduceHIF__ProduceHIFGenericOptionsFlag"), chain_name)
+            # CardGetFlag 在 DrinkFlag 与 SupplyCardFlag 之后；GenericOptionsFlag 在 OptionFlag 之后（入口全链）
+            if "ProduceHIF__ProduceHIFCardGetFlag" in bare:
+                self.assertLess(
+                    bare.index("ProduceHIF__ProduceHIFDrinkFlag"),
+                    bare.index("ProduceHIF__ProduceHIFCardGetFlag"),
+                    chain_name,
+                )
+                self.assertLess(
+                    bare.index("ProduceHIF__ProduceHIFSupplyCardFlag"),
+                    bare.index("ProduceHIF__ProduceHIFCardGetFlag"),
+                    chain_name,
+                )
+            if "ProduceHIF__ProduceHIFGenericOptionsFlag" in bare:
+                self.assertLess(
+                    bare.index("ProduceHIF__ProduceHIFOptionFlag"),
+                    bare.index("ProduceHIF__ProduceHIFGenericOptionsFlag"),
+                    chain_name,
+                )
 
-            # EndFlag 位于所有商店节点（CardCustomFlag / ConsultShopFlag / ConsultFlag）之后
+            # EndFlag 位于所有保留的商店节点（CardCustomFlag / ConsultShopFlag / ConsultFlag）之后
             end_idx = bare.index("ProduceHIF__ProduceHIFEndFlag")
             for shop_node in (
                 "ProduceHIF__ProduceHIFCardCustomFlag",
                 "ProduceHIF__ProduceHIFConsultShopFlag",
                 "ProduceHIF__ProduceHIFConsultFlag",
             ):
-                self.assertLess(bare.index(shop_node), end_idx, f"{chain_name}: {shop_node} 须在 EndFlag 之前")
+                if shop_node in bare:
+                    self.assertLess(bare.index(shop_node), end_idx, f"{chain_name}: {shop_node} 须在 EndFlag 之前")
 
         # 3) CardSwapFlag 与 EndFlag 均具备 And 双条件锚点
         swap_rec = self.hif["ProduceHIF__ProduceHIFCardSwapFlag"]["recognition"]

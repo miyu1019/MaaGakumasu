@@ -120,7 +120,7 @@ class MoveHighLayoutAndDedupTest(unittest.TestCase):
                     {target_pos: "脚光+"}, low=False, keys=["脚光+"], ordered=True,
                 )
                 with patch.object(COMMON.time, "sleep", return_value=None):
-                    self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合检索"))
+                    self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合选卡"))
                 self.assertEqual(len(clicks), expected_taps)
                 self.assertEqual(clicks[-1], target_pos)
                 self.assertEqual(swipes, [])
@@ -133,7 +133,7 @@ class MoveHighLayoutAndDedupTest(unittest.TestCase):
             {target_content: "脚光+"}, low=False, rows_per_scroll=(147,), keys=["脚光+"], ordered=True,
         )
         with patch.object(COMMON.time, "sleep", return_value=None):
-            self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合检索"))
+            self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合选卡"))
         self.assertEqual(swipes, [1])
         self.assertEqual(len(clicks), 20 + 2)
         self.assertEqual(clicks[-1], (286, 457 + 5 * 147 - 147))
@@ -152,7 +152,7 @@ class MoveHighLayoutAndDedupTest(unittest.TestCase):
         act2._read_move_title_stable = lambda _c: cards_17.get(clicks2[-1], "眠気")
         act2._move_cell_empty = lambda _c, pos: pos not in cards_17
         with patch.object(COMMON.time, "sleep", return_value=None):
-            self.assertTrue(act2._select_move_cards(ctx2, object(), ["脚光+"], True, "HIF组合检索"))
+            self.assertTrue(act2._select_move_cards(ctx2, object(), ["脚光+"], True, "HIF组合选卡"))
         self.assertEqual(swipes2, [])
         self.assertEqual(len(clicks2), 17 + 1 + 1)  # 17 实卡 + 第 18 格判空 + 回选首格
         self.assertEqual(clicks2[-1], (139, 457))
@@ -200,7 +200,7 @@ class MoveHighLayoutAndDedupTest(unittest.TestCase):
             "脚光+" if clicks[-1] == (139, 751) else "基本+"
         )
         with patch.object(COMMON.time, "sleep", return_value=None):
-            self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合检索"))
+            self.assertTrue(act._select_move_cards(ctx, object(), ["脚光+"], True, "HIF组合选卡"))
         self.assertEqual(len(clicks), 9)
         self.assertEqual(len(read_calls), 9)
         self.assertEqual(clicks[-1], (139, 751))
@@ -215,7 +215,7 @@ class MoveHighLayoutAndDedupTest(unittest.TestCase):
             "脚光+" if clicks2[-1] == (286, 457) else "其他+"
         )
         with patch.object(COMMON.time, "sleep", return_value=None):
-            self.assertTrue(act2._select_move_cards(ctx2, object(), ["不存在+", "脚光+"], True, "HIF组合检索"))
+            self.assertTrue(act2._select_move_cards(ctx2, object(), ["不存在+", "脚光+"], True, "HIF组合选卡"))
         self.assertEqual(len(clicks2), 20 + 1)
         self.assertEqual(len(read_calls2), 20 + 1)
         self.assertEqual(clicks2[-1], (286, 457))
@@ -470,15 +470,26 @@ class LongCardNameOrangePlusBadgeTest(unittest.TestCase):
                 self.assertEqual(key, "タイミングの基本+")
                 self.assertIs(upgraded, False)
 
-        # 2) 双/三 +（++/+++/＋＋）不触发降级，即使底图无橙标也保留 True
+        # 2) 多 + 记 temp_support=True，按橙红 + 徽标区分真强化与临时支援（非实图/遮挡保持 True）
+        upgraded_frame_multi = self._draw_card_frame(box, plus_mode="heart_cost")
         for multi_plus in ("国民的アイドル++", "国民的アイドル+++", "国民的アイドル＋＋"):
             with self.subTest(multi_plus=multi_plus):
                 action = self._make_action()
-                with patch.object(action, "_hif_card_orange_plus_badge") as badge_mock:
-                    key, upgraded = self._run_identify(action, unupgraded_frame, box, multi_plus)
+                key, upgraded = self._run_identify(action, unupgraded_frame, box, multi_plus)
                 self.assertEqual(key, "国民的アイドル+")
-                self.assertIs(upgraded, True)
-                badge_mock.assert_not_called()
+                self.assertIs(upgraded, False)
+                self.assertIs(action._hif_last_temp_support, True)
+
+                action_up = self._make_action()
+                key_up, upgraded_up = self._run_identify(action_up, upgraded_frame_multi, box, multi_plus)
+                self.assertEqual(key_up, "国民的アイドル+")
+                self.assertIs(upgraded_up, True)
+                self.assertIs(action_up._hif_last_temp_support, True)
+
+                action_stub = self._make_action()
+                _, upgraded_stub = self._run_identify(action_stub, object(), box, multi_plus)
+                self.assertIs(upgraded_stub, True)
+                self.assertIs(action_stub._hif_last_temp_support, True)
 
         # 3) 真强化单 + 卡（含橙红徽标）→ 复核返回 True，保持 upgraded=True
         for mode in ("heart_cost", "buff_cost"):
@@ -598,7 +609,7 @@ class ExchangeEmpty12SkipAndReuseBeforeTest(unittest.TestCase):
         confirm.assert_called_once()
 
     def test_exchange_reuses_12th_slot_pre_image_for_disabled_and_enabled_scroll_without_extra_screencap(self):
-        # 场景 A：满 12 格且第 12 格置灰（如第 4 天眠気）→ 不点第 12 格，首次下滑直接复用第 12 格 pre_image，0 额外截屏
+        # 场景 A：满 12 格且第 12 格置灰（如第 4 天眠気）→ 不点第 12 格，且跳过零位移下滑（省 ~2.4s）
         action = DECK.ProduceHIF__ProduceHIFExchangeAuto()
         frame_12_disabled = self._make_exchange_frame(12, disabled_indices={11})
         clicks, list_img_calls, scroll_before_imgs, swipes = [], [0], [], []
@@ -627,10 +638,9 @@ class ExchangeEmpty12SkipAndReuseBeforeTest(unittest.TestCase):
                 patch.object(action, "_confirm_exchange", return_value=True) as confirm:
             self.assertTrue(action.run(ctx, None))
         confirm.assert_called_once()
-        self.assertEqual(swipes, [1])
-        self.assertEqual(len(scroll_before_imgs), 1)
-        self.assertIs(scroll_before_imgs[0], frame_12_disabled)
-        # 1(入场图标检查) + 12(12 格 pre_image) = 13，_scroll_list 零新增 _list_image 截屏！
+        self.assertEqual(swipes, [])
+        self.assertEqual(scroll_before_imgs, [])
+        # 1(入场图标检查) + 12(12 格 pre_image) = 13，0 下滑、0 额外截屏！
         self.assertEqual(list_img_calls[0], 13)
         self.assertIsNone(getattr(action, "_scroll_prefetched_before", None))
 
@@ -736,19 +746,19 @@ class DrinkDetailPrefilterAndMergedScanTest(unittest.TestCase):
         self.assertFalse(action._is_drink_detail_open(ctx, bright_pink))
         self.assertEqual(ocr_calls, [])
 
-        # 2) 精确 0.40 边界（70×200=14000 像素：5599 拦截 / 5600 透传 OCR）
+        # 2) 精确 0.35 边界（70×200=14000 像素：4899 拦截 / 4900 透传 OCR；且抗 0.90x 压暗）
         x0, y0, x1, y1 = action.DRINK_DETAIL_CANCEL_BUTTON_BOX
         h_box, w_box = y1 - y0, x1 - x0
         below = _blank_720p(40)
         buf_below = np.full((h_box * w_box, 3), 40, dtype=np.uint8)
-        buf_below[:5599] = (245, 245, 245)
+        buf_below[:4899] = (245, 245, 245)
         below[y0:y1, x0:x1] = buf_below.reshape(h_box, w_box, 3)
         self.assertFalse(action._is_drink_detail_open(ctx, below))
         self.assertEqual(ocr_calls, [])
 
         at_thresh = _blank_720p(40)
         buf_at = np.full((h_box * w_box, 3), 40, dtype=np.uint8)
-        buf_at[:5600] = (245, 245, 245)
+        buf_at[:4900] = (205, 208, 210)
         at_thresh[y0:y1, x0:x1] = buf_at.reshape(h_box, w_box, 3)
         self.assertTrue(action._is_drink_detail_open(ctx, at_thresh))
         self.assertEqual(len(ocr_calls), 1)
@@ -814,7 +824,8 @@ class DrinkDetailPrefilterAndMergedScanTest(unittest.TestCase):
         with patch.object(COMMON, "wait_running", lambda _c, s, **_k: (waits.append(s), clock.advance(s), True)[2], create=True):
             used = action._consume_battle_drinks(ctx, ["初星黒酢"], "test", max_uses=1, remember_absent=True)
         self.assertFalse(used)
-        self.assertEqual(waits[0], 3.0)
+        # 空栏 1 帧预筛跳过 3.0s 延迟，复用首帧共 3 帧稳态确认
+        self.assertNotIn(3.0, waits)
         self.assertEqual(caps[0], 3)
         self.assertEqual(recos.count(DRINK_RING), 3)
         self.assertEqual(recos.count(DRINK_CUP), 3)
@@ -841,11 +852,11 @@ class DrinkDetailPrefilterAndMergedScanTest(unittest.TestCase):
         clock = _FakeClock()
         action._hif_recovery = NS(now=clock.now)
         with patch.object(COMMON, "wait_running", lambda _c, s, **_k: (clock.advance(s), True)[1], create=True):
-            # max_uses=4，但喝完后 after_count==0 应立停，总计仅 3(初扫) + 3(用后校验) = 6 帧！
+            # max_uses=4，喝完后 after_count==0 应立停：1(前置快检) + 3(初扫) + 3(用后校验) = 7 帧！
             used = action._consume_battle_drinks(ctx, ["ブーストエキス"], "test", max_uses=4)
         self.assertTrue(used)
-        self.assertEqual(caps[0], 6)
-        self.assertEqual(recos.count(DRINK_RING), 6)
+        self.assertEqual(caps[0], 7)
+        self.assertEqual(recos.count(DRINK_RING), 7)
         self.assertEqual(action._drink_used_counts, {"ブーストエキス": 1})
         self.assertTrue(action._last_drink_consume_completed)
 
@@ -867,8 +878,8 @@ class DrinkDetailPrefilterAndMergedScanTest(unittest.TestCase):
         with patch.object(COMMON, "wait_running", lambda _c, s, **_k: (clock.advance(s), True)[1], create=True):
             used = action._consume_battle_drinks(ctx, ["ブーストエキス", "初星黒酢"], "test", max_uses=4)
         self.assertTrue(used)
-        # 3(初扫2瓶) + 3(2->1校验并复用为第2轮输入) + 3(1->0校验后立即停扫) = 9 帧
-        self.assertEqual(caps[0], 9)
+        # 1(前置快检) + 3(初扫2瓶) + 3(2->1校验并复用为第2轮输入) + 3(1->0校验后立即停扫) = 10 帧
+        self.assertEqual(caps[0], 10)
         self.assertEqual(action._drink_used_counts, {"ブーストエキス": 1, "初星黒酢": 1})
 
     def test_merged_scan_uncertain_weak_slot_still_falls_back_and_refuses_to_click(self):
@@ -882,8 +893,8 @@ class DrinkDetailPrefilterAndMergedScanTest(unittest.TestCase):
         with patch.object(COMMON, "wait_running", lambda _c, s, **_k: (clock.advance(s), True)[1], create=True):
             used = action._consume_battle_drinks(ctx, ["ブーストエキス"], "test", max_uses=1)
         self.assertFalse(used)
-        # 3(稳态返 None) + 10(首次 _battle_drink_boxes) + 10(重试 _battle_drink_boxes) = 23 帧，绝不误计数。
-        self.assertEqual(caps[0], 23)
+        # 1(前置快检不确定) + 3(稳态返 None) + 10(首次 _battle_drink_boxes) + 10(重试 _battle_drink_boxes) = 24 帧，绝不误计数。
+        self.assertEqual(caps[0], 24)
 
     def test_patched_after_count_zero_also_stops_immediately_without_empty_rescan(self):
         action = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -944,7 +955,7 @@ class WaitUntilPlayableSkipHitOptimizationTest(unittest.TestCase):
         self.assertNotIn(BATTLE_END, called_nodes)
         self.assertNotIn(CHOOSE, called_nodes)
         self.assertEqual(move_calls, [])
-        self.assertEqual(waits, [1, 1])
+        self.assertEqual(waits, [action.SKIP_OK_SLEEP, action.SKIP_OK_SLEEP])
 
     def test_single_battle_end_before_skip_resets_counter_and_restores_1s_wait(self):
         action = PRODUCE.ProduceHIF__ProduceCardsAuto()
@@ -978,10 +989,10 @@ class WaitUntilPlayableSkipHitOptimizationTest(unittest.TestCase):
                 patch.object(COMMON, "wait_running", lambda _c, s, **_k: (waits.append(s), clock.advance(s), True)[2], create=True):
             self.assertTrue(action._wait_until_playable(ctx, confirmation_count=3))
 
-        # 仅在非 skip 帧调用 BattleEnd 与 _handle_move_cards；skip 帧清零 battle_end_count 并保持 1s 步长。
+        # 仅在非 skip 帧调用 BattleEnd 与 _handle_move_cards；skip 帧清零 battle_end_count 并保持 SKIP_OK_SLEEP 步长。
         self.assertEqual(end_calls, ["end1"])
         self.assertEqual(move_calls, ["end1"])
-        self.assertEqual(waits, [0.2, 1, 1])
+        self.assertEqual(waits, [0.2, action.SKIP_OK_SLEEP, action.SKIP_OK_SLEEP])
 
 
 if __name__ == "__main__":

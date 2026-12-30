@@ -85,7 +85,8 @@ class DateRecoveryTest(unittest.TestCase):
         result, failure = self.recover()
         self.assertFalse(result)
         self.context.get_node_data.assert_called_once_with(PREFIX + 'StartUpTestScreen')
-        self.assertIn('StartUpTestScreen 不存在', failure.call_args.args[-1])
+        self.assertIn('缺少自动登录流程配置', failure.call_args.args[-1])
+        self.assertNotIn('ProduceHIF__StartUpTestScreen', failure.call_args.args[-1])
         self.assertEqual(self.clock[0], 0)
         self.assertEqual(self.clicks, [])
 
@@ -116,7 +117,7 @@ class DateRecoveryTest(unittest.TestCase):
         result, failure = self.recover()
         self.assertFalse(result)
         self.assertEqual(self.clicks, [])
-        self.assertIn('没有继续育成', failure.call_args.args[-1])
+        self.assertIn('没有继续培育', failure.call_args.args[-1])
 
     def test_total_deadline_is_independent_of_network_pause_budget(self):
         self.scene = 'unknown'

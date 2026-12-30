@@ -195,16 +195,20 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
                 self.assertEqual(action._drink_specific_timings["初星黒酢"], {"mode": "combo_only"})
                 self.assertIn("初星スペシャル青汁", action._drink_disabled_names)
 
-                # 默认集中策略无 HUD 条件 -> required_metrics 为空且单帧采样 0 次识别调用
+                # 默认集中策略含国民/反向检索条件，静态声明 3 项指标，但无关手牌经按手牌过滤后仍保持 0 次识别调用
                 v2_prof = COMMON.load_strategy_v2("集中")
-                self.assertEqual(COMMON.extract_required_hud_metrics(v2_prof), set())
-                self.assertEqual(action._required_hud_metrics(), set())
+                expected_metrics = {"buff:good_condition", "hand_card_count", "remaining_card_uses"}
+                self.assertEqual(COMMON.extract_required_hud_metrics(v2_prof), expected_metrics)
+                self.assertEqual(action._required_hud_metrics(), expected_metrics)
+                unrelated_hand = [{"key": "存在感+", "box": [100, 884, 188, 250]}]
+                active_req = action._active_hud_metrics_for_hand(unrelated_hand)
+                self.assertEqual(active_req, set())
 
                 ctx = _RecordingHudContext(np.zeros((1280, 720, 3), dtype=np.uint8))
                 action._last_turn_count = 6
                 action._extra_turn_read_confirmed = True
                 action._pending_extra_turns = 0
-                snap = action._sample_hud_snapshot(ctx, ctx.frame)
+                snap = action._sample_hud_snapshot(ctx, ctx.frame, required_metrics=active_req)
                 self.assertEqual(ctx.calls, [])
                 self.assertEqual(snap.remaining_turns, 6)
                 self.assertEqual(snap.extra_turn, 0)
@@ -448,8 +452,9 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
             v2_path.parent.mkdir(parents=True)
             v2_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 高亮白底画面用于通过本战2再挑战按钮非置灰亮度检测及保存完结截图
-            white_frame = np.full((1280, 720, 3), 245, dtype=np.uint8)
+            # 深底 + 亮白再挑战按钮胶囊，通过本战2再挑战按钮非置灰亮度检测（拒绝全白平帧）并保存完结截图
+            white_frame = np.full((1280, 720, 3), 45, dtype=np.uint8)
+            white_frame[1080:1140, 300:420] = 245
             base_nodes = {
                 "ProduceHIF__ProduceHIFProfessionFlag": {"max_hit": 2},
                 "ProduceHIF__ProduceHIFRecallSwapModeFlag": {"max_hit": 1},
@@ -488,6 +493,8 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
                             return _make_reco([NS(box=[260, 1100, 200, 80], score=0.99)])
                         return _make_reco([])
                     if node == "ProduceHIF__ProduceRecognitionSkipRound":
+                        if battle_stage["played"]:
+                            return _make_reco([])
                         return _make_reco([NS(box=[600, 1180, 90, 60], score=0.95)])
                     if node == "ProduceHIF__ProduceRecognitionCards":
                         return _make_reco([NS(label="cards", box=[100, 884, 180, 250], score=0.95)])

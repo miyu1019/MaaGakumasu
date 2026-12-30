@@ -18,8 +18,10 @@ class ClearLogsTests(unittest.TestCase):
         self.root = Path(self.directory.name) / 'runtime with spaces'
         self.root.mkdir()
         self.removable = ['logs/odd [2] !.log', 'logs/nested/old.log.zip',
-                          'debug/custom/agent.log', 'debug/card.png', 'debug/a/b/photo.webp']
+                          'debug/custom/agent.log', 'debug/custom/hif_battle_trace/run_001.jsonl',
+                          'debug/card.png', 'debug/a/b/photo.webp']
         self.protected = ['logs/logo.png', 'debug/verification.json', 'debug/other.zip',
+                          'debug/custom/other.jsonl',
                           'resource/template.png', 'config/hif/strategy_v2.json',
                           'config/hif/cards_priority.json', 'config/instances/hif.json',
                           'config/config.json', 'backup/old.log',
@@ -27,6 +29,7 @@ class ClearLogsTests(unittest.TestCase):
                           'data/hif/run_history.jsonl',
                           'config/cards_priority.before_visual_editor.json',
                           'config/hif/cards_priority.before_visual_editor.json',
+                          'config/config.json.before-background-defaults-v1.bak',
                           'config/instances/hif.json.before-task-state-v1.bak']
         for name in self.removable + self.protected:
             path = self.root / name
@@ -42,7 +45,7 @@ class ClearLogsTests(unittest.TestCase):
         before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
         preview = self.run_script('-DryRun')
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
-        self.assertIn('5 files would be deleted', preview.stdout)
+        self.assertIn('6 files would be deleted', preview.stdout)
         self.assertEqual(before, {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -58,6 +61,7 @@ class ClearLogsTests(unittest.TestCase):
             removable_backup = (
                 name.endswith('before_visual_editor.json')
                 or name.endswith('.before-task-state-v1.bak')
+                or name.endswith('.before-background-defaults-v1.bak')
             )
             self.assertEqual((self.root / name).exists(), not removable_backup, name)
 
@@ -81,7 +85,7 @@ class ClearLogsTests(unittest.TestCase):
                                          '--dry-run', flag, '--no-pause'],
                                         capture_output=True, text=True, errors='replace', timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn('8 files would be deleted', result.stdout)
+                self.assertIn('10 files would be deleted', result.stdout)
                 self.assertTrue((self.root / self.removable[0]).exists())
 
     def test_junction_does_not_expose_external_logs_to_cleanup(self):

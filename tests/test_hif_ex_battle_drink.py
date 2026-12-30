@@ -38,24 +38,35 @@ def _make_button_frame(
     box: list[int] = _USE_BOX,
     *,
     orange_pixels: int | None = None,
+    inset_orange_pixels: int | None = None,
     fill: tuple[int, int, int] = _GRAY_BGR,
     bg: tuple[int, int, int] = (40, 40, 40),
 ) -> np.ndarray:
-    """构造 720×1280 合成帧，可在指定按钮框内精确填充亮橙像素数。"""
+    """构造 720×1280 合成帧，可在指定按钮框或内缩核验区内精确填充亮橙像素数。"""
     frame = np.full((1280, 720, 3), bg, dtype=np.uint8)
     x, y, w, h = box
     patch_buf = np.full((h * w, 3), fill, dtype=np.uint8)
     if orange_pixels is not None and orange_pixels > 0:
         patch_buf[: min(orange_pixels, h * w)] = _ORANGE_BGR
     frame[y : y + h, x : x + w] = patch_buf.reshape(h, w, 3)
+    if inset_orange_pixels is not None and inset_orange_pixels > 0:
+        ix = min(8, w // 8)
+        iy = min(4, h // 6)
+        ih, iw = h - iy * 2, w - ix * 2
+        ibuf = np.full((ih * iw, 3), fill, dtype=np.uint8)
+        ibuf[: min(inset_orange_pixels, ih * iw)] = _ORANGE_BGR
+        frame[y + iy : y + h - iy, x + ix : x + w - ix] = ibuf.reshape(ih, iw, 3)
     return frame
 
 
-def _make_black_frame(*, low: int = 0, high: int = 0) -> np.ndarray:
-    """构造 720×1280 过渡帧，精确控制像素极差 ptp = high - low 与最大亮度 high。"""
+def _make_black_frame(*, low: int = 0, high: int = 0, region_span: bool = False) -> np.ndarray:
+    """构造 720×1280 过渡帧；region_span=False 仅置单点噪点，True 置顶带非平区域。"""
     frame = np.full((1280, 720, 3), low, dtype=np.uint8)
     if high != low:
-        frame[0, 0] = high
+        if region_span:
+            frame[:128, :] = high
+        else:
+            frame[0, 0] = high
     return frame
 
 
@@ -113,21 +124,21 @@ class ConfirmDrinkUseButtonGateTest(unittest.TestCase):
 
     def test_active_orange_threshold_boundary_and_two_frame_3px_shift_passes(self):
         action = _new_battle_action()
-        # 100×50=5000 像素：600/5000=0.120 精确边界拒判，601/5000=0.1202>0.12 放行
-        frame_exact_12 = _make_button_frame(_USE_BOX, orange_pixels=600)
-        frame_above_12 = _make_button_frame(_USE_BOX, orange_pixels=601)
-        self.assertFalse(action._is_drink_use_button_active(frame_exact_12, _USE_BOX))
-        self.assertTrue(action._is_drink_use_button_active(frame_above_12, _USE_BOX))
+        # 100×50 内缩 8/4 -> 84×42=3528 像素：0.35 边界 1234/3528=0.3498 拒判，1235/3528=0.3501 放行
+        frame_below_35 = _make_button_frame(_USE_BOX, inset_orange_pixels=1234)
+        frame_above_35 = _make_button_frame(_USE_BOX, inset_orange_pixels=1235)
+        self.assertFalse(action._is_drink_use_button_active(frame_below_35, _USE_BOX))
+        self.assertTrue(action._is_drink_use_button_active(frame_above_35, _USE_BOX))
 
         ctx = NS(tasker=NS(stopping=False))
-        action._drink_screencap = lambda _c: frame_exact_12
+        action._drink_screencap = lambda _c: frame_below_35
         action._find_drink_detail_actions = lambda _c, _img: {"use": list(_USE_BOX), "cancel": list(_CANCEL_BOX)}
         self.assertEqual(action._confirm_drink_use_button(ctx), (None, "inactive"))
 
-        # 亮橙 (>0.12) 且 2 帧四维偏移均 <=3px（最大值恰为 3）放行，并点击第二帧中心
+        # 亮橙 (>=0.35) 且 2 帧四维偏移均 <=3px（最大值恰为 3）放行，并点击第二帧中心
         box_shifted = [453, 1137, 103, 47]
-        frame_shifted = _make_button_frame(box_shifted, orange_pixels=601)
-        seq = [(frame_above_12, list(_USE_BOX)), (frame_shifted, list(box_shifted))]
+        frame_shifted = _make_button_frame(box_shifted, inset_orange_pixels=1235)
+        seq = [(frame_above_35, list(_USE_BOX)), (frame_shifted, list(box_shifted))]
         caps = [0]
 
         def screencap(_c):
@@ -589,19 +600,21 @@ class DrinksGuardAndStabilityTest(unittest.TestCase):
     def test_window_open_black_frame_zero_ocr_and_boundary_passthrough(self):
         action = DRINKS.ProduceHIF__ProduceHIFKeepDrinkAuto()
 
+        # Wave 1 统一平帧判据 (p99 - p01 <= 20)：纯黑、单像素噪点与纯白均匀闪帧均短接零 OCR
         for label, frame in (
             ("pure_black", _make_black_frame(low=0, high=0)),
             ("dark_ptp_20", _make_black_frame(low=0, high=20)),
+            ("single_pixel_noise_21", _make_black_frame(low=0, high=21)),
             ("boundary_ptp_20_max_219", _make_black_frame(low=199, high=219)),
+            ("bright_uniform_220", _make_black_frame(low=220, high=220)),
         ):
             with self.subTest(short_circuit=label):
-                ocr = Mock(side_effect=AssertionError("黑屏过渡帧严禁触发 OCR"))
+                ocr = Mock(side_effect=AssertionError("平帧过渡帧严禁触发 OCR"))
                 self.assertFalse(action._window_open(NS(run_recognition=ocr), frame))
                 ocr.assert_not_called()
 
         for label, frame in (
-            ("ptp_21", _make_black_frame(low=0, high=21)),
-            ("bright_uniform_220", _make_black_frame(low=220, high=220)),
+            ("region_span_21", _make_black_frame(low=0, high=21, region_span=True)),
             ("non_ndarray_none", None),
         ):
             with self.subTest(passthrough=label):
@@ -615,17 +628,18 @@ class DrinksGuardAndStabilityTest(unittest.TestCase):
         for label, frame in (
             ("pure_black", _make_black_frame(low=0, high=0)),
             ("dark_ptp_20", _make_black_frame(low=5, high=25)),
+            ("single_pixel_noise_21", _make_black_frame(low=10, high=31)),
             ("boundary_ptp_20_max_219", _make_black_frame(low=199, high=219)),
+            ("bright_uniform_220", _make_black_frame(low=220, high=220)),
         ):
             with self.subTest(short_circuit=label):
-                ocr = Mock(side_effect=AssertionError("黑屏过渡帧严禁触发 OCR"))
+                ocr = Mock(side_effect=AssertionError("平帧过渡帧严禁触发 OCR"))
                 self.assertEqual(action._keep_after_submit_state(NS(run_recognition=ocr), frame), ("unknown", None))
                 ocr.assert_not_called()
 
         cap_rows = [NS(text="Pドリンク所持上限", box=[160, 120, 400, 32])]
         for label, frame in (
-            ("ptp_21", _make_black_frame(low=10, high=31)),
-            ("bright_uniform_220", _make_black_frame(low=220, high=220)),
+            ("region_span_21", _make_black_frame(low=10, high=31, region_span=True)),
             ("non_ndarray_none", None),
         ):
             with self.subTest(passthrough=label):
@@ -645,25 +659,26 @@ class DrinksGuardAndStabilityTest(unittest.TestCase):
             wrapped.assert_called_once()
             self.assertEqual(wrapped.call_args.args[1], _KEEP_BUTTON_ROI)
 
-        # 85×60=5100 像素精确 0.12 边界：612/5100=0.120 判 False，613/5100=0.1202>0.12 判 True
-        self.assertFalse(fn(_make_button_frame(_KEEP_BUTTON_ROI, orange_pixels=612, bg=(240, 240, 240))))
-        self.assertTrue(fn(_make_button_frame(_KEEP_BUTTON_ROI, orange_pixels=613, bg=(240, 240, 240))))
+        # 85×60 内缩 8/4 -> 69×52=3588 像素，0.35 边界：1255/3588 判 False，1256/3588 判 True
+        self.assertFalse(fn(_make_button_frame(_KEEP_BUTTON_ROI, inset_orange_pixels=1255, bg=(240, 240, 240))))
+        self.assertTrue(fn(_make_button_frame(_KEEP_BUTTON_ROI, inset_orange_pixels=1256, bg=(240, 240, 240))))
 
-        # 亮橙 vs 灰钮 / 冷白 / 通道边界像素
+        # 亮橙 vs 灰钮 / 冷白 / 压暗橙 / ui_vision 统一通道边界 (r>=220, 90<=g<=195, b<=110, r-b>=120)
         color_cases = (
             ((0, 130, 255), True),
             ((30, 140, 245), True),
-            ((100, 150, 210), True),
+            ((100, 150, 220), True),
+            ((100, 150, 210), False),  # 压暗橙 r=210 < 220
             (_GRAY_BGR, False),
             ((80, 80, 80), False),
             (_COOL_WHITE_BGR, False),
             ((255, 250, 240), False),
             ((255, 255, 255), False),
-            ((30, 140, 190), False),   # r == 190
-            ((30, 75, 245), False),    # g == 75
-            ((30, 225, 255), False),   # g == 225
-            ((140, 140, 245), False),  # b == 140
-            ((30, 200, 225), False),   # r - g == 25
+            ((30, 140, 219), False),   # r == 219 < 220
+            ((30, 89, 245), False),    # g == 89 < 90
+            ((30, 196, 255), False),   # g == 196 > 195
+            ((111, 140, 245), False),  # b == 111 > 110
+            ((101, 140, 220), False),  # r - b == 119 < 120
         )
         for bgr, expected in color_cases:
             with self.subTest(bgr=bgr):

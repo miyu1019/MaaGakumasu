@@ -972,7 +972,7 @@ class RecallSwapAndZeroClickSettlementTest(unittest.TestCase):
         overlay_cls = RECO.ProduceHIF__ProduceHIFMidOverlayTapAuto
         flag = flag_cls()
         overlay = overlay_cls()
-        portrait = np.zeros((1280, 720, 3), dtype=np.uint8)
+        portrait = np.full((1280, 720, 3), 128, dtype=np.uint8)
         landscape = np.zeros((720, 1280, 3), dtype=np.uint8)
 
         def make_ctx(*, tpl_hit: bool, ocr_entries=None, seen_rois=None):
@@ -1392,7 +1392,15 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         self.assertIn("[JumpBack]ProduceHIF__ProduceHIFRetryConfirm", retry_next)
         self.assertIn("ProduceHIF__ProduceHIFRetryBattleReady", retry_next)
         self.assertEqual(hif["ProduceHIF__ProduceHIFDefeatRetry"]["focus"]["Node.PipelineNode.Failed"], "$本战2再挑战超时提示")
+        self.assertNotIn("Node.Action.Succeeded", hif["ProduceHIF__ProduceHIFDefeatRetry"]["focus"])
         self.assertGreaterEqual(hif["ProduceHIF__ProduceHIFDefeatRetry"]["recognition"]["param"]["threshold"], 0.9)
+        self.assertNotIn("本战通过", hif["ProduceHIF__ProduceBackHome"]["focus"]["Node.Action.Succeeded"]["content"])
+        self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeat"]["focus"]["Node.Recognition.Succeeded"]["display"], ["log"])
+        self.assertEqual(hif["ProduceHIF__ProduceHIFFinalDefeatHome"]["focus"]["Node.Action.Succeeded"]["display"], ["log"])
+        self.assertEqual(
+            hif["ProduceHIF__ProduceHIFFinalDefeatStop"]["focus"]["Node.Action.Starting"]["display"],
+            ["log", "notification"],
+        )
 
         # 本战1失败（ProduceHIFFailedFlag / ProduceHIFFailedStop）与本战2败退链路彻底隔离
         self.assertNotIn("ProduceHIF__ProduceHIFRetryPrompt", hif["ProduceHIF__ProduceHIFFailedFlag"]["next"])
@@ -1449,7 +1457,8 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         idol_next_param = hif["ProduceHIF__ProduceChooseIdolNext"]["recognition"]["param"]
         self.assertEqual(idol_next_param["method"], 10001)
         self.assertAlmostEqual(idol_next_param["threshold"], 0.97)
-        btn_param = hif["ProduceHIF__ProduceHIFButton"]["recognition"]["param"]
+        btn_rec_param = hif["ProduceHIF__ProduceHIFButton"]["recognition"]["param"]
+        btn_param = btn_rec_param.get("custom_recognition_param", btn_rec_param)
         self.assertEqual(len(btn_param["threshold"]), len(btn_param["template"]))
         skip_idx = btn_param["template"].index("hif/produce/skip_confirm.png")
         self.assertAlmostEqual(btn_param["threshold"][skip_idx], 0.9)
@@ -1474,6 +1483,8 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
                 "ProduceHIF__ProduceHIFClickRecoBoxAuto",
                 gen_node,
             )
+            self.assertNotIn("Node.Recognition.Succeeded", hif[gen_node]["focus"], gen_node)
+            self.assertIn("Node.Action.Succeeded", hif[gen_node]["focus"], gen_node)
 
     def test_produce_hif_options_and_zh_cn_lang_keys(self):
         interface = json.loads(self._asset_path("interface.json").read_text(encoding="utf-8"))
@@ -1543,6 +1554,32 @@ class PipelineTasksAndLangContractTest(unittest.TestCase):
         )
         for key in expected_lang_keys:
             self.assertTrue(zh_cn.get(key), f"zh-CN missing {key}")
+
+        # P0-05: 直播活动Idol -> 自动 必须覆写 WorkChooseLive 而非 WorkChooseShow
+        live_auto = interface["option"]["直播活动Idol"]["cases"][0]["pipeline_override"]
+        self.assertIn("WorkChooseLive", live_auto)
+        self.assertNotIn("WorkChooseShow", live_auto)
+
+        # P0-10 / P0-16 / P1-05 / P1-06 文案契约守护
+        self.assertNotIn("已设为停止任务", zh_cn["本战2败退已停止任务"])
+        self.assertIn("选拔回忆", zh_cn["HIF本战说明"])
+        self.assertIn("「开始任务」", zh_cn["HIF本战说明"])
+        self.assertEqual(zh_cn["迷你演唱会Idol"], "迷你演唱会偶像")
+        self.assertEqual(zh_cn["直播活动Idol"], "直播活动偶像")
+        self.assertEqual(zh_cn["雨夜燕子"], "雨夜燕")
+        self.assertEqual(zh_cn["[Wonder Scale]仓本千柰"], "[Wonder Scale]仓本千奈")
+        self.assertEqual(zh_cn["[光景]篠泽广"], "[光景]筱泽广")
+        self.assertEqual(zh_cn["[ツキノカメ]秦谷美鈴"], "[ツキノカメ]秦谷美铃")
+        self.assertEqual(tasks_doc["option"]["HIF.使用体力药"]["description"], "$使用体力药说明")
+        self.assertTrue(zh_cn.get("使用体力药说明"))
+        self.assertIn("不用饮", tasks_doc["option"]["HIF.SKIP本战1"]["description"])
+        self.assertIn("再挑战", tasks_doc["option"]["HIF.SKIP本战1"]["description"])
+        self.assertIn("不用饮", tasks_doc["option"]["HIF.SKIP本战2"]["description"])
+        self.assertIn("再挑战", tasks_doc["option"]["HIF.SKIP本战2"]["description"])
+        self.assertEqual(
+            tasks_doc["option"]["HIF.HIF战斗出牌优先级配置"]["cases"][0]["name"],
+            "打开原生面板",
+        )
 
 
 if __name__ == "__main__":

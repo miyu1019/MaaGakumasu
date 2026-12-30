@@ -23,13 +23,6 @@ class _BlockMaa:
         return None
 
 
-class _BlockCv2:
-    def find_spec(self, name, path=None, target=None):
-        if name == "cv2" or name.startswith("cv2."):
-            raise ImportError(f"cv2 blocked: {name}")
-        return None
-
-
 def _draw_square_card(
     image: np.ndarray,
     cx: int,
@@ -301,11 +294,11 @@ class HoldSelectionCountTest(unittest.TestCase):
         self.assertFalse(bv.is_hold_count_satisfied("2/2", "2/2", required=5))
         self.assertFalse(bv.is_hold_count_satisfied("1/1", "1/1", required=True))
 
-    def test_new_exports_work_strictly_without_maa_or_cv2(self):
+    def test_new_exports_work_strictly_without_maa(self):
         blocked = {
             key: None
             for key in list(sys.modules)
-            if key == "maa" or key.startswith("maa.") or key == "cv2" or key.startswith("cv2.")
+            if key == "maa" or key.startswith("maa.")
         }
         sentinel = object()
         hif_pkg = sys.modules.get("extensions.hif")
@@ -314,9 +307,8 @@ class HoldSelectionCountTest(unittest.TestCase):
         try:
             with patch.dict(sys.modules, blocked), \
                     patch.object(sys, "path", [str(ROOT), *sys.path]), \
-                    patch.object(sys, "meta_path", [_BlockMaa(), _BlockCv2(), *sys.meta_path]):
+                    patch.object(sys, "meta_path", [_BlockMaa(), *sys.meta_path]):
                 mod = importlib.import_module("extensions.hif.battle_vision")
-            self.assertIsNone(mod.cv2)
             frame = np.full((1280, 720, 3), 238, dtype=np.uint8)
             row0 = [_draw_square_card(frame, cx, 569) for cx in mod.SQUARE_GRID_COL_XS]
             self.assertEqual(mod.square_outline_boxes(frame, row0[1:]), [row0[0]])

@@ -613,7 +613,7 @@ class ProduceHIFCardGetAutoTest(unittest.TestCase):
         return ctx, clicks, state
 
     def test_prefers_configured_acquisition_card_and_early_exits_rank0(self):
-        ctx, clicks, state = self._build_card_get_env(["表現の基本", "静かな意志", "国民的アイドル"])
+        ctx, clicks, state = self._build_card_get_env(["表現の基本", "静かな意志+", "国民的アイドル"])
         view = _strategy_view(preferred=["静かな意志+", "国民的アイドル+"], priority=[])
         action = MID.ProduceHIFCardGetAuto()
         with _virtual_clock(), patch.object(COMMON, "_safe_profession_view", return_value=view):
@@ -660,7 +660,7 @@ class ProduceHIFCardGetAutoTest(unittest.TestCase):
         self.assertEqual(clicks, [(220, 885), (360, 885), (500, 885), (360, 1093)])
 
     def test_go_out_consecutive_card_get_detects_refreshed_cards(self):
-        # 模拟「おでかけ」连续领卡：prompt 仍在，但候选区图像均值差 >= 12.0 立刻返回 True 交回下一轮
+        # 模拟「おでかけ」连续领卡：prompt 仍在，候选区均值差 >= 12.0 且连续 2 帧稳定后返回 True 交回下一轮
         ctx, clicks, state = self._build_card_get_env(
             ["軽い足取り", "愛嬌", "準備運動"],
             consecutive_refresh=True,
@@ -670,8 +670,8 @@ class ProduceHIFCardGetAutoTest(unittest.TestCase):
         with _virtual_clock() as clock, patch.object(COMMON, "_safe_profession_view", return_value=view):
             t0 = clock[0]
             self.assertTrue(action.run(ctx, NS(node_name="ProduceHIF__ProduceHIFCardGetFlag")))
-            # 快速检测到新一轮候选刷新，远小于 6s PAGE_CLOSE_TIMEOUT
-            self.assertLess(clock[0] - t0, 4.0)
+            # 快速检测到新一轮候选刷新并完成 2 帧稳态确认（4.25s << 10s 超时退出）
+            self.assertLess(clock[0] - t0, 4.5)
         self.assertTrue(state["confirmed"])
         self.assertEqual(clicks[-1], (356, 1091))
 
@@ -1453,6 +1453,186 @@ class ProduceHIFSupportOKAndRevertSafeConfirmTest(unittest.TestCase):
         ):
             self.assertTrue(hasattr(PRODUCE, cls_name), f"produce.py 未导出 {cls_name}")
             self.assertTrue(hasattr(BEHAVIOR_PRODUCE, cls_name), f"test_hif_behavior PRODUCE 未导出 {cls_name}")
+
+
+class MidEventsLogHygieneRegressionTest(unittest.TestCase):
+    def test_outing_terms_unknown_points_and_stamina_popup_prefix(self):
+        # 1) OutingOffer 收益文案全量统一用「卡」与「删基本卡」
+        self.assertIn("强化已有卡", MID._parse_outing_offer(0, "-50", "スキルカードを強化", 0, (20, 40)).rewards)
+        self.assertIn("删基本卡", MID._parse_outing_offer(1, "-50", "基本カードを削除", 0, (20, 40)).rewards)
+        self.assertIn("获得已强化卡", MID._parse_outing_offer(2, "-50", "強化済みのスキルカードを獲得", 0, (20, 40)).rewards)
+        self.assertIn("获得技能卡", MID._parse_outing_offer(3, "", "スキルカードを獲得", 0, (20, 40)).rewards)
+        self.assertIn("替换技能卡", MID._parse_outing_offer(4, "", "カードにチェンジ", 0, (20, 40)).rewards)
+
+        # 2) 外出顶部 P 点 OCR 失败（points=None）不误报「P点不足」
+        infos, warns = [], []
+        opt = MID.ProduceHIFGenericOptionsAuto()
+        frame = np.full((1280, 720, 3), 80, dtype=np.uint8)
+        rows = [{"kind": "null", "box": (53, 760, 614, 80), "orange": False}]
+        ctx = NS(
+            tasker=NS(stopping=False, controller=NS(post_screencap=lambda: NS(wait=lambda: NS(get=lambda: frame)))),
+            run_recognition=lambda _node, _img, pipeline_override=None: (
+                NS(hit=True, filtered_results=[NS(text="-50", box=[460, 745, 70, 30])])
+                if pipeline_override and pipeline_override[MID.SCORE_NODE]["roi"] == opt.OUTING_BADGE_ROI
+                else NS(hit=False)
+            ),
+        )
+        with patch.object(MID.logger, "info", side_effect=infos.append), \
+                patch.object(MID.logger, "warning", side_effect=warns.append):
+            self.assertTrue(opt._run_outing_preview_flow(ctx, frame, rows, already_selected_idx=None))
+        self.assertTrue(any("未能识别当前P点，保守跳过" in m for m in infos), infos)
+        self.assertFalse(any("P点不足" in m for m in infos), infos)
+
+        # 3) 外出流程内满体力弹窗日志使用 HIF外出 前缀
+        popup_infos, clicks = [], []
+        popup_ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(post_click=lambda x, y: NS(wait=lambda: (clicks.append((x, y)), NS(succeeded=True))[1])),
+            ),
+            run_recognition=lambda node, _img, **_k: (
+                NS(hit=True, box=[420, 1120, 160, 60]) if node == MID._STAMINA_FULL_NODE else NS(hit=False)
+            ),
+        )
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(MID.logger, "info", side_effect=popup_infos.append):
+            self.assertTrue(opt._handle_stamina_full_popup(popup_ctx, frame, log_label="HIF外出"))
+        self.assertTrue(any(m.startswith("HIF外出:") for m in popup_infos), popup_infos)
+
+    def test_strengthen_scroll_failure_and_second_pick_failure_logging(self):
+        # 首卡滚回失败：发 ERROR 明确说明滚回失败并将安全停止，不误报「强化按钮未激活」
+        act = MID.ProduceHIFCardStrengthenAuto()
+        errors, infos, warns = [], [], []
+        frame = np.full((1280, 720, 3), 80, dtype=np.uint8)
+        ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: NS(wait=lambda: NS(get=lambda: frame)),
+                    post_click=lambda x, y: NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            get_node_data=lambda _n: {"max_hit": 2},
+            run_recognition=lambda *_a, **_k: NS(hit=False),
+        )
+        fake_candidates = [
+            {"index": 0, "name": "存在感", "location": (200, (140, 757)), "customized": False},
+        ]
+
+        def run_scroll_fail():
+            with patch.object(COMMON.time, "sleep", return_value=None), \
+                    patch.object(MID.logger, "error", side_effect=errors.append), \
+                    patch.object(MID.logger, "info", side_effect=infos.append), \
+                    patch.object(MID.logger, "warning", side_effect=warns.append), \
+                    patch.object(act, "_detect_max_picks", return_value=1), \
+                    patch.object(act, "_detect_useless_boxes", return_value=[]), \
+                    patch.object(COMMON, "_hif_empty_card_cell", return_value=True), \
+                    patch.object(card_fallback, "choose_strengthen_candidate", return_value={**fake_candidates[0], "reason": "hold_card", "score": 10}), \
+                    patch.object(act, "_ensure_visible", return_value=None):
+                return act.run(ctx, NS(node_name="ProduceHIF__ProduceHIFCardStrengthenFlag"))
+
+        self.assertFalse(run_scroll_fail())
+        self.assertTrue(any("优先保留卡" in m for m in infos), infos)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("滚回可见区域", errors[0])
+        self.assertIn("安全停止任务", errors[0])
+        self.assertNotIn("强化按钮未激活", errors[0])
+
+        # 多选第 2 张卡选中失败：先选卡后记日志，失败记 WARNING 不发 INFO「追加强化」
+        errors.clear()
+        infos.clear()
+        warns.clear()
+        act2 = MID.ProduceHIFCardStrengthenAuto()
+        c1 = {"index": 0, "name": "存在感", "location": (0, (140, 757)), "customized": False, "reason": "priority_card", "score": 20}
+        c2 = {"index": 1, "name": "深呼吸", "location": (200, (287, 757)), "customized": False, "reason": "hold_card", "score": 10}
+        picks = iter([c1, c2])
+        sel_results = iter([True, False])
+
+        def fake_select(_ctx, _cand, *, is_additional_pick=False, prev_multi_count=None):
+            ok = next(sel_results)
+            act2._last_select_failure_reason = None if ok else "not_confirmed"
+            return ok
+
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(MID.logger, "error", side_effect=errors.append), \
+                patch.object(MID.logger, "info", side_effect=infos.append), \
+                patch.object(MID.logger, "warning", side_effect=warns.append), \
+                patch.object(act2, "_detect_max_picks", return_value=2), \
+                patch.object(act2, "_read_multi_selected_count", return_value=0), \
+                patch.object(act2, "_detect_useless_boxes", return_value=[]), \
+                patch.object(COMMON, "_hif_empty_card_cell", return_value=True), \
+                patch.object(card_fallback, "choose_strengthen_candidate", side_effect=lambda *_a, **_k: next(picks)), \
+                patch.object(act2, "_select_candidate_without_deselect", side_effect=fake_select), \
+                patch.object(act2, "_find_active_strengthen_button", return_value=(360, 1140)), \
+                patch.object(act2, "_confirm_and_wait_closed", return_value=True):
+            self.assertTrue(act2.run(ctx, NS(node_name="ProduceHIF__ProduceHIFCardStrengthenFlag")))
+        self.assertFalse(any("追加强化" in m for m in infos), infos)
+        self.assertTrue(any("未能选中第2张强化目标" in m for m in warns), warns)
+
+    def test_stopping_false_paths_emit_error_and_prefixes_and_revert_wording_fixed(self):
+        frame = np.full((1280, 720, 3), 80, dtype=np.uint8)
+        ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: NS(wait=lambda: NS(get=lambda: frame)),
+                    post_click=lambda x, y: NS(wait=lambda: NS(succeeded=True)),
+                ),
+            ),
+            run_recognition=lambda *_a, **_k: NS(hit=False),
+        )
+
+        # 1) SupportOKAuto & RevertSafeConfirmAuto & CardOverlayDismissAuto LOG_LABEL 清理
+        self.assertEqual(MID.ProduceHIFSupportOKAuto.LOG_LABEL, "HIF支援事件")
+        self.assertEqual(MID.ProduceHIFRevertSafeConfirmAuto.LOG_LABEL, "HIF事件确认")
+        self.assertEqual(MID.ProduceHIF__ProduceHIFCardOverlayDismissAuto.LOG_LABEL, "HIF卡片结果")
+
+        # 2) SupportOKAuto 含戻す且无右侧按钮 -> ERROR + 安全停止
+        sup_errors = []
+        sup = MID.ProduceHIFSupportOKAuto()
+        with patch.object(MID.logger, "error", side_effect=sup_errors.append), \
+                patch.object(MID, "_find_revert_boxes", return_value=[(100, 1100, 120, 60)]), \
+                patch.object(sup, "_find_safe_button", return_value=None):
+            self.assertFalse(sup.run(ctx, NS(node_name="ProduceHIF__ProduceHIFSupportOKFlag")))
+        self.assertEqual(len(sup_errors), 1)
+        self.assertTrue(sup_errors[0].startswith("HIF支援事件:") and "安全停止任务" in sup_errors[0], sup_errors)
+
+        # 3) RevertSafeConfirmAuto 无安全确认按钮 -> ERROR + 安全停止
+        rev_errors = []
+        rev = MID.ProduceHIFRevertSafeConfirmAuto()
+        with patch.object(MID.logger, "error", side_effect=rev_errors.append), \
+                patch.object(MID, "_find_revert_boxes", return_value=[(100, 1100, 120, 60)]), \
+                patch.object(rev, "_find_positive_confirm", return_value=None):
+            self.assertFalse(rev.run(ctx, NS(node_name="ProduceHIF__ProduceHIFRevertConfirmFlag")))
+        self.assertEqual(len(rev_errors), 1)
+        self.assertTrue(rev_errors[0].startswith("HIF事件确认:") and "安全停止任务" in rev_errors[0], rev_errors)
+
+        # 4) CardGetAuto 末次重试不称「重试点击」且「实读」改「当前识别为」
+        cg = MID.ProduceHIFCardGetAuto()
+        cg_warns = []
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(MID.logger, "warning", side_effect=cg_warns.append), \
+                patch.object(cg, "_wait_stable_card_name", return_value=(frame, "別カード")), \
+                patch.object(cg, "_is_card_detail_open", return_value=False):
+            _, _, ok = cg._click_and_verify_slot(
+                ctx, 0, (220, 885), [[158, 823, 124, 124]], expected_name="存在感"
+            )
+        self.assertFalse(ok)
+        self.assertEqual(len(cg_warns), cg.SELECTION_VERIFY_RETRIES + 1)
+        self.assertIn("将重试选中", cg_warns[0])
+        self.assertIn("重试均未确认", cg_warns[-1])
+        self.assertNotIn("将重试选中", cg_warns[-1])
+        self.assertTrue(all("当前识别为" in m and "实读" not in m for m in cg_warns), cg_warns)
+
+        # 5) CardOverlayDismissAuto 撤回前不抢先宣告「已按策略自动撤回」
+        dismiss = MID.ProduceHIF__ProduceHIFCardOverlayDismissAuto()
+        dismiss_infos = []
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(MID.logger, "info", side_effect=dismiss_infos.append), \
+                patch.object(dismiss, "_find_top_right_revert", return_value=None):
+            self.assertTrue(dismiss._execute_revert(ctx, (560, 460), source_label="随机强化"))
+        self.assertTrue(any("HIF卡片结果: 按策略撤回随机强化" in m for m in dismiss_infos), dismiss_infos)
+        self.assertFalse(any("已按策略自动撤回" in m for m in dismiss_infos), dismiss_infos)
 
 
 if __name__ == "__main__":

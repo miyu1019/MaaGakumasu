@@ -244,7 +244,9 @@ class TemplateAndPipelineContractsTest(unittest.TestCase):
         btn_offset = btn_node["action"]["param"]["target_offset"]
         self.assertEqual(btn_offset, [18, 15, -36, -32])
         bdx, bdy, bdw, bdh = btn_offset
-        for tpl_rel in btn_node["recognition"]["param"]["template"]:
+        btn_rec_param = btn_node["recognition"]["param"]
+        btn_match_param = btn_rec_param.get("custom_recognition_param", btn_rec_param)
+        for tpl_rel in btn_match_param["template"]:
             img = _load_png(tpl_rel)
             th, tw = img.shape[:2]
             nw, nh = tw + bdw, th + bdh
@@ -407,7 +409,7 @@ class Day3AndDay6SplitLoggingTest(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(clicks, [SCHEDULE.ProduceHIF__ProduceHIFRestAuto.REST_POS[4]])
-        self.assertTrue(any("HIF第3天行动: 支给未命中，回退选休息" in msg for msg in infos), infos)
+        self.assertTrue(any("HIF第3天行动: 未找到支给按钮，回退选休息" in msg for msg in infos), infos)
         self.assertFalse(any("第3/6天" in msg or "第6天" in msg for msg in infos + warns))
 
         # 5) 第3天 休息あと0回
@@ -420,7 +422,8 @@ class Day3AndDay6SplitLoggingTest(unittest.TestCase):
         self.assertEqual(clicks, [])
         self.assertEqual(mock_defer.call_count, 1)
         self.assertTrue(any("HIF第3天行动:" in msg and "あと0回" in msg for msg in warns), warns)
-        self.assertIn("HIF第3天行动", mock_defer.call_args.args[2])
+        self.assertIn("第3天行动", mock_defer.call_args.args[2])
+        self.assertNotIn("HIF", mock_defer.call_args.args[2])
 
     def test_day6_consult_rest_and_exhausted_logs_use_day6_prefix(self):
         # 1) 第6天 相谈
@@ -455,7 +458,8 @@ class Day3AndDay6SplitLoggingTest(unittest.TestCase):
         self.assertEqual(clicks, [])
         self.assertEqual(mock_defer.call_count, 1)
         self.assertTrue(any("HIF第6天行动:" in msg and "あと0回" in msg for msg in warns), warns)
-        self.assertIn("HIF第6天行动", mock_defer.call_args.args[2])
+        self.assertIn("第6天行动", mock_defer.call_args.args[2])
+        self.assertNotIn("HIF", mock_defer.call_args.args[2])
 
     def test_click_gate_unlock_warning_uses_split_day_tag(self):
         rest_cls = SCHEDULE.ProduceHIF__ProduceHIFRestAuto
@@ -519,7 +523,8 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
 
     def test_reverify_suppresses_focus_and_clears_click_1_after_successful_click(self):
         action = SCHEDULE.ProduceHIF__ProduceHIFClickRecoBoxAuto()
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 40, dtype=np.uint8)
+        frame[945:1015, 310:425] = (45, 140, 250)
         for node_name in (
             "ProduceHIF__ProduceGeneration",
             "ProduceHIF__ProduceHIFGenerateFlag",
@@ -544,7 +549,8 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
 
     def test_reverify_miss_or_click_failure_does_not_clear_click_1(self):
         action = SCHEDULE.ProduceHIF__ProduceHIFClickRecoBoxAuto()
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 40, dtype=np.uint8)
+        frame[945:1015, 310:425] = (45, 140, 250)
 
         # 1) 复验未命中 -> 跳过点击，不清零 Click_1
         clicks, cleared, rec_calls = [], [], []
@@ -569,7 +575,8 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
 
     def test_non_reverify_node_legacy_two_arg_reco_and_clear_error_fail_safe(self):
         action = SCHEDULE.ProduceHIF__ProduceHIFClickRecoBoxAuto()
-        frame = np.zeros((1280, 720, 3), dtype=np.uint8)
+        frame = np.full((1280, 720, 3), 40, dtype=np.uint8)
+        frame[945:1015, 310:425] = (45, 140, 250)
 
         # 1) 非复验节点直接点击前序框并清零 Click_1
         clicks, cleared, rec_calls = [], [], []
@@ -599,8 +606,8 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
         self.assertEqual(clicks, [(370, 980)])
         self.assertEqual(cleared, ["ProduceHIF__Click_1"])
 
-        # 3) clear_hit_count 抛异常时仅记告警不中断动作
-        clicks, cleared, rec_calls, warns = [], [], [], []
+        # 3) clear_hit_count 抛异常时仅记 debug 不打玩家告警、不中断动作
+        clicks, cleared, rec_calls, warns, debugs = [], [], [], [], []
         ctx_err = self._make_ctx(
             frame=frame,
             clicks=clicks,
@@ -609,11 +616,12 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
             clear_error=RuntimeError("ipc error"),
         )
         with patch.object(COMMON.time, "sleep", return_value=None), \
-                patch.object(SCHEDULE.logger, "warning", side_effect=warns.append):
+                patch.object(SCHEDULE.logger, "warning", side_effect=warns.append), \
+                patch.object(SCHEDULE.logger, "debug", side_effect=debugs.append):
             self.assertTrue(action.run(ctx_err, NS(node_name="ProduceHIF__ProduceEndNext", box=[310, 945, 100, 60])))
         self.assertEqual(clicks, [(360, 975)])
-        self.assertEqual(len(warns), 1)
-        self.assertIn("ProduceHIF__Click_1", warns[0])
+        self.assertEqual(warns, [])
+        self.assertTrue(any("ProduceHIF__Click_1" in msg for msg in debugs), debugs)
 
         # 4) run_recognition 内部非 pipeline_override 引起的 TypeError 不被吞掉
         def broken_reco(_node, _img, pipeline_override=None):
@@ -625,6 +633,131 @@ class ClickRecoBoxFocusAndClick1ClearTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(TypeError, "internal bad operand"):
             action.run(ctx_bug, NS(node_name="ProduceHIF__ProduceGeneration", box=[310, 945, 100, 60]))
+
+    def test_schedule_rect_zero_box_and_p0_p1_log_hygiene(self):
+        class _FakeMaaRect:
+            def __init__(self, x: int, y: int, w: int, h: int):
+                self.x, self.y, self.w, self.h = x, y, w, h
+
+            def __iter__(self):
+                yield self.x
+                yield self.y
+                yield self.w
+                yield self.h
+
+            def __getitem__(self, idx: int):
+                return (self.x, self.y, self.w, self.h)[idx]
+
+        # 1) ClickRecoBoxAuto: detail.box=Rect(0,0,0,0) 绝不遮蔽 argv.box；双零框绝不误点 (0,0)
+        frame = np.full((1280, 720, 3), 25, dtype=np.uint8)
+        frame[945:1005, 310:410] = (30, 135, 248)
+        action = SCHEDULE.ProduceHIF__ProduceHIFClickRecoBoxAuto()
+        clicks, cleared, rec_calls = [], [], []
+        ctx_zero_detail = self._make_ctx(
+            frame=frame,
+            clicks=clicks,
+            cleared=cleared,
+            rec_calls=rec_calls,
+            reverify_hit=True,
+            fresh_box=_FakeMaaRect(0, 0, 0, 0),
+        )
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(
+                action.run(
+                    ctx_zero_detail,
+                    NS(node_name="ProduceHIF__ProduceEndNext", box=_FakeMaaRect(310, 945, 100, 60)),
+                )
+            )
+        self.assertEqual(clicks, [(360, 975)])
+
+        clicks.clear()
+        with patch.object(COMMON.time, "sleep", return_value=None):
+            self.assertTrue(
+                action.run(
+                    ctx_zero_detail,
+                    NS(node_name="ProduceHIF__ProduceEndNext", box=_FakeMaaRect(0, 0, 0, 0)),
+                )
+            )
+        self.assertEqual(clicks, [])
+
+        # 2) RestAuto._find_day3_go_out_pos: 模板返回 Rect(0,0,0,0) 时不点 (0,0)，安全回退 OCR
+        rest_act = SCHEDULE.ProduceHIF__ProduceHIFRestAuto()
+        go_ctx = NS(
+            run_recognition=lambda node, _img, pipeline_override=None: (
+                NS(hit=True, filtered_results=[], box=_FakeMaaRect(0, 0, 0, 0))
+                if node == "ProduceHIF__ProduceIdentityMatch"
+                else NS(hit=True, filtered_results=[NS(text="おでかけ", box=_FakeMaaRect(200, 1040, 120, 40))])
+            )
+        )
+        self.assertEqual(rest_act._find_day3_go_out_pos(go_ctx, frame), (260, 1000, "OCR"))
+
+        # 3) OptionAuto: 干劲→元気 且 _detect_ocr_choice_rows 兼容 FakeMaaRect
+        self.assertEqual(SCHEDULE.ProduceHIF__ProduceHIFOptionAuto.CATEGORY_LABELS["集中"], "集中/元気/全力")
+        ocr_rows_ctx = NS(
+            run_recognition=lambda *_a, **_k: NS(
+                hit=True,
+                all_results=[NS(text="選択肢テスト", score=0.95, box=_FakeMaaRect(80, 680, 220, 34))],
+            )
+        )
+        # 仅 1 行返回空列表但绝不因 len(FakeMaaRect) 抛 TypeError
+        self.assertEqual(SCHEDULE.ProduceHIF__ProduceHIFOptionAuto._detect_ocr_choice_rows(ocr_rows_ctx, frame), [])
+
+        # 4) ReChallengeAuto: _rechallenge_enabled 兼容 FakeMaaRect + 零框拒绝；_read_my_score 区分 0 分与多分
+        white_btn = np.full((1280, 720, 3), 25, dtype=np.uint8)
+        white_btn[1080:1122, 10:166] = (240, 240, 240)
+        rechal = SCHEDULE.ProduceHIF__ProduceHIFReChallengeAuto()
+        self.assertTrue(rechal._rechallenge_enabled(white_btn, _FakeMaaRect(10, 1080, 156, 42)))
+        self.assertFalse(rechal._rechallenge_enabled(white_btn, _FakeMaaRect(0, 0, 0, 0)))
+
+        warns_0 = []
+        ctx_zero_score = NS(
+            run_recognition=lambda *_a, **_k: NS(
+                hit=True,
+                filtered_results=[NS(text="ログ", box=_FakeMaaRect(620, 480, 70, 30))],
+            )
+        )
+        with patch.object(SCHEDULE.logger, "warning", side_effect=warns_0.append):
+            self.assertIsNone(rechal._read_my_score(ctx_zero_score, frame))
+        self.assertTrue(any("未在玩家行识别到分数" in m for m in warns_0), warns_0)
+        self.assertFalse(any("多个候选分数" in m for m in warns_0), warns_0)
+
+        warns_2 = []
+        ctx_two_scores = NS(
+            run_recognition=lambda *_a, **_k: NS(
+                hit=True,
+                filtered_results=[
+                    NS(text="ログ", box=_FakeMaaRect(620, 480, 70, 30)),
+                    NS(text="500,000", box=_FakeMaaRect(300, 480, 100, 30)),
+                    NS(text="600,000", box=_FakeMaaRect(450, 480, 100, 30)),
+                ],
+            )
+        )
+        with patch.object(SCHEDULE.logger, "warning", side_effect=warns_2.append):
+            self.assertIsNone(rechal._read_my_score(ctx_two_scores, frame))
+        self.assertTrue(any("识别到多个候选分数" in m for m in warns_2), warns_2)
+
+        # 5) 道具名对齐前台「笔记数量提升 / 支援强化Pt提升」且截图/识别失败降 WARNING 不打 ERROR
+        self.assertEqual(SCHEDULE.ProduceHIF__ProduceUseNoteClickAuto.LABEL, "笔记数量提升")
+        self.assertEqual(SCHEDULE.ProduceHIF__ProduceUsePtClickAuto.LABEL, "支援强化Pt提升")
+        item_warns, item_errors, item_infos, item_clicks = [], [], [], []
+        item_ctx = NS(
+            tasker=NS(
+                stopping=False,
+                controller=NS(
+                    post_screencap=lambda: (_ for _ in ()).throw(RuntimeError("cap err")),
+                    post_click=lambda x, y: NS(wait=lambda: (item_clicks.append((x, y)), NS(succeeded=True))[1]),
+                ),
+            )
+        )
+        with patch.object(COMMON.time, "sleep", return_value=None), \
+                patch.object(SCHEDULE.logger, "warning", side_effect=item_warns.append), \
+                patch.object(SCHEDULE.logger, "error", side_effect=item_errors.append), \
+                patch.object(SCHEDULE.logger, "info", side_effect=item_infos.append):
+            self.assertTrue(SCHEDULE.ProduceHIF__ProduceUseNoteClickAuto().run(item_ctx, NS(node_name="UseNote")))
+        self.assertEqual(item_errors, [])
+        self.assertTrue(any("笔记数量提升" in m and "默认位置" in m for m in item_warns), item_warns)
+        self.assertTrue(any("使用笔记数量提升" in m for m in item_infos), item_infos)
+        self.assertEqual(item_clicks, [SCHEDULE.ProduceHIF__ProduceUseNoteClickAuto.FALLBACK])
 
 
 if __name__ == "__main__":
