@@ -279,6 +279,7 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
                 "retrieve_card_ids": [cid_kyakkou],
                 "first_battle_enabled": False,
                 "second_battle_enabled": True,
+                "max_uses_per_turn": 1,
             }
         ]
         self.assertEqual(strategy_v2.validate_strategy_v2(cfg, catalog=cat), [])
@@ -514,9 +515,23 @@ class Wave3RealBackendIntegrationTest(unittest.TestCase):
                 battle_action._is_hand_flashing = lambda *_a, **_k: False
                 battle_action._identify_card_cached = lambda *_a, **_k: ("脚光+", 0.0)
                 battle_action._hif_probe_unknowns = lambda *_a, **_k: False
-                battle_action._consume_battle_drinks = lambda _c, wanted, *_a, **_k: (
-                    hud_drinks_used.append(list(wanted)) or True
-                )
+                e2e_drink_stock = {"初星黒酢": 1}
+
+                def fake_e2e_consume(_c, wanted, *_a, **_k):
+                    for drink_name in wanted:
+                        if e2e_drink_stock.get(drink_name, 0) > 0:
+                            e2e_drink_stock[drink_name] -= 1
+                            hud_drinks_used.append(list(wanted))
+                            battle_action._last_drink_consume_completed = True
+                            if sum(e2e_drink_stock.values()) == 0:
+                                battle_action._last_drink_after_count = 0
+                                battle_action._drinks_unavailable = True
+                                battle_action._drinks_empty_battle_number = battle_action.hif_battle_number
+                            return True
+                    battle_action._last_drink_consume_completed = True
+                    return False
+
+                battle_action._consume_battle_drinks = fake_e2e_consume
 
                 def fake_play(_ctx, box):
                     cards_played.append(list(box))
