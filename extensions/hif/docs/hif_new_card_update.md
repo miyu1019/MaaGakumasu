@@ -14,8 +14,9 @@
 ## 2. 更新 HIF 目录与识别
 
 - `hif_target_card_catalog.json`：强化卡与无强化版 LR 卡（按 `id` 升序），补全 `rarity`/`type`/`sourceType`/`plan`/`id`。
-- `hif_priority_card_catalog.json` & `hif_priority_card_images.json`：同名键、去末尾 `+` 完整卡名 OCR 词、准确 ID，`template` 留空（手牌走 OCR + 详情补认，展示图仅用于前台），核查 OCR 冲突。
+- `hif_priority_card_catalog.json` & `hif_priority_card_images.json`：同名键、去末尾 `+` 完整卡名 OCR 词、准确 ID，`template` 留空（手牌走 OCR + 详情补认，共享卡图供前台展示与战斗视觉引擎静态卡图特征库使用），核查 OCR 冲突。
 - `hif_customization_catalog.json`：仅收 `customizations.csv` 中有项目的强化卡（按 `id` 升序）。手工按游戏菜单顺序加入新卡，更新 `sync_hif_customization_catalog.py` 的 `REVISION` 并运行（或 `sync_hif_catalog.py --sync-maxima`）写 `max` 与修订号。通用菜单仅验证过 2～3 项，不同布局须先标出并补界面证据。
+- `hif_card_semantics.json`：在目标卡、优先级、卡图与定制目录更新后，运行 `python tools/sync_hif_catalog.py --build-semantics --skill-cards <csv> --customizations <csv>`（或搭配 `--fetch` 拉取固定修订）重新编译卡效语义库并同步 `sourceRevision`，供卡表只读特性胶囊、「配置提示」、未配置卡「自动分层」、早中期优先出限1回卡、满 5 张先腾空位安全判定及 8 项减消耗定制折减使用。
 - `hif_card_renames.json`：改名登记「旧名 → 正式名」（含末尾 `+`）；正式名不得在旧名侧，OCR 词不得等于旧名。v2 按整数 `card_id`/`drink_id` 存储，改名不影响已存策略。
 - 不改动 `defaults/` 与用户配置，新卡自动出现在「HIF 策略 → 卡库」供用户按需加入。
 
@@ -23,8 +24,8 @@
 
 `HifCardPicker` 依赖 `rarity`/`type`/`sourceType`/`plan`/`id`（不得留空）：
 
-- **排序**：同计划另一职业已用卡置顶（出牌编排区为当前卡表）→ 稀有度 `L(LR) → SSR → SR → R → N` → 分类 `A(active) → M(mental) → T(trouble)`（`眠気` 标 `type: trouble`）→ `id` 升序。
-- **筛选**：稀有度、类型、来源（`pIdol`/`support`/`default|produce`）、计划（默认当前计划 `sense`/`logic`/`anomaly` + `free`）。「获取与定制」列全部可获取卡，定制目录不收 T 卡或无强化版 LR 卡；上游新增稀有度/分类须先更新前台映射。
+- **排序**：仿官方 P図鑑 按「独立常用置顶分区（可选，如『同计划已用』/『当前卡表已配』，不与下方主分区重复）→ 稀有度 `L(LR) → SSR → SR → R → N` → 来源分区（`培育/基本 → 支援 → 偶像固有`，烦恼卡独立置底）」分块并渲染轻量分区小标题；默认组内顺序对齐官方图鉴：`培育/基本` 按 `类型 (A → M) → 计划 (不限 → 感性 → 理性 → 非凡) → ID` 升序，`支援/偶像` 按 `计划 → ID` 升序（不按 A/M 拆分，同偶像/同系列成组紧挨）；支持切换「最新优先」使各分区内直接按 `ID` 降序。
+- **筛选**：稀有度、类型（按钮文案 `全部 / A 卡 / M 卡 / T 卡`，悬停 `行动卡 (A)` / `精神卡 (M)` / `烦恼卡 (T)`）、来源（`全部 / 偶像卡 (pIdol) / 支援卡 (support) / 其他 (default|produce|trouble|"")`）、计划（默认当前计划 `sense`/`logic`/`anomaly` + `free`）。「获取与定制」列全部可获取卡，定制目录不收 T 卡或无强化版 LR 卡；上游新增稀有度/分类须先更新前台映射。
 
 ## 3. 选择共享缩略图
 
@@ -33,7 +34,7 @@
 
 ## 4. 验证和交付
 
-- 更新目录测试与文档（本文台账、`hif_native_priority_panel.md`、`hif_custom_card_panel.md`），运行 `python tools/sync_hif_catalog.py --check`、`python -m unittest tests/test_hif_card_catalogs.py tests/test_hif_customization_catalog.py`、`git diff --check` 与 `python tools/hif_verify.py`（改前台直接改 `frontend/` 并 `hif_build.py build`，见 `docs/hif/使用与构建.md`）。
+- 更新目录测试与文档（本文台账、`hif_native_priority_panel.md`、`hif_custom_card_panel.md`），运行 `python tools/sync_hif_catalog.py --check`（同步校验 `hif_card_semantics.json`）、`python -m unittest tests/test_hif_card_catalogs.py tests/test_hif_customization_catalog.py tests/test_hif_card_semantics.py`、`git diff --check` 与 `python tools/hif_verify.py`（改前台直接改 `frontend/` 并 `hif_build.py build`，见 `docs/hif/使用与构建.md`）。
 - 交付汇总新增卡、修订与图源、缺图/OCR 冲突、静态检查结果及待 MuMu 实机验证项。
 
 ## 2026-11-11 加入ガラクタロード 后四张强化卡
@@ -135,7 +136,7 @@ ID 243、367、495、505 的既有 OCR 短词前缀保持不变；ID 758「私�
 | 939 | 私のなりたい姿+ | SSR | 標（pIdol 170，姫崎 莉波） | 感性 / A | 上游暂无项目 |
 
 2. **既有卡正式名称同步（1 张）**：ID 141 对照游戏内全角符号由 `コール&レスポンス+` 修正为 `コール＆レスポンス+`，同步更新目标卡、优先级、图片映射、定制目录并登记到 `extensions/hif/catalog/hif_card_renames.json`（保留原 OCR 短词 `コー`，个人配置中的旧名由 Agent 与面板自动迁移）。
-3. **既有卡定制项目与菜单顺序修正（8 张）**：上游对照游戏内 P 図鑑修正 2 张卡的定制项（ID 35「ハイタッチ+」第 3 项由 `27` 元気追加 修正为 `28` 元気追加；ID 47「元気な挨拶+」第 3 项由 `29` コスト値- 修正为 `30` 体力消費コスト値-），并按游戏内菜单从左到右顺序修正 6 张卡的项目排列（ID 113「始まりの合図+」→ `[29, 52, 3]`、ID 173「星屑センセーション+」→ `[19, 7]`、ID 259「ダメダメクッキング+」→ `[21, 19]`、ID 297「止められない想い+」→ `[21, 19]`、ID 339「その本、おもしろい？+」→ `[10, 5]`、ID 393「ハッピー♪+」→ `[77, 75, 29]`）。`customizations.csv` 仅调整 ID 11、94 价格（HIF 目录不记录价格），全部 249 张定制卡的逐项 `max` 与修订已同步校验。注意：若已有个人 `config/hif/hif_custom_card_selection.json` 曾为 ID 35 保存旧项 `27` 或为 ID 47 保存旧项 `29`，需重新确认对应配置项。
+3. **既有卡定制项目与菜单顺序修正（8 张）**：上游对照游戏内 P 図鑑修正 2 张卡的定制项（ID 35「ハイタッチ+」第 3 项由 `27` 元気追加 修正为 `28` 元気追加；ID 47「元気な挨拶+」第 3 项由 `29` コスト値- 修正为 `30` 体力消費コスト値-），并按游戏内菜单从左到右顺序修正 6 张卡的项目排列（ID 113「始まりの合図+」→ `[29, 52, 3]`、ID 173「星屑センセーション+」→ `[19, 7]`、ID 259「ダメダメクッキング+」→ `[21, 19]`、ID 297「止められない想い+」→ `[21, 19]`、ID 339「その本、おもしろい？+」→ `[10, 5]`、ID 393「ハッピー♪+」→ `[77, 75, 29]`）。`customizations.csv` 仅调整 ID 11、94 价格（HIF 目录不记录价格），全部 249 张定制卡的逐项 `max` 与修订已同步校验。注意：若已有个人 `config/hif/hif_custom_card_selection.json`（旧版 v1 路径）曾为 ID 35 保存旧项 `27` 或为 ID 47 保存旧项 `29`，需重新确认对应配置项。
 
 目标卡目录增至 483 张（455 张强化卡、28 张无强化版 LR 卡），优先级目录与共享图源目录增至 484 张（386 张无后缀图、98 张 `_8` 图）；定制目录保持 249 张。2 张新卡均补齐同 ID 无后缀缩略图 `icons/<id>.webp`（96×96 VP8L WebP）：
 
@@ -185,5 +186,33 @@ ID 243、367、495、505 的既有 OCR 短词前缀保持不变；ID 758「私�
 - ID 942/943「未来に向かうために+」（ガラクタロード pIdol 172，紫雲 清夏，SSR，非凡 / A，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
 - ID 944/945「楽しさをみんなにも！+」（ガラクタロード pIdol 172，紫雲 清夏，SSR，非凡 / M，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
 - ID 950/951「皆さんを夢中に（輝）+」（ガラクタロード pIdol 173，花海 佑芽，SSR，感性 / A，未强化版 ID 950 由 P 道具在战斗中生成且已有图，但强化版 ID 951 仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺效果与图，暂待 ID 951 转正或确认无强化版后再统一处理）
+- ID 956/957「ぜんぶを掴み取って+」（ガラクタロード pIdol 175，有村 麻央，SSR，理性 / M，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
+- ID 958/959「走り続ける姿+」（ガラクタロード pIdol 175，有村 麻央，SSR，理性 / A，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
+
+## 2026-12-30 加入ガラクタロード（花海 佑芽）「皆さんを夢中に（輝）+」强化卡
+
+数据固定为 Gakumas Tools `2e6cf3d92342521d286180a8c3b21d80ef3a0462`，图源固定为 gk-img `d967a99d1a7bb70e6ae2e5b968bfb068eb5614f2`。与前次数据修订 `782be6fbd277bfa26357496c17f2acb8f3a1e4a5` 相比：
+
+1. **预览转正式强化卡（1 张）**：ID 951「皆さんを夢中に（輝）+」已从 `previews.csv` 与 `utils/hidden.js` 的 `HIDDEN_CARD_IDS` 移除，补齐完整强化消耗与效果，并在 `gk-img` 补齐同 ID 无后缀缩略图：
+
+| ID | 卡名 | 稀有度 | 来源 / 偶像卡 | 计划 / 分类 | 定制 |
+| ---: | --- | --- | --- | --- | --- |
+| 951 | 皆さんを夢中に（輝）+ | SSR | ガラクタロード（pIdol 173，花海 佑芽） | 感性 / A | 上游暂无项目 |
+
+2. **既有卡与定制数据**：既有卡无改名或基础字段变更（ID 950 未强化版得分公式合并为单段计算，HIF 语义库同步重编）；`customizations.csv` 逐字节一致，249 张定制卡的项目与 `max` 均不变，只更新修订记录。上游新增 `++`/`+++` 进阶表及 `sourceType: tops` 10 组 TOPS 专属卡仍不纳入 HIF 目录。
+
+目标卡目录增至 489 张（461 张强化卡、28 张无强化版 LR 卡），优先级目录、共享图源目录与卡效语义库增至 490 张（392 张无后缀图、98 张 `_8` 图）；定制目录保持 249 张。新卡缩略图如下（96×96 VP8L WebP）：
+
+| ID | 卡名 | 来源文件 | SHA-256 |
+| ---: | --- | --- | --- |
+| 951 | 皆さんを夢中に（輝）+ | `icons/951.webp` | `9260c72bde8e6f488a76a2754e6ba4bad43ed35ee8b8075a5d9272f2bcbfbf12` |
+
+更新前按 Git blob 哈希核对原有 489 张本地缩略图与新 `gk-img` 修订同名文件逐字节一致（上游本次仅替换 5 组卡的 `_1`～`_13` 人物变体及 `details/758.webp`，本地对应卡均使用无后缀图未受影响），原 98 张 `_8` 卡在新修订中仍无无后缀图，因此整体提升图源修订。个人配置、职业名单及公开默认策略 `defaults/` 保持原样。
+
+ID 951 的 OCR 词为去掉末尾 `+` 的完整卡名 `皆さんを夢中に（輝）`，`template` 留空；该词以同系列既有卡 ID 949「皆さんを夢中に+」的 OCR 词 `皆さんを夢中に` 开头（OCR 前缀冲突数由 18 增至 19），HIF 完整卡名索引按全名精确匹配可区分两张卡。虽然默认「集中」主流程（含 P 饮料持有上限页修复、结算、手牌 `[定制N]` 与换卡因果日志）已通过第 6 局 MuMu `1280×720 (240DPI)` 实机全流程 0 告警通关，但自动培育仍属测试性质，ID 951 的实机手牌 OCR 区分、详情补认、面板卡图展示、游戏内是否实际存在定制项目（上游暂无）以及其余职业仍待更多 MuMu 实机复验。
+
+上游仍有 4 组预览强化卡暂不加入目录，待转正并补齐同 ID 缩略图后再更新：
+- ID 942/943「未来に向かうために+」（ガラクタロード pIdol 172，紫雲 清夏，SSR，非凡 / A，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
+- ID 944/945「楽しさをみんなにも！+」（ガラクタロード pIdol 172，紫雲 清夏，SSR，非凡 / M，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
 - ID 956/957「ぜんぶを掴み取って+」（ガラクタロード pIdol 175，有村 麻央，SSR，理性 / M，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）
 - ID 958/959「走り続ける姿+」（ガラクタロード pIdol 175，有村 麻央，SSR，理性 / A，仍在 `previews.csv` 与 `HIDDEN_CARD_IDS` 中且缺图）

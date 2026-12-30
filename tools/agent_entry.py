@@ -36,7 +36,8 @@ def main(argv=None) -> None:
     import hif  # noqa: F401
     from utils import logger
 
-    AgentServer.start_up(args[-1])
+    if not AgentServer.start_up(args[-1]):
+        raise RuntimeError('AgentServer 启动失败，请检查 MaaFramework 版本和连接标识')
     logger.info('HIF 统一 Agent 已启动')
     try:
         AgentServer.join()
