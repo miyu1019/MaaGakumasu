@@ -24,11 +24,22 @@ _BUILTIN_TIME = time.time
 _BUILTIN_MONOTONIC = time.monotonic
 
 
+def _log_debug(message: str) -> None:
+    log_fn = getattr(logger, "debug", None)
+    if not callable(log_fn):
+        return
+    if type(logger).__module__.startswith("loguru") and not hasattr(log_fn, "mock_calls"):
+        logger.opt(depth=1).debug(message)
+    else:
+        log_fn(message)
+
+
 class BattleDrinkMixin:
     """HIF 本战用饮：面板时机、出牌编排的前置/后置/等待用饮与饮料详情弹窗。"""
 
-    # 开始饮料扫描前等技能特效/回合切换收尾再操作饮料栏。
+    # 开始饮料扫描前等技能特效/回合切换收尾再操作饮料栏；本回合前序已完成手牌稳态等待时动态缩短至 0.6s。
     DRINK_ACTION_PRE_DELAY = 3.0
+    DRINK_ACTION_PRE_DELAY_SETTLED = 0.6
     DRINK_SCREENCAP_MAX_RETRY_SECONDS = 300.0
     HATSUBOSHI_YU_NAME = "初星湯"
     BATTLE_DRINK_DETAIL_ROI = [20, 560, 680, 430]
@@ -38,10 +49,11 @@ class BattleDrinkMixin:
     # 以详情底部「使う/キャンセル」作为展开门槛，避免固定延时下误点未展开的弹窗。
     DRINK_DETAIL_BUTTON_ROI = [80, 1120, 550, 140]
     DRINK_DETAIL_BUTTON_EXPECTED = "使う|キャンセル|キヤンセル"
-    # 720p 详情底部左白钮「✕キャンセル」预筛区 (x0, y0, x1, y1)；开窗 0.65-0.78 vs 常态 P95 0.255。
+    # 720p 详情底部左白钮「✕キャンセル」预筛区 (x0, y0, x1, y1)；抗 0.90x 模态压暗。
     DRINK_DETAIL_CANCEL_BUTTON_BOX = (115, 1145, 315, 1215)
-    DRINK_DETAIL_WHITE_MIN_CHANNEL = 225
-    DRINK_DETAIL_WHITE_MIN_RATIO = 0.40
+    DRINK_DETAIL_WHITE_MIN_CHANNEL = 195
+    DRINK_DETAIL_WHITE_MAX_SAT = 28
+    DRINK_DETAIL_WHITE_MIN_RATIO = 0.35
     DRINK_DETAIL_OPEN_TIMEOUT = 4.0
     DRINK_DETAIL_CLOSE_TIMEOUT = 4.0
     DRINK_DETAIL_POLL_INTERVAL = 0.2
@@ -129,7 +141,8 @@ class BattleDrinkMixin:
                 self._drink_vision_templates = templates
             return templates or None
         except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: 饮料图标模板加载失败，降级详情OCR: {exc!r}")
+            logger.warning(f"HIF本战饮料: 饮料图标模板加载失败，将改用打开详情识别（{exc}）")
+            _log_debug(f"HIF本战饮料详情: 饮料图标模板加载失败 {exc!r}")
             return None
 
     def _read_juice_label(self, context: Context, crop) -> Optional[str]:
@@ -158,7 +171,8 @@ class BattleDrinkMixin:
         try:
             name = reader(crop, ocr_fn)
         except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: 青汁罐身OCR异常 {exc!r}")
+            logger.warning(f"HIF本战饮料: 青汁图标文字识别异常，将改用打开详情识别（{exc}）")
+            _log_debug(f"HIF本战饮料详情: 青汁图标文字识别异常 {exc!r}")
             return None
         if not name:
             return None
@@ -219,7 +233,7 @@ class BattleDrinkMixin:
         }
 
     def _confirm_weak_drink_slot(self, context: Context, image, slot_x: int) -> bool:
-        """浅色圆环处于 weak 区间且无空杯时，用槽内瓶身直查补强，须同时满足高分与分差才升格为 drink。"""
+        """浅色圆环处于 weak 区间且无空杯时，先过占位门禁再用瓶身直查补强，须同时满足高分与分差才升格为 drink。"""
         if not self._drink_vision_usable():
             return False
         crop = self._battle_vision().battle_slot_crop(image, slot_x, self.DRINK_SLOT_BOX_Y, self.DRINK_SLOT_SIZE, inset=3)
@@ -228,12 +242,36 @@ class BattleDrinkMixin:
         dv = self._drink_vision_module()
         if dv is None or not callable(getattr(dv, "classify_battle_slot_drink", None)):
             return False
+        templates = self._get_drink_vision_templates()
+        has_drink_fn = getattr(dv, "_slot_crop_has_drink", None)
+        if not callable(has_drink_fn):
+            from extensions.hif import drink_vision as _real_dv
+            has_drink_fn = _real_dv._slot_crop_has_drink
+        try:
+            has_drink = has_drink_fn(crop, templates=templates)
+        except TypeError:
+            has_drink = has_drink_fn(crop)
+        except Exception as exc:  # pylint: disable=broad-except
+            self._hif_log_changed(
+                "drink_slot_check_err",
+                f"HIF本战饮料: 饮料栏状态复核异常，暂按不确定处理（{exc}）",
+                level="warning",
+            )
+            _log_debug(f"HIF本战饮料详情: 不确定栏位占位检测异常 {exc!r}")
+            return False
+        if not has_drink:
+            return False
         try:
             result = dv.classify_battle_slot_drink(
-                crop, target_names=set(), templates=self._get_drink_vision_templates(),
+                crop, target_names=set(), templates=templates,
             )
         except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: weak槽瓶身直查异常 {exc!r}")
+            self._hif_log_changed(
+                "drink_slot_check_err",
+                f"HIF本战饮料: 饮料栏状态复核异常，暂按不确定处理（{exc}）",
+                level="warning",
+            )
+            _log_debug(f"HIF本战饮料详情: 不确定栏位图标复核异常 {exc!r}")
             return False
         if not isinstance(result, dict):
             return False
@@ -279,7 +317,12 @@ class BattleDrinkMixin:
                 rarity_hint=resolved_rarity,
             )
         except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: 槽位视觉预筛异常，回退详情OCR: {exc!r}")
+            self._hif_log_changed(
+                "drink_prescreen_err",
+                f"HIF本战饮料: 饮料栏图标快检异常，改用打开详情识别（{exc}）",
+                level="warning",
+            )
+            _log_debug(f"HIF本战饮料详情: 栏位图标快检异常 {exc!r}")
             return None
         if not isinstance(result, dict):
             return None
@@ -317,13 +360,165 @@ class BattleDrinkMixin:
         rollover_epoch = int(getattr(self, "_rollover_epoch", 0) or 0)
         return max(turn_epoch, rollover_epoch)
 
+    def _effective_drink_pre_delay(self) -> float:
+        """本回合已完成手牌稳态确认且尚未执行动作/换回合时，将前置等待动态缩短至 0.6s；否则保持保守等待。"""
+        settled_turn = getattr(self, "_hand_settled_for_drink_turn", None)
+        if settled_turn is not None:
+            cur_turn = (self._current_turn_epoch(), getattr(self, "_last_turn_count", None))
+            if settled_turn == cur_turn:
+                return min(float(self.DRINK_ACTION_PRE_DELAY), float(self.DRINK_ACTION_PRE_DELAY_SETTLED))
+        return float(self.DRINK_ACTION_PRE_DELAY)
+
+    def _sync_drink_rule_turn_uses(self, turn: Optional[int], *, epoch: Optional[int] = None) -> dict[str, int]:
+        """按 (epoch, turn) 同步规则级单回合用饮计数；回合变化时自动清零。"""
+        eff_epoch = self._current_turn_epoch() if epoch is None else epoch
+        cur_key = (eff_epoch, turn)
+        if getattr(self, "_drink_rule_turn_key", None) != cur_key:
+            self._drink_rule_turn_key = cur_key
+            self._drink_rule_turn_uses = {}
+        uses = self.__dict__.get("_drink_rule_turn_uses")
+        if not isinstance(uses, dict):
+            uses = {}
+            self._drink_rule_turn_uses = uses
+        return uses
+
+    def _record_drink_rule_turn_use(
+        self, rule_id: Optional[str], turn: Optional[int], *, epoch: Optional[int] = None,
+    ) -> None:
+        if not isinstance(rule_id, str) or not rule_id:
+            return
+        uses = self._sync_drink_rule_turn_uses(turn, epoch=epoch)
+        uses[rule_id] = int(uses.get(rule_id, 0) or 0) + 1
+
+    def _drink_turn_cap_carryover_map(self) -> dict[str, tuple[int, int]]:
+        """规则级跨回合续喝表：rule_id -> (origin_epoch, origin_turn)。"""
+        carry = self.__dict__.get("_drink_turn_cap_carryover")
+        if not isinstance(carry, dict):
+            carry = {}
+            self._drink_turn_cap_carryover = carry
+        return carry
+
+    def _drink_turn_cap_carryover_rollovers_map(self) -> dict[str, int]:
+        """规则级续喝起点额外回合纪元表：rule_id -> origin_rollover_epoch。"""
+        rollovers = self.__dict__.get("_drink_turn_cap_carryover_rollovers")
+        if not isinstance(rollovers, dict):
+            rollovers = {}
+            self._drink_turn_cap_carryover_rollovers = rollovers
+        return rollovers
+
+    def _set_drink_turn_cap_carryover(
+        self, rule_id: str, epoch: int, turn: int, *, rollover_epoch: Optional[int] = None,
+    ) -> None:
+        self._drink_turn_cap_carryover_map()[rule_id] = (epoch, turn)
+        eff_rollover = int(getattr(self, "_rollover_epoch", 0) or 0) if rollover_epoch is None else rollover_epoch
+        self._drink_turn_cap_carryover_rollovers_map()[rule_id] = eff_rollover
+
+    def _clear_all_drink_turn_cap_carryover(self) -> None:
+        self._drink_turn_cap_carryover_map().clear()
+        self._drink_turn_cap_carryover_rollovers_map().clear()
+
+    def _is_carryover_after_origin(
+        self, origin, epoch: int, turn: int, *, rule_id: Optional[str] = None,
+    ) -> bool:
+        """判定当前 (epoch, turn) 是否严格晚于续喝起点，防同回合或同回合初星湯+1跳变误触发。"""
+        if not (isinstance(origin, tuple) and len(origin) == 2):
+            return False
+        origin_epoch, origin_turn = origin
+        if type(origin_epoch) is not int or type(origin_turn) is not int:
+            return False
+        if epoch < origin_epoch:
+            return False
+        if epoch == origin_epoch:
+            return turn < origin_turn
+        rollovers = self.__dict__.get("_drink_turn_cap_carryover_rollovers")
+        if isinstance(rule_id, str) and isinstance(rollovers, dict) and type(rollovers.get(rule_id)) is int:
+            origin_rollover = rollovers[rule_id]
+        else:
+            origin_rollover = origin_epoch
+        return (
+            turn <= origin_turn
+            or int(getattr(self, "_rollover_epoch", 0) or 0) > origin_rollover
+        )
+
+    def _drink_rule_battle_limit_reached(self, name: str, rule: dict) -> bool:
+        """检查规则与瓶级本场/一战总上限（独立于临时 _active_drink_turn_limits）。"""
+        if name in self._drink_disabled_names or name in self._drink_absent_names:
+            return True
+        if not self._rule_enabled_for_current_battle(
+            rule.get("first_battle_enabled", True),
+            rule.get("second_battle_enabled", True),
+        ):
+            return True
+        if self.hif_battle_number == 2:
+            return name in self._drink_second_battle_disabled
+        if self.hif_battle_number is None and name in self._drink_second_battle_disabled:
+            return True
+        policy = self._drink_first_battle_policy
+        if not self._drink_first_battle_enabled.get(name, policy["enabled"]):
+            return True
+        total = policy["max_uses"]
+        used_total = sum(self._drink_used_counts.values())
+        if total >= 0 and used_total >= total:
+            return True
+        used_name = self._drink_used_counts.get(name, 0)
+        bottle_limit = self._drink_first_battle_limits.get(name, policy["unconfigured_max_uses"])
+        if bottle_limit >= 0 and used_name >= bottle_limit:
+            return True
+        rule_limit = rule.get("first_battle_max_uses", -1)
+        return (
+            isinstance(rule_limit, int)
+            and not isinstance(rule_limit, bool)
+            and rule_limit >= 0
+            and used_name >= rule_limit
+        )
+
+    def _clear_drink_timing_carryover(self, name: str, *, keep_rule_ids: Optional[set[str]] = None) -> None:
+        carry = self._drink_turn_cap_carryover_map()
+        rollovers = self._drink_turn_cap_carryover_rollovers_map()
+        if not carry and not rollovers:
+            return
+        keep = keep_rule_ids or set()
+        for rule in (getattr(self, "_drink_timing_rules", None) or {}).get(name, ()):
+            rid = str(rule.get("id") or name)
+            if rid not in keep:
+                carry.pop(rid, None)
+                rollovers.pop(rid, None)
+
+    def _clear_drink_hud_carryover(self, name: str, *, keep_rule_ids: Optional[set[str]] = None) -> None:
+        carry = self._drink_turn_cap_carryover_map()
+        rollovers = self._drink_turn_cap_carryover_rollovers_map()
+        if not carry and not rollovers:
+            return
+        keep = keep_rule_ids or set()
+        for rule in getattr(self, "_drink_hud_rules", None) or ():
+            if isinstance(rule, dict) and rule.get("name") == name:
+                rid = rule.get("id")
+                if isinstance(rid, str) and rid and rid not in keep:
+                    carry.pop(rid, None)
+                    rollovers.pop(rid, None)
+
     def _export_battle_drink_session(self) -> dict:
         """导出本场战斗饮料计数与防重状态，供任务级会话缓存跨宽限/跨日重入保持。"""
+        turn_key = getattr(self, "_drink_rule_turn_key", None)
         return {
             "drink_used_counts": dict(getattr(self, "_drink_used_counts", None) or {}),
             "drink_attempted_triggers": set(getattr(self, "_drink_attempted_triggers", None) or ()),
             "drink_hud_attempted": set(getattr(self, "_drink_hud_attempted", None) or ()),
             "drink_absent_names": set(getattr(self, "_drink_absent_names", None) or ()),
+            "drink_rule_turn_key": list(turn_key) if isinstance(turn_key, tuple) else None,
+            "drink_rule_turn_uses": dict(getattr(self, "_drink_rule_turn_uses", None) or {}),
+            "drink_turn_cap_carryover": {
+                str(rid): [val[0], val[1]]
+                for rid, val in (getattr(self, "_drink_turn_cap_carryover", None) or {}).items()
+                if isinstance(rid, str) and rid
+                and isinstance(val, (tuple, list)) and len(val) == 2
+                and type(val[0]) is int and type(val[1]) is int
+            },
+            "drink_turn_cap_carryover_rollovers": {
+                str(rid): val
+                for rid, val in (getattr(self, "_drink_turn_cap_carryover_rollovers", None) or {}).items()
+                if isinstance(rid, str) and rid and type(val) is int and val >= 0
+            },
         }
 
     def _restore_battle_drink_session(self, session: Optional[dict]) -> None:
@@ -365,9 +560,358 @@ class BattleDrinkMixin:
             self._drink_absent_names = {
                 item for item in raw_absent if isinstance(item, str) and item
             }
+        raw_rtk = session.get("drink_rule_turn_key")
+        if isinstance(raw_rtk, (list, tuple)) and len(raw_rtk) == 2:
+            self._drink_rule_turn_key = (raw_rtk[0], raw_rtk[1])
+        raw_rtu = session.get("drink_rule_turn_uses")
+        if isinstance(raw_rtu, dict):
+            self._drink_rule_turn_uses = {
+                str(rid): int(cnt)
+                for rid, cnt in raw_rtu.items()
+                if isinstance(rid, str) and rid and type(cnt) is int and cnt > 0
+            }
+        raw_carry = session.get("drink_turn_cap_carryover")
+        if raw_carry is None:
+            raw_carry = session.get("_drink_turn_cap_carryover")
+        if isinstance(raw_carry, dict):
+            self._drink_turn_cap_carryover = {
+                str(rid): (val[0], val[1])
+                for rid, val in raw_carry.items()
+                if isinstance(rid, str) and rid
+                and isinstance(val, (list, tuple)) and len(val) == 2
+                and type(val[0]) is int and type(val[1]) is int
+            }
+        raw_rollovers = session.get("drink_turn_cap_carryover_rollovers")
+        if raw_rollovers is None:
+            raw_rollovers = session.get("_drink_turn_cap_carryover_rollovers")
+        if isinstance(raw_rollovers, dict):
+            self._drink_turn_cap_carryover_rollovers = {
+                str(rid): val
+                for rid, val in raw_rollovers.items()
+                if isinstance(rid, str) and rid and type(val) is int and val >= 0
+            }
+
+    def _validate_drink_hud_conditions(self, conds) -> list[str]:
+        validator = getattr(self, "_validate_hud_conditions", None)
+        if callable(validator):
+            return validator(conds)
+        return hud_vision.validate_hud_conditions(conds)
+
+    def _evaluate_drink_hud_conditions(self, conds, snapshot, *, mode: str = "all") -> bool:
+        evaluator = getattr(self, "_evaluate_hud_conditions", None)
+        if callable(evaluator):
+            return evaluator(conds, snapshot, mode=mode)
+        snap = snapshot if isinstance(snapshot, hud_vision.BattleHudSnapshot) else hud_vision.BattleHudSnapshot.from_dict(snapshot)
+        return hud_vision.evaluate_conditions(conds, snap, mode=mode)
+
+    def _resolve_current_hand_cards(self, identified=None) -> Optional[list[dict]]:
+        if identified is not None:
+            return list(identified) if isinstance(identified, (list, tuple)) else None
+        cur_key = (self._current_turn_epoch(), getattr(self, "_last_turn_count", None))
+        last_hand = getattr(self, "_last_identified_hand", None)
+        last_turn = getattr(self, "_last_identified_hand_turn", None)
+        if isinstance(last_hand, (list, tuple)) and (last_turn is None or last_turn == cur_key):
+            return list(last_hand)
+        pending = getattr(self, "_pending_card_hand", None)
+        if isinstance(pending, (list, tuple)):
+            cards = []
+            for item in pending:
+                if isinstance(item, dict):
+                    cards.append(item)
+                elif isinstance(item, (list, tuple)) and len(item) >= 4:
+                    cards.append({
+                        "key": item[0],
+                        "upgraded": item[1],
+                        "customized": item[2],
+                        "custom_count": item[3],
+                    })
+            return cards
+        return None
+
+    @staticmethod
+    def _playable_hand_cards(hand_cards: list[dict]) -> list[dict]:
+        return [
+            card for card in hand_cards
+            if isinstance(card, dict)
+            and card.get("playable") is not False
+            and card.get("yolo_label") != "useless"
+        ]
+
+    def _hand_preconditions_met(
+        self,
+        rule: dict,
+        hand_cards: Optional[list[dict]],
+        *,
+        context: Optional[Context] = None,
+        image=None,
+        full_hand_info: Optional[tuple[set[str], bool]] = None,
+    ) -> bool:
+        req_ids = set(rule.get("hand_contains_card_ids") or ())
+        req_names = set(rule.get("hand_contains_card_names") or ())
+        excl_ids = set(rule.get("hand_excludes_card_ids") or ())
+        excl_names = set(rule.get("hand_excludes_card_names") or ())
+        min_playable = rule.get("min_playable_cards")
+        if not req_ids and not req_names and not excl_ids and not excl_names and min_playable is None:
+            return True
+        if hand_cards is None:
+            return False
+        playable = self._playable_hand_cards(hand_cards)
+        if isinstance(min_playable, int) and not isinstance(min_playable, bool) and min_playable >= 1:
+            if len(playable) < min_playable:
+                return False
+        id_map = getattr(self, "_card_id_to_key", None) or {}
+        id_lookup = getattr(self, "_card_id_from_key", None)
+        if req_ids or req_names:
+            expanded_names = set(req_names)
+            for cid in req_ids:
+                mapped = id_map.get(cid)
+                if mapped:
+                    expanded_names.add(mapped)
+            matched = False
+            for card in playable:
+                cid = card.get("card_id")
+                key = card.get("key")
+                if type(cid) is int and cid in req_ids:
+                    matched = True
+                    break
+                if key and key in expanded_names:
+                    matched = True
+                    break
+                if key and req_ids and callable(id_lookup) and id_lookup(key) in req_ids:
+                    matched = True
+                    break
+            if not matched:
+                return False
+        if excl_ids or excl_names:
+            if full_hand_info is not None:
+                full_keys, has_unknown = full_hand_info
+            else:
+                identify_fn = getattr(self, "_identify_full_hand_keys", None)
+                if callable(identify_fn):
+                    try:
+                        full_keys, has_unknown = identify_fn(
+                            context, image, hand_cards, force_scan_useless=True,
+                        )
+                    except TypeError:
+                        full_keys, has_unknown = identify_fn(context, image, hand_cards)
+                else:
+                    full_keys = {c.get("key") for c in hand_cards if isinstance(c, dict) and c.get("key")}
+                    has_unknown = any(
+                        not (isinstance(c, dict) and c.get("key")) for c in hand_cards
+                    ) or bool(getattr(self, "_last_useless_boxes", ()))
+            if has_unknown:
+                return False
+            expanded_excl = set(excl_names)
+            for cid in excl_ids:
+                mapped = id_map.get(cid)
+                if mapped:
+                    expanded_excl.add(mapped)
+            card_name_fn = getattr(self, "_hif_card_name", None)
+            excl_bases = {
+                card_name_fn(name) if callable(card_name_fn) else str(name).rstrip("+")
+                for name in expanded_excl
+                if isinstance(name, str) and name
+            }
+            for card in hand_cards:
+                if isinstance(card, dict) and type(card.get("card_id")) is int and card["card_id"] in excl_ids:
+                    return False
+            for key in full_keys:
+                if not isinstance(key, str) or not key:
+                    return False
+                if key in expanded_excl:
+                    return False
+                base = card_name_fn(key) if callable(card_name_fn) else key.rstrip("+")
+                if base and base in excl_bases:
+                    return False
+                if excl_ids and callable(id_lookup) and id_lookup(key) in excl_ids:
+                    return False
+        return True
+
+    def _first_battle_drink_blocked(self, name: str) -> bool:
+        policy = getattr(self, "_drink_first_battle_policy", None) or {
+            "enabled": True, "max_uses": -1, "unconfigured_max_uses": -1,
+        }
+        if not self._drink_first_battle_enabled.get(name, policy.get("enabled", True)):
+            return True
+        total = policy.get("max_uses", -1)
+        limit = self._drink_first_battle_limits.get(name, policy.get("unconfigured_max_uses", -1))
+        return bool(
+            (total >= 0 and sum(self._drink_used_counts.values()) >= total)
+            or (limit >= 0 and self._drink_used_counts.get(name, 0) >= limit)
+        )
+
+    def _drinks_unavailable_for_battle(self) -> bool:
+        """检查饮料栏是否不可用；仅因上一场次 1→0 清空置位且已切换至不同场次时解除，配置损坏保持 Fail-Closed。"""
+        empty_battle = getattr(self, "_drinks_empty_battle_number", None)
+        if self._drinks_unavailable and empty_battle is not None and self.hif_battle_number != empty_battle:
+            self._drinks_unavailable = False
+            self._drinks_empty_battle_number = None
+        return bool(self._drinks_unavailable)
+
+    def _is_any_drink_held_zero_click(
+        self,
+        image,
+        drink_names,
+        *,
+        is_first_battle: bool = False,
+    ) -> bool:
+        """零点击确认目标饮料至少 1 瓶在栏（复用 FastHudReader 缓存，碰撞对/未确证严格 Fail-Safe 返 False）。"""
+        if self._drinks_unavailable_for_battle() or not drink_names:
+            return False
+        wanted: set[str] = set()
+        for raw in drink_names:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            name = raw.strip()
+            if name in self._drink_disabled_names or name in self._drink_absent_names:
+                continue
+            if self._battle_drink_limit_reached(name):
+                continue
+            if is_first_battle and self._first_battle_drink_blocked(name):
+                continue
+            wanted.add(name)
+        if not wanted:
+            return False
+        bv = self._battle_vision()
+        if not bv._is_bgr_image(image):
+            return False
+        dv = self._drink_vision_module()
+        if dv is None:
+            return False
+
+        min_score = float(getattr(dv, "BAR_COUNT_MIN_SCORE", 0.80))
+        min_margin = float(getattr(dv, "BAR_COUNT_MIN_MARGIN", 0.08))
+        collision_names = {
+            n for pair in (getattr(dv, "HIGH_COLLISION_PAIRS", None) or ()) for n in pair
+        }
+        wanted = {n for n in wanted if n not in collision_names}
+        if not wanted:
+            return False
+
+        if self.__dict__.get("_drink_vision") is None:
+            slots = None
+            cached_hud = self.__dict__.get("_last_fast_hud_state")
+            if isinstance(cached_hud, tuple) and len(cached_hud) == 2 and cached_hud[0] == id(image):
+                slots = getattr(cached_hud[1], "drink_slots", None)
+            elif cached_hud is not None and not isinstance(cached_hud, tuple):
+                slots = getattr(cached_hud, "drink_slots", None)
+            if not slots:
+                engine = self.__dict__.get("_battle_perception_engine")
+                hud_reader = getattr(engine, "hud_reader", None) if engine is not None else None
+                scanner = getattr(hud_reader, "scan_drink_slots", None)
+                if callable(scanner):
+                    try:
+                        slots = scanner(image)
+                    except Exception:  # pylint: disable=broad-except
+                        slots = None
+            if slots:
+                any_occupied = False
+                all_confirmed_non_wanted = True
+                for slot in slots:
+                    if not isinstance(slot, dict) or not slot.get("occupied"):
+                        continue
+                    any_occupied = True
+                    mname = slot.get("matched_name")
+                    try:
+                        score = float(slot.get("score") or 0.0)
+                        margin = float(slot.get("margin") or 0.0)
+                    except (TypeError, ValueError):
+                        all_confirmed_non_wanted = False
+                        continue
+                    if (
+                        not isinstance(mname, str)
+                        or not mname
+                        or mname in collision_names
+                        or slot.get("collision_ambiguous")
+                        or score < min_score
+                        or margin < min_margin
+                    ):
+                        all_confirmed_non_wanted = False
+                        continue
+                    if mname in wanted:
+                        return True
+                if not any_occupied or (all_confirmed_non_wanted and self.AOJIRU_NAME not in wanted):
+                    return False
+
+        counter_fn = getattr(dv, "count_held_bar_drinks", None)
+        if not callable(counter_fn):
+            return False
+        slot_y = getattr(dv, "BATTLE_BAR_SLOT_Y", self.DRINK_SLOT_BOX_Y)
+        templates = self._get_drink_vision_templates()
+        try:
+            if templates is not None:
+                counts, _unknown = counter_fn(image, slot_y=slot_y, templates=templates)
+            else:
+                counts, _unknown = counter_fn(image, slot_y=slot_y)
+        except TypeError:
+            try:
+                counts, _unknown = counter_fn(image, slot_y=slot_y)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.debug(f"HIF本战饮料: 零点击持饮检查异常: {exc!r}")
+                return False
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(f"HIF本战饮料: 零点击持饮检查异常: {exc!r}")
+            return False
+        if not hasattr(counts, "get"):
+            return False
+        return any(int(counts.get(name, 0) or 0) >= 1 for name in wanted)
+
+    def _consume_pull_source_drink(
+        self,
+        context: Context,
+        image,
+        seq_id: str,
+        source_name: str,
+        drink_names,
+        *,
+        is_first_battle: bool = False,
+    ) -> tuple[bool, Optional[bool]]:
+        """编排反向检索用饮入口：按 source_name 检索选卡，返回 (consumed, self._last_move_target_found)。"""
+        _ = image
+        if self._drinks_unavailable_for_battle() or not source_name or not drink_names:
+            return False, None
+        eligible: list[str] = []
+        for raw in drink_names:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            name = raw.strip()
+            if name in self._drink_disabled_names or name in self._drink_absent_names:
+                continue
+            if self._battle_drink_limit_reached(name):
+                continue
+            if is_first_battle and self._first_battle_drink_blocked(name):
+                continue
+            if name not in eligible:
+                eligible.append(name)
+        if not eligible:
+            return False, None
+        prev_targets = self._followup_move_targets
+        prev_label = getattr(self, "_followup_move_label", None)
+        self._last_move_target_found = None
+        self._last_move_cards_handled = False
+        self._followup_move_targets = [source_name]
+        self._followup_move_label = "HIF出牌编排选卡"
+        label = f"HIF出牌编排「{source_name}」缺起始卡用饮"
+        _log_debug(f"HIF出牌编排详情: 缺起始卡用饮(seq={seq_id or source_name}, source={source_name}, drinks={eligible})")
+        try:
+            consumed = bool(
+                self._consume_battle_drinks(
+                    context,
+                    eligible,
+                    label,
+                    max_uses=1,
+                    remember_absent=True,
+                )
+            )
+        finally:
+            self._followup_move_targets = prev_targets
+            self._followup_move_label = prev_label
+        if not consumed:
+            return False, None
+        return True, getattr(self, "_last_move_target_found", None)
 
     def _record_pending_drink_used(self, name: Optional[str]) -> bool:
-        """宽限认定待确认用饮已离页生效时补记消耗计数与待提交去重键，防止重入双喝或破限次。"""
+        """宽限认定待确认用饮已离页生效时补记消耗计数、规则单回合计数、续喝标记与待提交去重键。"""
         if not isinstance(name, str):
             return False
         drink_name = name.strip()
@@ -378,12 +922,114 @@ class BattleDrinkMixin:
         counts = self.__dict__.setdefault("_drink_used_counts", {})
         counts[drink_name] = counts.get(drink_name, 0) + 1
         pending_dedup = self.__dict__.pop("_pending_drink_dedup", None)
+        meta = self.__dict__.pop("_pending_drink_turn_meta", None)
+        kind = None
+        key = None
         if isinstance(pending_dedup, tuple) and len(pending_dedup) == 2:
             kind, key = pending_dedup
+        elif isinstance(pending_dedup, tuple) and len(pending_dedup) == 3:
+            kind, key, extra_meta = pending_dedup
+            if meta is None and isinstance(extra_meta, dict):
+                meta = extra_meta
+        if not isinstance(meta, dict):
             if kind == "timing" and isinstance(key, tuple) and len(key) in (2, 3):
                 self.__dict__.setdefault("_drink_attempted_triggers", set()).add(key)
             elif kind == "hud" and isinstance(key, tuple) and len(key) in (2, 3):
                 self.__dict__.setdefault("_drink_hud_attempted", set()).add(key)
+            return True
+
+        meta_epoch = meta.get("epoch")
+        if type(meta_epoch) is not int:
+            meta_epoch = self._current_turn_epoch()
+        meta_rollover = meta.get("rollover_epoch")
+        if type(meta_rollover) is not int:
+            meta_rollover = int(getattr(self, "_rollover_epoch", 0) or 0)
+        meta_turn = meta.get("turn")
+        expected_after = meta.get("expected_after_count")
+
+        if kind == "timing" and isinstance(key, tuple) and len(key) in (2, 3):
+            triggers = self.__dict__.setdefault("_drink_attempted_triggers", set())
+            triggers.add(key)
+            if not meta.get("first_turn"):
+                for rule_turn in meta.get("matched_turns") or ():
+                    if type(rule_turn) is int:
+                        triggers.add((meta_epoch, "remaining_turn", rule_turn))
+            if type(meta_turn) is int:
+                turn_uses_map = self._sync_drink_rule_turn_uses(meta_turn, epoch=meta_epoch)
+                rule_ids_for_name = (meta.get("turn_rule_ids") or {}).get(drink_name) or ()
+                for rid, rcap in rule_ids_for_name:
+                    if rcap is None or int(turn_uses_map.get(rid, 0) or 0) < rcap:
+                        self._record_drink_rule_turn_use(rid, meta_turn, epoch=meta_epoch)
+                if expected_after == 0 or self._drinks_unavailable_for_battle():
+                    self._clear_all_drink_turn_cap_carryover()
+                else:
+                    matched_rules = (meta.get("matched_rules") or {}).get(drink_name) or ()
+                    was_capped = drink_name in (meta.get("turn_caps") or {})
+                    was_regular = drink_name in (meta.get("regular_drinks") or ())
+                    hit_cap_rules = [
+                        r for r in matched_rules
+                        if type(r.get("max_uses_per_turn")) is int
+                        and r["max_uses_per_turn"] >= 1
+                        and int(turn_uses_map.get(str(r.get("id") or drink_name), 0) or 0) >= r["max_uses_per_turn"]
+                    ]
+                    capped_rules = [
+                        r for r in matched_rules
+                        if type(r.get("max_uses_per_turn")) is int and r["max_uses_per_turn"] >= 1
+                    ]
+                    target_rules = hit_cap_rules or capped_rules
+                    if was_capped and target_rules:
+                        active_rule = max(target_rules, key=lambda r: int(r["max_uses_per_turn"]))
+                        active_rid = str(active_rule.get("id") or drink_name)
+                        if not self._drink_rule_battle_limit_reached(drink_name, active_rule):
+                            self._clear_drink_timing_carryover(drink_name, keep_rule_ids={active_rid})
+                            self._set_drink_turn_cap_carryover(
+                                active_rid, meta_epoch, meta_turn, rollover_epoch=meta_rollover,
+                            )
+                        else:
+                            self._clear_drink_timing_carryover(drink_name)
+                    elif was_regular and not was_capped:
+                        self._clear_drink_timing_carryover(drink_name)
+        elif kind == "hud" and isinstance(key, tuple) and len(key) in (2, 3):
+            rule_id = meta.get("rule_id")
+            max_per_turn = meta.get("max_uses_per_turn")
+            has_turn_cap = type(max_per_turn) is int and max_per_turn >= 1
+            used_this_turn = 0
+            if isinstance(rule_id, str) and rule_id and type(meta_turn) is int:
+                self._record_drink_rule_turn_use(rule_id, meta_turn, epoch=meta_epoch)
+                turn_uses_map = self._sync_drink_rule_turn_uses(meta_turn, epoch=meta_epoch)
+                used_this_turn = int(turn_uses_map.get(rule_id, 0) or 0)
+            if not has_turn_cap or used_this_turn >= max_per_turn:
+                self.__dict__.setdefault("_drink_hud_attempted", set()).add(key)
+            if expected_after == 0 or self._drinks_unavailable_for_battle():
+                self._clear_all_drink_turn_cap_carryover()
+            else:
+                if meta.get("is_regular"):
+                    self._clear_drink_hud_carryover(drink_name, keep_rule_ids={rule_id} if rule_id else None)
+                trigger = meta.get("trigger", "hud_condition")
+                is_timed_hud_capped = (
+                    has_turn_cap
+                    and isinstance(rule_id, str)
+                    and bool(rule_id)
+                    and type(meta_turn) is int
+                    and trigger in ("remaining_turn", "first_turn")
+                    and (trigger != "remaining_turn" or meta.get("rule_turn") is not None)
+                )
+                if is_timed_hud_capped:
+                    rule_stub = {
+                        "first_battle_enabled": meta.get("first_battle_enabled", True),
+                        "second_battle_enabled": meta.get("second_battle_enabled", True),
+                        "first_battle_max_uses": meta.get("first_battle_max_uses", -1),
+                    }
+                    if used_this_turn >= max_per_turn:
+                        if not self._drink_rule_battle_limit_reached(drink_name, rule_stub):
+                            self._clear_drink_hud_carryover(drink_name, keep_rule_ids={rule_id})
+                            self._set_drink_turn_cap_carryover(
+                                rule_id, meta_epoch, meta_turn, rollover_epoch=meta_rollover,
+                            )
+                        else:
+                            self._clear_drink_hud_carryover(drink_name)
+                    elif self._drink_rule_battle_limit_reached(drink_name, rule_stub):
+                        self._clear_drink_hud_carryover(drink_name)
         return True
 
     def _rule_enabled_for_current_battle(self, first_enabled: bool, second_enabled: bool) -> bool:
@@ -453,6 +1099,12 @@ class BattleDrinkMixin:
             return None
         if hasattr(self, "_sequence_hud_allowed") and not self._sequence_hud_allowed(key):
             return None
+        if hasattr(self, "_sequence_custom_filter") and hasattr(self, "_card_matches_custom_filter"):
+            source_filter = self._sequence_custom_filter(key, "source")
+            if source_filter != "any":
+                chosen = getattr(self, "_last_decided_card", None)
+                if chosen is not None and not self._card_matches_custom_filter(chosen, source_filter):
+                    return None
         return {'before': rule['drinks']['before'], 'after': rule['drinks']['after'],
                 'move_targets': rule['targets'] or None, 'label': f'HIF出牌编排「{key}」'}
 
@@ -465,15 +1117,18 @@ class BattleDrinkMixin:
                 any_incomplete = True
                 break
             # 用饮后出现选卡页时，按这条编排的后续候选选卡。
+            prev_label = getattr(self, "_followup_move_label", None)
             self._followup_move_targets = list(move_targets) if move_targets else None
+            self._followup_move_label = "HIF出牌编排选卡" if move_targets else prev_label
             self._last_drink_consume_completed = None
             try:
-                if self._consume_battle_drinks(context, [name], f'{label}「{name}」', max_uses=1, remember_absent=True):
+                if self._consume_battle_drinks(context, [name], label, max_uses=1, remember_absent=True):
                     used = True
                 elif self._last_drink_consume_completed is False:
                     any_incomplete = True
             finally:
                 self._followup_move_targets = None
+                self._followup_move_label = prev_label
         self._last_drink_consume_completed = used or not any_incomplete
         return used
 
@@ -494,7 +1149,16 @@ class BattleDrinkMixin:
         self._paired_card = paired
         self._paired_unusable_count = 0
         self._paired_deadline = self._drink_now() + self.TIME_OUT
-        logger.info(f"{plan['label']}: 前置饮料已用，锁定「{decision['key']}」，重新定位后出牌")
+        chosen_card = getattr(self, "_last_decided_card", None)
+        if not (isinstance(chosen_card, dict) and chosen_card.get("key") == decision.get("key")):
+            chosen_card = decision
+        card_label = self._card_label(
+            decision.get("key"),
+            chosen_card.get("upgraded"),
+            chosen_card.get("customized"),
+            chosen_card.get("custom_count"),
+        )
+        logger.info(f"{plan['label']}: 前置饮料已用，锁定「{card_label}」，重新确认手牌位置后打出")
         return True
 
     def _schedule_sequence_after(self, decision: dict) -> None:
@@ -526,7 +1190,7 @@ class BattleDrinkMixin:
             and not self._extra_turn_transition
         )
         if not same_turn:
-            logger.info(f"{pending['label']}: 打出后回合已结束，跳过后置饮料，不补喝")
+            logger.info(f"{pending['label']}: 打出后已离开原回合，跳过后置饮料，不补喝")
             return False
         return self._consume_sequence_drinks(context, pending['after'], f"{pending['label']}后置", pending['move_targets'])
 
@@ -541,15 +1205,15 @@ class BattleDrinkMixin:
             state.waiting_attempted = True
             return False
         self._last_drink_consume_completed = None
-        used = self._consume_sequence_drinks(context, names, f'HIF出牌编排「{state.active}」等待', rule['targets'])
+        used = self._consume_sequence_drinks(context, names, f'HIF出牌编排「{state.active}」缺后续卡用饮', rule['targets'])
         if used or self._last_drink_consume_completed is not False:
             state.waiting_attempted = True
         if used:
             self._reset_hif_recognition()
         return used
 
-    def _recover_paired_drink(self, context) -> None:
-        """前置饮料已确认用过；只放弃未完成的这次出牌。"""
+    def _recover_paired_drink(self, context, *, reason: str = "timeout") -> None:
+        """前置饮料已确认用过；先确认处于战斗或结算安全页，战斗结束静默清理，超时则告警并放弃本次锁定。"""
         # 结算次へ需跨帧连续命中才判定结束；计数必须在各帧间共用，每帧新建计数永远达不到要求。
         battle_end_count = [0]
 
@@ -575,10 +1239,20 @@ class BattleDrinkMixin:
                 return bool(hud and hud.hit)
             except TypeError:
                 return True
-        if context is None or not common._hif_observe_result(context, safe):
-            self._abort_drink_flow(context, 'HIF出牌编排: 未确认安全战斗/结算页，保留现场停止')
         key = (self._paired_card or {}).get('key')
-        logger.warning(f'HIF安全降级: 前置饮料已用但「{key}」未能打出，解除锁定；本场这张卡不再用前置饮料，不补喝')
+        if context is None or not common._hif_observe_result(context, safe):
+            self._abort_drink_flow(
+                context,
+                f"HIF出牌编排: 前置饮料已用但未能打出「{key}」，且无法确认当前处于战斗或结算界面",
+            )
+        if reason == "battle_end":
+            _log_debug(f"HIF出牌编排: 本战已结束，清理未打出的前置锁定卡「{key}」")
+            self._paired_card = self._paired_deadline = None
+            self._paired_unusable_count = 0
+            return
+        logger.warning(
+            f"HIF出牌编排: 前置饮料已用但「{key}」等待{self.TIME_OUT:.0f}秒仍未能打出，取消锁定（本场这张卡不再使用前置饮料）"
+        )
         self._paired_card = self._paired_deadline = None
         self._paired_unusable_count = 0
         if key:
@@ -588,51 +1262,79 @@ class BattleDrinkMixin:
         if self._paired_card is None:
             self._paired_unusable_count = 0
             return
-        hand_results = [
-            result for result in results
-            if result.label in ('cards', 'suggestions', 'useless') and result.score >= 0.5
-            and self._in_range(result.box) and result.box[2] >= 90
-            and 180 <= result.box[3] <= 330 and result.box[1] + result.box[3] <= 1170
-        ]
-        rescued_ids = set()
+        bv = self._battle_vision()
+        valid_fn = getattr(self, "_hif_valid_hand_result", None)
         if image is not None and hasattr(self, "_hif_partition_useless"):
-            _, _, rescued_ids = self._hif_partition_useless(results, image)
+            true_useless, _, rescued_ids = self._hif_partition_useless(results, image)
+        else:
+            true_useless = [
+                r for r in results or ()
+                if getattr(r, "label", None) == "useless"
+                and (valid_fn(r) if callable(valid_fn) else True)
+            ]
+            rescued_ids = set()
+        strong_useless = [
+            r for r in true_useless
+            if getattr(r, "score", 0) >= getattr(self, "HIF_USELESS_SUPPRESS_MIN_SCORE", 0.80)
+        ]
+        suppress_fn = getattr(self, "_hif_suppressed_by_useless", None)
+        hand_entries = []
+        for result in results or ():
+            label = getattr(result, "label", None)
+            if label not in ('cards', 'suggestions', 'useless'):
+                continue
+            if callable(valid_fn):
+                if not valid_fn(result):
+                    continue
+            else:
+                box = common.coerce_box4(getattr(result, "box", None), require_positive=True)
+                if not (
+                    box is not None and getattr(result, "score", 0) >= 0.5
+                    and self._in_range(box) and 0 <= box[0] < 720 and box[2] >= 90
+                    and 180 <= box[3] <= 330 and box[1] + box[3] <= 1170
+                ):
+                    continue
+            score = getattr(result, "score", 0)
+            trimmed = bv.trim_overwide_hand_box(result.box, score)
+            if label != 'useless' and callable(suppress_fn) and suppress_fn(trimmed, score, strong_useless):
+                continue
+            hand_entries.append((result, trimmed))
         # 抽牌/换手前置饮料使原手牌移位或新增可出牌时，绝不凭用饮前旧框误解锁并诱发二次用饮。
         pre_boxes = self._paired_card.get("hand_boxes")
         if pre_boxes:
             unique_slots = []
-            for res in sorted(hand_results, key=lambda r: r.box[2] * r.box[3], reverse=True):
-                if not any(self._hif_duplicate_box(res.box, other.box) for other in unique_slots):
-                    unique_slots.append(res)
+            for res, tbox in sorted(hand_entries, key=lambda item: item[1][2] * item[1][3], reverse=True):
+                if not any(self._hif_duplicate_box(tbox, other_box) for _, other_box in unique_slots):
+                    unique_slots.append((res, tbox))
             tol = getattr(self, "CARD_HAND_X_TOLERANCE", 30)
             used_indices = set()
             for old in pre_boxes:
                 old_cx = old[0] + old[2] // 2
                 candidates = [
-                    (abs((cur.box[0] + cur.box[2] // 2) - old_cx), idx)
-                    for idx, cur in enumerate(unique_slots)
-                    if idx not in used_indices and abs((cur.box[0] + cur.box[2] // 2) - old_cx) <= tol
+                    (abs((cur_box[0] + cur_box[2] // 2) - old_cx), idx)
+                    for idx, (_, cur_box) in enumerate(unique_slots)
+                    if idx not in used_indices and abs((cur_box[0] + cur_box[2] // 2) - old_cx) <= tol
                 ]
                 if not candidates:
                     self._paired_unusable_count = 0
                     return
                 used_indices.add(min(candidates)[1])
             playable_slots = sum(
-                1 for res in unique_slots
+                1 for res, _ in unique_slots
                 if res.label in ('cards', 'suggestions') or id(res) in rescued_ids
             )
             if playable_slots > max(0, len(pre_boxes) - 1):
                 self._paired_unusable_count = 0
                 return
         box = self._paired_card['box']
-        matches = [result for result in hand_results if self._hif_duplicate_box(result.box, box)]
+        matches = [res for res, tbox in hand_entries if self._hif_duplicate_box(tbox, box)]
         unusable = bool(matches) and all(
             result.label == 'useless' and id(result) not in rescued_ids for result in matches
         )
         self._paired_unusable_count = self._paired_unusable_count + 1 if unusable else 0
         if self._paired_unusable_count >= 2:
             key = self._paired_card.get('key')
-            logger.info(f"HIF出牌编排: 连续两帧确认{key}游戏内不可用，解除锁定并重新决策")
+            logger.info(f"HIF出牌编排: 确认「{key}」当前不可打出，取消锁定并重新选牌（本场这张卡不再重复使用前置饮料）")
             self._paired_card = None
             self._paired_deadline = None
             self._paired_unusable_count = 0
@@ -641,12 +1343,12 @@ class BattleDrinkMixin:
 
     @staticmethod
     def _describe_drink_timing(mode: str, turn=None) -> str:
-        """日志用的饮料时机文字。"""
+        """日志用的饮料时机文字（与前台面板术语对齐）。"""
         return {
-            "first_turn": "开场第1回合",
-            "never": "不使用",
+            "first_turn": "每场第1回合",
+            "never": "不自动使用",
             "combo_only": "只在出牌编排中使用",
-            "hud_condition": "HUD条件用饮",
+            "hud_condition": "按战斗条件触发",
         }.get(mode, f"剩余{turn}回合" if mode == "remaining_turn" else str(mode))
 
     @staticmethod
@@ -696,7 +1398,6 @@ class BattleDrinkMixin:
         card_id_to_key: Optional[dict[int, str]] = None,
         fallback_index: int = 0,
     ) -> bool:
-        """校验并登记单条依赖 HUD 的条件用饮规则；规则无效时保守跳过。"""
         if not isinstance(rule, dict):
             return False
         name = rule.get("drink_name") or rule.get("name")
@@ -707,30 +1408,83 @@ class BattleDrinkMixin:
         if not isinstance(name, str) or not name.strip():
             return False
         conds = rule.get("conditions")
-        if not isinstance(conds, list) or not conds:
+        if conds is None:
+            conds = []
+        if not isinstance(conds, list):
             return False
-        errors = hud_vision.validate_hud_conditions(conds)
-        if errors:
-            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」条件无效，已忽略: {'; '.join(errors)}")
+        id_map = card_id_to_key if card_id_to_key is not None else (getattr(self, "_card_id_to_key", None) or {})
+        raw_hand_ids = rule.get("hand_contains_card_ids")
+        if raw_hand_ids is None:
+            hand_ids: list[int] = []
+        elif isinstance(raw_hand_ids, list) and all(type(cid) is int and cid > 0 for cid in raw_hand_ids):
+            hand_ids = list(dict.fromkeys(raw_hand_ids))
+        else:
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「手牌包含」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} hand_contains_card_ids={raw_hand_ids!r}")
             return False
+        hand_names: list[str] = []
+        raw_hand_names = rule.get("hand_contains_card_names") or []
+        if isinstance(raw_hand_names, list):
+            hand_names.extend(item for item in raw_hand_names if isinstance(item, str) and item.strip())
+        for cid in hand_ids:
+            mapped = id_map.get(cid)
+            if mapped and mapped not in hand_names:
+                hand_names.append(mapped)
+        raw_excl_ids = rule.get("hand_excludes_card_ids")
+        if raw_excl_ids is None:
+            excl_ids: list[int] = []
+        elif isinstance(raw_excl_ids, list) and all(type(cid) is int and cid > 0 for cid in raw_excl_ids):
+            excl_ids = list(dict.fromkeys(raw_excl_ids))
+        else:
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「手牌不含」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} hand_excludes_card_ids={raw_excl_ids!r}")
+            return False
+        excl_names: list[str] = []
+        raw_excl_names = rule.get("hand_excludes_card_names") or []
+        if isinstance(raw_excl_names, list):
+            excl_names.extend(item for item in raw_excl_names if isinstance(item, str) and item.strip())
+        for cid in excl_ids:
+            mapped = id_map.get(cid)
+            if mapped and mapped not in excl_names:
+                excl_names.append(mapped)
+        make_hand_room = rule.get("make_hand_room", False)
+        if not isinstance(make_hand_room, bool):
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「满5张先腾空位」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} make_hand_room={make_hand_room!r}")
+            return False
+        min_playable = rule.get("min_playable_cards")
+        if min_playable is not None and (type(min_playable) is not int or min_playable < 1):
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「最少可出牌数」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} min_playable_cards={min_playable!r}")
+            return False
+        has_hand_precond = bool(hand_ids or hand_names or excl_ids or excl_names or min_playable is not None)
+        if not conds and not has_hand_precond:
+            return False
+        if conds:
+            errors = self._validate_drink_hud_conditions(conds)
+            if errors:
+                logger.warning(f"HIF本战饮料: 饮料「{name}」规则的战斗条件无效，已忽略（{'；'.join(errors)}）")
+                return False
         trigger = rule.get("trigger", "hud_condition")
         if trigger not in ("hud_condition", "any_turn", "first_turn", "remaining_turn"):
-            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」trigger无效={trigger!r}，已忽略")
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「触发时机」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} trigger={trigger!r}")
             return False
         turn = rule.get("turn")
         if trigger == "remaining_turn":
             has_turn_cond = any(isinstance(c, dict) and c.get("metric") == "remaining_turns" for c in conds)
             if turn is None:
                 if not has_turn_cond:
-                    logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」缺少 turn 或 remaining_turns 条件，已忽略")
+                    logger.warning(f"HIF本战饮料: 饮料「{name}」规则缺少触发回合或剩余回合条件，已忽略")
                     return False
             elif not isinstance(turn, int) or isinstance(turn, bool) or not 1 <= turn <= 99:
-                logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」turn无效={turn!r}，已忽略")
+                logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「触发回合」配置无效，已忽略")
+                _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} turn={turn!r}")
                 return False
         first_enabled = rule.get("first_battle_enabled", True)
         second_enabled = rule.get("second_battle_enabled", True)
         if not isinstance(first_enabled, bool) or not isinstance(second_enabled, bool):
-            logger.warning(f"HIF本战HUD条件用饮: 规则「{rule.get('id', name)}」一二战开关无效，已忽略")
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的本战1/2开关配置无效，已忽略")
             return False
         if not first_enabled and not second_enabled:
             return False
@@ -742,7 +1496,6 @@ class BattleDrinkMixin:
         if isinstance(raw_names, list):
             retrieve_names.extend(item for item in raw_names if isinstance(item, str) and item.strip())
         raw_ids = rule.get("retrieve_card_ids") or []
-        id_map = card_id_to_key if card_id_to_key is not None else (getattr(self, "_card_id_to_key", None) or {})
         if isinstance(raw_ids, list) and id_map:
             for cid in raw_ids:
                 if isinstance(cid, int) and not isinstance(cid, bool) and cid in id_map:
@@ -752,6 +1505,15 @@ class BattleDrinkMixin:
         limit = rule.get("first_battle_max_uses", -1)
         if not self._valid_drink_use_limit(limit):
             limit = -1
+        raw_mut = rule.get("max_uses_per_turn")
+        if raw_mut is None:
+            max_uses_per_turn = None
+        elif type(raw_mut) is int and raw_mut >= 1:
+            max_uses_per_turn = raw_mut
+        else:
+            logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「单回合最多」配置无效，已忽略")
+            _log_debug(f"HIF条件用饮详情: 规则={rule.get('id', name)} max_uses_per_turn={raw_mut!r}")
+            return False
         rules = self.__dict__.setdefault("_drink_hud_rules", [])
         rules.append({
             "id": rule_id.strip(),
@@ -760,9 +1522,16 @@ class BattleDrinkMixin:
             "turn": turn if trigger == "remaining_turn" else None,
             "conditions": list(conds),
             "retrieve_card_names": retrieve_names,
+            "hand_contains_card_ids": hand_ids,
+            "hand_contains_card_names": hand_names,
+            "hand_excludes_card_ids": excl_ids,
+            "hand_excludes_card_names": excl_names,
+            "make_hand_room": make_hand_room,
+            "min_playable_cards": min_playable,
             "first_battle_enabled": first_enabled,
             "second_battle_enabled": second_enabled,
             "first_battle_max_uses": limit,
+            "max_uses_per_turn": max_uses_per_turn,
         })
         self._hud_required_metrics = None
         return True
@@ -805,7 +1574,7 @@ class BattleDrinkMixin:
                 or not isinstance(fbp.get("enabled", True), bool)
                 or any(not self._valid_drink_use_limit(fbp.get(k, -1)) for k in ("max_uses", "unconfigured_max_uses"))
             ):
-                raise ValueError(f"{self.profession}一战饮料配置无效")
+                raise ValueError(f"{self.profession}本战1饮料配置无效")
             self._drink_first_battle_policy.update(fbp)
 
         if "default_timing" in drinks_cfg:
@@ -816,7 +1585,7 @@ class BattleDrinkMixin:
 
         raw_rules = drinks_cfg.get("battle_rules") or []
         if not isinstance(raw_rules, list):
-            raise ValueError("饮料 battle_rules 不是数组")
+            raise ValueError("本战饮料规则列表格式无效")
         # 同一种饮料可能配置多条规则：单条规则非法仅跳过该条，绝不把整瓶饮料误加入 _drink_disabled_names。
         rules_by_drink: dict[str, list[tuple[int, dict]]] = {}
         for idx, rule in enumerate(raw_rules):
@@ -843,11 +1612,22 @@ class BattleDrinkMixin:
                 first_en = rule.get("first_battle_enabled", True)
                 second_en = rule.get("second_battle_enabled", True)
                 if not isinstance(first_en, bool) or not isinstance(second_en, bool):
-                    logger.warning(f"HIF本战饮料: 规则「{rule.get('id', name)}」一二战开关无效，跳过该条")
+                    logger.warning(f"HIF本战饮料: 饮料「{name}」规则的本战1/2开关无效，跳过该条")
+                    _log_debug(f"HIF本战饮料详情: 规则={rule.get('id', name)} first={first_en!r} second={second_en!r}")
                     continue
                 limit = rule.get("first_battle_max_uses", -1)
                 if not self._valid_drink_use_limit(limit):
-                    logger.warning(f"HIF本战饮料: 规则「{rule.get('id', name)}」一战上限无效，跳过该条")
+                    logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「本战1单种上限」无效，跳过该条")
+                    _log_debug(f"HIF本战饮料详情: 规则={rule.get('id', name)} first_battle_max_uses={limit!r}")
+                    continue
+                raw_mut = rule.get("max_uses_per_turn")
+                if raw_mut is None:
+                    max_uses_per_turn = None
+                elif type(raw_mut) is int and raw_mut >= 1:
+                    max_uses_per_turn = raw_mut
+                else:
+                    logger.warning(f"HIF本战饮料: 饮料「{name}」规则的「单回合最多」配置无效，跳过该条")
+                    _log_debug(f"HIF本战饮料详情: 规则={rule.get('id', name)} max_uses_per_turn={raw_mut!r}")
                     continue
                 if not first_en and not second_en:
                     first_flags.append(False)
@@ -856,7 +1636,14 @@ class BattleDrinkMixin:
                 conds = rule.get("conditions") or []
                 trigger = rule.get("trigger")
                 turn_val = rule.get("turn")
-                if rule.get("follow_default") is True and not conds:
+                has_hand_precond = bool(
+                    rule.get("hand_contains_card_ids")
+                    or rule.get("hand_contains_card_names")
+                    or rule.get("hand_excludes_card_ids")
+                    or rule.get("hand_excludes_card_names")
+                    or rule.get("min_playable_cards") is not None
+                )
+                if rule.get("follow_default") is True and not conds and not has_hand_precond:
                     trigger = self._drink_default_timing.get("mode", "remaining_turn")
                     turn_val = self._drink_default_timing.get("turn") if trigger == "remaining_turn" else None
                 timing_entry = None
@@ -869,12 +1656,12 @@ class BattleDrinkMixin:
                     timing_entry = {"mode": "combo_only"}
                     self._drink_specific_timings.setdefault(name, {"mode": "combo_only"})
                     accepted = True
-                elif trigger == "hud_condition" and not conds:
+                elif trigger == "hud_condition" and not conds and not has_hand_precond:
                     # 空 hud_condition 显式按 never 保留开关与限次，绝不跳过导致回落 default_timing。
                     timing_entry = {"mode": "never"}
                     self._drink_specific_timings.setdefault(name, {"mode": "never"})
                     accepted = True
-                elif conds:
+                elif conds or has_hand_precond:
                     if self._register_hud_drink_rule(
                         {**rule, "drink_name": name},
                         drink_id_to_name=drink_id_to_name,
@@ -899,11 +1686,19 @@ class BattleDrinkMixin:
                     accepted = True
                 if not accepted:
                     continue
+                raw_rule_id = rule.get("id")
+                rule_id = (
+                    raw_rule_id.strip()
+                    if isinstance(raw_rule_id, str) and raw_rule_id.strip()
+                    else f"timing_drink_{idx}_{name}"
+                )
                 timing_list.append({
                     **timing_entry,
+                    "id": rule_id,
                     "first_battle_enabled": first_en,
                     "second_battle_enabled": second_en,
                     "first_battle_max_uses": limit,
+                    "max_uses_per_turn": max_uses_per_turn,
                 })
                 all_accepted_limits.append(limit)
                 if first_en:
@@ -938,27 +1733,40 @@ class BattleDrinkMixin:
     def _valid_drink_use_limit(value) -> bool:
         return isinstance(value, int) and not isinstance(value, bool) and -1 <= value <= 4
 
-    def _battle_drink_limit_reached(self, name: str) -> bool:
+    def _battle_drink_limit_reason(self, name: str) -> Optional[str]:
+        """返回饮料被规则上限/场次开关拦截的具体中文原因；未受限返回 None。"""
+        active_turn_caps = getattr(self, "_active_drink_turn_limits", None)
+        if isinstance(active_turn_caps, dict) and name in active_turn_caps:
+            rem_cap = active_turn_caps[name]
+            if type(rem_cap) is int and rem_cap <= 0:
+                return "已达到单回合最多上限，本回合保留"
         # 仅确认二战放开一战限制；场次未知时双边保守（同时遵守一战策略与二战禁用）。
         if self.hif_battle_number == 2:
-            return name in self._drink_second_battle_disabled
+            return "本战2已禁用，保留" if name in self._drink_second_battle_disabled else None
         if self.hif_battle_number is None and name in self._drink_second_battle_disabled:
-            return True
+            return "场次未确认且本战2已禁用，保守保留"
         policy = self._drink_first_battle_policy
         if not self._drink_first_battle_enabled.get(name, policy["enabled"]):
-            return True
+            return "本战1未启用，保留"
         total = policy["max_uses"]
+        if total >= 0 and sum(self._drink_used_counts.values()) >= total:
+            return "已达到本战1总使用上限，保留"
         limit = self._drink_first_battle_limits.get(name, policy["unconfigured_max_uses"])
         active_limits = getattr(self, "_active_drink_rule_limits", None)
         if active_limits and name in active_limits:
             rule_limit = active_limits[name]
             if rule_limit >= 0:
                 limit = rule_limit if limit < 0 else min(limit, rule_limit)
-        return (total >= 0 and sum(self._drink_used_counts.values()) >= total
-                or limit >= 0 and self._drink_used_counts.get(name, 0) >= limit)
+        if limit >= 0 and self._drink_used_counts.get(name, 0) >= limit:
+            return "已达到本战1单种上限，保留"
+        return None
+
+    def _battle_drink_limit_reached(self, name: str) -> bool:
+        return self._battle_drink_limit_reason(name) is not None
 
     def _load_hif_battle_drink_policy(self) -> None:
         """加载当前职业的本战用饮规则；配置损坏时停止自动喝饮料。"""
+        self._drink_id_to_name = {}
         self._drink_catalog_by_key = {}
         self._drink_imported_names = []
         self._drink_specific_timings = {}
@@ -972,10 +1780,12 @@ class BattleDrinkMixin:
         self._drink_hud_rules = []
         self._hud_required_metrics = None
         self._drinks_unavailable = False
+        self._drinks_empty_battle_number = None
         try:
             with open(common.HIF_DRINK_CATALOG_PATH, encoding="utf-8") as file:
                 catalog = json.load(file)["drinks"]
             by_id = {item["id"]: item["name"] for item in catalog}
+            self._drink_id_to_name = dict(by_id)
             self._drink_catalog_by_key = {
                 common._hif_drink_name_key(name): name for name in by_id.values()
             }
@@ -996,8 +1806,8 @@ class BattleDrinkMixin:
                     getattr(self, "_card_id_to_key", None),
                 )
                 logger.debug(
-                    f"HIF本战饮料(v2): 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
-                    f"不使用={len(self._drink_disabled_names)}，HUD条件规则={len(self._drink_hud_rules)}，"
+                    f"HIF本战饮料: 职业={self.profession}，已导入={len(self._drink_imported_names)}，"
+                    f"不使用={len(self._drink_disabled_names)}，战斗条件规则={len(self._drink_hud_rules)}，"
                     f"未指定饮料时机={self._describe_drink_timing(self._drink_default_timing['mode'], self._drink_default_timing.get('turn'))}"
                 )
                 return
@@ -1015,12 +1825,12 @@ class BattleDrinkMixin:
             self._drink_default_timing = fallback
             policies = config.get("first_battle_policy_profiles", {})
             if not isinstance(policies, dict):
-                raise ValueError("一战饮料配置结构无效")
+                raise ValueError("本战1饮料配置结构无效")
             policy = policies.get(self.profession, {})
             if (not isinstance(policy, dict) or not isinstance(policy.get("enabled", True), bool)
                     or any(not self._valid_drink_use_limit(policy.get(key, -1))
                            for key in ("max_uses", "unconfigured_max_uses"))):
-                raise ValueError(f"{self.profession}一战饮料配置无效")
+                raise ValueError(f"{self.profession}本战1饮料配置无效")
             self._drink_first_battle_policy.update(policy)
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("id") not in by_id:
@@ -1031,14 +1841,14 @@ class BattleDrinkMixin:
                 self._drink_imported_names.append(name)
                 limit = entry.get("first_battle_max_uses", -1)
                 if not self._valid_drink_use_limit(limit):
-                    raise ValueError(f"{name}一战使用上限无效")
+                    raise ValueError(f"{name}本战1使用上限无效")
                 self._drink_first_battle_limits[name] = limit
                 if "disabled" in entry and ("first_battle_enabled" not in entry or "second_battle_enabled" not in entry):
                     common._hif_note_incompatible("饮料")
                 first = entry.get("first_battle_enabled", True)
                 second = entry.get("second_battle_enabled", True)
                 if not isinstance(first, bool) or not isinstance(second, bool):
-                    raise ValueError(f"{name}一二战使用开关无效")
+                    raise ValueError(f"{name}本战1/2使用开关无效")
                 self._drink_first_battle_enabled[name] = first
                 if not second:
                     self._drink_second_battle_disabled.add(name)
@@ -1078,6 +1888,7 @@ class BattleDrinkMixin:
                 f"{self._describe_drink_timing(self._drink_default_timing['mode'], self._drink_default_timing.get('turn'))}"
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            self._drink_id_to_name = {}
             self._drink_catalog_by_key = {}
             self._drink_imported_names = []
             self._drink_specific_timings = {}
@@ -1085,12 +1896,14 @@ class BattleDrinkMixin:
             self._drink_disabled_names = set()
             self._drink_default_timing = {"mode": "never"}
             self._drinks_unavailable = True
+            self._drinks_empty_battle_number = None
             self._drink_first_battle_policy = {"enabled": False, "max_uses": 0, "unconfigured_max_uses": 0}
             self._drink_first_battle_limits = {}
             self._drink_first_battle_enabled = {}
             self._drink_second_battle_disabled = set()
             self._drink_hud_rules = []
-            logger.warning(f"HIF本战饮料: 配置读取失败，停止自动使用饮料: {exc!r}")
+            logger.warning(f"HIF本战饮料: 配置读取失败，停止自动使用饮料（{exc}）")
+            _log_debug(f"HIF本战饮料配置读取失败详情: {exc!r}")
 
     @classmethod
     def _battle_drink_identity_from_results(cls, results, catalog_by_key: dict) -> tuple:
@@ -1134,7 +1947,8 @@ class BattleDrinkMixin:
             except HifDrinkFlowError:
                 raise
             except Exception as exc:  # pylint: disable=broad-except
-                logger.warning(f"HIF本战饮料: 详情读名异常 {exc!r}")
+                logger.warning(f"HIF本战饮料: 详情名称识别异常，稍后重试（{exc}）")
+                _log_debug(f"HIF本战饮料详情: 名称识别异常 {exc!r}")
             if attempt == 0:
                 if not self._wait_running(context, 0.2):
                     return None, raw
@@ -1151,10 +1965,10 @@ class BattleDrinkMixin:
                 states.append('drink')
             elif any(abs(r.box[0] - self.DRINK_EMPTY_CUP_DX - x) <= self.DRINK_SLOT_TOLERANCE for r in cups):
                 states.append('cup')
-            elif self._confirm_weak_drink_slot(context, image, x):
-                states.append('drink')
             elif score < self.DRINK_SLOT_WEAK_SCORE:
                 states.append('low')
+            elif self._confirm_weak_drink_slot(context, image, x):
+                states.append('drink')
             else:
                 states.append('weak')
         return states
@@ -1168,11 +1982,11 @@ class BattleDrinkMixin:
     _DRINK_SLOT_STATES_ORIG = _drink_slot_states
 
     @staticmethod
-    def _merge_slot_evidence(seen: set) -> str:
-        """任一帧命中且从未见空杯即有瓶；见空杯且从未命中即空槽；只见低分亦为空槽；其余不确定。"""
+    def _merge_slot_evidence(seen: set, *, require_cup: bool = False) -> str:
+        """任一帧命中且从未见空杯即有瓶；见空杯且从未命中即空槽；非严格模式只见低分亦为空槽；其余不确定。"""
         if 'drink' in seen:
             return 'unknown' if 'cup' in seen else 'drink'
-        if 'cup' in seen or seen == {'low'}:
+        if 'cup' in seen or (not require_cup and seen == {'low'}):
             return 'empty'
         return 'unknown'
 
@@ -1208,12 +2022,17 @@ class BattleDrinkMixin:
                         return boxes
                 if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
                     return None
-            logger.warning(f"HIF本战饮料: 饮料栏四槽证据不足 {[sorted(s) for s in seen]}，不据此计数")
+            _log_debug(f"HIF本战饮料详情: 饮料栏四槽证据不足 {[sorted(s) for s in seen]}，不据此计数")
             return None
         except HifDrinkFlowError:
             raise
         except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: 饮料栏定位异常 {exc!r}")
+            self._hif_log_changed(
+                "drink_box_err",
+                f"HIF本战饮料: 饮料栏识别异常，暂跳过本轮检查（{exc}）",
+                level="warning",
+            )
+            _log_debug(f"HIF本战饮料详情: 饮料栏定位异常 {exc!r}")
             return None
 
     _BATTLE_DRINK_BOXES_ORIG = _battle_drink_boxes
@@ -1232,8 +2051,58 @@ class BattleDrinkMixin:
             and "_drink_slot_states" not in self.__dict__
         )
 
+    def _quick_prescreen_drink_bar(
+        self, context: Context, wanted: set[str],
+    ) -> tuple[str, Optional[list], Optional[tuple]]:
+        """3.0s 前置等待前的轻量 1 帧空栏/视觉预筛快检：仅在亮 SKIP 且尾部空槽全由正空杯确认时才跳过延迟。"""
+        if context.tasker.stopping:
+            return "stopped", None, None
+        bv = self._battle_vision()
+        try:
+            image = self._drink_screencap(context)
+            if bv._is_bgr_image(image):
+                if image.shape[:2] != (1280, 720) or not hud_vision._is_playable_skip_card_bright(image):
+                    return "need_scan", None, None
+            rings_reco = context.run_recognition("ProduceHIF__ProduceCheckDrinkButton", image)
+            cups_reco = context.run_recognition("ProduceHIF__ProduceDrinkEmptySlot", image)
+            boxes = self._dedup_drink_bar_boxes(
+                rings_reco.filtered_results if rings_reco and rings_reco.hit else []
+            )
+            frame_states = self._drink_slot_states_from_recos(context, image, rings_reco, cups_reco)
+        except HifDrinkFlowError:
+            raise
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(f"HIF本战饮料: 前置轻量预筛异常，回退完整流程: {exc!r}")
+            return "need_scan", None, None
+
+        # 单帧预筛严禁将无空杯支撑的 'low' 当作 'empty'，防止遮挡帧绕过 pre_delay 烧毁触发。
+        merged = [self._merge_slot_evidence({state}, require_cup=True) for state in frame_states]
+        slot_boxes = self._drink_slot_boxes(merged) if "unknown" not in merged else None
+        if slot_boxes is None:
+            return "need_scan", None, None
+        if not slot_boxes:
+            return "empty", [], (image, boxes, frame_states)
+        if self._drink_vision_usable() and bv._is_bgr_image(image):
+            slot_rarities = self._detect_battle_ring_rarities(context, image)
+            all_skippable = True
+            for box in slot_boxes:
+                verdict = self._prescreen_battle_drink_slot(
+                    context,
+                    image,
+                    box,
+                    wanted,
+                    rarity_hint=slot_rarities.get(box[0]),
+                    rarity_checked=True,
+                )
+                if not (verdict and verdict.get("can_skip")):
+                    all_skippable = False
+                    break
+            if all_skippable:
+                return "all_skipped", slot_boxes, None
+        return "need_scan", slot_boxes, None
+
     def _wait_and_scan_drink_boxes(
-        self, context: Context, expected_count: Optional[int] = None,
+        self, context: Context, expected_count: Optional[int] = None, *, initial_frame=None,
     ) -> tuple[bool, Optional[list]]:
         """单次 3 帧稳态同步完成四槽证据汇总（完整保留 3 帧稳态与轮询步长，消除重复 3 帧采样）。"""
         self._last_drink_bar_image = None
@@ -1243,6 +2112,16 @@ class BattleDrinkMixin:
         previous = None
         stable = 0
         seen = [set() for _ in self.DRINK_SLOT_XS]
+        if initial_frame is not None:
+            init_img, init_boxes, init_states = initial_frame
+            if expected_count is None or len(init_boxes) == expected_count:
+                previous = self._drink_list_signature(init_boxes)
+                stable = 1
+                seen = [{state} for state in init_states]
+                if bv._is_bgr_image(init_img):
+                    self._last_drink_bar_image = init_img
+                if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
+                    return False, None
         while self._drink_now() < deadline:
             if context.tasker.stopping:
                 return False, None
@@ -1257,7 +2136,12 @@ class BattleDrinkMixin:
             except HifDrinkFlowError:
                 raise
             except Exception as exc:  # pylint: disable=broad-except
-                logger.warning(f"HIF本战饮料: 饮料栏识别异常 {exc!r}")
+                self._hif_log_changed(
+                    "drink_bar_poll_err",
+                    f"HIF本战饮料: 饮料栏识别异常，继续重试（{exc}）",
+                    level="warning",
+                )
+                _log_debug(f"HIF本战饮料详情: 饮料栏轮询识别异常 {exc!r}")
                 stable = 0
                 previous = None
                 seen = [set() for _ in self.DRINK_SLOT_XS]
@@ -1291,17 +2175,19 @@ class BattleDrinkMixin:
                 if expected_count is None:
                     note = self.__dict__.pop("_pending_drink_timing_note", "")
                     count = len(slot_boxes) if slot_boxes is not None else len(boxes)
-                    msg = f"HIF本战饮料: {note}饮料栏已稳定，共{count}瓶，从第一瓶开始检查"
-                    (logger.info if count else logger.debug)(msg)
+                    _log_debug(f"HIF本战饮料: {note}饮料栏已稳定，共{count}瓶，从第一瓶开始检查")
                 return True, slot_boxes
             if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
                 return False, None
 
-        waited = f"降至{expected_count}瓶并" if expected_count is not None else ""
-        logger.warning(
-            f"HIF本战饮料: 饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内{waited}稳定，"
-            "结束本轮饮料扫描以避免点击残影"
-        )
+        if expected_count is not None:
+            logger.warning(
+                f"HIF本战饮料: 用饮后饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内更新至{expected_count}瓶，转为延长观察确认"
+            )
+        else:
+            logger.warning(
+                f"HIF本战饮料: 饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内稳定，暂跳过本轮检查"
+            )
         return False, None
 
     def _consume_battle_drinks(
@@ -1310,23 +2196,50 @@ class BattleDrinkMixin:
     ) -> bool:
         """从左到右逐瓶用饮（同批补位跳过已确认前缀）；remember_absent 为 True 时整栏确认缺饮后记入本场缺少名单。"""
         self._last_drink_consume_completed = False
+        self._last_drink_scan_uncertain = False
+        self._last_drink_after_count = None
+        self._last_drink_stopped_by_turn_delta = False
+        self._last_move_cards_handled = False
+        unavailable = self._drinks_unavailable_for_battle()
         absent = self._drink_absent_names if remember_absent else set()
         wanted = {name for name in wanted_names
                   if name not in self._drink_disabled_names and name not in absent
                   and not self._battle_drink_limit_reached(name)}
-        if self._drinks_unavailable or not wanted:
+        if unavailable or not wanted:
             self._last_drink_consume_completed = True
             return False
-        if not self._wait_running(context, self.DRINK_ACTION_PRE_DELAY):
-            return False
         merge_scan = self._can_merge_drink_bar_scan()
+        pre_delay = self._effective_drink_pre_delay()
         prefetched_boxes = None
         if merge_scan:
-            stable_ok, prefetched_boxes = self._wait_and_scan_drink_boxes(context)
-            if not stable_ok:
+            quick_state, quick_boxes, quick_frame = self._quick_prescreen_drink_bar(context, wanted)
+            if quick_state == "stopped":
                 return False
-        elif not self._wait_for_drink_list_stable(context):
-            return False
+            if quick_state == "all_skipped":
+                logger.debug(
+                    f"{label}: 轻量视觉预筛确认全部{len(quick_boxes or ())}瓶非目标，跳过"
+                    f"{pre_delay:.1f}秒前置等待"
+                )
+                self._last_drink_scan_uncertain = False
+                self._last_drink_consume_completed = True
+                return False
+            if quick_state == "empty":
+                stable_ok, prefetched_boxes = self._wait_and_scan_drink_boxes(
+                    context, initial_frame=quick_frame,
+                )
+                if not stable_ok:
+                    return False
+            else:
+                if not self._wait_running(context, pre_delay):
+                    return False
+                stable_ok, prefetched_boxes = self._wait_and_scan_drink_boxes(context)
+                if not stable_ok:
+                    return False
+        else:
+            if not self._wait_running(context, pre_delay):
+                return False
+            if not self._wait_for_drink_list_stable(context):
+                return False
         used = False
         used_count = 0
         rescans = 0
@@ -1335,9 +2248,12 @@ class BattleDrinkMixin:
         any_visual_skipped = False
         for _ in range(max_uses + self.DRINK_DETAIL_RESCAN_ATTEMPTS):
             if used_count >= max_uses:
+                if any(not self._battle_drink_limit_reached(w) for w in wanted):
+                    self._last_drink_scan_uncertain = True
                 self._last_drink_consume_completed = True
                 return used
             if context.tasker.stopping:
+                self._last_drink_scan_uncertain = True
                 self._last_drink_consume_completed = used
                 return used
             if prefetched_boxes is not None:
@@ -1349,7 +2265,8 @@ class BattleDrinkMixin:
                 boxes = self._battle_drink_boxes(context)
             if boxes is None:
                 # 瓶数不明时既不能选瓶也无法核对用后少一瓶，本轮不用饮料且不烧去重集。
-                logger.warning(f"{label}: 饮料栏复读后仍有不确定槽位，本轮不用饮料")
+                logger.warning(f"{label}: 饮料栏识别不稳定，暂跳过本轮用饮")
+                self._last_drink_scan_uncertain = True
                 self._last_drink_consume_completed = used
                 return used
             bar_image = self._drink_prescreen_image(context) if boxes else None
@@ -1359,6 +2276,8 @@ class BattleDrinkMixin:
                 else {}
             )
             before_count = len(boxes)
+            if before_count == 0 and self._last_drink_after_count is None:
+                self._last_drink_after_count = 0
             # 只复用本批次已读名并关闭详情的连续前缀；补位后仍核对其位置。
             if self._drink_list_signature(boxes[:len(skipped_boxes)]) != self._drink_list_signature(skipped_boxes):
                 skipped_boxes = []
@@ -1369,6 +2288,7 @@ class BattleDrinkMixin:
             for index in range(len(skipped_boxes), len(boxes)):
                 box = boxes[index]
                 if context.tasker.stopping:
+                    self._last_drink_scan_uncertain = True
                     self._last_drink_consume_completed = used
                     return used
                 prescreen = self._prescreen_battle_drink_slot(
@@ -1392,12 +2312,15 @@ class BattleDrinkMixin:
                         skipped_boxes.append(list(box))
                     continue
                 pos = (box[0] + box[2] // 2, box[1] + box[3] // 2)
-                if not self._open_drink_detail(context, pos, f"{label}第{index + 1}瓶"):
+                if not self._open_drink_detail(context, pos, f"{label}: 第{index + 1}瓶"):
                     skipped_boxes = []
                     open_failed = True
-                    logger.warning(f"{label}: 第{index + 1}瓶详情未打开")
+                    logger.warning(
+                        f"{label}: 第{index + 1}瓶详情未在 {self.DRINK_DETAIL_OPEN_TIMEOUT:.1f} 秒内稳定打开"
+                    )
                     image = self._drink_screencap(context)
                     if self._is_drink_detail_open(context, image) and not self._close_drink_detail(context):
+                        self._last_drink_scan_uncertain = True
                         self._last_drink_consume_completed = used
                         return used
                     continue
@@ -1405,65 +2328,88 @@ class BattleDrinkMixin:
                 uncertain = uncertain or not name
                 category = (
                     "不使用" if name in self._drink_disabled_names else
-                    "已导入" if name in self._drink_imported_names else
-                    "未导入" if name else "无法识别"
+                    "已配置" if name in self._drink_imported_names else
+                    "未配置" if name else "无法识别"
                 )
-                skip = name not in wanted or self._battle_drink_limit_reached(name)
+                limit_reason = self._battle_drink_limit_reason(name) if name in wanted else None
+                skip = name not in wanted or limit_reason is not None or self._battle_drink_limit_reached(name)
                 verdict = (
                     "直接使用" if not skip else
-                    "已达到一战单种或总使用上限，保留" if name in wanted else "本次不使用"
+                    (limit_reason or "已达到使用上限，保留") if name in wanted else "本次不使用"
                 )
-                logger.info(f"{label}: 第{index + 1}瓶 名称=[{name or raw or '未读到'}]，分类={category} → {verdict}")
+                _log_debug(f"{label}: 第{index + 1}瓶 名称=[{name or raw or '未读到'}]，分类={category} → {verdict}")
                 if context.tasker.stopping:
+                    self._last_drink_scan_uncertain = True
                     self._last_drink_consume_completed = used
                     return used
                 if skip:
                     if not self._close_drink_detail(context):
-                        self._abort_drink_flow(context, f"{label}: 详情未能关闭，停止当前HIF任务")
+                        self._abort_drink_flow(context, f"{label}: 「{name or '当前饮料'}」详情弹窗未能关闭")
                     if name and index == len(skipped_boxes):
                         skipped_boxes.append(list(box))
                     elif not name:
                         skipped_boxes = []
                     continue
                 _hif_recovery.pending = f'用饮:{name}'
+                pending_meta = self.__dict__.get("_pending_drink_turn_meta")
+                if isinstance(pending_meta, dict):
+                    pending_meta["expected_after_count"] = max(0, before_count - 1)
                 self._move_drink_source = name  # 用饮后的选卡页按饮料来源处理，处理时清除
                 self._last_use_drink_clicked = None
                 self._last_use_drink_self_closed = False
                 self._last_use_drink_inactive = False
                 self._last_use_drink_block_reason = None
-                if not self._use_drink(context):
+                try:
+                    used_ok = self._use_drink(context, initial_identity=name)
+                except TypeError as exc:
+                    if "initial_identity" not in str(exc):
+                        raise
+                    used_ok = self._use_drink(context)
+                if not used_ok:
                     if self._last_use_drink_clicked is False:
                         _hif_recovery.pending = None
                         self._move_drink_source = None
                     if context.tasker.stopping:
+                        self._last_drink_scan_uncertain = True
                         self._last_drink_consume_completed = used
                         return used
                     block_reason = self._last_use_drink_block_reason
                     if self._last_use_drink_inactive or block_reason in ("inactive", "unstable"):
                         reason_text = (
-                            "使う按钮坐标抖动未稳定" if block_reason == "unstable" else "使う按钮未亮橙不可用"
+                            "详情「使う」按钮仍在动画中（坐标抖动未稳定）"
+                            if block_reason == "unstable"
+                            else "当前不可使用（「使う」按钮未亮橙激活）"
                         )
                         logger.warning(f"{label}: 「{name}」{reason_text}，关闭详情并跳过本瓶")
                         uncertain = True
                         if not self._close_drink_detail(context):
-                            self._abort_drink_flow(context, f"{label}: 详情未能关闭，停止当前HIF任务")
+                            self._abort_drink_flow(context, f"{label}: 「{name}」详情弹窗未能关闭")
                         if index == len(skipped_boxes):
                             skipped_boxes.append(list(box))
                         continue
                     if self._last_use_drink_self_closed:
-                        logger.warning(f"{label}: 「{name}」点击使う前详情已自行关闭，按未打开重试扫描")
+                        logger.warning(f"{label}: 「{name}」点击「使う」前详情已自行关闭，将重新扫描饮料栏")
                         skipped_boxes = []
                         open_failed = True
                         continue
-                    self._abort_drink_flow(context, f"{label}: 「{name}」使用后未恢复，停止当前HIF任务")
+                    if self._last_use_drink_clicked is False:
+                        self._abort_drink_flow(
+                            context,
+                            f"{label}: 「{name}」详情界面未能识别到「使う」按钮且未关闭，未执行使用",
+                        )
+                    self._abort_drink_flow(context, f"{label}: 「{name}」使用后详情界面未恢复")
                 # 已执行使う并关闭详情；即使后续校验失败，主循环也必须重新截图。
                 used = True
+                trigger_note = (getattr(self, "_active_drink_trigger_reasons", None) or {}).get(name)
                 if not verify_post_use:
                     self._drink_used_counts[name] = self._drink_used_counts.get(name, 0) + 1
                     if name == self.HATSUBOSHI_YU_NAME:
                         self._pending_drink_turn_delta = getattr(self, "_pending_drink_turn_delta", 0) + 1
                     _hif_recovery.pending = None
-                    logger.info(f"{label}: 已使用「{name}」")
+                    if trigger_note:
+                        logger.info(f"{label}: 已使用「{name}」（触发：{trigger_note}）")
+                    else:
+                        logger.info(f"{label}: 已使用「{name}」")
                     self._last_drink_consume_completed = True
                     return True
                 returned = self._wait_for_battle_drink_return(context)
@@ -1490,6 +2436,7 @@ class BattleDrinkMixin:
                             if move and move.hit:
                                 logger.debug(f"{label}: 用后复核期间检测到选卡页，尝试处理选卡恢复战斗页")
                                 if self._handle_move_cards(context, image):
+                                    self._last_move_cards_handled = True
                                     self._move_drink_source = None
                                     handled_move[0] = True
                             return False
@@ -1510,22 +2457,48 @@ class BattleDrinkMixin:
                         # B 级可恢复超时：保留 pending 并交由 battle.py 带 still_there 走宽限观察。
                         self._abort_drink_flow(
                             context,
-                            f"{label}: 「{name}」用饮后页面或少一瓶结果未确认，不重复使用",
+                            f"{label}: 使用「{name}」后未能确认返回战斗页或饮料数减少，为防重复使用暂不补点",
                             fatal=False,
                         )
                     after = None
                     after_count = before_count - 1
                 _hif_recovery.pending = None
-                logger.info(f"{label}: 已使用「{name}」，饮料栏{before_count}→{after_count}瓶")
+                self._last_drink_after_count = after_count
+                if trigger_note:
+                    logger.info(
+                        f"{label}: 已使用「{name}」（触发：{trigger_note}，饮料栏{before_count}→{after_count}瓶）"
+                    )
+                else:
+                    logger.info(f"{label}: 已使用「{name}」（饮料栏{before_count}→{after_count}瓶）")
                 self._drink_used_counts[name] = self._drink_used_counts.get(name, 0) + 1
                 used_count += 1
+                active_turn_caps = getattr(self, "_active_drink_turn_limits", None)
+                if isinstance(active_turn_caps, dict) and name in active_turn_caps and type(active_turn_caps[name]) is int:
+                    active_turn_caps[name] = max(0, active_turn_caps[name] - 1)
+                active_rule_ids = getattr(self, "_active_drink_turn_rule_ids", None)
+                if isinstance(active_rule_ids, dict) and name in active_rule_ids:
+                    turn_for_rec = getattr(self, "_active_drink_turn_number", getattr(self, "_last_turn_count", None))
+                    rule_ids_for_name = active_rule_ids[name]
+                    turn_uses_map = self._sync_drink_rule_turn_uses(turn_for_rec)
+                    for rid, rcap in rule_ids_for_name:
+                        if rcap is None or int(turn_uses_map.get(rid, 0) or 0) < rcap:
+                            self._record_drink_rule_turn_use(rid, turn_for_rec)
                 if name == self.HATSUBOSHI_YU_NAME:
                     self._pending_drink_turn_delta = getattr(self, "_pending_drink_turn_delta", 0) + 1
                     if getattr(self, "_stop_batch_on_turn_delta", False):
-                        logger.info(f"{label}: 已使用「{name}」增加剩余回合，终止本批次剩余定时目标")
+                        logger.info(
+                            f"{label}: 因「{name}」增加了剩余回合，暂缓本回合其余定时用饮（待剩余回合再次达到设定值时触发）"
+                        )
+                        self._last_drink_stopped_by_turn_delta = True
                         self._last_drink_consume_completed = True
                         return True
                 if after_count == 0:
+                    self._drinks_unavailable = True
+                    self._drinks_empty_battle_number = self.hif_battle_number
+                    _log_debug(f"{label}: 饮料栏已全部清空(0瓶)，本场后续回合跳过饮料栏扫描")
+                    self._last_drink_consume_completed = True
+                    return True
+                if not any(not self._battle_drink_limit_reached(w) for w in wanted):
                     self._last_drink_consume_completed = True
                     return True
                 if merge_scan and after is not None and len(after) == after_count:
@@ -1545,9 +2518,11 @@ class BattleDrinkMixin:
                 missing = {name for name in wanted if not self._battle_drink_limit_reached(name)}
                 if remember_absent and missing and not open_failed and not uncertain and not any_visual_skipped:
                     self._drink_absent_names |= missing
-                    logger.info(f"{label}: 饮料栏已确认没有「{'、'.join(sorted(missing))}」，本场不再为它扫描")
+                    _log_debug(f"{label}: 饮料栏已确认没有「{'、'.join(sorted(missing))}」，本场不再为它扫描")
+                self._last_drink_scan_uncertain = bool(open_failed or uncertain)
                 self._last_drink_consume_completed = True
                 return used
+        self._last_drink_scan_uncertain = True
         self._last_drink_consume_completed = True
         return used
 
@@ -1568,6 +2543,7 @@ class BattleDrinkMixin:
                     logger.debug("HIF本战饮料: 进入选卡页，暂停用饮批次并处理选卡")
                     if not self._handle_move_cards(context, image):
                         return False
+                    self._last_move_cards_handled = True
                     handled_move = True
                     stable = 0
                     deadline = self._drink_now() + self.DRINK_LIST_STABLE_TIMEOUT
@@ -1585,109 +2561,393 @@ class BattleDrinkMixin:
                 return False
         return False
 
-    def _due_battle_drink_names(self, turn: Optional[int], first_turn: bool = False) -> list[str]:
+    def _remaining_turn_attempted_ever(self, rule_turn: int) -> bool:
+        attempted = getattr(self, "_drink_attempted_triggers", None) or ()
+        return any(
+            item == ("remaining_turn", rule_turn)
+            or (isinstance(item, tuple) and len(item) == 3 and item[1] == "remaining_turn" and item[2] == rule_turn)
+            for item in attempted
+        )
+
+    def _remaining_turn_rule_matches(self, rule_turn: Optional[int], current_turn: int, *, allow_catchup: bool) -> bool:
+        if not isinstance(rule_turn, int) or isinstance(rule_turn, bool):
+            return False
+        if rule_turn == current_turn:
+            return True
+        return bool(allow_catchup and rule_turn > current_turn and not self._remaining_turn_attempted_ever(rule_turn))
+
+    def _timing_rule_matches_carryover(self, rule: dict, epoch: int, turn: int) -> bool:
+        """检查带显式 max_uses_per_turn 的定时规则是否在本回合通过跨回合续喝命中。"""
+        max_per_turn = rule.get("max_uses_per_turn")
+        if type(max_per_turn) is not int or max_per_turn < 1:
+            return False
+        rule_id = rule.get("id")
+        if not isinstance(rule_id, str) or not rule_id:
+            return False
+        origin = self._drink_turn_cap_carryover_map().get(rule_id)
+        if not self._is_carryover_after_origin(origin, epoch, turn, rule_id=rule_id):
+            return False
+        mode = rule.get("mode")
+        if mode == "first_turn":
+            return True
+        if mode == "remaining_turn":
+            rule_turn = rule.get("turn")
+            if not isinstance(rule_turn, int) or isinstance(rule_turn, bool):
+                return False
+            if epoch == origin[0]:
+                return rule_turn > turn
+            return True
+        return False
+
+    def _hud_rule_matches_carryover(
+        self, rule: dict, epoch: int, turn: Optional[int], *, rule_id: Optional[str] = None,
+    ) -> bool:
+        """检查带显式 max_uses_per_turn 的定时触发型 HUD 规则是否通过跨回合续喝命中。"""
+        if type(turn) is not int:
+            return False
+        max_per_turn = rule.get("max_uses_per_turn")
+        if type(max_per_turn) is not int or max_per_turn < 1:
+            return False
+        trigger = rule.get("trigger", "hud_condition")
+        if trigger not in ("first_turn", "remaining_turn"):
+            return False
+        if trigger == "remaining_turn" and rule.get("turn") is None:
+            return False
+        rid = rule_id if isinstance(rule_id, str) and rule_id else rule.get("id")
+        if not isinstance(rid, str) or not rid:
+            return False
+        origin = self._drink_turn_cap_carryover_map().get(rid)
+        if not self._is_carryover_after_origin(origin, epoch, turn, rule_id=rid):
+            return False
+        if trigger == "remaining_turn":
+            rule_turn = rule.get("turn")
+            if not isinstance(rule_turn, int) or isinstance(rule_turn, bool):
+                return False
+            if epoch == origin[0]:
+                return rule_turn > turn
+        return True
+
+    def _matching_timing_rules_for_turn(
+        self, name: str, turn: int, first_turn: bool = False, *, allow_catchup: bool = False,
+    ) -> tuple[list[dict], set[int], bool]:
+        """统一定时规则过滤（场次/一战限次/单回合限次/常规优先于续喝），消除多规则过滤漂移与叠喝。"""
+        timing_rules_map = getattr(self, "_drink_timing_rules", None) or {}
+        rules = timing_rules_map.get(name)
+        if not rules:
+            return [], set(), False
+        epoch = self._current_turn_epoch()
+        turn_uses = self._sync_drink_rule_turn_uses(turn)
+        regular_matched: list[dict] = []
+        matched_turns: set[int] = set()
+        carryover_matched: list[dict] = []
+        for rule in rules:
+            if not self._rule_enabled_for_current_battle(
+                rule.get("first_battle_enabled", True),
+                rule.get("second_battle_enabled", True),
+            ):
+                continue
+            rule_limit = rule.get("first_battle_max_uses", -1)
+            if (
+                self.hif_battle_number != 2
+                and isinstance(rule_limit, int)
+                and not isinstance(rule_limit, bool)
+                and rule_limit >= 0
+                and self._drink_used_counts.get(name, 0) >= rule_limit
+            ):
+                continue
+            max_per_turn = rule.get("max_uses_per_turn")
+            rule_id = rule.get("id")
+            if (
+                type(max_per_turn) is int
+                and max_per_turn >= 1
+                and isinstance(rule_id, str)
+                and int(turn_uses.get(rule_id, 0) or 0) >= max_per_turn
+            ):
+                continue
+            if first_turn:
+                if rule["mode"] == "first_turn":
+                    regular_matched.append(rule)
+            elif rule["mode"] == "remaining_turn" and self._remaining_turn_rule_matches(
+                rule.get("turn"), turn, allow_catchup=allow_catchup,
+            ):
+                regular_matched.append(rule)
+                matched_turns.add(int(rule["turn"]))
+            elif self._timing_rule_matches_carryover(rule, epoch, turn) and not self._drink_rule_battle_limit_reached(
+                name, rule
+            ):
+                carryover_matched.append(rule)
+        if regular_matched:
+            return regular_matched, matched_turns, False
+        if carryover_matched:
+            if len(carryover_matched) > 1:
+                carry = self._drink_turn_cap_carryover_map()
+
+                def _carry_rank(rule: dict) -> tuple:
+                    rid = str(rule.get("id") or name)
+                    cap = int(rule.get("max_uses_per_turn") or 0)
+                    rem_cap = max(0, cap - int(turn_uses.get(rid, 0) or 0))
+                    rlim = rule.get("first_battle_max_uses", -1)
+                    lim_rank = float("inf") if (self.hif_battle_number == 2 or not isinstance(rlim, int) or rlim < 0) else rlim
+                    origin = carry.get(rid) or (0, 0)
+                    return (rem_cap, lim_rank, origin[0], -origin[1])
+
+                winner = max(carryover_matched, key=_carry_rank)
+                return [winner], set(), True
+            return carryover_matched, set(), True
+        return [], set(), False
+
+    def _due_battle_drink_entries(
+        self, turn: Optional[int], first_turn: bool = False, *, allow_catchup: bool = False,
+    ) -> tuple[list[str], set[int]]:
         if turn is None:
-            return []
+            return [], set()
         ordered = self._drink_imported_names + [
             name for name in self._drink_catalog_by_key.values()
             if name not in self._drink_imported_names
         ]
         timing_rules_map = getattr(self, "_drink_timing_rules", None) or {}
         due = []
+        matched_turns: set[int] = set()
+        self._sync_drink_rule_turn_uses(turn)
         for name in ordered:
             if name in self._drink_disabled_names:
                 continue
             # 出牌编排用到的饮料照常按时机使用；只有「只在出牌编排中使用」(combo_only) 不在这里喝。
             if name in timing_rules_map:
-                rules = timing_rules_map[name]
-                matched = False
-                for rule in rules:
-                    if not self._rule_enabled_for_current_battle(
-                        rule.get("first_battle_enabled", True),
-                        rule.get("second_battle_enabled", True),
-                    ):
-                        continue
-                    rule_limit = rule.get("first_battle_max_uses", -1)
-                    if (
-                        self.hif_battle_number != 2
-                        and isinstance(rule_limit, int)
-                        and not isinstance(rule_limit, bool)
-                        and rule_limit >= 0
-                        and self._drink_used_counts.get(name, 0) >= rule_limit
-                    ):
-                        continue
-                    if (
-                        rule["mode"] == "first_turn" if first_turn else
-                        rule["mode"] == "remaining_turn" and rule.get("turn") == turn
-                    ):
-                        matched = True
-                        break
+                matched_rules, rule_turns, _via_carry = self._matching_timing_rules_for_turn(
+                    name, turn, first_turn, allow_catchup=allow_catchup,
+                )
+                matched = bool(matched_rules)
+                matched_turns |= rule_turns
             else:
                 timing = self._drink_specific_timings.get(name, self._drink_default_timing)
-                matched = (
-                    timing["mode"] == "first_turn" if first_turn else
-                    timing["mode"] == "remaining_turn" and timing["turn"] == turn
-                )
+                if first_turn:
+                    matched = timing["mode"] == "first_turn"
+                else:
+                    matched = timing["mode"] == "remaining_turn" and self._remaining_turn_rule_matches(
+                        timing.get("turn"), turn, allow_catchup=allow_catchup,
+                    )
+                    if matched and isinstance(timing.get("turn"), int):
+                        matched_turns.add(int(timing["turn"]))
             if matched:
                 due.append(name)
+        return due, matched_turns
+
+    def _due_battle_drink_names(
+        self, turn: Optional[int], first_turn: bool = False, *, allow_catchup: bool = False,
+    ) -> list[str]:
+        due, _ = self._due_battle_drink_entries(turn, first_turn, allow_catchup=allow_catchup)
         return due
 
-    def _timing_batch_rule_limits(self, due: list[str], turn: int, first_turn: bool) -> dict[str, int]:
+    def _timing_batch_rule_limits(
+        self, due: list[str], turn: int, first_turn: bool, *, allow_catchup: bool = False,
+    ) -> dict[str, int]:
         """汇总本批次匹配定时规则的瓶级一战上限（同一瓶多条命中规则取并集上界），防多规则越界超喝。"""
-        timing_rules_map = getattr(self, "_drink_timing_rules", None) or {}
         batch_limits: dict[str, int] = {}
         for name in due:
-            rules = timing_rules_map.get(name)
-            if not rules:
+            matched, _, _ = self._matching_timing_rules_for_turn(
+                name, turn, first_turn, allow_catchup=allow_catchup,
+            )
+            if not matched:
                 continue
-            matched_limits = []
-            for rule in rules:
-                if not self._rule_enabled_for_current_battle(
-                    rule.get("first_battle_enabled", True),
-                    rule.get("second_battle_enabled", True),
-                ):
-                    continue
-                if (
-                    rule["mode"] == "first_turn" if first_turn else
-                    rule["mode"] == "remaining_turn" and rule.get("turn") == turn
-                ):
-                    matched_limits.append(rule.get("first_battle_max_uses", -1))
-            if matched_limits:
-                batch_limits[name] = (
-                    -1 if any(lim < 0 for lim in matched_limits) else max(matched_limits)
-                )
+            matched_limits = [rule.get("first_battle_max_uses", -1) for rule in matched]
+            batch_limits[name] = (
+                -1 if any(lim < 0 for lim in matched_limits) else max(matched_limits)
+            )
         return batch_limits
 
+    def _timing_batch_turn_limits(
+        self, due: list[str], turn: int, first_turn: bool, *, allow_catchup: bool = False,
+    ) -> tuple[dict[str, int], dict[str, list[tuple[str, Optional[int]]]]]:
+        """汇总本批次匹配定时规则的显式 max_uses_per_turn 剩余额度；同瓶多规则取 max 防配额叠加。"""
+        turn_uses = self._sync_drink_rule_turn_uses(turn)
+        turn_caps: dict[str, int] = {}
+        turn_rule_ids: dict[str, list[tuple[str, Optional[int]]]] = {}
+        for name in due:
+            matched, _, _ = self._matching_timing_rules_for_turn(
+                name, turn, first_turn, allow_catchup=allow_catchup,
+            )
+            if not matched:
+                continue
+            ids_and_caps: list[tuple[str, Optional[int]]] = []
+            all_capped = True
+            rem_max = 0
+            for rule in matched:
+                rid = str(rule.get("id") or name)
+                cap = rule.get("max_uses_per_turn")
+                if type(cap) is int and cap >= 1:
+                    ids_and_caps.append((rid, cap))
+                    rem_max = max(rem_max, max(0, cap - int(turn_uses.get(rid, 0) or 0)))
+                else:
+                    ids_and_caps.append((rid, None))
+                    all_capped = False
+            turn_rule_ids[name] = ids_and_caps
+            if all_capped:
+                turn_caps[name] = rem_max
+        return turn_caps, turn_rule_ids
+
     def _process_battle_drink_timing(
-        self, context: Context, turn: Optional[int], first_turn: bool = False,
+        self, context: Context, turn: Optional[int], first_turn: bool = False, *, identified=None,
     ) -> bool:
         if turn is None:
             return False
         mode = "first_turn" if first_turn else "remaining_turn"
-        trigger = (mode, turn) if first_turn else (self._current_turn_epoch(), mode, turn)
+        epoch = self._current_turn_epoch()
+        trigger = (mode, turn) if first_turn else (epoch, mode, turn)
         if trigger in self._drink_attempted_triggers or (mode, turn) in self._drink_attempted_triggers:
             return False
         if not first_turn and turn == 1 and not self._final_turn_extra_confirmed_clear():
             return False
-        due = self._due_battle_drink_names(turn, first_turn)
+        allow_catchup = not first_turn
+        due, matched_turns = self._due_battle_drink_entries(turn, first_turn, allow_catchup=allow_catchup)
         if not due:
             return False
+        matched_rules_by_drink: dict[str, list[dict]] = {}
+        regular_drinks: set[str] = set()
+        timing_rules_map = getattr(self, "_drink_timing_rules", None) or {}
+        trigger_reasons: dict[str, str] = {}
+        for name in due:
+            matched_rules, rule_turns, via_carry = self._matching_timing_rules_for_turn(
+                name, turn, first_turn, allow_catchup=allow_catchup,
+            )
+            if matched_rules:
+                matched_rules_by_drink[name] = matched_rules
+                if not via_carry:
+                    regular_drinks.add(name)
+                if first_turn:
+                    trigger_reasons[name] = "每场第1回合"
+                elif via_carry:
+                    trigger_reasons[name] = "跨回合续喝"
+                elif turn in rule_turns:
+                    trigger_reasons[name] = f"剩余{turn}回合"
+                elif rule_turns:
+                    orig_turn = max(rule_turns)
+                    trigger_reasons[name] = f"延迟补喝（原定剩余{orig_turn}回合，当前剩余{turn}回合）"
+                else:
+                    trigger_reasons[name] = f"剩余{turn}回合"
+            else:
+                is_default_timing = name not in self._drink_specific_timings and name not in timing_rules_map
+                timing = self._drink_specific_timings.get(name, self._drink_default_timing)
+                if first_turn:
+                    trigger_reasons[name] = "每场第1回合（默认时机）" if is_default_timing else "每场第1回合"
+                else:
+                    rule_turn = timing.get("turn")
+                    if isinstance(rule_turn, int) and not isinstance(rule_turn, bool) and rule_turn > turn:
+                        trigger_reasons[name] = f"延迟补喝（原定剩余{rule_turn}回合，当前剩余{turn}回合）"
+                    elif is_default_timing:
+                        trigger_reasons[name] = f"剩余{turn}回合（默认时机）"
+                    else:
+                        trigger_reasons[name] = f"剩余{turn}回合"
         self._pending_drink_timing_note = f"时机={self._describe_drink_timing(mode, turn)}，目标{len(due)}种，"
+        self._active_drink_trigger_reasons = trigger_reasons
         self._stop_batch_on_turn_delta = not first_turn
-        self._active_drink_rule_limits = self._timing_batch_rule_limits(due, turn, first_turn)
+        self._active_drink_rule_limits = self._timing_batch_rule_limits(
+            due, turn, first_turn, allow_catchup=allow_catchup,
+        )
+        turn_caps, turn_rule_ids = self._timing_batch_turn_limits(
+            due, turn, first_turn, allow_catchup=allow_catchup,
+        )
+        self._active_drink_turn_limits = dict(turn_caps) if turn_caps else None
+        self._active_drink_turn_rule_ids = turn_rule_ids or None
+        self._active_drink_turn_number = turn
         self._last_drink_consume_completed = None
+        self._last_drink_scan_uncertain = False
+        self._last_drink_after_count = None
+        self._last_drink_stopped_by_turn_delta = False
+        used_counts_before = dict(self._drink_used_counts)
         self._pending_drink_dedup = ("timing", trigger)
+        self._pending_drink_turn_meta = {
+            "kind": "timing",
+            "epoch": epoch,
+            "rollover_epoch": int(getattr(self, "_rollover_epoch", 0) or 0),
+            "turn": turn,
+            "first_turn": first_turn,
+            "matched_turns": set(matched_turns),
+            "turn_caps": dict(turn_caps),
+            "turn_rule_ids": {k: list(v) for k, v in turn_rule_ids.items()},
+            "regular_drinks": set(regular_drinks),
+            "matched_rules": {k: list(v) for k, v in matched_rules_by_drink.items()},
+        }
         try:
             used = self._consume_battle_drinks(context, due, "HIF本战饮料")
         finally:
             self._pending_drink_timing_note = ""
+            self._active_drink_trigger_reasons = None
             self._stop_batch_on_turn_delta = False
             self._active_drink_rule_limits = None
+            self._active_drink_turn_limits = None
+            self._active_drink_turn_rule_ids = None
+            self._active_drink_turn_number = None
             if _hif_recovery.pending is None:
                 self._pending_drink_dedup = None
+                self._pending_drink_turn_meta = None
         if used or self._last_drink_consume_completed is not False:
             self._drink_attempted_triggers.add(trigger)
+            if not first_turn:
+                for rule_turn in matched_turns:
+                    self._drink_attempted_triggers.add((epoch, "remaining_turn", rule_turn))
+        self._update_timing_carryover_after_batch(
+            due=due,
+            epoch=epoch,
+            turn=turn,
+            matched_rules_by_drink=matched_rules_by_drink,
+            regular_drinks=regular_drinks,
+            turn_caps=turn_caps,
+            used_counts_before=used_counts_before,
+        )
         return used
+
+    def _update_timing_carryover_after_batch(
+        self,
+        *,
+        due: list[str],
+        epoch: int,
+        turn: int,
+        matched_rules_by_drink: dict[str, list[dict]],
+        regular_drinks: set[str],
+        turn_caps: dict[str, int],
+        used_counts_before: dict[str, int],
+    ) -> None:
+        """按扫描结果精确维护定时规则跨回合续喝：触顶且有余瓶续挂，完整扫空收口，弹窗失败/读名不明保留。"""
+        if self._last_drink_after_count == 0 or self._drinks_unavailable_for_battle():
+            self._clear_all_drink_turn_cap_carryover()
+            return
+        completed = self._last_drink_consume_completed is not False
+        stopped_by_turn_delta = bool(getattr(self, "_last_drink_stopped_by_turn_delta", False))
+        scan_uncertain = bool(getattr(self, "_last_drink_scan_uncertain", False))
+        clean_completed = completed and not stopped_by_turn_delta and not scan_uncertain
+        turn_uses = self._sync_drink_rule_turn_uses(turn, epoch=epoch)
+        for name in due:
+            matched_rules = matched_rules_by_drink.get(name)
+            if not matched_rules:
+                continue
+            was_regular = name in regular_drinks
+            was_capped = name in turn_caps
+            drank_delta = self._drink_used_counts.get(name, 0) - used_counts_before.get(name, 0)
+            drank_this_batch = drank_delta > 0
+            hit_cap_rules = [
+                r for r in matched_rules
+                if type(r.get("max_uses_per_turn")) is int
+                and r["max_uses_per_turn"] >= 1
+                and int(turn_uses.get(str(r.get("id") or name), 0) or 0) >= r["max_uses_per_turn"]
+            ]
+            if was_capped and hit_cap_rules and (drank_delta >= turn_caps[name] or not clean_completed):
+                active_rule = max(hit_cap_rules, key=lambda r: int(r["max_uses_per_turn"]))
+                active_rid = str(active_rule.get("id") or name)
+                if not self._drink_rule_battle_limit_reached(name, active_rule):
+                    self._clear_drink_timing_carryover(name, keep_rule_ids={active_rid})
+                    self._set_drink_turn_cap_carryover(active_rid, epoch, turn)
+                    logger.debug(
+                        f"HIF本战饮料: 规则={active_rid}({name})达单回合上限({active_rule['max_uses_per_turn']}), "
+                        f"登记跨回合续喝 origin=({epoch},{turn})"
+                    )
+                else:
+                    self._clear_drink_timing_carryover(name)
+            elif was_regular and not was_capped:
+                if drank_this_batch or clean_completed:
+                    self._clear_drink_timing_carryover(name)
+            elif clean_completed:
+                self._clear_drink_timing_carryover(name)
 
     def _is_hud_first_turn(self, turn: int) -> bool:
         """精确判定是否处于本场第 1 回合（区分本战1=9/本战2=12，且尚未确认出牌）。"""
@@ -1699,24 +2959,69 @@ class BattleDrinkMixin:
             return turn == 12
         return turn in self.BATTLE_START_TURNS
 
-    def _process_hud_drink_rules(self, context: Context, snapshot: Optional[hud_vision.BattleHudSnapshot]) -> bool:
-        """手牌稳定后按 (epoch, turn, rule_id) 去重执行 HUD 条件用饮，经 _consume_battle_drinks 保留缺饮安全红线。"""
+    def _process_hud_drink_rules(
+        self,
+        context: Context,
+        snapshot: Optional[hud_vision.BattleHudSnapshot],
+        *,
+        identified=None,
+        image=None,
+        full_hand_info: Optional[tuple[set[str], bool]] = None,
+    ) -> bool:
+        """手牌稳定后按 (epoch, turn, rule_id) 与显式 max_uses_per_turn 执行 HUD/手牌条件用饮。"""
         rules = getattr(self, "_drink_hud_rules", None) or []
-        if not rules or self._drinks_unavailable or snapshot is None:
+        if not rules or self._drinks_unavailable_for_battle() or snapshot is None:
             return False
         snap = snapshot if isinstance(snapshot, hud_vision.BattleHudSnapshot) else hud_vision.BattleHudSnapshot.from_dict(snapshot)
         turn = snap.remaining_turns if snap.remaining_turns is not None else self._last_turn_count
         if turn is None:
             return False
         epoch = self._current_turn_epoch()
+        turn_uses = self._sync_drink_rule_turn_uses(turn)
+        hand_cards = self._resolve_current_hand_cards(identified)
+        cur_image = image if image is not None else getattr(self, "_hif_last_hand_image", None)
         attempted = self.__dict__.setdefault("_drink_hud_attempted", set())
+        regular_entries: list[tuple[dict, bool]] = []
+        carryover_entries: list[tuple[dict, bool]] = []
         for rule in rules:
+            trigger = rule.get("trigger", "hud_condition")
+            if trigger == "first_turn":
+                if self._is_hud_first_turn(turn):
+                    regular_entries.append((rule, True))
+                elif self._hud_rule_matches_carryover(rule, epoch, turn):
+                    carryover_entries.append((rule, False))
+            elif trigger == "remaining_turn" and rule.get("turn") is not None:
+                if rule.get("turn") == turn:
+                    regular_entries.append((rule, True))
+                elif self._hud_rule_matches_carryover(rule, epoch, turn):
+                    carryover_entries.append((rule, False))
+            else:
+                regular_entries.append((rule, True))
+        if len(carryover_entries) > 1:
+            carry_map = self._drink_turn_cap_carryover_map()
+
+            def _hud_carry_sort_key(item: tuple[dict, bool]) -> tuple:
+                r = item[0]
+                rid = r["id"]
+                cap = int(r.get("max_uses_per_turn") or 0)
+                rem_cap = max(0, cap - int(turn_uses.get(rid, 0) or 0))
+                origin = carry_map.get(rid) or (0, 0)
+                return (-rem_cap, -origin[0], origin[1])
+
+            carryover_entries.sort(key=_hud_carry_sort_key)
+        for rule, is_regular in (*regular_entries, *carryover_entries):
             if context is not None and getattr(context.tasker, "stopping", False):
                 break
             rule_id = rule["id"]
             name = rule["name"]
             dedup_key = (epoch, turn, rule_id)
+            max_per_turn = rule.get("max_uses_per_turn")
+            has_turn_cap = type(max_per_turn) is int and max_per_turn >= 1
+            if has_turn_cap and int(turn_uses.get(rule_id, 0) or 0) >= max_per_turn:
+                continue
             if dedup_key in attempted:
+                continue
+            if not is_regular and not self._hud_rule_matches_carryover(rule, epoch, turn):
                 continue
             if not self._rule_enabled_for_current_battle(
                 rule.get("first_battle_enabled", True),
@@ -1735,34 +3040,88 @@ class BattleDrinkMixin:
             if name in self._drink_disabled_names or self._battle_drink_limit_reached(name):
                 continue
             trigger = rule.get("trigger", "hud_condition")
-            if trigger == "first_turn" and not self._is_hud_first_turn(turn):
-                continue
-            if trigger == "remaining_turn" and rule.get("turn") is not None and rule.get("turn") != turn:
-                continue
             conds = rule.get("conditions") or []
-            if not conds or not hud_vision.evaluate_conditions(conds, snap, mode="all"):
+            if conds and not self._evaluate_drink_hud_conditions(conds, snapshot, mode="all"):
                 continue
-            logger.info(f"HIF本战HUD条件用饮: 规则={rule_id}, 剩余回合={turn}, 饮料=「{name}」满足条件，开始执行用饮")
+            if not self._hand_preconditions_met(
+                rule, hand_cards, context=context, image=cur_image, full_hand_info=full_hand_info,
+            ):
+                continue
+            turn_text = f"剩余{turn}回合" if turn is not None else "当前回合"
+            trigger_reason = f"{turn_text}满足条件（跨回合续喝）" if not is_regular else f"{turn_text}满足条件"
+            _log_debug(f"HIF条件用饮详情: 规则={rule_id}, 触发={trigger_reason}, 检查是否持有「{name}」")
             move_targets = rule.get("retrieve_card_names") or None
+            prev_move_label = getattr(self, "_followup_move_label", None)
             self._followup_move_targets = list(move_targets) if move_targets else None
+            self._followup_move_label = "HIF条件用饮选卡" if move_targets else prev_move_label
+            self._active_drink_trigger_reasons = {name: trigger_reason}
             self._last_drink_consume_completed = None
+            self._last_drink_scan_uncertain = False
+            self._last_drink_after_count = None
+            self._last_drink_stopped_by_turn_delta = False
             self._pending_drink_dedup = ("hud", dedup_key)
+            self._pending_drink_turn_meta = {
+                "kind": "hud",
+                "epoch": epoch,
+                "rollover_epoch": int(getattr(self, "_rollover_epoch", 0) or 0),
+                "turn": turn,
+                "rule_id": rule_id,
+                "trigger": trigger,
+                "rule_turn": rule.get("turn"),
+                "max_uses_per_turn": max_per_turn,
+                "first_battle_enabled": rule.get("first_battle_enabled", True),
+                "second_battle_enabled": rule.get("second_battle_enabled", True),
+                "first_battle_max_uses": rule_limit,
+                "is_regular": is_regular,
+            }
             try:
                 used = self._consume_battle_drinks(
                     context,
                     [name],
-                    f"HIF条件用饮[{rule_id}]「{name}」",
+                    "HIF条件用饮",
                     max_uses=1,
                     remember_absent=True,
                 )
             finally:
                 self._followup_move_targets = None
+                self._followup_move_label = prev_move_label
+                self._active_drink_trigger_reasons = None
                 if _hif_recovery.pending is None:
                     self._pending_drink_dedup = None
-            if used or self._last_drink_consume_completed is not False:
-                attempted.add(dedup_key)
+                    self._pending_drink_turn_meta = None
+            is_timed_hud_capped = (
+                has_turn_cap
+                and trigger in ("remaining_turn", "first_turn")
+                and (trigger != "remaining_turn" or rule.get("turn") is not None)
+            )
             if used:
+                self._record_drink_rule_turn_use(rule_id, turn)
+                used_this_turn = int(turn_uses.get(rule_id, 0) or 0)
+                if not has_turn_cap or used_this_turn >= max_per_turn:
+                    attempted.add(dedup_key)
+                if self._last_drink_after_count == 0 or self._drinks_unavailable_for_battle():
+                    self._clear_all_drink_turn_cap_carryover()
+                else:
+                    if is_regular or is_timed_hud_capped:
+                        self._clear_drink_hud_carryover(name, keep_rule_ids={rule_id})
+                    if is_timed_hud_capped:
+                        if used_this_turn >= max_per_turn:
+                            if not self._drink_rule_battle_limit_reached(name, rule):
+                                self._set_drink_turn_cap_carryover(rule_id, epoch, turn)
+                            else:
+                                self._clear_drink_hud_carryover(name)
+                        elif self._drink_rule_battle_limit_reached(name, rule):
+                            self._clear_drink_hud_carryover(name)
                 return True
+            if self._last_drink_consume_completed is not False:
+                attempted.add(dedup_key)
+                if self._last_drink_after_count == 0 or self._drinks_unavailable_for_battle():
+                    self._clear_all_drink_turn_cap_carryover()
+                elif not getattr(self, "_last_drink_scan_uncertain", False) and not getattr(
+                    self, "_last_drink_stopped_by_turn_delta", False
+                ):
+                    if is_regular or is_timed_hud_capped:
+                        self._clear_drink_hud_carryover(name)
         return False
 
     def _find_drink_detail_actions(self, context: Context, image) -> dict:
@@ -1779,23 +3138,32 @@ class BattleDrinkMixin:
                 },
             )
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"HIF本战饮料: 详情按钮识别异常 {e!r}")
+            self._hif_log_changed(
+                "drink_btn_err",
+                f"HIF本战饮料: 详情按钮识别异常，继续重试（{e}）",
+                level="warning",
+            )
+            _log_debug(f"HIF本战饮料详情: 详情按钮识别异常 {e!r}")
             return {}
         if not (reco and reco.hit and reco.filtered_results):
             return {}
         actions = {}
         for result in reco.filtered_results:
+            box = common.coerce_box4(getattr(result, "box", None), require_positive=True)
+            if box is None:
+                continue
             text = (result.text or "").replace(" ", "").replace("　", "")
             if "使う" in text:
-                actions["use"] = list(result.box)
+                actions["use"] = list(box)
             elif "キャンセル" in text or "キヤンセル" in text:
-                actions["cancel"] = list(result.box)
+                actions["cancel"] = list(box)
         return actions
 
     @classmethod
     def _has_drink_detail_cancel_button(cls, image) -> bool:
-        """720p 实帧前置 <0.1ms numpy 白钮预筛；非 720p 或无图测试桩透传 True 走 OCR。"""
-        if getattr(image, "shape", None) != (1280, 720, 3):
+        """720p 实帧前置 <0.1ms numpy 白钮预筛（抗 0.90x 压暗）；非 720p 或无图测试桩透传 True 走 OCR。"""
+        shape = getattr(image, "shape", None)
+        if shape is None or len(shape) != 3 or shape[:2] != (1280, 720) or shape[2] < 3:
             return True
         if not hasattr(image, "dtype"):
             return True
@@ -1803,9 +3171,9 @@ class BattleDrinkMixin:
         patch = image[y0:y1, x0:x1, :3]
         if not getattr(patch, "size", 0):
             return True
-        thresh = cls.DRINK_DETAIL_WHITE_MIN_CHANNEL
-        # 三通道均 >=225 自动保证中性纯白 (max-min <= 30) 且规避 axis=2 规约开销。
-        white = (patch[:, :, 0] >= thresh) & (patch[:, :, 1] >= thresh) & (patch[:, :, 2] >= thresh)
+        min_ch = patch.min(axis=2)
+        max_ch = patch.max(axis=2)
+        white = (min_ch >= cls.DRINK_DETAIL_WHITE_MIN_CHANNEL) & ((max_ch - min_ch) <= cls.DRINK_DETAIL_WHITE_MAX_SAT)
         return float(white.mean()) >= cls.DRINK_DETAIL_WHITE_MIN_RATIO
 
     def _is_drink_detail_open(self, context: Context, image) -> bool:
@@ -1897,7 +3265,12 @@ class BattleDrinkMixin:
             except HifDrinkFlowError:
                 raise
             except Exception as e:  # pylint: disable=broad-except
-                logger.warning(f"HIF本战饮料: 饮料栏识别异常 {e!r}")
+                self._hif_log_changed(
+                    "drink_bar_poll_err",
+                    f"HIF本战饮料: 饮料栏识别异常，继续重试（{e}）",
+                    level="warning",
+                )
+                _log_debug(f"HIF本战饮料详情: 饮料栏轮询识别异常 {e!r}")
                 stable = 0
                 previous = None
                 if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
@@ -1916,8 +3289,7 @@ class BattleDrinkMixin:
                 if stable >= stable_need:
                     if expected_count is None:
                         note = self.__dict__.pop("_pending_drink_timing_note", "")
-                        msg = f"HIF本战饮料: {note}饮料栏已稳定，共{len(boxes)}瓶，从第一瓶开始检查"
-                        (logger.info if boxes else logger.debug)(msg)
+                        _log_debug(f"HIF本战饮料: {note}饮料栏已稳定，共{len(boxes)}瓶，从第一瓶开始检查")
                     return True
             else:
                 previous = signature
@@ -1925,11 +3297,14 @@ class BattleDrinkMixin:
             if not self._wait_running(context, self.DRINK_LIST_STABLE_POLL_INTERVAL):
                 return False
 
-        waited = f"降至{expected_count}瓶并" if expected_count is not None else ""
-        logger.warning(
-            f"HIF本战饮料: 饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内{waited}稳定，"
-            "结束本轮饮料扫描以避免点击残影"
-        )
+        if expected_count is not None:
+            logger.warning(
+                f"HIF本战饮料: 用饮后饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内更新至{expected_count}瓶，转为延长观察确认"
+            )
+        else:
+            logger.warning(
+                f"HIF本战饮料: 饮料栏未在{self.DRINK_LIST_STABLE_TIMEOUT:.1f}秒内稳定，暂跳过本轮检查"
+            )
         return False
 
     _WAIT_FOR_DRINK_LIST_STABLE_ORIG = _wait_for_drink_list_stable
@@ -1943,10 +3318,10 @@ class BattleDrinkMixin:
                 context, should_be_open=True, timeout=self.DRINK_DETAIL_OPEN_TIMEOUT
             ):
                 if attempt > 1:
-                    logger.debug(f"{label}: 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次重试后详情已稳定打开")
+                    logger.debug(f"{label} 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次重试后详情已稳定打开")
                 return True
-            logger.warning(
-                f"{label}: 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次详情未在 "
+            _log_debug(
+                f"{label} 第{attempt}/{self.DRINK_DETAIL_OPEN_ATTEMPTS}次详情未在 "
                 f"{self.DRINK_DETAIL_OPEN_TIMEOUT:.1f} 秒内稳定打开"
             )
         return False
@@ -1973,8 +3348,11 @@ class BattleDrinkMixin:
             image = self._drink_screencap(context)
             if getattr(context.tasker, "stopping", False):
                 return None, "stopped"
-            box = self._find_drink_detail_actions(context, image).get("use")
-            if not box or len(box) < 4:
+            parsed_box = common.coerce_box4(
+                self._find_drink_detail_actions(context, image).get("use"),
+                require_positive=True,
+            )
+            if parsed_box is None:
                 if check == 0:
                     return None, "missing"
                 missing_streak += 1
@@ -1984,7 +3362,7 @@ class BattleDrinkMixin:
                     return None, "missing"
             else:
                 missing_streak = 0
-                cur_box = [int(v) for v in box[:4]]
+                cur_box = list(parsed_box)
                 if not self._is_drink_use_button_active(image, cur_box):
                     last_state = "inactive"
                     prev_box = None
@@ -2004,32 +3382,38 @@ class BattleDrinkMixin:
     def _click_drink_detail_action(self, context: Context, action: str, *, compatibility: bool = False) -> bool:
         """重新确认按钮仍存在；使う额外校验亮橙与连续2帧<=3px稳态，首次动态坐标、次次兼容坐标。"""
         self._last_drink_use_block_reason = None
+        suppress_warn = bool(getattr(self, "_suppress_drink_click_block_warning", False))
         if action == "use":
             box, status = self._confirm_drink_use_button(context)
             if not box:
                 self._last_drink_use_block_reason = status
                 if status == "inactive":
-                    logger.warning("HIF本战饮料: 详情「使う」按钮未亮橙不可用，不点击")
+                    if suppress_warn:
+                        _log_debug("HIF本战饮料详情: 「使う」按钮未亮橙不可用，不点击")
+                    else:
+                        logger.warning("HIF本战饮料: 详情「使う」按钮未亮橙不可用，不点击")
                 elif status == "unstable":
-                    logger.warning("HIF本战饮料: 详情「使う」按钮坐标偏移超过3px未稳定，不点击")
+                    if suppress_warn:
+                        _log_debug("HIF本战饮料详情: 「使う」按钮坐标偏移超过3px未稳定，不点击")
+                    else:
+                        logger.warning("HIF本战饮料: 详情「使う」按钮坐标偏移超过3px未稳定，不点击")
                 elif status != "stopped":
-                    logger.warning("HIF本战饮料: 详情操作按钮在点击前已消失，重新确认页面，不继续点击")
+                    _log_debug("HIF本战饮料详情: 「使う」操作按钮在点击前已消失，重新确认页面，不继续点击")
                 return False
         else:
             image = self._drink_screencap(context)
             box = self._find_drink_detail_actions(context, image).get(action)
             if not box:
-                logger.warning("HIF本战饮料: 详情操作按钮在点击前已消失，重新确认页面，不继续点击")
+                _log_debug(f"HIF本战饮料详情: 「{action}」操作按钮在点击前已消失，重新确认页面，不继续点击")
                 return False
         if not compatibility:
             # 首次按识别位置点击不单独记录；未生效时由调用方的告警带上坐标。
             x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
         else:
             x, y = self.BROWN_USE_POS if action == "use" else self.BROWN_CANCEL_POS
-            logger.warning(
-                f"HIF本战饮料: 第二次点击{'使う' if action == 'use' else 'キャンセル'}，"
-                f"使用已有兼容坐标 @ ({x}, {y})"
-            )
+            btn_name = "使う" if action == "use" else "キャンセル"
+            logger.info(f"HIF本战饮料: 首次点击未生效，改用备用位置再次点击「{btn_name}」")
+            _log_debug(f"HIF本战饮料详情: 第二次点击{btn_name}，使用兼容坐标 @ ({x}, {y})")
         self._drink_detail_last_click = (x, y)
         return self._click_running(context, x, y)
 
@@ -2044,7 +3428,7 @@ class BattleDrinkMixin:
             if getattr(context.tasker, 'stopping', False):
                 return False
             if attempt > self.DRINK_DETAIL_ACTION_ATTEMPTS:
-                logger.warning('HIF本战饮料: 两次点キャンセル后详情仍未关闭，等待10秒后复核并最后重试')
+                logger.warning('HIF本战饮料: 两次点击「キャンセル」后详情仍未关闭，等待10秒后复核并最后重试')
                 if self._wait_for_drink_detail(context, should_be_open=False, timeout=10.0):
                     return True
                 if getattr(context.tasker, 'stopping', False):
@@ -2057,7 +3441,8 @@ class BattleDrinkMixin:
             current = self._read_battle_drink_identity(context)
             current = current[0] or current[1].strip()
             if attempt > 1 and identity and current and current != identity:
-                self._abort_drink_flow(context, "取消重试前无法确认仍是同一饮料详情，停止当前HIF任务")
+                drink_tag = f"「{identity}」" if identity else ""
+                self._abort_drink_flow(context, f"取消重试前无法确认仍是同一饮料{drink_tag}详情")
             if current:
                 identity = current
             clicked = self._click_drink_detail_action(context, "cancel", compatibility=attempt > 1)
@@ -2067,16 +3452,20 @@ class BattleDrinkMixin:
                 context, should_be_open=False, timeout=self.DRINK_DETAIL_CLOSE_TIMEOUT
             ):
                 return True
+            click_note = self._drink_detail_click_note()
             logger.warning(
                 f"HIF本战饮料: 第{attempt}/{self.DRINK_DETAIL_ACTION_ATTEMPTS + 1}次"
-                f"点キャンセル{self._drink_detail_click_note()}后未确认详情关闭"
+                "点「キャンセル」后未确认详情关闭"
             )
+            if click_note:
+                _log_debug(f"HIF本战饮料详情: キャンセル未确认关闭点击坐标{click_note}")
         if getattr(context.tasker, 'stopping', False):
             return False
-        self._abort_drink_flow(context, "饮料详情等待10秒并最后重试后仍未关闭，停止当前HIF任务")
+        drink_tag = f"「{identity}」" if identity else "饮料"
+        self._abort_drink_flow(context, f"{drink_tag}详情等待10秒并最后重试后仍未关闭")
 
-    def _use_drink(self, context: Context) -> bool:
-        """使用当前详情饮料；首次点击未生效时只重试同一详情一次，绝不将未点击的弹窗自闭当已喝。"""
+    def _use_drink(self, context: Context, *, initial_identity: Optional[str] = None) -> bool:
+        """使用当前详情饮料；首次点击复用已读身份省一次 OCR，重试时仍复核同一详情，绝不将弹窗自闭当已喝。"""
         identity = None
         clicked_use = False
         self._last_use_drink_clicked = False
@@ -2093,7 +3482,7 @@ class BattleDrinkMixin:
                 if not clicked_use:
                     # 尚未点击「使う」就不见按钮：弹窗自闭绝不能当已喝；仍开着则允许下轮重试读钮。
                     if self._wait_for_drink_detail(context, should_be_open=False, timeout=self.DRINK_DETAIL_CLOSE_TIMEOUT):
-                        logger.warning("HIF本战饮料: 点击使う前详情已自行关闭，未执行使用")
+                        _log_debug("HIF本战饮料详情: 点击「使う」前详情已自行关闭，未执行使用")
                         self._last_use_drink_self_closed = True
                         return False
                     if getattr(context.tasker, 'stopping', False):
@@ -2101,13 +3490,22 @@ class BattleDrinkMixin:
                     continue
                 # 上次点击已生效但饮料演出未结束（实测ジンジャーエール约 6 秒），交给下方较长复核，不补点。
                 break
-            current = self._read_battle_drink_identity(context)
-            current = current[0] or current[1].strip()
+            if not clicked_use and isinstance(initial_identity, str) and initial_identity.strip():
+                current = initial_identity.strip()
+            else:
+                read = self._read_battle_drink_identity(context)
+                current = read[0] or read[1].strip()
             if clicked_use and (not identity or current != identity):
-                self._abort_drink_flow(context, "使用重试前无法确认仍是同一饮料详情，停止当前HIF任务")
+                drink_tag = f"「{identity}」" if identity else ""
+                self._abort_drink_flow(context, f"使用重试前无法确认仍是同一饮料{drink_tag}详情")
             identity = current
             self._last_drink_use_block_reason = None
-            clicked = self._click_drink_detail_action(context, "use", compatibility=clicked_use)
+            prev_suppress = getattr(self, "_suppress_drink_click_block_warning", False)
+            self._suppress_drink_click_block_warning = True
+            try:
+                clicked = self._click_drink_detail_action(context, "use", compatibility=clicked_use)
+            finally:
+                self._suppress_drink_click_block_warning = prev_suppress
             if clicked is False:
                 if getattr(context.tasker, 'stopping', False):
                     return False
@@ -2118,7 +3516,7 @@ class BattleDrinkMixin:
                     self._last_use_drink_inactive = self._last_drink_use_block_reason == "inactive"
                     return False
                 if self._wait_for_drink_detail(context, should_be_open=False, timeout=self.DRINK_DETAIL_CLOSE_TIMEOUT):
-                    logger.warning("HIF本战饮料: 点击使う前按钮消失且详情已关闭，未执行使用")
+                    _log_debug("HIF本战饮料详情: 点击「使う」前按钮消失且详情已关闭，未执行使用")
                     self._last_use_drink_self_closed = True
                     return False
                 continue
@@ -2130,20 +3528,25 @@ class BattleDrinkMixin:
                 return True
             if getattr(context.tasker, 'stopping', False):
                 return False
+            click_note = self._drink_detail_click_note()
             logger.warning(
                 f"HIF本战饮料: 第{attempt}/{self.DRINK_DETAIL_ACTION_ATTEMPTS}次"
-                f"点使う{self._drink_detail_click_note()}后未确认详情关闭"
+                "点「使う」后未确认详情关闭"
             )
+            if click_note:
+                _log_debug(f"HIF本战饮料详情: 使う未确认关闭点击坐标{click_note}")
         if getattr(context.tasker, 'stopping', False):
             return False
         if not clicked_use:
             return False
         if self._wait_for_drink_detail(context, should_be_open=False, timeout=10.0, confirmation_count=3):
-            logger.info('HIF本战饮料: 详情延迟关闭，确认已使用，不再补点使う')
+            drink_tag = f"「{identity}」" if identity else ""
+            logger.info(f"HIF本战饮料: {drink_tag}详情延迟关闭，确认已使用，不再补点「使う」")
             return True
         if getattr(context.tasker, 'stopping', False):
             return False
-        self._abort_drink_flow(context, "饮料连续两次点击使う后未恢复，停止当前HIF任务")
+        drink_tag = f"「{identity}」" if identity else "饮料"
+        self._abort_drink_flow(context, f"{drink_tag}连续两次点击「使う」后详情弹窗仍未关闭")
 
     def _abort_drink_flow(self, context: Context, message: str, *, fatal: bool = True) -> None:
         if context is not None and getattr(context.tasker, 'stopping', False):
@@ -2152,8 +3555,12 @@ class BattleDrinkMixin:
             image = context.tasker.controller.post_screencap().wait().get()
             path = os.path.join(common.BASE_DIR, "debug", "custom", "hif_drink_failures", f"{time.time_ns()}.png")
             if common.save_debug_png(path, image):
-                logger.error(f"HIF饮料异常截图: {path}")
+                if fatal:
+                    logger.error(f"HIF饮料异常截图: {path}")
+                else:
+                    logger.warning(f"HIF本战饮料: 已保存等待恢复前的诊断截图: {path}")
         except Exception as exc:
-            logger.warning(f"HIF饮料异常截图保存失败: {exc!r}")
+            logger.warning(f"HIF本战饮料: 异常截图保存失败（{exc}）")
+            _log_debug(f"HIF本战饮料详情: 异常截图保存失败 {exc!r}")
         error_cls = common.HifBattleFatalError if fatal else HifDrinkFlowError
         raise error_cls(message)
