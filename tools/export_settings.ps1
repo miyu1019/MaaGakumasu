@@ -42,8 +42,15 @@ while ($pending.Count -gt 0) {
         foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) { $pending.Push($child.FullName) }
     } else {
         $relativeCheck = $item.FullName.Substring($rootPrefix.Length).Replace('\', '/')
-        # Skip MFAAvalonia v2.17.0 automatic migration backups inside config/instances/.
-        if ($relativeCheck -like 'config/instances/*.before-task-state-v1.bak') { continue }
+        # Skip MFAAvalonia v2.17.0 automatic migration backups inside config/.
+        if ($relativeCheck -like 'config/instances/*.before-task-state-v1.bak' -or
+            $relativeCheck -like 'config/*.before-background-defaults-v1.bak') { continue }
+        # Skip ephemeral local-control runtime state (contains loopback bearer token/port).
+        if ($relativeCheck -eq 'config/hif/.local_control.json' -or $relativeCheck -like 'config/hif/.local_control.json.*') { continue }
+        # Skip legacy v1 archive banner marker (contains local absolute archive_dir), atomic write temps, and write probe.
+        if ($relativeCheck -eq 'config/hif/.legacy_v1_archived.json' -or
+            $relativeCheck -eq 'config/.write_probe' -or
+            $relativeCheck -like 'config/*.tmp') { continue }
         $files.Add($item)
     }
 }

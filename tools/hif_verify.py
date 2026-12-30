@@ -36,7 +36,7 @@ RUN_TEST_FILES = (
 PANEL_QA_MODES = (
     'build-version', 'first-run', 'panels', 'sequences', 'priority-share', 'custom-counts', 'drink-limits',
     'panel-help', 'strategy-page', 'default-strategy-diff', 'running-strategy-edit', 'legacy-v1-archive',
-    'hud-failsafe', 'cross-lang-vectors', 'history-view',
+    'hud-failsafe', 'custom-rules-ui', 'cross-lang-vectors', 'history-view',
     'dashboard-maximize', 'task-description', 'task-list-layout', 'produce-count',
     'instance-layout', 'live-view-off', 'keep-alive-page',
 )
@@ -127,7 +127,8 @@ def main():
                     ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'frontend', fixture / 'frontend',
                     ignore=shutil.ignore_patterns('bin', 'obj', '.avalonia-build-tasks', '__pycache__'))
-    for name in ('hif_audit.py', 'hif_build.py', 'hif_vision_bench.py', 'verify_updates.py', 'run_full_update_smoke.py',
+    for name in ('hif_audit.py', 'hif_build.py', 'hif_local_control.py', 'hif_vision_bench.py',
+                 'verify_updates.py', 'run_full_update_smoke.py',
                  'sync_runtime_prepare.py', 'run_sync_installer.py', 'sync_runtime.ps1',
                  'sync_hif_customization_catalog.py', 'sync_hif_catalog.py'):
         shutil.copy2(ROOT / 'tools' / name, fixture / 'tools' / name)

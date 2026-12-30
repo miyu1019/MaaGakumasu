@@ -33,6 +33,8 @@ try {
     try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
     if ($manifest.format -ne 1 -or -not $manifest.files) { throw 'Unsupported settings backup format.' }
     $seen = @{}
+    $verifiedCount = 0
+    $skipped = [System.Collections.Generic.List[string]]::new()
     foreach ($entry in $archive.Entries) {
         $name = $entry.FullName
         if ($seen.ContainsKey($name)) { throw "Duplicate backup entry: $name" }
@@ -59,6 +61,18 @@ try {
         if ($data.Length -ne $expected.Value.bytes -or $hash -ne $expected.Value.sha256) {
             throw "Backup verification failed: $name"
         }
+        $verifiedCount++
+        # Count verified entries first so older backup manifests (e.g. v261229.1) pass count checks,
+        # then skip ephemeral, machine-local, or temp entries so they are never written to disk.
+        $leafName = $name.Split('/')[-1]
+        if ($leafName -like '.local_control.json*' -or
+            $leafName -eq '.legacy_v1_archived.json' -or
+            $name -eq 'config/.write_probe' -or
+            $name -like 'config/*.before-background-defaults-v1.bak' -or
+            $name -like 'config/*.tmp') {
+            $skipped.Add($name)
+            continue
+        }
         $target = [System.IO.Path]::GetFullPath((Join-Path $importRoot $name))
         if (-not $target.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Backup path outside runtime: $name"
@@ -76,7 +90,7 @@ try {
         if (Test-Path -LiteralPath $target -PathType Leaf) { $previous = [System.IO.File]::ReadAllBytes($target) }
         $settings[$name] = @{ target = $target; data = $data; previous = $previous }
     }
-    if ($settings.Count -ne @($manifest.files.PSObject.Properties).Count -or
+    if ($verifiedCount -ne @($manifest.files.PSObject.Properties).Count -or
         -not ($settings.Keys | Where-Object { $_ -like 'config/*' })) {
         throw 'Backup is incomplete or contains no config files.'
     }
@@ -129,4 +143,7 @@ try {
     throw "Import failed; original setting files restored. $failure"
 }
 Write-Host "Imported $($settings.Count) settings files. Previous settings are backed up in backup/."
+if ($skipped.Count -gt 0) {
+    Write-Host "Skipped $($skipped.Count) ephemeral or temporary backup entries."
+}
 Write-Host 'Start MaaGakumasu and check instances, connection, task options and HIF strategy panels.'

@@ -35,9 +35,11 @@ foreach ($scope in @('logs', 'debug')) {
                 $directories.Push($item.FullName)
                 continue
             }
+            $relativePath = $item.FullName.Substring($rootPrefix.Length).Replace('\', '/')
             $isLog = $item.Name -like '*.log' -or $item.Name -like '*.log.zip'
             $isImage = $scope -eq 'debug' -and $item.Extension.ToLowerInvariant() -in @('.png', '.jpg', '.jpeg', '.bmp', '.webp')
-            if ($isLog -or $isImage) { $files.Add($item) }
+            $isBattleTrace = $scope -eq 'debug' -and $relativePath -like 'debug/custom/hif_battle_trace/*.jsonl'
+            if ($isLog -or $isImage -or $isBattleTrace) { $files.Add($item) }
         }
     }
 }
@@ -56,6 +58,15 @@ if ($PriorityBackup) {
         $snapshot = Join-Path $directory 'cards_priority.before_visual_editor.json'
         if (Test-Path -LiteralPath $snapshot -PathType Leaf) {
             $item = Get-Item -LiteralPath $snapshot -Force
+            if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $files.Add($item) }
+        }
+    }
+    $configDir = Join-Path $cleanupRoot 'config'
+    if ((Test-Path -LiteralPath $configDir -PathType Container) -and
+        -not ((Get-Item -LiteralPath $configDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        $bgBackup = Join-Path $configDir 'config.json.before-background-defaults-v1.bak'
+        if (Test-Path -LiteralPath $bgBackup -PathType Leaf) {
+            $item = Get-Item -LiteralPath $bgBackup -Force
             if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $files.Add($item) }
         }
     }
