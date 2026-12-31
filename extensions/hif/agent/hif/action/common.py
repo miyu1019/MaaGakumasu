@@ -1680,8 +1680,8 @@ _HIF_SAFE_SCENES = (
     'ProduceHIFRevertConfirmFlag', 'ProduceHIFCardStrengthenFlag', 'ProduceHIFCardGetFlag',
     'ProduceHIFGenericOptionsFlag', 'ProduceHIFMidOverlayTap', 'ProduceHIFCloseCardDetail',
     'ProduceHIFReChallengeFlag', 'ProduceHIFFinalRatingFlag', 'ProduceHIFPhotoMemoryFlag', 'ProduceHIFGenerateFlag',
-    'ProduceHIFRankingPtPopup', 'ProduceHIFFinishedFlag', 'ProduceHIFNextFlag', 'ProduceContinue',
-    'ProduceHIFMainScreenFlag',
+    'ProduceHIFRankingPtPopup', 'ProduceHIFRewardReceivedPopup', 'ProduceHIFFinishedFlag',
+    'ProduceHIFNextFlag', 'ProduceContinue', 'ProduceHIFMainScreenFlag',
 )
 
 

@@ -1348,7 +1348,7 @@ class ProduceHIF__ProduceHIFCardGetFlagAuto(CustomRecognition):
 
 @AgentServer.custom_recognition("ProduceHIF__ProduceHIFGenericOptionsFlagAuto")
 class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
-    """非授业通用事件选项页识别：遵守 8s 门控与左上「授業」排斥，允许 /3200 外出页并支持已选橙框行续接。"""
+    """非授业通用事件选项页识别：遵守 8s 门控与左上「授業」排斥，统一拦截奖励/关闭弹窗，允许 /3200 外出页与已选橙框续接。"""
 
     OPTIONS_ROI = [0, 640, 720, 320]
     OPTIONS_TEMPLATES = (
@@ -1362,8 +1362,17 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
     LESSON_TITLE_ROI = [30, 35, 150, 115]
     LESSON_TITLE_EXPECTED = "授業"
     ORANGE_TEXT_ROI = [68, 640, 420, 320]
-    MODAL_GUARD_ROI = [20, 800, 680, 310]
-    MODAL_GUARD_EXPECTED = r"通信エラー|日付変更|廃棄確認"
+    MODAL_GUARD_ROI = [15, 260, 690, 850]
+    MODAL_GUARD_EXPECTED = (
+        rf"通信エラー|日付変更|{_DISCARD_CONFIRM_EXPECTED}|"
+        r"受取\s*完了|以下の報酬を受け取り|報酬を受け取りました"
+    )
+    MODAL_CLOSE_ROI = list(_CARD_DETAIL_CLOSE_ROI)
+    BOTTOM_MODAL_GUARD_ROI = [40, 1040, 540, 200]
+    BOTTOM_MODAL_GUARD_EXPECTED = rf"{_REVERT_GUARD_EXPECTED}|{_CARD_DETAIL_CLOSE_EXPECTED}"
+    _MODAL_TEXT_RE = re.compile(MODAL_GUARD_EXPECTED)
+    _REVERT_TEXT_RE = re.compile(_REVERT_GUARD_EXPECTED)
+    _CLOSE_TEXT_RE = re.compile(r"^[×✕✖✗✘xX+＋メ・]?(?:閉じる|关闭|關閉)$")
     PREFILTER_MIN_BRIGHT = 120
     PREFILTER_MAX_PTP = 50
     PREFILTER_SPAN_X = (65, 655)
@@ -1374,6 +1383,88 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
     @staticmethod
     def _ocr_hit(context: Context, image, roi: list, expected: str) -> bool:
         return _ocr_hit(context, image, roi, expected)
+
+    @staticmethod
+    def _box_center_in_roi(box: tuple[int, int, int, int], roi: list[int]) -> bool:
+        bx, by, bw, bh = box
+        rx, ry, rw, rh = roi
+        cx = bx + bw / 2.0
+        cy = by + bh / 2.0
+        return rx <= cx <= rx + rw and ry <= cy <= ry + rh
+
+    @classmethod
+    def _may_have_modal_popup(cls, image, orange_bands: list[list[int]]) -> bool:
+        """<0.25ms 模板主路径弹窗视觉预筛：仅在存在橙顶栏或底部白/橙弹窗钮（或非 720p 帧桩）时触发守卫 OCR。"""
+        if orange_bands:
+            return True
+        if not _np_ready(image):
+            return True
+        if _is_uniform_frame(image):
+            return False
+
+        # 上/中段橙色弹窗标题栏（覆盖高于 OPTIONS_ROI 的多行奖励/确认弹窗，兼容 ~0.70x 压暗与白字）
+        hdr = image[100:760:4, 62:658:2, :3]
+        hb = hdr[:, :, 0].astype(np.int16)
+        hg = hdr[:, :, 1].astype(np.int16)
+        hr = hdr[:, :, 2].astype(np.int16)
+        horg = (hr >= 170) & (hg >= 65) & (hg <= 210) & (hb <= 125) & ((hr - hb) >= 95)
+        hlo = np.minimum(np.minimum(hb, hg), hr)
+        hhi = np.maximum(np.maximum(hb, hg), hr)
+        hwht = (hlo >= 140) & ((hhi - hlo) <= 45)
+        horg_frac = horg.mean(axis=1)
+        hactive = (horg_frac > 0.45) | (
+            (horg_frac >= 0.20)
+            & ((horg | hwht).mean(axis=1) >= 0.65)
+            & (horg[:, :15].mean(axis=1) >= 0.45)
+            & (horg[:, -15:].mean(axis=1) >= 0.45)
+        )
+        if int(hactive.sum()) >= 8:
+            return True
+
+        # 底部弹窗按钮区 [1080:1255, 40:680]：亮橙确认钮或白底深字关闭/取消钮（如 × 閉じる，兼容 0.65x 压暗）
+        bot = image[1080:1255:4, 40:680:2, :3]
+        bb = bot[:, :, 0].astype(np.int16)
+        bg = bot[:, :, 1].astype(np.int16)
+        br = bot[:, :, 2].astype(np.int16)
+        borg = (br >= 195) & (bg >= 80) & (bg <= 205) & (bb <= 120) & ((br - bb) >= 115)
+        if int((borg.sum(axis=1) >= 28).sum()) >= 6:
+            return True
+
+        blo = np.minimum(np.minimum(bb, bg), br)
+        bhi = np.maximum(np.maximum(bb, bg), br)
+        bwht = (blo >= 120) & ((bhi - blo) <= 35)
+        zeros = np.zeros((bwht.shape[0], 1), dtype=np.int16)
+        csum = np.concatenate([zeros, np.cumsum(bwht.astype(np.int16), axis=1)], axis=1)
+        run12 = (csum[:, 12:] - csum[:, :-12]) == 12
+        solid_wht_rows = run12.any(axis=1) & (bwht.sum(axis=1) >= 22)
+        if int(solid_wht_rows.sum()) < 4:
+            return False
+        bgray = (bb + bg + br) // 3
+        bgx = np.abs(np.diff(bgray, axis=1))
+        edge_rows = (bgx >= 20).sum(axis=1) >= 2
+        dark_rows = (bhi <= 155).sum(axis=1) >= 2
+        return int((solid_wht_rows & edge_rows & dark_rows).sum()) >= 4
+
+    def _has_modal_popup(self, context: Context, image) -> bool:
+        """统一拦截奖励领取/廃棄確認/通信/日期弹窗及底部戻す/独立閉じる关闭钮，避免误杀事件台词。"""
+        if self._ocr_hit(context, image, self.MODAL_GUARD_ROI, self.MODAL_GUARD_EXPECTED):
+            return True
+        bottom_hits = _ocr_results(context, image, self.BOTTOM_MODAL_GUARD_ROI, self.BOTTOM_MODAL_GUARD_EXPECTED)
+        for item in bottom_hits:
+            raw_text = getattr(item, "text", None)
+            box = _coerce_box4(getattr(item, "box", None))
+            if raw_text is None:
+                return True
+            text = _compact_ocr(raw_text)
+            if self._REVERT_TEXT_RE.search(text) and (
+                box is None or self._box_center_in_roi(box, _REVERT_GUARD_ROI)
+            ):
+                return True
+            if self._CLOSE_TEXT_RE.fullmatch(text) and (
+                box is None or self._box_center_in_roi(box, self.MODAL_CLOSE_ROI)
+            ):
+                return True
+        return False
 
     @classmethod
     def _may_have_option_bars(cls, image, orange_bands: list[list[int]]) -> bool:
@@ -1459,8 +1550,13 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
         has_upper = orange_cy < 750 or self._has_upper_option_slot(image)
         rows = _ocr_results(context, image, self.ORANGE_TEXT_ROI, r"[^\n]+")
         centers: list[float] = []
+        joined_texts: list[str] = []
         for item in rows:
             text = _compact_ocr(getattr(item, "text", ""))
+            if text:
+                if self._MODAL_TEXT_RE.search(text):
+                    return False
+                joined_texts.append(text)
             b = _coerce_box4(getattr(item, "box", None))
             if len(text) < 2 or b is None or b[3] < 14:
                 continue
@@ -1469,6 +1565,8 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
                 continue
             if not any(abs(cy - prev) <= 32.0 for prev in centers):
                 centers.append(cy)
+        if joined_texts and self._MODAL_TEXT_RE.search("".join(joined_texts)):
+            return False
         centers.sort()
         if len(centers) not in (2, 3):
             return False
@@ -1509,6 +1607,8 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
             if reco and getattr(reco, "hit", False):
                 if self._ocr_hit(context, image, self.LESSON_TITLE_ROI, self.LESSON_TITLE_EXPECTED):
                     return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "授业标识可见，交由授业选项处理"})
+                if self._may_have_modal_popup(image, orange_bands) and self._has_modal_popup(context, image):
+                    return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "检测到奖励或关闭弹窗，不触发通用选项"})
                 results = getattr(reco, "filtered_results", None) or ()
                 box = _coerce_box4(getattr(results[0], "box", None)) if results else None
                 if box is None:
@@ -1525,11 +1625,7 @@ class ProduceHIF__ProduceHIFGenericOptionsFlagAuto(CustomRecognition):
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "未识别到通用选项条模板"})
             if self._ocr_hit(context, image, self.LESSON_TITLE_ROI, self.LESSON_TITLE_EXPECTED):
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "授业标识可见，交由授业选项处理"})
-            if (
-                _is_discard_confirm_visible(context, image)
-                or self._ocr_hit(context, image, self.MODAL_GUARD_ROI, self.MODAL_GUARD_EXPECTED)
-                or self._ocr_hit(context, image, _REVERT_GUARD_ROI, _REVERT_GUARD_EXPECTED)
-            ):
+            if self._has_modal_popup(context, image):
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "检测到弹窗或戻す，不触发已选橙框续接"})
             if not self._has_orange_option_layout(context, image, orange_bands[0]):
                 return CustomRecognition.AnalyzeResult(box=None, detail={"detail": "孤立橙色区域，未构成2~3行选项布局"})

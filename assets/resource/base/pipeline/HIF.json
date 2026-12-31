@@ -942,6 +942,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
       "ProduceHIF__ProduceGeneration",
       "ProduceHIF__ProduceHIFFinishedFlag",
@@ -1067,6 +1068,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
@@ -1108,6 +1110,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceBackHome",
@@ -1186,6 +1189,7 @@
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceGuideHide",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceHIFNormalStartPrompt",
       "ProduceHIF__ProduceExit",
       "ProduceHIF__ProduceHIFFinalVictory",
@@ -1224,8 +1228,8 @@
       "ProduceHIF__ProduceHIFReChallengeFlag",
       "ProduceHIF__ProduceHIFNextFlag",
       "[JumpBack]ProduceHIF__ProduceHIFFinalRatingFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFPhotoMemoryFlag",
-      "[JumpBack]ProduceHIF__ProduceHIFGenerateFlag",
+      "ProduceHIF__ProduceHIFPhotoMemoryFlag",
+      "ProduceHIF__ProduceHIFGenerateFlag",
       "ProduceHIF__ProduceHIFFinishedFlag",
       "[JumpBack]ProduceHIF__ProduceHIFMidOverlayTap",
       "[JumpBack]ProduceHIF__ProduceHIFButton",
@@ -1366,6 +1370,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -1402,6 +1407,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -2354,6 +2360,7 @@
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceGuideHide",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceExit",
       "ProduceHIF__ProduceHIFFinalVictory",
       "ProduceHIF__ProduceHIFFinalDefeat",
@@ -2439,7 +2446,7 @@
       "Node.Recognition.Succeeded": "[color:LimeGreen]选择回忆照片[/color]"
     },
     "next": [
-      "ProduceHIF__ProduceEntryHIF"
+      "ProduceHIF__ProduceHIFRound1Transition"
     ]
   },
   "ProduceHIF__ProduceHIFGenerateFlag": {
@@ -2481,7 +2488,7 @@
       "Node.Action.Succeeded": "[color:DeepSkyBlue]已点击生成回忆[/color]"
     },
     "next": [
-      "ProduceHIF__ProduceEntryHIF"
+      "ProduceHIF__ProduceHIFRound1Transition"
     ]
   },
   "ProduceHIF__ProduceHIFFinishedFlag": {
@@ -2540,6 +2547,7 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceFinished"
     ]
   },
@@ -2609,6 +2617,66 @@
     "post_delay": 800,
     "focus": {
       "Node.Action.Succeeded": "[color:LimeGreen]关闭制作人排名 Pt 更新弹窗[/color]"
+    }
+  },
+  "ProduceHIF__ProduceHIFRewardReceivedPopup": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          {
+            "recognition": "OCR",
+            "roi": [
+              20,
+              660,
+              260,
+              130
+            ],
+            "expected": "受取完了"
+          },
+          {
+            "recognition": "OCR",
+            "roi": [
+              80,
+              770,
+              560,
+              100
+            ],
+            "expected": "以下の報酬を受け取り"
+          },
+          {
+            "recognition": "OCR",
+            "roi": [
+              200,
+              1110,
+              320,
+              100
+            ],
+            "expected": "閉じる"
+          }
+        ],
+        "box_index": 2
+      }
+    },
+    "pre_wait_freezes": {
+      "time": 300,
+      "target": [
+        200,
+        1110,
+        320,
+        100
+      ],
+      "threshold": 0.98,
+      "rate_limit": 100,
+      "timeout": 2000
+    },
+    "action": {
+      "type": "Click",
+      "param": {}
+    },
+    "post_delay": 800,
+    "focus": {
+      "Node.Action.Succeeded": "[color:LimeGreen]关闭报酬领取完成弹窗[/color]"
     }
   },
   "ProduceHIF__ProduceHIFSupportOKFlag": {
@@ -3918,6 +3986,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceExit",
       "[JumpBack]ProduceHIF__ProduceHIFShow",
       "[JumpBack]ProduceHIF__ProduceHIFEndFinalRatingFlag",
@@ -3965,6 +4034,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceHIFRetryPrompt",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
@@ -4247,6 +4317,7 @@
       "[JumpBack]ProduceHIF__ProduceNetworkRetry",
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceHIFDefeatFinished"
     ]
   },
@@ -4270,6 +4341,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "ProduceHIF__ProduceHIFDefeatFinished",
       "ProduceHIF__ProduceContinue",
       "ProduceHIF__ProduceHIFFinalDefeatHome",
@@ -4358,6 +4430,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",
@@ -4398,6 +4471,7 @@
       "ProduceHIF__DateRecover",
       "[JumpBack]ProduceHIF__ProduceHideNotice",
       "[JumpBack]ProduceHIF__ProduceHIFRankingPtPopup",
+      "[JumpBack]ProduceHIF__ProduceHIFRewardReceivedPopup",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatFinalRatingFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatPhotoMemoryFlag",
       "[JumpBack]ProduceHIF__ProduceHIFDefeatGenerate",

@@ -73,10 +73,16 @@ _FINAL_EVAL_HEADING_EXPECT = r'最終プロデュース評価|選抜試験評価
 _FINAL_EVAL_SCORE_BASE_Y = 800
 _FINAL_EVAL_RANK_BASE_Y = 310
 _DEFEAT_SCORE_ROI = [0, 240, 720, 710]
+_DEFEAT_LOG_ROI = [540, 240, 180, 710]
 _DEFEAT_HEADING_ROI = [0, 0, 270, 220]
 _DEFEAT_LOG_MIN_X = 550
+_DEFEAT_SCORE_MIN_X = 180
 _DEFEAT_ROW_CENTERS = (310, 490, 670, 850)
 _DEFEAT_ROW_TOLERANCE = 55
+_DEFEAT_LOG_OCR_EXPECT = r'ロ\s*グ|日\s*志|日\s*誌'
+_DEFEAT_SCORE_OCR_EXPECT = r'ロ\s*グ|日\s*志|日\s*誌|[+＋0-9０-９]'
+_DEFEAT_FALLBACK_MIN_SCORE = 10_000
+_DEFEAT_FALLBACK_MIN_ROWS = 2
 _CHANGE_RESULT_ROI = [40, 930, 640, 141]
 _RETRY_COUNT_ROI = [340, 1045, 240, 85]
 _RETRY_COUNT_EXPECT = r'(?:あと)?\d+回'
@@ -184,15 +190,15 @@ def _ensure_active_run(context, argv, *, force_new: bool = False) -> run_history
     return _active_run
 
 
-def _zero_click_ocr_results(context, image, roi: list[int], expected: str) -> list:
-    """严格只读 OCR：绝不触发点击，失败时返回空列表以免影响正常结算流程。"""
+def _zero_click_ocr_reco(context, image, roi: list[int], expected: str):
+    """严格只读 OCR：绝不触发点击，失败时返回 None 以免影响正常结算流程。"""
     if image is None or common._hif_stopping(context):
-        return []
+        return None
     runner = getattr(context, 'run_recognition', None)
     if not callable(runner):
-        return []
+        return None
     try:
-        reco = runner(
+        return runner(
             'ProduceHIF__ProduceRecognitionScore',
             image,
             pipeline_override={
@@ -206,11 +212,34 @@ def _zero_click_ocr_results(context, image, roi: list[int], expected: str) -> li
     except Exception as error:  # pylint: disable=broad-except
         logger.debug(f'HIF战绩采集: 只读OCR异常 roi={roi} error={error!r}')
         logger.warning(f'HIF战绩采集: 识别异常: {error}')
-        return []
+        return None
+
+
+def _zero_click_ocr_results(context, image, roi: list[int], expected: str) -> list:
+    """严格只读 OCR：绝不触发点击，失败时返回空列表以免影响正常结算流程。"""
+    reco = _zero_click_ocr_reco(context, image, roi, expected)
     if not (reco and getattr(reco, 'hit', False)):
         return []
     results = getattr(reco, 'filtered_results', None) or ()
     return list(results)
+
+
+def _zero_click_ocr_all_items(context, image, roi: list[int], expected: str) -> list:
+    """严格只读 OCR：优先取 all_results（兼容 hit=False 时的未过滤框），缺省回退 hit 时的 filtered_results。"""
+    reco = _zero_click_ocr_reco(context, image, roi, expected)
+    if not reco:
+        return []
+    all_results = getattr(reco, 'all_results', None)
+    if all_results:
+        try:
+            items = list(all_results)
+        except TypeError:
+            items = []
+        if items:
+            return items
+    if getattr(reco, 'hit', False):
+        return list(getattr(reco, 'filtered_results', None) or ())
+    return []
 
 
 def _is_ranking_pt_popup(context, image) -> bool:
@@ -271,20 +300,86 @@ def _parse_plain_int_score(raw: str) -> Optional[int]:
     return int(cleaned.replace(',', ''))
 
 
-def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = None) -> Optional[int]:
-    """从本战2败退结果页零点击读取「ログ」同排玩家本战2得分；双段（总分+本战2分）取末段，防误写两轮总分。"""
-    results = _zero_click_ocr_results(context, image, _DEFEAT_SCORE_ROI, r'ロ\s*グ|日\s*志|日\s*誌|[+＋0-9０-９]')
-    if not results:
-        return None
-    log_boxes = [
+def _extract_defeat_log_boxes(items, *, min_score: float = 0.8) -> list[tuple[int, int, int, int]]:
+    return [
         box
-        for item in results
+        for item in items
         if (box := common.coerce_box4(getattr(item, 'box', None))) is not None
-        and getattr(item, 'score', 1.0) >= 0.8
+        and getattr(item, 'score', 1.0) >= min_score
         and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
         and box[0] >= _DEFEAT_LOG_MIN_X
         and 250 < box[1] < 1080
     ]
+
+
+def _match_defeat_row(cy: float) -> Optional[int]:
+    return next(
+        (idx for idx, center in enumerate(_DEFEAT_ROW_CENTERS, 1) if abs(cy - center) <= _DEFEAT_ROW_TOLERANCE),
+        None,
+    )
+
+
+def _is_defeat_ranking_score_text(raw: str) -> bool:
+    """校验本战2结果页大额排行分数（如 1,081,000+599,929 / 246,242），排除名次数字与常规文案。"""
+    cleaned = re.sub(r'\s+', '', unicodedata.normalize('NFKC', raw or ''))
+    cleaned = cleaned.replace('＋', '+').replace('，', ',')
+    if not cleaned or cleaned.count('+') > 1:
+        return False
+    parts = [part for part in cleaned.split('+') if part]
+    if not parts or len(parts) > 2:
+        return False
+    parsed_vals = []
+    has_comma = False
+    for part in parts:
+        val = _parse_plain_int_score(part)
+        if val is None:
+            return False
+        if ',' in part:
+            has_comma = True
+        parsed_vals.append(val)
+    if '+' in cleaned and len(parsed_vals) == 2:
+        return max(parsed_vals) >= _DEFEAT_FALLBACK_MIN_SCORE and parsed_vals[0] >= parsed_vals[1]
+    return has_comma and max(parsed_vals) >= _DEFEAT_FALLBACK_MIN_SCORE
+
+
+def _defeat_ranking_score_rows(items, *, min_score: float = 0.8) -> list[int]:
+    """统计 _DEFEAT_SCORE_ROI 内含合法大额排行分数的独立名次行号（1..4，升序）。"""
+    scored_rows: set[int] = set()
+    row_numeric_parts: dict[int, list[tuple[int, str]]] = {}
+    for item in items:
+        box = common.coerce_box4(getattr(item, 'box', None))
+        if box is None or getattr(item, 'score', 1.0) < min_score:
+            continue
+        if not (_DEFEAT_SCORE_MIN_X <= box[0] < _DEFEAT_LOG_MIN_X):
+            continue
+        row = _match_defeat_row(box[1] + box[3] / 2.0)
+        if row is None:
+            continue
+        raw = getattr(item, 'text', '') or ''
+        if _is_defeat_ranking_score_text(raw):
+            scored_rows.add(row)
+            continue
+        norm = re.sub(r'\s+', '', unicodedata.normalize('NFKC', raw)).replace('＋', '+').replace('，', ',')
+        if norm and re.fullmatch(r'[0-9,+]+', norm):
+            row_numeric_parts.setdefault(row, []).append((box[0], norm))
+    for row, parts in row_numeric_parts.items():
+        if row in scored_rows or len(parts) < 2:
+            continue
+        parts.sort(key=lambda pair: pair[0])
+        if _is_defeat_ranking_score_text(''.join(text for _, text in parts)):
+            scored_rows.add(row)
+    return sorted(scored_rows)
+
+
+def _capture_defeat_exam2_score(context, image, *, exam1_score: Optional[int] = None) -> Optional[int]:
+    """从本战2败退结果页零点击读取「ログ」同排玩家本战2得分；双段（总分+本战2分）取末段，防误写两轮总分。"""
+    results = _zero_click_ocr_all_items(context, image, list(_DEFEAT_SCORE_ROI), _DEFEAT_SCORE_OCR_EXPECT)
+    if not results:
+        return None
+    log_boxes = _extract_defeat_log_boxes(results, min_score=0.8)
+    if not log_boxes:
+        narrow_items = _zero_click_ocr_all_items(context, image, list(_DEFEAT_LOG_ROI), _DEFEAT_LOG_OCR_EXPECT)
+        log_boxes = _extract_defeat_log_boxes(narrow_items, min_score=0.8)
     if len(log_boxes) != 1:
         return None
     log_box = log_boxes[0]
@@ -1361,26 +1456,35 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
             detail={'detail': f'标题未通过{target_word}+現在順位交叉校验', 'heading': heading_texts},
         )
 
-    log_items = _zero_click_ocr_results(context, image, list(_DEFEAT_SCORE_ROI), r'ロ\s*グ|日\s*志|日\s*誌')
-    log_boxes = [
-        box
-        for item in log_items
-        if (box := common.coerce_box4(getattr(item, 'box', None))) is not None
-        and getattr(item, 'score', 1.0) >= min_score
-        and re.sub(r'\s', '', unicodedata.normalize('NFKC', getattr(item, 'text', '') or '')) in ('ログ', '日志', '日誌')
-        and box[0] >= _DEFEAT_LOG_MIN_X
-        and 250 < box[1] < 1080
-    ]
+    score_items = _zero_click_ocr_all_items(context, image, list(_DEFEAT_SCORE_ROI), _DEFEAT_SCORE_OCR_EXPECT)
+    log_boxes = _extract_defeat_log_boxes(score_items, min_score=min_score)
+    log_source = 'wide'
+    # 全宽 ROI 漏检小号「ログ」时，定向重扫右侧按钮窄 ROI。
+    if not log_boxes:
+        narrow_items = _zero_click_ocr_all_items(context, image, list(_DEFEAT_LOG_ROI), _DEFEAT_LOG_OCR_EXPECT)
+        log_boxes = _extract_defeat_log_boxes(narrow_items, min_score=min_score)
+        if log_boxes:
+            log_source = 'narrow'
     if len(log_boxes) != 1:
+        # 仅本战2败退且两侧均无「ログ」时（如 SKIP 本战2），以多行大额排行分作为结构兜底。
+        if not expect_victory and len(log_boxes) == 0:
+            score_rows = _defeat_ranking_score_rows(score_items, min_score=min_score)
+            if len(score_rows) >= _DEFEAT_FALLBACK_MIN_ROWS:
+                return CustomRecognition.AnalyzeResult(
+                    box=list(next_box),
+                    detail={
+                        'detail': f'确认本战2败退（无ログ，排行分兜底 rows={score_rows}）',
+                        'place': None,
+                        'score_rows': score_rows,
+                        'fallback': 'ranking_scores',
+                    },
+                )
         return CustomRecognition.AnalyzeResult(
             box=None,
             detail={'detail': f'未能唯一定位本人ログ行（count={len(log_boxes)}）'},
         )
     log_y = log_boxes[0][1] + log_boxes[0][3] / 2.0
-    place = next(
-        (idx for idx, center in enumerate(_DEFEAT_ROW_CENTERS, 1) if abs(log_y - center) <= _DEFEAT_ROW_TOLERANCE),
-        None,
-    )
+    place = _match_defeat_row(log_y)
     if place is None or (expect_victory and place != 1) or (not expect_victory and place == 1):
         return CustomRecognition.AnalyzeResult(
             box=None,
@@ -1388,17 +1492,18 @@ def _analyze_hif_final_result(context, argv, *, expect_victory: bool):
         )
     label = '本战2优胜' if expect_victory else '本战2败退'
     return CustomRecognition.AnalyzeResult(
-        box=next_box,
-        detail={'detail': f'确认{label}（place={place}）', 'place': place, 'log_y': log_y},
+        box=list(next_box),
+        detail={'detail': f'确认{label}（place={place}）', 'place': place, 'log_y': log_y, 'log_source': log_source},
     )
 
 
 @_RecoServer.custom_recognition('ProduceHIF__ProduceHIFFinalDefeatAuto')
 class ProduceHIF__ProduceHIFFinalDefeatAuto(CustomRecognition):
-    """本战2败退结果页交叉校验：次へ按钮 + 左上「現在順位」与「敗退」+ 本人行「ログ」名次 place != 1。"""
+    """本战2败退结果页交叉校验：次へ按钮 + 左上「現在順位」与「敗退」+ 本人行「ログ」名次（无ログ时由多行排行分兜底）。"""
 
     HEADING_ROI = list(_DEFEAT_HEADING_ROI)
     LOG_ROI = list(_DEFEAT_SCORE_ROI)
+    LOG_NARROW_ROI = list(_DEFEAT_LOG_ROI)
     MIN_OCR_SCORE = 0.8
 
     def analyze(self, context, argv):
@@ -1411,6 +1516,7 @@ class ProduceHIF__ProduceHIFFinalVictoryAuto(CustomRecognition):
 
     HEADING_ROI = list(_DEFEAT_HEADING_ROI)
     LOG_ROI = list(_DEFEAT_SCORE_ROI)
+    LOG_NARROW_ROI = list(_DEFEAT_LOG_ROI)
     MIN_OCR_SCORE = 0.8
 
     def analyze(self, context, argv):
